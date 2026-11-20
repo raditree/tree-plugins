@@ -259,7 +259,8 @@ MarkdownStyleSheet _buildStyleSheet(
     tableHeadCellsDecoration: BoxDecoration(
       color: cs.surfaceContainerHighest.withValues(alpha: 0.6),
     ),
-    tableScrollbarThumbVisibility: true,
+    // 表格横向滑动条按需出现（常驻会在短表格下面挂一条满宽滑块，反而脏）
+    tableScrollbarThumbVisibility: false,
     horizontalRuleDecoration: BoxDecoration(
       border: Border(top: BorderSide(color: cs.outlineVariant)),
     ),
