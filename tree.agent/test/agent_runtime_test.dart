@@ -3,6 +3,7 @@ import 'dart:io';
 import 'package:test/test.dart';
 import 'package:tree_agent_loop/src/agent/scripted_agent.dart';
 import 'package:tree_agent_loop/src/llm/llm_agent_engine.dart';
+import 'package:tree_agent_loop/src/llm/vision_files.dart';
 import 'package:tree_agent_loop/src/paths.dart';
 import 'package:tree_agent_loop/src/runtime/agent_runtime.dart';
 import 'package:tree_agent_loop/src/store/file_store.dart';
@@ -34,6 +35,15 @@ void main() {
     try {
       if (temp.existsSync()) temp.deleteSync(recursive: true);
     } catch (_) {}
+  });
+
+  test('默认引擎接线了视觉解析器（if_vision 的像素链路，迁移后曾漏接）', () async {
+    final AgentRuntime runtime = AgentRuntime(paths: paths);
+    expect(
+      runtime.llmEngine?.visionResolver,
+      isA<WorkspaceVisionFileResolver>(),
+    );
+    await runtime.close();
   });
 
   test('工具贡献收集：信封带 team_id，插件工具进入目录（核心缺 team 会 skipped_scope）', () async {

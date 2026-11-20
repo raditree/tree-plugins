@@ -19,6 +19,7 @@ import '../llm/llm_agent_engine.dart';
 import '../llm/llm_json_caller.dart';
 import '../llm/llm_relay.dart';
 import '../llm/llm_summarizer.dart';
+import '../llm/vision_files.dart';
 import '../paths.dart';
 import '../settings/core_settings.dart';
 import '../settings/domain_settings.dart';
@@ -191,6 +192,13 @@ class AgentRuntime {
           usageLog: usageLog,
           toolRunner: stationToolRunner,
           llmRelay: _triggerLlmRelay,
+          // `if_vision` 的像素送达链路（Files API 首选，端点不支持时自动回退内联
+          // base64）。不接线时模型只拿到附件路径——迁移到插件后曾漏掉这一行。
+          visionResolver: WorkspaceVisionFileResolver(
+            ioFor: (String agentId) => workspaceIoFor(agentId, ''),
+            cache: VisionFileCache(file: TreePaths(paths.root).visionFilesFile),
+            log: (String message) => stderr.writeln('[tree.agent] $message'),
+          ),
         );
     // 工具表快照的失效出口在引擎上（C6-b）；注入自定义引擎（测试）时没有快照。
     llmEngine = resolvedEngine is LlmAgentEngine ? resolvedEngine : null;
@@ -1814,6 +1822,8 @@ class AgentRuntime {
     // 收件箱台账先落盘，再释放存储（AC-1 的零丢失保证）。
     await agentInstances.flush();
     await agentInstances.disposeAll();
+    // 引擎持有传输连接池与图像上传器；关停时一并释放（幂等）。
+    await llmEngine?.close();
     await store.close();
     _byRoot.removeWhere((String _, AgentRuntime runtime) => identical(runtime, this));
   }
