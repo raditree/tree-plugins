@@ -1,0 +1,142 @@
+import 'package:flutter/foundation.dart';
+
+import 'workspace_paths.dart';
+
+/// 「在右栏文件窗打开某个工作区文件」的**全局请求**。
+///
+/// 为什么需要它：点击发生在中栏消息流 / Markdown 预览的深处理解器里（一个
+/// `TapGestureRecognizer`），真正打开文件的地方在右栏 [FilePanel]，中间隔着
+/// 三栏骨架与窗口宿主。本仓库对这类跨栏通信已有固定范式（[DetailSelection]、
+/// [TerminalToggleRequest]），这里沿用「一个全局对象 + 单向写入」。
+///
+/// 分工：
+/// - 中栏 Markdown 里点到路径 → [FileOpenRequest.instance.open]；
+/// - MainPage 监听它，把右栏展开并聚焦「文件」窗；
+/// - FilePanel 监听它，按 [workspaceId] 认领请求（[claim]）并在自己的 tab 条里
+///   打开文件。
+class FileOpenRequest extends ChangeNotifier {
+  FileOpenRequest._();
+
+  /// 全局单例（点它的地方在中栏，落地的地方在右栏）
+  static final FileOpenRequest instance = FileOpenRequest._();
+
+  /// 行号后缀：`foo.dart:12` / `foo.dart:12:5`（Windows 盘符的冒号不在结尾）。
+  static final RegExp _lineSuffix = RegExp(r':\d+(?::\d+)?$');
+
+  /// 绝对路径（Windows 盘符或 POSIX 根）。
+  static final RegExp _absolute = RegExp(r'^(?:[A-Za-z]:/|/)');
+
+  /// 当前作用域：右栏文件窗正在浏览哪个工作区、它的绝对根目录。
+  String _workspaceId = '';
+  String _workspaceRoot = '';
+
+  String _path = '';
+  int _revision = 0;
+
+  /// 已经落地的请求序号（[claim] 用，避免同一个请求被重复打开）。
+  int _claimedRevision = 0;
+
+  /// 右栏文件窗当前的工作区 ID（与 `FilePanel.workspaceId` 同口径）。
+  String get workspaceId => _workspaceId;
+
+  /// 请求要打开的工作区相对路径。
+  String get path => _path;
+
+  /// 请求序号（每次 [open] 自增；监听方据此判断「这是一次新请求」）。
+  int get revision => _revision;
+
+  /// 由 MainPage 在每帧构建时同步当前文件作用域（**不通知监听者**）。
+  void updateScope({required String workspaceId, required String workspaceRoot}) {
+    _workspaceId = workspaceId;
+    _workspaceRoot = workspaceRoot;
+  }
+
+  /// 认领一次请求：同一条请求只落地一次。
+  bool claim(int revision) {
+    if (revision <= _claimedRevision) return false;
+    _claimedRevision = revision;
+    return true;
+  }
+
+  /// 请求打开 [rawPath]；返回 false 表示当前作用域解析不出工作区路径。
+  ///
+  /// [baseDir] 是「相对路径的基准目录」（工作区相对路径）：Markdown 文件预览里
+  /// 的相对链接按该文件所在目录解析；中栏对话没有这个概念（null = 工作区根）。
+  bool open(String rawPath, {String? baseDir}) {
+    if (_workspaceId.isEmpty) return false;
+    final String? resolved = resolve(rawPath, baseDir: baseDir);
+    if (resolved == null) return false;
+    _path = resolved;
+    _revision++;
+    notifyListeners();
+    return true;
+  }
+
+  /// 把用户看到的路径文本归一成**工作区相对路径**（解析不出时返回 null）。
+  String? resolve(String rawPath, {String? baseDir}) {
+    String path = rawPath.trim();
+    if (path.isEmpty) return null;
+    // 包裹的反引号 / 引号 / 尖括号（`` `a.md` ``、`"a.md"`、`<a.md>`）
+    path = _stripWrappers(path);
+    path = path.replaceAll('\\', '/');
+    // 行号后缀只是定位信息，打开文件时用不到
+    path = path.replaceFirst(_lineSuffix, '');
+    if (path.isEmpty) return null;
+    // 目录不带扩展名，本请求只处理文件
+    if (path.endsWith('/')) return null;
+
+    if (_absolute.hasMatch(path)) {
+      final String root = _normalizeRoot(_workspaceRoot);
+      if (root.isEmpty) return null;
+      final String lowerPath = path.toLowerCase();
+      final String lowerRoot = root.toLowerCase();
+      if (lowerPath == lowerRoot) return null;
+      if (!lowerPath.startsWith('$lowerRoot/')) return null;
+      path = path.substring(root.length + 1);
+    }
+
+    final String? normalized = _collapse(baseDir ?? '', path);
+    if (normalized == null || normalized.isEmpty) return null;
+    return normalized;
+  }
+
+  static String _stripWrappers(String value) {
+    String out = value;
+    for (int i = 0; i < 2; i++) {
+      if (out.length >= 2 &&
+          ((out.startsWith('`') && out.endsWith('`')) ||
+              (out.startsWith('"') && out.endsWith('"')) ||
+              (out.startsWith("'") && out.endsWith("'")) ||
+              (out.startsWith('<') && out.endsWith('>')))) {
+        out = out.substring(1, out.length - 1).trim();
+      }
+    }
+    return out;
+  }
+
+  static String _normalizeRoot(String root) {
+    String out = root.trim().replaceAll('\\', '/');
+    while (out.endsWith('/')) {
+      out = out.substring(0, out.length - 1);
+    }
+    return out;
+  }
+
+  /// 拼接并折叠 `.` / `..`（越出工作区根时返回 null，避免把请求带到根外面）。
+  static String? _collapse(String base, String relative) {
+    final List<String> parts = <String>[];
+    for (final String segment in workspacePathNormalize(base).split('/')) {
+      if (segment.isNotEmpty) parts.add(segment);
+    }
+    for (final String segment in workspacePathNormalize(relative).split('/')) {
+      if (segment.isEmpty || segment == '.') continue;
+      if (segment == '..') {
+        if (parts.isEmpty) return null;
+        parts.removeLast();
+        continue;
+      }
+      parts.add(segment);
+    }
+    return parts.join('/');
+  }
+}

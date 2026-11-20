@@ -7,6 +7,7 @@ import 'package:shared_preferences/shared_preferences.dart';
 
 import 'package:tree_ui_default/io/api_service.dart';
 import 'package:tree_ui_default/ui/services/editor_settings.dart';
+import 'package:tree_ui_default/ui/services/file_open_request.dart';
 import 'package:tree_ui_default/ui/widgets/file_panel.dart';
 import 'package:tree_ui_default/ui/widgets/file_tree.dart';
 import 'package:tree_ui_default/ui/widgets/file_viewer.dart';
@@ -325,5 +326,37 @@ void main() {
       findsWidgets,
       reason: '收起再显示不该把查看器内容弄丢',
     );
+  });
+
+  testWidgets('全局打开请求：本窗作用域命中 → 直接打开该文件', (
+    WidgetTester tester,
+  ) async {
+    FileOpenRequest.instance.updateScope(
+      workspaceId: 'ws1',
+      workspaceRoot: '',
+    );
+    await pumpPanel(tester);
+    expect(panePaths(tester), isEmpty);
+
+    FileOpenRequest.instance.open('src/inner.txt');
+    await tester.pump();
+    await pumpUntil(tester, () => panePaths(tester).contains('src/inner.txt'));
+
+    expect(panePaths(tester), <String>['src/inner.txt']);
+  });
+
+  testWidgets('全局打开请求：作用域不匹配时忽略（不把路径开到别的工作区）', (
+    WidgetTester tester,
+  ) async {
+    FileOpenRequest.instance.updateScope(
+      workspaceId: 'ws-other',
+      workspaceRoot: '',
+    );
+    await pumpPanel(tester);
+
+    FileOpenRequest.instance.open('src/inner.txt');
+    await settleIo(tester);
+
+    expect(panePaths(tester), isEmpty);
   });
 }

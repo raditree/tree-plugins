@@ -688,14 +688,19 @@ void main() {
           reason: 'chip 字重取主题字重 +1 档，才会跟着「界面字重」设置走');
     });
 
-    test('文件预览改用真 markdown 渲染器（代码块 / 表格都能画）', () {
-      // 用户 2026-10-19：「内置代码块、表格等无法正常渲染」
+    test('文件预览改用统一 markdown 渲染器（代码块 / 表格都能画）', () {
+      // 用户 2026-10-19：「内置代码块、表格等无法正常渲染」；2026-11-21 收口到
+      // MarkdownView（与中栏消息同源）——预览里的路径点击也走右栏文件窗。
       final String viewer =
           File('lib/ui/widgets/file_viewer.dart').readAsStringSync();
-      expect(viewer.contains('MarkdownBody('), isTrue);
+      expect(viewer.contains('MarkdownView('), isTrue);
       expect(viewer.contains('class _MarkdownRenderer'), isFalse,
           reason: '自绘渲染器不认表格，已删除');
-      expect(viewer.contains('codeblockDecoration'), isTrue);
+      final String markdownView =
+          File('lib/ui/widgets/markdown_view.dart').readAsStringSync();
+      expect(markdownView.contains('codeblockDecoration'), isTrue);
+      expect(markdownView.contains('FileOpenRequest'), isTrue,
+          reason: '正文里的工作区路径要能点开');
     });
 
     test('「详情」是一个窗口，且排在「正在执行的 tool」之后', () {

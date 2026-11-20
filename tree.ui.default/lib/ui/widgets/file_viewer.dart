@@ -6,7 +6,6 @@ import 'dart:math' as math;
 import 'package:file_picker/file_picker.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
-import 'package:flutter_markdown_plus/flutter_markdown_plus.dart';
 
 import '../../io/api_service.dart';
 import '../../io/platform_support.dart';
@@ -17,7 +16,9 @@ import '../services/code_highlight.dart';
 import '../services/download_center.dart';
 import '../services/editor_buffer.dart';
 import '../services/editor_settings.dart';
+import '../services/workspace_paths.dart';
 import 'input_style.dart';
+import 'markdown_view.dart';
 import 'pdf_preview.dart';
 
 /// 文本文件扩展名
@@ -1200,9 +1201,9 @@ class FileViewerState extends State<FileViewer> {
   ///
   /// 用户 2026-10-19：原先这里挂的是自绘的 [_MarkdownRenderer]，只认"标题 / 列表 /
   /// 引用 / 行内强调"这几样，**代码块画出来跟正文没区别（底色取的就是面板底色）、
-  /// 表格整段当普通段落显示**。改用与中栏消息同源的 flutter_markdown_plus
-  /// （[MarkdownBody]）：代码块 / 表格 / 任务列表 / 嵌套列表都按 GitHub 口径渲染，
-  /// 一份渲染器、两处复用，也不会再各自漂移。
+  /// 表格整段当普通段落显示**。改成与中栏消息同源的 [MarkdownView]（内部仍是
+  /// `MarkdownBody`）：代码块 / 表格 / 任务列表 / 嵌套列表都按 GitHub 口径渲染，
+  /// 代码块带语言条与复制键，正文里的工作区路径可直接点开——一份渲染器、多处复用。
   Widget _buildMarkdownPreview() {
     if (_content.isEmpty) {
       return Center(
@@ -1215,7 +1216,6 @@ class FileViewerState extends State<FileViewer> {
         ),
       );
     }
-    final ColorScheme cs = Theme.of(context).colorScheme;
     // 用户 2026-10-19：「还有这个为什么又没给滑动条」——桌面端滚动条不自动常驻，
     // 预览这里显式包一条（与 tab 条 / 只读正文同一口径）。
     return Scrollbar(
@@ -1224,29 +1224,11 @@ class FileViewerState extends State<FileViewer> {
       child: SingleChildScrollView(
         controller: _previewScroll,
         padding: const EdgeInsets.all(16),
-        child: MarkdownBody(
+        child: MarkdownView(
           data: _content,
-          // 可框选复制：与中栏消息同一种口径（跨段落复制走「复制全文」在外层）
-          selectable: true,
-          styleSheet: MarkdownStyleSheet.fromTheme(Theme.of(context)).copyWith(
-            p: TextStyle(fontSize: 14, height: 1.6, color: cs.onSurface),
-            // 代码块 / 行内代码给一层可辨的底色，别跟面板底色混成一团
-            code: TextStyle(
-              fontSize: 12.5,
-              fontFamily: 'monospace',
-              backgroundColor: cs.surfaceContainerHighest,
-              color: cs.onSurface,
-            ),
-            codeblockDecoration: BoxDecoration(
-              color: cs.surfaceContainerHighest,
-              borderRadius: BorderRadius.circular(AppRadius.sm),
-              border: Border.all(color: cs.outlineVariant),
-            ),
-            blockquoteDecoration: BoxDecoration(
-              color: cs.surfaceContainerHighest,
-              border: Border(left: BorderSide(color: cs.primary, width: 3)),
-            ),
-          ),
+          bodyHeight: 1.75,
+          // Markdown 里的相对链接 / 路径按**当前文件所在目录**解析
+          baseDir: workspacePathParent(widget.filePath),
         ),
       ),
     );

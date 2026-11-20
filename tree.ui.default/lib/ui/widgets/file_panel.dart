@@ -12,6 +12,7 @@ import '../../io/platform_support.dart';
 import '../app_radius.dart';
 import '../services/download_center.dart';
 import '../services/editor_buffer.dart';
+import '../services/file_open_request.dart';
 import '../services/workspace_paths.dart';
 import 'file_sync_button.dart';
 import 'file_tree.dart';
@@ -190,10 +191,18 @@ class _FilePanelState extends State<FilePanel> {
     super.initState();
     // 本地模式开关/工作目录变化时重新加载文件列表
     LocalExecutorService.instance.addListener(_onLocalModeChanged);
+    // 中栏 Markdown 里点到工作区路径 → 在本窗的 tab 条里打开它
+    FileOpenRequest.instance.addListener(_onFileOpenRequested);
+    // 本窗可能是**因为这次请求才被打开**的（右栏此前没开文件窗）：监听器加得比
+    // 广播晚，所以补一次"挂载后认领当前请求"。
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (mounted) _applyFileOpenRequest();
+    });
   }
 
   @override
   void dispose() {
+    FileOpenRequest.instance.removeListener(_onFileOpenRequested);
     LocalExecutorService.instance.removeListener(_onLocalModeChanged);
     // 面板没了，手里那些共享缓冲（及其控制器）一起收掉；
     // 同文件双开时两格是同一个实例，去重后再 dispose。
@@ -268,6 +277,24 @@ class _FilePanelState extends State<FilePanel> {
       _releaseBuffer(buffer);
     }
     _showSnackBar('文件已删除，查看器已关闭：$path');
+  }
+
+  /// 全局「打开工作区文件」请求到达（中栏 Markdown 里点了路径）。
+  void _onFileOpenRequested() {
+    if (!mounted) return;
+    _applyFileOpenRequest();
+  }
+
+  /// 认领并落地当前请求：只认**本窗作用域**的请求，同一条只开一次。
+  ///
+  /// 作用域不匹配（例如右栏正停在某条产线、而请求来自 Agent 对话）时直接忽略，
+  /// 避免把路径开到错误的工作区里。
+  void _applyFileOpenRequest() {
+    final FileOpenRequest request = FileOpenRequest.instance;
+    if (request.path.isEmpty) return;
+    if (request.workspaceId != widget.workspaceId) return;
+    if (!request.claim(request.revision)) return;
+    _openFile(request.path);
   }
 
   /// 打开文件：已开着就切过去，否则加一个 tab 并切过去（别的文件一个字都不丢）。

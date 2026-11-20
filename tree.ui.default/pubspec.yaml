@@ -4,7 +4,7 @@ description: Tree 默认图形界面（runtime ui 插件；零依赖：契约由
 publish_to: 'none'
 
 # 插件版本（独立于核心版本；打包脚本按这里写 plugin.json 与发布索引）
-version: 1.0.14+1
+version: 1.0.15+1
 
 # desktop 分支：升级到 Dart 3（Flutter 3.47.5 / Dart 3.13.4），放弃 Windows 7/8（最低 Windows 10）
 environment:
@@ -24,6 +24,9 @@ dependencies:
   # Markdown 渲染（模型输出默认 markdown 格式）
   # 原 flutter_markdown 已停止维护（pub 标记 discontinued），改用其官方继任 fork
   flutter_markdown_plus: ^1.0.12
+  # Markdown AST（自定义内联语法把工作区路径变成可点击链接；本就是上面那个包
+  # 的传递依赖，这里显式声明以直接引用 md.Element / md.InlineSyntax）
+  markdown: ^7.3.1
   # SSH/SFTP 客户端（纯 Dart，Windows 桌面可用）；SSH 模式连接由前端发起，IP 相对前端机器
   dartssh2: ^4.1.0
   file_picker: ^13.1.0

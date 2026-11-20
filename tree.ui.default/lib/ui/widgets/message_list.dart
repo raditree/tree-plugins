@@ -5,7 +5,6 @@ import 'package:flutter/material.dart';
 import 'package:flutter/rendering.dart';
 import 'package:flutter/scheduler.dart';
 import 'package:flutter/services.dart';
-import 'package:flutter_markdown_plus/flutter_markdown_plus.dart';
 
 import '../app_radius.dart';
 import '../app_theme.dart';
@@ -13,6 +12,7 @@ import '../models/message.dart';
 import '../services/message_window.dart';
 import 'collapsed_run_row.dart';
 import 'hook_notice_card.dart';
+import 'markdown_view.dart';
 import 'message_scrollbar.dart';
 import 'thinking_card.dart';
 import 'tool_call_card.dart';
@@ -2004,19 +2004,15 @@ class _MessageBubbleState extends State<_MessageBubble>
         clipBehavior: Clip.none,
         children: [
           // selectable: true → 段落/代码块内可框选复制（跨段落复制用「复制全文」）
-          // 正文字重 w500 + 行距 1.55：跟工具行 / 思考行（12.5 常规体）拉开层次，
-          // 模型的话一眼就是「正文」，工具与思考是「脚注」。
-          MarkdownBody(
+          // 排版与代码块口径统一在 [MarkdownView]：标题层级、表格、引用、
+          // 代码块语言条 / 复制键 / 着色，以及正文里的工作区路径可点击。
+          MarkdownView(
             data: message.content,
-            selectable: true,
-            styleSheet: MarkdownStyleSheet.fromTheme(Theme.of(context)).copyWith(
-              p: TextStyle(
-                fontSize: 14,
-                height: 1.55,
-                fontWeight: FontWeight.w500,
-                color: textColor,
-              ),
-            ),
+            textColor: textColor,
+            // 正文口径沿用消息流既有基线（w500 / 1.55）：它已被「滚动不跳」的
+            // 极端用例按像素钉住，改字高会动到窗口化懒加载的补偿基线。
+            bodyHeight: 1.55,
+            bodyWeight: FontWeight.w500,
           ),
           // 流式输出中不显示复制按钮（内容仍在变化）
           if (_hoverCopy && !streaming)

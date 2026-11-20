@@ -668,6 +668,17 @@
     主题层（Card / Dialog / Input / 按钮 / 菜单 / SnackBar / Tooltip / Checkbox / Scrollbar / Chip）只在 `AppTheme` 配一次，
     组件层不得再出现 `BorderRadius.circular(<数字>)`。
 
+34. **Markdown 只有一份渲染口径，正文里的工作区路径可点开**（2026-11-21，
+    [ui/widgets/markdown_view.dart](ui/widgets/markdown_view.dart)、[ui/services/file_open_request.dart](ui/services/file_open_request.dart)）：
+    中栏消息、思考详情、Markdown 文件预览统一走 `MarkdownView`——标题层级 / 段落间距 / 表格 / 引用由共享
+    `MarkdownStyleSheet` 定义，代码块由 `pre` builder 渲染成「语言条 + 复制键 + 按语言着色」的卡片；
+    **消息正文的字号 / 行距 / 字重（14 / 1.55 / w500）保持原基线**——它被 `message_extreme_collapse_scroll_test`
+    按像素钉住，改字高会动到窗口化懒加载的补偿基线。
+    路径识别走 markdown 内联语法（**不改原文**，`MarkdownBody.data` 仍是用户输入）：行内代码里的路径与正文裸路径
+    （至少两段、末段带扩展名；URL / 目录不算）生成 `tree-file:` 链接，相对链接按当前 Markdown 文件所在目录解析；
+    点击 → `FileOpenRequest`（全局请求）→ MainPage 展开右栏「文件」窗 → FilePanel 按 `workspaceId` 认领并在
+    tab 条打开（同一请求只认领一次；作用域不匹配则忽略）。
+
 ## 测试
 
 ```bash
@@ -766,6 +777,10 @@ git 着色（文件按状态 + 目录聚合 + 一次请求 + `is_repo=false` 与
 并按新路径重拉 + 树里换成新名字、
 打开文件后**在树里删除它** → 窗格自动关掉 + 给提示 + 回到树独占、打开 / 关闭查看器不丢树的展开状态（子树被搬而不是重建）、
 拖分隔条改变比例且关掉再开仍是该比例、面板太矮（可用高度 < 200）降级成只显示查看器且一键回到树）。
+`test/markdown_view_test.dart`（统一 Markdown：代码块语言条 + 复制键 + 按语言着色、标题 / 表格 / 引用都能画、
+路径链接化**不改原文**、行内代码与正文裸路径点击 → `FileOpenRequest`、外部 URL 不抢行为、相对链接按基准目录解析）、
+`test/file_open_request_test.dart`（路径归一：无作用域拒绝、反斜杠 / 行号 / 外层包裹剥离、`.` `..` 折叠与越界、
+工作区内绝对路径（大小写不敏感）转相对、根外拒绝、目录与空路径拒绝、同一条请求只被认领一次）、
 `test/file_tree_reconnect_test.dart`（根错误块上的「重连」按钮，真起假核心 HttpServer：根加载失败才出现按钮、
 点它打到 `POST /api/agents/<真 agentId>/ssh/reconnect`（**路径里是 agentId 而不是 `ws_…`**）且成功后文件树就地重拉、
 失败（500 + 顶层 `detail`）显示可读原因且**既有错误块不清空**）。

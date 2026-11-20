@@ -1,9 +1,9 @@
 import 'package:flutter/material.dart';
-import 'package:flutter_markdown_plus/flutter_markdown_plus.dart';
 
 import '../app_radius.dart';
 import '../models/message.dart';
 import '../services/detail_selection.dart';
+import 'markdown_view.dart';
 
 /// 一次推理的**一行**：图标 + 「思考」 + 首行摘要。
 ///
@@ -233,12 +233,12 @@ class _ThinkingDetailState extends State<ThinkingDetail> {
     );
   }
 
-  Widget _markdown(String data, ColorScheme cs) => MarkdownBody(
+  Widget _markdown(String data, ColorScheme cs) => MarkdownView(
     data: data,
-    selectable: true,
-    styleSheet: MarkdownStyleSheet.fromTheme(Theme.of(context)).copyWith(
-      p: TextStyle(fontSize: 13, height: 1.6, color: cs.onSurfaceVariant),
-    ),
+    bodyFontSize: 13,
+    bodyHeight: 1.6,
+    textColor: cs.onSurfaceVariant,
+    compact: true,
   );
 
   /// 把新到达的尾部增量逐步定居成块：只碰 [_settledChars, text.length)，

@@ -13,6 +13,7 @@ import '../../io/station_client.dart';
 import '../../io/workspace_refresh_service.dart';
 import '../app_radius.dart';
 import '../services/detail_selection.dart';
+import '../services/file_open_request.dart';
 import '../services/onboarding_requests.dart';
 import '../services/onboarding_state.dart';
 import '../services/onboarding_steps.dart';
@@ -80,6 +81,9 @@ class _MainPageState extends State<MainPage> with WidgetsBindingObserver {
 
   /// 已经处理过的详情选中项身份版本（见 [_onDetailSelected]）。
   int _seenDetailRevision = DetailSelection.instance.selectionRevision;
+
+  /// 已经响应的「打开工作区文件」请求序号（见 [_onFileOpenRequested]）。
+  int _seenFileOpenRevision = FileOpenRequest.instance.revision;
   /// 中栏（消息交互）是否折叠成窄条
   ///
   /// 用户 2026-10-04：「中间页支持折叠（右侧面板文件浏览时还是不够用）」——
@@ -525,6 +529,7 @@ class _MainPageState extends State<MainPage> with WidgetsBindingObserver {
     // 中栏点了工具行 / 思考行 → 详情在右栏；右栏收着的话先展开，
     // 否则用户点了半天什么也没发生
     DetailSelection.instance.addListener(_onDetailSelected);
+    FileOpenRequest.instance.addListener(_onFileOpenRequested);
     // 工作空间数据变更（工具写文件 / git / todo / 工具启停）→ 右栏对应窗口增量刷新
     WorkspaceRefreshService.instance.addListener(_onWorkspaceChanged);
     _loadAgents();
@@ -537,6 +542,7 @@ class _MainPageState extends State<MainPage> with WidgetsBindingObserver {
     _agentsRetryTimer?.cancel();
     WidgetsBinding.instance.removeObserver(this);
     DetailSelection.instance.removeListener(_onDetailSelected);
+    FileOpenRequest.instance.removeListener(_onFileOpenRequested);
     WorkspaceRefreshService.instance.removeListener(_onWorkspaceChanged);
     // 清理本地执行器：注销核心进程注册并释放 WebSocket 引用
     LocalExecutorService.instance.cleanup();
@@ -578,6 +584,18 @@ class _MainPageState extends State<MainPage> with WidgetsBindingObserver {
     setState(() {
       _rightCollapsed = false;
     });
+  }
+
+  /// 中栏 Markdown 里点了工作区路径：把右栏展开并聚焦「文件」窗。
+  ///
+  /// 真正的文件打开由 [FilePanel] 自己认领（它才知道 tab 条与编辑缓冲）；
+  /// 这里只负责"右栏收着 / 文件窗没开"时把它叫出来。
+  void _onFileOpenRequested() {
+    if (!mounted) return;
+    final int revision = FileOpenRequest.instance.revision;
+    if (revision == _seenFileOpenRevision) return;
+    _seenFileOpenRevision = revision;
+    _requestRightWindow('files');
   }
 
   @override
@@ -633,6 +651,16 @@ class _MainPageState extends State<MainPage> with WidgetsBindingObserver {
 
   @override
   Widget build(BuildContext context) {
+    // 同步右栏文件窗的作用域（工作区 ID + 绝对根）：中栏 Markdown 里的路径点击
+    // 由 [FileOpenRequest] 解析成工作区相对路径，作用域必须与「文件」窗一致
+    // （产线作用域是 `line:<id>`，其余是当前 Agent 的工作空间）。
+    final Map<String, dynamic>? fileScopeLine = _lineScope;
+    FileOpenRequest.instance.updateScope(
+      workspaceId: _fileScopeWorkspaceId,
+      workspaceRoot: fileScopeLine != null
+          ? '${fileScopeLine['workspace_dir'] ?? ''}'
+          : (_selectedAgent?.workspaceDir ?? ''),
+    );
     // Ctrl+J 的**全局驿站**（2026-10-03 用户要求：焦点不在输入框时也要能唤起终端）。
     //
     // 为什么必须挂在三栏的**共同祖先**上：按键沿当前焦点向父级冒泡，而以前 Ctrl+J 只
