@@ -92,16 +92,30 @@ class MemoryPipeline {
         messages: messages,
       );
       bool l3Updated = false;
+      bool degraded = false;
       if (next != null && next.outline.trim().isNotEmpty) {
         l3Updated = previous?.outline != next.outline;
-        if (l3Updated) await _writeL3(agentId, sessionId, next);
+        if (l3Updated) {
+          // L3 overview 向量化（D6：向量随条目存）。无模型 / 失败 ⇒ 存 null 并标降级。
+          L3Summary toWrite = next;
+          try {
+            final List<List<double>> vectors =
+                await embedder(<String>[next.outline]);
+            if (vectors.isNotEmpty && vectors.first.isNotEmpty) {
+              toWrite = next.withEmbedding(vectors.first);
+            }
+          } catch (error) {
+            degraded = true;
+            log?.call('L3 向量化失败（$key）：$error（降级 lexical）');
+          }
+          await _writeL3(agentId, sessionId, toWrite);
+        }
         _watermarks[key] = next.watermark;
       }
       final String outline = next?.outline.trim() ?? '';
 
       // ── 2) L2 提取（无摘要则跳过；衰减/归档仍要跑）────────────────
       final _Stats stats = _Stats();
-      bool degraded = false;
       int extractedCount = 0;
       if (outline.isNotEmpty) {
         final ({List<ExtractedCandidate> items, String error}) extracted =
@@ -126,7 +140,6 @@ class MemoryPipeline {
             existing: existing,
             config: config,
             stats: stats,
-            onDegraded: () => degraded = true,
           );
         }
       }
@@ -172,10 +185,8 @@ class MemoryPipeline {
     required List<MemoryRecord> existing,
     required MemoryConfig config,
     required _Stats stats,
-    required void Function() onDegraded,
   }) async {
-    final MemoryRecord? same =
-        _findSimilar(candidate, existing, config, onDegraded);
+    final MemoryRecord? same = _findSimilar(candidate, existing, config);
     final int now = _now;
     final double sourceScore = candidate.importance;
 
@@ -246,7 +257,6 @@ class MemoryPipeline {
     ExtractedCandidate candidate,
     List<MemoryRecord> existing,
     MemoryConfig config,
-    void Function() onDegraded,
   ) {
     MemoryRecord? best;
     double bestScore = 0;
@@ -257,31 +267,32 @@ class MemoryPipeline {
         continue;
       }
       if (r.type != _typeOf(candidate.type)) continue;
-      final double sim = _similarity(r, candidate, onDegraded);
-      if (sim >= config.cluster.similarity && sim > bestScore) {
+      final ({double value, bool vector}) sim = _similarity(r, candidate);
+      // 阈值分两档：有向量用 cosine 阈值（0.82），否则用 Jaccard 阈值（0.6）。
+      // 早先统一用 0.82 当 Jaccard 阈值 —— 中文短句几乎到不了，去重形同虚设。
+      final double threshold =
+          sim.vector ? config.cluster.similarity : config.cluster.lexicalJaccard;
+      if (sim.value >= threshold && sim.value > bestScore) {
         best = r;
-        bestScore = sim;
+        bestScore = sim.value;
       }
     }
     return best;
   }
 
-  /// 相似度：有向量用余弦；否则 Jaccard（并标 degraded）。
+  /// 相似度：`vector=true` 表示走余弦（调用方据此选阈值），否则 Jaccard。
   ///
-  /// M3 的候选尚未 embedding 化（embedding 只用于 L3 建索引），因此实际走 Jaccard；
-  /// 阈值统一取 `config.cluster.similarity`（0.82）。M3 之后增强为向量。
-  double _similarity(
+  /// **只对已有条目有向量这一侧判**：候选在落库前没有 embedding（M3 不对候选发
+  /// 向量调用，省一次网络往返），因此实际几乎总是 Jaccard —— 这是刻意的口径，
+  /// 由 [MemoryConfig.cluster.lexicalJaccard]（0.6）判定，不是用 0.82。
+  /// M4 起候选若带向量（例如经由 UI 手动建），会走 cosine 阈值。
+  ({double value, bool vector}) _similarity(
     MemoryRecord existing,
     ExtractedCandidate candidate,
-    void Function() onDegraded,
   ) {
-    final List<double>? vec = existing.embedding;
-    if (vec != null && vec.isNotEmpty) {
-      // 候选无向量时仍用 Jaccard（不额外发 embedding 调用）。
-      return jaccard(existing.content, candidate.content);
-    }
-    onDegraded();
-    return jaccard(existing.content, candidate.content);
+    // 候选没有向量入参（ExtractedCandidate 无 embedding 字段），故永远 lexical。
+    final double score = jaccard(existing.content, candidate.content);
+    return (value: score, vector: false);
   }
 
   // ── L1 提升（D10）────────────────────────────────────────────────────
@@ -314,7 +325,9 @@ class MemoryPipeline {
         status: MemoryStatus.active,
         needsReview: r.needsReview,
       );
-      await db.put(l1, asCorrection: true);
+      // 提升不是"修正"：**不写 archive**（否则每次提升都在 L4 留一份旧 L2 垃圾）。
+      // asCorrection=false 直接覆盖同 id 的 active 条目，version 不变。
+      await db.put(l1);
       promoted++;
     }
     return promoted;
@@ -456,10 +469,11 @@ class MemoryPipeline {
   }
 
   static int _idSeq = 0;
-  static String _newId() {
+
+  /// 新 id 用**注入时钟**（测试可控），不用 `DateTime.now()`。
+  String _newId() {
     _idSeq = (_idSeq + 1) & 0xFFFFFF;
-    return 'mem_${DateTime.now().millisecondsSinceEpoch}_'
-        '${_idSeq.toRadixString(16)}';
+    return 'mem_${_now}_${_idSeq.toRadixString(16)}';
   }
 }
 

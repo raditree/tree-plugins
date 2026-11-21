@@ -11,21 +11,27 @@ library;
 import 'memory_pipeline_types.dart';
 
 /// L3 摘要结果。
+///
+/// [embedding] = outline 的向量（D6：向量随条目存 semdb / overview.json）。
+/// 无 embedding 模型时为空（检索降级 lexical，见管道的 degraded 标记）。
 class L3Summary {
   const L3Summary({
     required this.outline,
     required this.topics,
     required this.watermark,
+    this.embedding,
   });
 
   final String outline;
   final List<String> topics;
   final int watermark;
+  final List<double>? embedding;
 
   Map<String, dynamic> toJson() => <String, dynamic>{
         'outline': outline,
         'topics': topics,
         'msg_watermark': watermark,
+        if (embedding != null) 'embedding': embedding,
       };
 
   static L3Summary? fromJson(Object? value) {
@@ -41,8 +47,21 @@ class L3Summary {
       watermark: (value['msg_watermark'] is num)
           ? (value['msg_watermark'] as num).toInt()
           : 0,
+      embedding: value['embedding'] is List
+          ? <double>[
+              for (final Object? v in value['embedding'] as List)
+                (v is num) ? v.toDouble() : 0.0,
+            ]
+          : null,
     );
   }
+
+  L3Summary withEmbedding(List<double>? vector) => L3Summary(
+        outline: outline,
+        topics: topics,
+        watermark: watermark,
+        embedding: vector,
+      );
 }
 
 /// 滚动摘要器。

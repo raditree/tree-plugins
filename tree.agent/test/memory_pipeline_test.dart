@@ -68,14 +68,16 @@ void main() {
     _FakeLlm llm, {
     List<PipelineMessage> messages = const <PipelineMessage>[],
     MemoryConfig? config,
+    MemoryEmbedder? embedder,
   }) =>
       MemoryPipeline(
         db: db,
         readMessages: (String a, String s, int w) async =>
             messages.where((PipelineMessage m) => m.seq > w).toList(),
         llm: llm.call,
-        embedder: (List<String> inputs) async =>
-            <List<double>>[for (final String _ in inputs) <double>[1, 0, 0]],
+        embedder: embedder ??
+            (List<String> inputs) async =>
+                <List<double>>[for (final String _ in inputs) <double>[1, 0, 0]],
         clock: () => now,
         configOverride: config,
       );
@@ -112,6 +114,39 @@ void main() {
       expect(r.l3Updated, isTrue);
       expect(r.created, 1);
       expect((await db.readAll()).length, 1);
+    });
+
+    test('L3 overview 真的被向量化（D6：embedder 被调用、向量落盘）', () async {
+      final _FakeLlm llm = _FakeLlm(summaryText: '用户偏好深色');
+      int embedCalls = 0;
+      final PipelineTickResult r = await pipeline(
+        llm,
+        messages: <PipelineMessage>[_msg(1, 'x')],
+        embedder: (List<String> inputs) async {
+          embedCalls++;
+          return <List<double>>[for (final String _ in inputs) <double>[0.1, 0.2, 0.3]];
+        },
+      ).tick(agentId: 'agent1', sessionId: 's1');
+      expect(embedCalls, 1, reason: 'L3 outline 要向量化');
+      expect(r.degraded, isFalse);
+
+      final File overview =
+          File('${dir.path}/data/agent1/s1/overview.json');
+      final Map<String, dynamic> json =
+          jsonDecode(await overview.readAsString()) as Map<String, dynamic>;
+      expect((json['embedding'] as List).length, 3);
+    });
+
+    test('无 embedding 模型：L3 向量化失败 ⇒ degraded=true、不抛', () async {
+      final _FakeLlm llm = _FakeLlm(summaryText: '摘要');
+      final PipelineTickResult r = await pipeline(
+        llm,
+        messages: <PipelineMessage>[_msg(1, 'x')],
+        embedder: (List<String> inputs) async =>
+            throw Exception('没有 embedding 模型'),
+      ).tick(agentId: 'agent1', sessionId: 's1');
+      expect(r.degraded, isTrue);
+      expect(r.l3Updated, isTrue, reason: '向量失败不影响摘要落盘');
     });
   });
 
@@ -177,17 +212,16 @@ void main() {
         messages: <PipelineMessage>[_msg(2, 'b')],
       ).tick(agentId: 'agent1', sessionId: 's1');
 
-      // Jaccard 相似度未必到 0.82（内容差异大）⇒ 可能新建而非修正。
-      // 这里断言"要么修正、要么新建"，但修正时旧版必须进 archive。
+      // lexical 阈值 0.6 下，"同 tag/type + 内容有一定重叠"应稳定判为同题 ⇒ 修正。
+      // 早先这条用 if/else 兼容"可能新建"，恰好掩盖了阈值误用（0.82 当 Jaccard 阈值）。
+      expect(r2.corrected, 1, reason: '应判为同题并修正');
       final List<MemoryRecord> active = await db.readAll();
       final List<MemoryRecord> archive = await db.readArchive();
-      if (r2.corrected == 1) {
-        expect(active.length, 1);
-        expect(active.first.version, 2);
-        expect(archive.length, 1);
-      } else {
-        expect(active.length, 2);
-      }
+      expect(active.length, 1);
+      expect(active.first.version, 2);
+      expect(active.first.needsReview, isTrue, reason: '修正过的标需复核');
+      expect(archive.length, 1, reason: '旧版进 L4 可回溯');
+      expect(archive.first.content, contains('深色'));
     });
   });
 
@@ -217,6 +251,37 @@ void main() {
       expect(r2.promotedToL1, 1);
       final MemoryRecord record = (await db.readAll()).first;
       expect(record.level, MemoryLevel.l1);
+      // 提升不是"修正"：不应在 L4 archive 留旧 L2 垃圾（回归钉子）。
+      expect(await db.readArchive(), isEmpty, reason: 'L2→L1 提升不写 archive');
+    });
+
+    test('L1 提升在后续 tick 幂等：已是 L1 不再提升、不重复写', () async {
+      final _FakeLlm llm = _FakeLlm(
+        summaryText: '摘要',
+        extractItems: <Map<String, dynamic>>[
+          <String, dynamic>{
+            'title': '约定',
+            'content': '项目统一用 dart',
+            'tag': <String>['convention'],
+            'type': 'decision',
+            'importance': 0.9,
+            'confidence': 0.9,
+          },
+        ],
+      );
+      await pipeline(llm, messages: <PipelineMessage>[_msg(1, 'a')])
+          .tick(agentId: 'agent1', sessionId: 's1');
+      now = 2000000;
+      await pipeline(llm, messages: <PipelineMessage>[_msg(2, 'b')])
+          .tick(agentId: 'agent1', sessionId: 's2');
+      // 第三次 tick：条目已是 L1，promotableUnder 不再命中。
+      now = 3000000;
+      final PipelineTickResult r3 = await pipeline(
+        llm,
+        messages: <PipelineMessage>[_msg(3, 'c')],
+      ).tick(agentId: 'agent1', sessionId: 's3');
+      expect(r3.promotedToL1, 0);
+      expect((await db.readAll()).first.level, MemoryLevel.l1);
     });
   });
 
