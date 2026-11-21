@@ -527,6 +527,14 @@ void main() {
         )),
         'flutter test',
       );
+      // 有 purpose 时行里给 purpose，命令原文留给详情页
+      expect(
+        toolLineValue(toolMessage(
+          name: 'terminal',
+          args: const <String, dynamic>{'purpose': '跑单元测试', 'command': 'flutter test'},
+        )),
+        '跑单元测试',
+      );
       // 认不出的工具没有关键参数时，退回结果摘要（别留一行空白）
       expect(
         toolLineValue(toolMessage(name: 'weird', args: const {}, result: '{"content": "做完了"}')),

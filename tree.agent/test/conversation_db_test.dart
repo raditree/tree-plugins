@@ -161,6 +161,18 @@ void main() {
         ),
         'ls -la',
       );
+      // 有 purpose 时行里给 purpose，命令原文不进预览
+      expect(
+        ConversationDb.toolLinePreview(
+          msg(
+            'm',
+            kind: 'tool',
+            toolName: 'terminal',
+            toolArguments: <String, dynamic>{'purpose': '查看目录内容', 'command': 'ls -la'},
+          ),
+        ),
+        '查看目录内容',
+      );
       expect(
         ConversationDb.toolLinePreview(
           msg('m', kind: 'tool', toolName: 'unknown_tool', toolResult: '  多行\n结果  '),

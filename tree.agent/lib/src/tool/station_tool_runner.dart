@@ -173,10 +173,15 @@ class StationToolRunner implements ToolRunner {
               '在目标工作空间执行一条 shell 命令并返回输出（命令失败时也返回输出与退出码）。'
               'Windows 本机由 PowerShell 执行（优先 pwsh，其次 Windows PowerShell，'
               '都没有才回退 cmd）：`ls` / `dir` 是 Get-ChildItem 的别名，'
-              '没有 GNU 的 `-la` 这类参数；POSIX 与 SSH 走 sh -c。',
+              '没有 GNU 的 `-la` 这类参数；POSIX 与 SSH 走 sh -c。'
+              '每次调用都要给 purpose：一句话说明这条命令在做什么（给用户看，不写命令本身）。',
           parameters: <String, dynamic>{
             'type': 'object',
             'properties': <String, dynamic>{
+              'purpose': <String, dynamic>{
+                'type': 'string',
+                'description': '用一句简短文字概括这条命令要做什么（面向用户显示；不要复述命令）',
+              },
               'command': <String, dynamic>{'type': 'string'},
               'timeout': <String, dynamic>{'type': 'number'},
               'timeout_seconds': <String, dynamic>{
@@ -188,7 +193,7 @@ class StationToolRunner implements ToolRunner {
               'task_id': <String, dynamic>{'type': 'string'},
               'output_file': <String, dynamic>{'type': 'string'},
             },
-            'required': <String>['command'],
+            'required': <String>['purpose', 'command'],
           },
         ),
         ToolSpec(

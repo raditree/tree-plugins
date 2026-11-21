@@ -200,9 +200,13 @@ String toolLineValue(ChatMessage m) {
       if (pattern.isEmpty) return path;
       return path.isEmpty ? pattern : '$pattern  ·  $path';
     }
-    case 'terminal':
-      final String cmd = arg('cmd').isEmpty ? arg('command') : arg('cmd');
-      return cmd;
+    case 'terminal': {
+      // 行里优先给 purpose（模型自述这段命令在做什么），命令原文留在详情页；
+      // 历史调用没有 purpose 时退回命令原文。
+      final String purpose = arg('purpose');
+      if (purpose.isNotEmpty) return purpose;
+      return arg('cmd').isEmpty ? arg('command') : arg('cmd');
+    }
     case 'set':
       final String key = arg('key').isEmpty ? arg('param') : arg('key');
       return key;

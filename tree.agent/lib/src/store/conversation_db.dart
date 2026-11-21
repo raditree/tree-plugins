@@ -250,6 +250,9 @@ class ConversationDb {
         if (pattern.isEmpty) return path;
         return path.isEmpty ? pattern : '$pattern  ·  $path';
       case 'terminal':
+        // 行里优先给 purpose（模型自述这段命令在做什么）；旧调用没有 purpose 时退回命令原文。
+        final String purpose = arg('purpose');
+        if (purpose.isNotEmpty) return purpose;
         return arg('cmd').isEmpty ? arg('command') : arg('cmd');
       case 'set':
         return arg('key').isEmpty ? arg('param') : arg('key');

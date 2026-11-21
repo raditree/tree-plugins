@@ -98,6 +98,17 @@ void main() {
     expect(names, <String>['read', 'write', 'list', 'grep', 'terminal', 'edit']);
   });
 
+  test('terminal schema：purpose 为必填，供 UI 行内展示', () {
+    final ToolSpec terminal = runnerFor()
+        .specsFor(agentId: 'agt', sessionId: 'session_default')
+        .firstWhere((ToolSpec spec) => spec.name == 'terminal');
+    final Map<String, dynamic> parameters = terminal.parameters;
+    final Map<String, dynamic> properties =
+        (parameters['properties'] as Map).cast<String, dynamic>();
+    expect(properties.containsKey('purpose'), isTrue);
+    expect(parameters['required'], containsAll(<String>['purpose', 'command']));
+  });
+
   test('工具执行期间登记到运行中登记表，结束后收掉（右栏可见）', () async {
     final ToolRunRegistry registry = ToolRunRegistry();
     final Completer<void> gate = Completer<void>();
