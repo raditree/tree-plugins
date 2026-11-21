@@ -51,12 +51,55 @@ class ToolInvocation {
   final String sessionId;
 }
 
+/// 工具读到的一张图像：**字节已经到手**，不只是一个路径。
+///
+/// 为什么带 base64 而不是只带路径：这张图要**落进会话库**——后面轮次回放历史时
+/// 模型还得能看见它，而路径会被改 / 被删 / 换工作空间，字节不会。带不带得动由
+/// 工具侧把关（超过内联上限就不带，并在正文里如实说明）。
+class ToolImagePayload {
+  const ToolImagePayload({
+    required this.path,
+    required this.mime,
+    required this.base64,
+  });
+
+  /// 工作空间相对路径（给人看 / 给日志看）。
+  final String path;
+
+  /// `image/png` / `image/jpeg` / `image/gif` / `image/webp`。
+  final String mime;
+
+  /// 原始字节的 base64（**不带** `data:` 前缀）。
+  final String base64;
+
+  /// 内联图像内容块的 data URL。
+  String get dataUrl => 'data:$mime;base64,$base64';
+
+  Map<String, dynamic> toJson() => <String, dynamic>{
+    'path': path,
+    'mime': mime,
+    'base64': base64,
+  };
+
+  /// 从落库形态恢复；缺 base64（老数据 / 被截断）= null，不猜。
+  static ToolImagePayload? fromJson(Object? raw) {
+    if (raw is! Map) return null;
+    final String base64 = (raw['base64'] ?? '').toString();
+    if (base64.isEmpty) return null;
+    return ToolImagePayload(
+      path: (raw['path'] ?? '').toString(),
+      mime: (raw['mime'] ?? 'image/png').toString(),
+      base64: base64,
+    );
+  }
+}
+
 /// 工具执行结果。
 class ToolOutcome {
   const ToolOutcome(
     this.content, {
     this.isError = false,
-    this.images = const <String>[],
+    this.images = const <ToolImagePayload>[],
   });
 
   /// 回灌给模型的结果文本（Markdown 或纯文本均可）。
@@ -72,7 +115,10 @@ class ToolOutcome {
   /// 全部回灌之后**把它解析成图像内容块追加进请求（见
   /// `llm_session.dart` 的 `toolImageMessages`）。工具层不认识端点的视觉协议，
   /// 引擎不认识工作空间——两边只在这一格上握手。空 = 这次调用没有图像。
-  final List<String> images;
+  ///
+  /// 载荷里**带字节**（`ToolImagePayload.base64`）：它随 `AgentToolEnd` 落进
+  /// 会话库（`CoreMessage.toolResultImages`），后面轮次回放历史时模型仍能看见。
+  final List<ToolImagePayload> images;
 }
 
 /// 工具执行器。

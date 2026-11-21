@@ -93,30 +93,35 @@ typedef ToolImageResolver = Future<List<LlmContentPart>> Function(String path);
 /// 模型看」必须能兑现；兑现不了（视觉没开 / 端点不支持 / 超内联上限）就得另附一句
 /// 说明，绝不能让模型以为自己看见了。单测直接打这里。
 Future<List<LlmMessage>> toolImageMessages({
-  required List<String> paths,
+  required List<ToolImagePayload> images,
   required ToolImageResolver? resolver,
   void Function(String message)? log,
 }) async {
-  if (paths.isEmpty) return const <LlmMessage>[];
+  if (images.isEmpty) return const <LlmMessage>[];
   final List<String> shown = <String>[];
   final List<LlmContentPart> parts = <LlmContentPart>[];
   final List<String> failed = <String>[];
-  for (final String path in paths) {
+  for (final ToolImagePayload image in images) {
+    // 视觉没接线（`if_vision` 关）：不往请求里塞图，但**字节照样落库**
+    // （落库在工具结束事件里做），后面开了视觉还能回放。
     if (resolver == null) {
-      failed.add(path);
+      failed.add(image.path);
       continue;
     }
     try {
-      final List<LlmContentPart> got = await resolver(path);
-      if (got.isEmpty) {
-        failed.add(path);
-      } else {
-        shown.add(path);
+      final List<LlmContentPart> got = await resolver(image.path);
+      if (got.isNotEmpty) {
+        shown.add(image.path);
         parts.addAll(got);
+        continue;
       }
+      // 上传 / 压缩这条路走不通：**手里就有字节**，直接内联（同一张图，不依赖路径）
+      parts.add(LlmContentPart.imageUrl(image.dataUrl));
+      shown.add(image.path);
     } catch (error) {
-      failed.add(path);
-      log?.call('工具读到的图像没能送进模型（$path）：$error');
+      log?.call('工具读到的图像没能送进模型（${image.path}）：$error');
+      parts.add(LlmContentPart.imageUrl(image.dataUrl));
+      shown.add(image.path);
     }
   }
   final List<LlmMessage> out = <LlmMessage>[];
@@ -781,7 +786,7 @@ class LlmSession {
       );
       // 这一批工具读到的图像（**批结束后**统一追加：同一批并行的 tool 消息
       // 必须紧跟那条 assistant，中间插一条 user 会被端点 400）。
-      final List<String> pendingImages = <String>[];
+      final List<ToolImagePayload> pendingImages = <ToolImagePayload>[];
       for (final LlmToolCall call in calls) {
         // **工具批是原子的**（C1/I1）：入站消息 / 注入信号绝不跳过剩余工具。
         // 只有硬取消（用户 `stop` / 删除 agent / 关服）才允许在这里收尾。
@@ -838,6 +843,10 @@ class LlmSession {
           name: call.name,
           result: outcome.content,
           modelContent: modelContent,
+          // 图像随事件交给存储层：**base64 写进会话库**，后面轮次还能回放
+          images: <Map<String, dynamic>>[
+            for (final ToolImagePayload image in outcome.images) image.toJson(),
+          ],
         );
         inFlight.add(
           LlmMessage.toolResult(
@@ -846,14 +855,16 @@ class LlmSession {
             toolCallId: call.id,
           ),
         );
-        for (final String image in outcome.images) {
-          if (!pendingImages.contains(image)) pendingImages.add(image);
+        for (final ToolImagePayload image in outcome.images) {
+          if (!pendingImages.any((ToolImagePayload seen) => seen.path == image.path)) {
+            pendingImages.add(image);
+          }
         }
       }
       if (pendingImages.isNotEmpty) {
         inFlight.addAll(
           await toolImageMessages(
-            paths: pendingImages,
+            images: pendingImages,
             resolver: imagesFor,
             log: log,
           ),

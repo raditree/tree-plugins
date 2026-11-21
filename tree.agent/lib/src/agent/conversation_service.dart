@@ -140,6 +140,10 @@ class _PendingMessage {
 
   /// 送模型那一份工具结果（状态前缀 + 门控之后）；空 = 与 [toolResult] 相同。
   String toolResultForModel = '';
+
+  /// 这条工具结果里顺带读到的图像（`{path, mime, base64}`）：跟卡片一起落库，
+  /// 后面轮次回放历史时模型仍能看见（用户 2026-11-21：「先把 base64 写进会话库」）。
+  List<Map<String, dynamic>>? toolResultImages;
   String toolCallId = '';
 
   /// **工具调用轮次**（本任务内从 1 开始；插件生态的 `agent.tool_call` 事件带它）。
@@ -1010,6 +1014,7 @@ class ConversationService {
             // 「送模型那一份」按原样落库：下一轮重建历史时直接取用（缓存前缀）
             toolArgumentsRaw: message.toolArgumentsRaw,
             toolResultForModel: message.toolResultForModel,
+            toolResultImages: message.toolResultImages,
             subagentId: subagent?.id ?? '',
             subagentName: subagent?.name ?? '',
             subagentParentId: subagent?.parentId ?? '',
@@ -1186,6 +1191,7 @@ class ConversationService {
           if (message == null) continue;
           message.toolResult = event.result;
           message.toolResultForModel = event.modelContent;
+          if (event.images.isNotEmpty) message.toolResultImages = event.images;
           // 插件生态：**工具调用结束**事件（与开始事件同 `call_id` / `round`，插件
           // 据此统计每次耗时；工具名以结束事件为准，兜底用卡片里的名字）。
           _publishToolCall(
@@ -1744,6 +1750,7 @@ class ConversationService {
     toolCallId: message.toolCallId,
     toolArgumentsRaw: message.toolArgumentsRaw,
     toolResultForModel: message.toolResultForModel,
+    toolResultImages: message.toolResultImages,
     timestamp: message.timestamp,
     attachments: message.attachments,
     sourceMessageId: message.sourceMessageId,

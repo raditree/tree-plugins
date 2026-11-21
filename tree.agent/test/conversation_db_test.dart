@@ -93,6 +93,49 @@ void main() {
       await db.close();
     });
 
+    test('工具卡带的图像（base64）跟着 detail payload 落库、回读还在', () async {
+      final ConversationDb db = await openDb();
+      await db.appendMessage(
+        CoreMessage(
+          id: 'm_img',
+          agentId: 'agt',
+          sessionId: 'ses',
+          role: 'agent',
+          content: '',
+          timestamp: 1000,
+          kind: 'tool',
+          toolName: 'read',
+          toolCallId: 'call_a',
+          toolResult: '（图像）.input/a.png：PNG 808×88',
+          toolResultImages: <Map<String, dynamic>>[
+            <String, dynamic>{
+              'path': '.input/a.png',
+              'mime': 'image/png',
+              'base64': 'AAAA',
+            },
+          ],
+        ),
+      );
+
+      final Map<String, dynamic>? detail = await db.detailRow('m_img');
+      expect(detail, isNotNull);
+      final Map<String, dynamic> payload = Map<String, dynamic>.from(
+        detail!['payload'] as Map,
+      );
+      final List<dynamic> images =
+          payload['tool_result_images'] as List<dynamic>;
+      expect(images, hasLength(1), reason: '字节要落进会话库（后面轮次回放要用）');
+      expect((images.single as Map)['base64'], 'AAAA');
+      expect((images.single as Map)['mime'], 'image/png');
+
+      // 再从落库形态恢复成记录：字段原样在（回放读的就是它）
+      final CoreMessage restored = CoreMessage.fromJson(payload);
+      expect(restored.toolResultImages, hasLength(1));
+      expect(restored.toolResultImages!.single['base64'], 'AAAA');
+
+      await db.close();
+    });
+
     test('updateDetailResult 只动 detail payload；不存在返回 false', () async {
       final ConversationDb db = await openDb();
       await db.appendMessage(

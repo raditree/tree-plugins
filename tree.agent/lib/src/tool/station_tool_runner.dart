@@ -16,6 +16,21 @@ import '../workspace/station_command.dart';
 /// 要乘 4/3，一整张图塞进来会把上下文挤爆。要更多就自己递进 offset。
 const int _readChunkBytes = 64 * 1024;
 
+/// `read` 读到图片时，**顺手带进会话库**的 base64 上限（4 MiB ≈ 3 MiB 原图）。
+///
+/// 为什么要有上限：这东西会进会话库、还会随历史回放反复送进请求。一张几十 MB 的
+/// 图能把一次请求直接撑爆——超过就只报「图像 + 尺寸 + 字节数」，不带宽字节。
+const int _kMaxImageBase64 = 4 * 1024 * 1024;
+
+/// 图像格式 → MIME（`image_digest` 只认这四族）。
+String _mimeOfImageFormat(String format) => switch (format) {
+  'PNG' => 'image/png',
+  'JPEG' => 'image/jpeg',
+  'GIF' => 'image/gif',
+  'WebP' => 'image/webp',
+  _ => 'application/octet-stream',
+};
+
 /// 通过核心执行站执行的**内置工具子集**（read / write / list / grep / terminal）。
 ///
 /// 插件不直接碰文件与进程：每个工具都翻译成 `station/command` 的 `fs.*` /
@@ -385,7 +400,16 @@ class StationToolRunner implements ToolRunner {
           '${size == null ? '' : '，$sizeText'}。'
           '图像内容随这一批一起交给模型看；模型 / 端点不支持视觉时会另附一句说明。'
           '要按字节取原图请带 offset / length（base64 分块）。',
-          images: <String>[path],
+          images: <ToolImagePayload>[
+            // 字节已经在这份 base64 里了：直接交给上层落库 / 内联，
+            // 后面轮次回放历史时模型仍能看见（不依赖路径还在不在）。
+            if (base64Text.isNotEmpty && base64Text.length <= _kMaxImageBase64)
+              ToolImagePayload(
+                path: path,
+                mime: _mimeOfImageFormat(digest.format),
+                base64: base64Text,
+              ),
+          ],
         );
       }
       return ToolOutcome(

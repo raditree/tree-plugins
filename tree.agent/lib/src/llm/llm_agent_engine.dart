@@ -859,6 +859,8 @@ class LlmAgentEngine implements AgentEngine {
     /// 两条都挂是重复，两条都不挂就 400。
     Future<void> flushRound() async {
       final bool roundHasTools = toolBatch.isNotEmpty;
+      // 本轮的图像（按路径去重、最多 [_kMaxHistoryImages] 张）
+      final List<ToolImagePayload> roundImages = <ToolImagePayload>[];
       // 思考**逐字保留、逐字相接**：工具循环那一跳发出去的就是"本跳 thinking 增量
       // 直接拼起来"的那一串。这里若 trim / 插分隔符，重建出来的 assistant 就与实发
       // 的不是同一串字节——端点前缀缓存从这条起整段落空（见 _buildMessages 顶部说明）。
@@ -876,6 +878,19 @@ class LlmAgentEngine implements AgentEngine {
         for (int i = 0; i < toolBatch.length; i++) {
           final CoreMessageRef ref = toolBatch[i];
           final String name = ref.toolName ?? 'unknown_tool';
+          // 这张工具卡当年顺带读到的图像（**字节在库里**）：本轮回灌完 tool 结果后
+          // 再单独发一条带图像块的 user 消息——模型因此不必再 read 一次
+          // （用户 2026-11-21：「先把 base64 写进会话库」）。
+          for (final Object? rawImage
+              in ref.toolResultImages ?? const <Map<String, dynamic>>[]) {
+            if (roundImages.length >= _kMaxHistoryImages) break;
+            final ToolImagePayload? image = ToolImagePayload.fromJson(rawImage);
+            if (image == null) continue;
+            if (roundImages.any((ToolImagePayload seen) => seen.path == image.path)) {
+              continue;
+            }
+            roundImages.add(image);
+          }
           final String callId =
               (ref.toolCallId != null && ref.toolCallId!.isNotEmpty)
               ? ref.toolCallId!
@@ -939,6 +954,23 @@ class LlmAgentEngine implements AgentEngine {
           ),
         );
         out.addAll(results);
+        // **工具结果之后**再放图像（同一批并行的 tool 消息必须紧跟那条 assistant，
+        // 中间插一条 user 会被端点 400）。没开视觉就不塞图（那会让端点 400），
+        // 正文里那句「图像随这一批交给模型看」在那一档本来就带说明。
+        if (roundImages.isNotEmpty && vision != null) {
+          out.add(
+            LlmMessage(
+              role: LlmRole.user,
+              content:
+                  '（上面这条工具结果里带的图像：'
+                  '${roundImages.map((ToolImagePayload i) => i.path).join('、')}）',
+              contentParts: <LlmContentPart>[
+                for (final ToolImagePayload image in roundImages)
+                  LlmContentPart.imageUrl(image.dataUrl),
+              ],
+            ),
+          );
+        }
       } else {
         final String body = roundBody.toString();
         // 空正文跳过（只有附件、没有正文的消息在 asUser 分支里已带上了路径段）
@@ -1096,6 +1128,12 @@ class LlmAgentEngine implements AgentEngine {
       '（端点只查键在不在；省略整个键才会 400）。',
     );
   }
+
+  /// 一轮里最多回放几张历史图像（再多就只留前几张）。
+  ///
+  /// 图像块会随每次请求重新发一遍（内联 base64），张数不设上限的话，一个长会话
+  /// 迟早把上下文撑爆——真要看更多就让模型再 `read` 一次（路径仍在正文里）。
+  static const int _kMaxHistoryImages = 4;
 
   /// 把该条用户消息里的**图像附件**逐个解析成端点的内容块。
   ///

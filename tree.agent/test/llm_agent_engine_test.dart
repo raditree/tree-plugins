@@ -76,6 +76,73 @@ void main() {
     });
   });
 
+  group('工具读到的图像：写进会话库之后回放', () {
+    test('历史工具卡里的 base64 会在结果之后回放成图像块（不用再 read 一次）', () async {
+      final FakeTransport transport = FakeTransport(<List<LlmStreamEvent>>[
+        textScript('看见了'),
+      ]);
+      final LlmAgentEngine visionEngine = LlmAgentEngine(
+        resolveModel: (String id) => CoreModelConfig(
+          modelId: 'demo',
+          name: '演示',
+          baseUrl: 'https://api.example.com/v1',
+          apiKey: 'sk-test',
+          ifVision: true,
+        ),
+        toolRunner: const EmptyToolRunner(),
+        transportFactory: (CoreModelConfig c) => transport,
+        visionResolver: _NoUploadVision(),
+      );
+      await visionEngine
+          .run(
+            context(
+              history: <CoreMessageRef>[
+                const CoreMessageRef(role: 'user', content: '看看这张图'),
+                const CoreMessageRef(
+                  role: 'agent',
+                  content: '',
+                  kind: 'tool',
+                  toolName: 'read',
+                  toolArguments: <String, dynamic>{'path': '.input/a.png'},
+                  toolResult: '（图像）.input/a.png：PNG 808×88',
+                  toolCallId: 'call_a',
+                  // 落库形态：字节在库里，回放时不用再碰磁盘
+                  toolResultImages: <Map<String, dynamic>>[
+                    <String, dynamic>{
+                      'path': '.input/a.png',
+                      'mime': 'image/png',
+                      'base64': 'AAAA',
+                    },
+                  ],
+                ),
+                const CoreMessageRef(role: 'user', content: '看到了吗'),
+              ],
+            ),
+            isCancelled: () => false,
+          )
+          .toList();
+
+      final List<LlmMessage> sent = transport.requests.single.messages;
+      final int toolAt = sent.indexWhere((LlmMessage m) => m.isToolResult);
+      final int imageAt = sent.lastIndexWhere(
+        (LlmMessage m) => m.contentParts.isNotEmpty,
+      );
+      expect(toolAt, greaterThanOrEqualTo(0), reason: '工具结果照旧在历史里');
+      expect(
+        imageAt,
+        greaterThan(toolAt),
+        reason: '图像要排在整批 tool 结果之后（中间插 user 会被端点 400）',
+      );
+      expect(sent[imageAt].role, LlmRole.user);
+      expect(sent[imageAt].content, contains('.input/a.png'));
+      expect(
+        sent[imageAt].contentParts.single.imageDataUrl,
+        'data:image/png;base64,AAAA',
+        reason: '回放用的是**库里那份字节**',
+      );
+    });
+  });
+
   group('自动修复：结果永远拿不到的工具卡（把关处）', () {
     const String agentId = 'agt_1';
     const String sessionId = 'ses_1';
@@ -899,4 +966,17 @@ class _TrackingTransport implements LlmTransport {
   Future<void> close() async {
     closed = true;
   }
+}
+
+/// 不上传的视觉解析器：回放历史图像时走内联 data URL，`resolve` 一律 null。
+class _NoUploadVision implements VisionFileResolver {
+  @override
+  Future<VisionImageRef?> resolve({
+    required CoreModelConfig config,
+    required String agentId,
+    required Map<String, dynamic> attachment,
+  }) async => null;
+
+  @override
+  Future<void> close() async {}
 }

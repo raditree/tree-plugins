@@ -59,6 +59,7 @@ final class AgentToolEnd extends AgentEvent {
     required this.name,
     required this.result,
     this.modelContent = '',
+    this.images = const <Map<String, dynamic>>[],
   });
 
   final String id;
@@ -70,6 +71,14 @@ final class AgentToolEnd extends AgentEvent {
   /// **送模型那一份**（会话状态前缀 + 超长门控之后）。落库后重建历史时原样取用，
   /// 空串 = 与 [result] 相同（生产者没给）。
   final String modelContent;
+
+  /// 这次调用顺带读到的图像（**含字节**，形态 `{path, mime, base64}`）：
+  /// 落库后重建历史时仍能把图送进请求，不用让模型再 read 一次
+  /// （见 `CoreMessage.toolResultImages`）。
+  ///
+  /// 这里刻意用纯 `Map` 而不是工具层的 `ToolImagePayload`：这个文件是**零依赖**
+  /// 的事件契约（引擎事件 ↔ WS 帧的唯一交点），不该把工具类型拖进来。
+  final List<Map<String, dynamic>> images;
 }
 
 /// 用量推进（工具循环中每轮都会发一次）。
@@ -122,6 +131,7 @@ class CoreMessageRef {
     this.toolCallId,
     this.toolArgumentsRaw = '',
     this.toolResultForModel = '',
+    this.toolResultImages,
     this.timestamp = 0,
     this.attachments,
     this.llmHidden = false,
@@ -151,6 +161,9 @@ class CoreMessageRef {
 
   /// 工具结果文本（kind == tool）。
   final String toolResult;
+
+  /// 这条工具结果里带的图像（落库形态：`{path, mime, base64}`）。
+  final List<Map<String, dynamic>>? toolResultImages;
 
   /// 工具调用 id（回灌 `role: tool` 消息时需要与 assistant 的 tool_calls 对应）。
   final String? toolCallId;

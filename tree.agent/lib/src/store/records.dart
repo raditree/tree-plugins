@@ -416,6 +416,7 @@ class CoreMessage {
     this.toolCallId,
     this.toolArgumentsRaw = '',
     this.toolResultForModel = '',
+    this.toolResultImages,
     this.usage,
     this.attachments,
     this.options,
@@ -454,6 +455,14 @@ class CoreMessage {
       toolCallId: json['tool_call_id'] as String?,
       toolArgumentsRaw: json['tool_arguments_raw'] as String? ?? '',
       toolResultForModel: json['tool_result_for_model'] as String? ?? '',
+      toolResultImages: (json['tool_result_images'] as List<dynamic>?)
+          ?.whereType<Map<dynamic, dynamic>>()
+          .map(
+            (Map<dynamic, dynamic> raw) => raw.map(
+              (dynamic k, dynamic v) => MapEntry(k.toString(), v),
+            ),
+          )
+          .toList(),
       usage: (json['usage'] as Map<dynamic, dynamic>?)?.map(
         (dynamic k, dynamic v) => MapEntry(k.toString(), v),
       ),
@@ -526,6 +535,13 @@ class CoreMessage {
   /// "模型当初收到的字节"。重建历史时原样取用，前缀才可能命中缓存；空串 = 老数据
   /// （回退到当场过一遍门控）。
   final String toolResultForModel;
+
+  /// 这条工具结果里**顺带读到的图像**（落库形态：`{path, mime, base64}`）。
+  ///
+  /// 为什么要落字节而不是只落路径：`read` 读过的图，后面轮次回放历史时模型还得
+  /// 能看见；路径会被改 / 被删 / 换工作空间，字节不会（用户 2026-11-21：
+  /// 「本轮先把 base64 写进会话库」）。null / 空 = 这条结果没有图像（老数据同此）。
+  final List<Map<String, dynamic>>? toolResultImages;
   final Map<String, dynamic>? usage;
   final List<Map<String, dynamic>>? attachments;
   final List<String>? options;
@@ -643,6 +659,9 @@ class CoreMessage {
     if (toolArgumentsRaw.isNotEmpty) 'tool_arguments_raw': toolArgumentsRaw,
     if (toolResultForModel.isNotEmpty)
       'tool_result_for_model': toolResultForModel,
+    // 同上：没有图像的普通消息不多出一个空键（老会话文件保持原样）
+    if (toolResultImages != null && toolResultImages!.isNotEmpty)
+      'tool_result_images': toolResultImages,
     'usage': usage,
     'attachments': attachments,
     'options': options ?? const <String>[],

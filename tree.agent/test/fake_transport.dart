@@ -50,7 +50,7 @@ class FakeToolRunner implements ToolRunner {
     this.result = '工具结果',
     this.error,
     this.shouldThrow = false,
-    this.images = const <String>[],
+    this.images = const <ToolImagePayload>[],
   });
 
   final List<ToolSpec> specs;
@@ -58,8 +58,8 @@ class FakeToolRunner implements ToolRunner {
   final Object? error;
   final bool shouldThrow;
 
-  /// 这次调用「顺手交给模型看的图像」（工作空间相对路径）。
-  final List<String> images;
+  /// 这次调用「顺手交给模型看的图像」（**含字节**）。
+  final List<ToolImagePayload> images;
 
   final List<ToolInvocation> invocations = <ToolInvocation>[];
 

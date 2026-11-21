@@ -459,8 +459,14 @@ void main() {
       expect(outcome.isError, isFalse, reason: outcome.content);
       expect(outcome.content, contains('图像'));
       expect(outcome.content, contains('PNG 808×88'));
-      expect(outcome.images, <String>['.input/a.png'],
-          reason: '路径要交给引擎，模型才可能真看见这张图');
+      expect(outcome.images, hasLength(1), reason: '这张图要交给引擎');
+      expect(outcome.images.single.path, '.input/a.png');
+      expect(outcome.images.single.mime, 'image/png');
+      expect(
+        outcome.images.single.base64,
+        base64Encode(png),
+        reason: '**字节要一起带上**：它要落进会话库，后面轮次回放时模型还得能看见',
+      );
       expect(outcome.content, isNot(contains('（空文件）')));
     });
 

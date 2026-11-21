@@ -96,10 +96,17 @@ tree.agent 发一次 `local.lease.register {dir}` 登记工作空间，后续命
   正文给「（图像）path：PNG 808×88，11047 字节」（尺寸由 `lib/src/tool/image_digest.dart`
   零依赖解析头部得到），并把路径放进 `ToolOutcome.images`。引擎在**这一批工具结果全部回灌
   之后**（同一批并行的 tool 消息必须紧跟那条 assistant，中间插 user 会被端点 400）用它走
-  与用户附件**同一条**视觉链路（上传拿 `file_id` / 回退内联 base64），追加一条带图像块的
-  user 消息；视觉没开 / 端点不支持 / 超内联上限 ⇒ 追加一句「没能作为图像送进本模型」——
-  **绝不让模型以为自己看见了**（`toolImageMessages`，钉子见 `test/llm_session_test.dart`
+  与用户附件**同一条**视觉链路（上传拿 `file_id`；上传走不通就用**手里那份字节**内联），追加
+  一条带图像块的 user 消息；视觉没开 / 端点不支持 / 超内联上限 ⇒ 追加一句「没能作为图像送进
+  本模型」——**绝不让模型以为自己看见了**（`toolImageMessages`，钉子见 `test/llm_session_test.dart`
   的「工具读到的图像」一组）。
+- **字节落进会话库、后面轮次能回放**（用户 2026-11-21：「本轮先把 base64 写进会话库」）：
+  `ToolOutcome.images` 带的是 `ToolImagePayload{path, mime, base64}`（工具侧上限 4 MiB base64，
+  超了就只报「图像 + 尺寸 + 字节数」）；`AgentToolEnd.images` 用纯 Map 过境（那个文件是零依赖
+  的事件契约），`ConversationService` 把它写进 `CoreMessage.toolResultImages`
+  （JSON 键 `tool_result_images`，只在非空时落——老会话文件一个字节都不变）。重建历史时
+  `LlmAgentEngine._buildMessages` 在**那一批 tool 结果之后**把这些字节按内联 data URL 回放
+  （每轮最多 4 张，`if_vision` 关就不塞图），模型因此**不必再 read 一次**。
 
 SSH：tree.agent 在 SSH 模式先向 `ssh_executor` 自建站
 （`plugin.ssh_executor.execute.ssh_workspace`）发 `ssh.lease.register` 取远端根，随后

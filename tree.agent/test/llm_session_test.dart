@@ -248,7 +248,13 @@ void main() {
           ToolSpec(name: 'read', description: '读文件'),
         ],
         result: '（图像）.input/a.png：PNG 808×88',
-        images: const <String>['.input/a.png'],
+        images: const <ToolImagePayload>[
+          ToolImagePayload(
+            path: '.input/a.png',
+            mime: 'image/png',
+            base64: 'AAAA',
+          ),
+        ],
       );
       final List<String> asked = <String>[];
       final List<AgentEvent> events = await collect(
@@ -270,6 +276,11 @@ void main() {
       );
 
       expect(asked, <String>['.input/a.png'], reason: '路径要交给引擎去解析成内容块');
+      // 字节随事件交给存储层 ⇒ **base64 写进会话库**，后面轮次还能回放
+      final AgentToolEnd end = events.whereType<AgentToolEnd>().single;
+      expect(end.images.single['path'], '.input/a.png');
+      expect(end.images.single['mime'], 'image/png');
+      expect(end.images.single['base64'], 'AAAA');
       final List<LlmMessage> second = transport.requests[1].messages;
       final int toolAt = second.indexWhere((LlmMessage m) => m.isToolResult);
       final int imageAt = second.lastIndexWhere(
@@ -290,6 +301,46 @@ void main() {
       expect(events.last, isA<AgentDone>());
     });
 
+    test('上传这条路走不通：回退内联（手里就有字节），模型照样看得见', () async {
+      final FakeTransport transport = FakeTransport(<List<LlmStreamEvent>>[
+        toolCallScript(name: 'read', arguments: '{"path":".input/a.png"}'),
+        textScript('好'),
+      ]);
+      final FakeToolRunner tools = FakeToolRunner(
+        specs: const <ToolSpec>[
+          ToolSpec(name: 'read', description: '读文件'),
+        ],
+        result: '（图像）.input/a.png：PNG 808×88',
+        images: const <ToolImagePayload>[
+          ToolImagePayload(
+            path: '.input/a.png',
+            mime: 'image/png',
+            base64: 'AAAA',
+          ),
+        ],
+      );
+      await collect(
+        session(
+          transport,
+          tools: tools,
+          // 视觉接线了，但解析不出（端点不支持上传 / 超限）
+          imagesFor: (String path) async => const <LlmContentPart>[],
+        ).run(
+          messages: <LlmMessage>[const LlmMessage.user('看一眼 a.png')],
+          agentId: 'agt',
+          sessionId: 'ses',
+          isCancelled: () => false,
+        ),
+      );
+      final LlmMessage image = transport.requests[1].messages.last;
+      expect(image.role, LlmRole.user);
+      expect(
+        image.contentParts.single.imageDataUrl,
+        'data:image/png;base64,AAAA',
+        reason: '有字节就内联：不因为上传失败把"看得见"降级成"看不见"',
+      );
+    });
+
     test('视觉没开 / 送不进去：如实说明，不让模型以为自己看见了', () async {
       final FakeTransport transport = FakeTransport(<List<LlmStreamEvent>>[
         toolCallScript(name: 'read', arguments: '{"path":".input/a.png"}'),
@@ -300,7 +351,13 @@ void main() {
           ToolSpec(name: 'read', description: '读文件'),
         ],
         result: '（图像）.input/a.png：PNG 808×88',
-        images: const <String>['.input/a.png'],
+        images: const <ToolImagePayload>[
+          ToolImagePayload(
+            path: '.input/a.png',
+            mime: 'image/png',
+            base64: 'AAAA',
+          ),
+        ],
       );
       // 不传 imagesFor ⇒ 等于视觉没接线
       await collect(
