@@ -48,6 +48,15 @@ import 'src/delegate.dart'
         toolsRunningClosePattern,
         toolsRunningPattern;
 
+import 'src/memory/memory_delegate.dart'
+    show
+        agentMemoryPattern,
+        agentMemoryItemPattern,
+        agentMemorySearchPattern,
+        agentMemoryConfigPattern,
+        agentMemoryPipelinePattern,
+        promptSnapshotPattern;
+
 export 'src/agent_config.dart';
 export 'src/agent_store.dart';
 export 'src/conversation_store.dart';
@@ -209,6 +218,16 @@ const List<Map<String, String>> kDeclaredRoutes = <Map<String, String>>[
   <String, String>{'method': 'POST', 'pattern': sshReconnectPattern},
   // 执行器激活（非 G-1：UI 开终端前真建连；与自建站 `agent_executor` 同一实现）。
   <String, String>{'method': 'POST', 'pattern': agentActivatePattern},
+  // 分级记忆（AGENT-MEM M2）：条目 5 + 配置 2 + 管道 1 + 快照 1。
+  <String, String>{'method': 'GET', 'pattern': agentMemoryPattern},
+  <String, String>{'method': 'POST', 'pattern': agentMemoryPattern},
+  <String, String>{'method': 'PATCH', 'pattern': agentMemoryItemPattern},
+  <String, String>{'method': 'DELETE', 'pattern': agentMemoryItemPattern},
+  <String, String>{'method': 'POST', 'pattern': agentMemorySearchPattern},
+  <String, String>{'method': 'GET', 'pattern': agentMemoryConfigPattern},
+  <String, String>{'method': 'PATCH', 'pattern': agentMemoryConfigPattern},
+  <String, String>{'method': 'GET', 'pattern': agentMemoryPipelinePattern},
+  <String, String>{'method': 'GET', 'pattern': promptSnapshotPattern},
   <String, String>{'method': 'GET', 'pattern': specsPattern},
   <String, String>{'method': 'GET', 'pattern': specDetailPattern},
 ];

@@ -10,6 +10,7 @@ import 'agent_config.dart';
 import 'agent_store.dart';
 import 'conversation_store.dart';
 import 'llm/model_catalog_client.dart';
+import 'memory/memory_delegate.dart' show handleMemoryRoute;
 import 'model_catalog.dart';
 import 'model_meta.dart';
 import 'runtime/agent_runtime.dart';
@@ -1680,6 +1681,17 @@ Future<Map<String, dynamic>> _dispatchDelegate(
       'messages': messages,
     });
   }
+
+  // ── 分级记忆（AGENT-MEM M2）：9 条 REST，handler 在独立模块 ────────────
+  final Map<String, dynamic>? memoryReply = await handleMemoryRoute(
+    method: method,
+    path: path,
+    dataDir: paths.root,
+    params: params,
+    query: query,
+    body: _bodyOf(envelope),
+  );
+  if (memoryReply != null) return memoryReply;
 
   return _jsonReply(501, <String, dynamic>{
     'detail': 'tree.agent 尚未实现该路由：$method $path',
