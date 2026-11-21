@@ -18,8 +18,15 @@
 | `memory_record.dart` | `MemoryRecord` / `MemorySource` schema + `score()` 惰性计算 + `reusableUnder()`（D10） |
 | `memory_db.dart` | `MemoryDb`（CRUD / version 自增 / 归档 / config）+ `MemoryDbRegistry`（每 agent 一库的句柄缓存） |
 | `memory_migrator.dart` | `MemoryMigrator`：旧 `.self/memory.md` 按 `##` 章节导入 + 幂等标记 + legacy 系统提示词备份 |
+| `memory_delegate.dart` | 9 条 REST 委派 handler（M2）：列表 / 增删改 / 检索（lexical）/ 配置 / 管道状态 / 快照占位 |
+| `memory_vectors.dart` | 相似度工具（M3）：余弦 / Jaccard / tag 重叠（D8 判据单一真源） |
+| `memory_pipeline_types.dart` | 管道注入契约（M3）：`MemoryLlm` / `MemoryEmbedder` / `PipelineMessage` / `PipelineTickResult` |
+| `l3_summarizer.dart` | L3 滚动摘要（M3，新 `llm.call` 纯文本路径，D5） |
+| `l2_extractor.dart` | L2 一点一条提取（M3，JSON + 容错解析） |
+| `memory_pipeline.dart` | 异步管道编排（M3）：L3→L2→去重/修正/合并（D8）→L1 提升（D10）→衰减归档；单飞 + 降级 |
+| `memory_pipeline_wiring.dart` | 接线层（M3）：从 runtime 的 llmCaller / DomainSettings / ConversationDb 构造管道 |
 
-外接口统一从 `package:tree_agent_loop/tree_agent_loop.dart` export（`memory/` 四个文件）。
+外接口统一从 `package:tree_agent_loop/tree_agent_loop.dart` export。
 
 ## 不变量（assertions）
 
@@ -39,6 +46,17 @@
 8. **记忆脱离工作空间**：记忆存数据根（D2），不经过 `PrivateWorkspaceIO` 的 `.self/xxx` 翻译；
    SSH agent 的记忆也写本机——迁移时通过注入的 `MemoryFileReader` 读远端旧文件，读不到则跳过并记日志。
 9. **失败可读**：旧文件读不到、条目写失败、config 损坏都走日志 / 回包，不阻塞启动（红线）。
+10. **管道纯编排可测**：`memory_pipeline.dart` 只依赖注入的 `MemoryLlm` / `MemoryEmbedder` /
+    时钟 / `readMessages`，不直接触网、不依赖真实时间（CONTRIBUTING §2）。
+11. **单飞**：同一 `agentId|sessionId` 同时只跑一个 `tick`；并发调用直接跳过并回可读原因。
+12. **去重/修正口径唯一**（D8）：tag 交集 ≥ `cluster.tagOverlapMin` **且** 同 type **且**
+    相似度 ≥ `cluster.similarity` 才判同题；内容相同 ⇒ 合并来源（同会话取最高分），
+    内容不同 ⇒ 修正（version+1，旧版进 L4，标 `needs_review`）。
+13. **L2→L1 提升与 L1 复用分开判**（D10）：`promotableUnder`（L2 够格提升）与
+    `reusableUnder`（已是可复用 L1）是两个语义，不能合并——早先合并导致 L2 永远提不上来。
+14. **衰减不删、L0 不归档**：score < `archiveThreshold` ⇒ 进 L4（可 recall）；L0 frozen 永不归档。
+15. **降级不静默**：无 embedding 模型 / embedding 失败 ⇒ 去重回退 Jaccard 并标 `degraded`；
+    LLM 失败 ⇒ 结果里带可读 error，不吞。
 
 ## 测试
 

@@ -7,6 +7,7 @@
 library;
 
 import 'dart:convert';
+import 'dart:io';
 import 'dart:math' as math;
 
 import 'memory_config.dart';
@@ -185,14 +186,15 @@ Future<MemoryReply?> handleMemoryRoute({
     return _err(405, 'method_not_allowed', '$method $path 不支持');
   }
 
-  // ── 管道状态（M2 返回 M1 库实况；M3 接管道后填消化水位 / 计数）─────────
+  // ── 管道状态（M3：库实况 + 上次 tick 摘要 + 降级 / 失败标记）─────────────
   if (_matches(agentMemoryPipelinePattern, path) && method == 'GET') {
     final List<MemoryRecord> all = await db.readAll();
     final List<MemoryRecord> archive = await db.readArchive();
     final MemoryConfig cfg = await db.readConfig();
+    final Map<String, dynamic>? lastTick = await _readLastTick(db);
     return _json(200, <String, dynamic>{
       'ok': true,
-      'stage': 'storage_only', // M3 之前没有异步管道
+      'stage': 'pipeline', // M3 已有异步管道引擎（触发时机见 M4）
       'ready': true,
       'counts': <String, dynamic>{
         'active': all.length,
@@ -202,7 +204,10 @@ Future<MemoryReply?> handleMemoryRoute({
       'config': <String, dynamic>{
         'embedding_model': cfg.embeddingModel,
         'extract_llm_model': cfg.extractLlmModel,
+        'top_n': <String, dynamic>{'L1': cfg.topNL1, 'L2': cfg.topNL2},
+        'l0_budget_tokens': cfg.l0BudgetTokens,
       },
+      'last_tick': ?lastTick,
       'corrupt_skipped': db.lastCorrupt.length,
     });
   }
@@ -337,6 +342,30 @@ Future<MemoryReply?> handleMemoryRoute({
 }
 
 // ── 小工具 ───────────────────────────────────────────────────────────────
+
+/// 读 pipeline.log 最后一行（上次 tick 的计数）；无文件 / 坏行返回 null。
+Future<Map<String, dynamic>?> _readLastTick(MemoryDb db) async {
+  try {
+    final String text = await File(db.pipelineLogPath).readAsString();
+    final List<String> lines =
+        text.split('\n').where((String l) => l.trim().isNotEmpty).toList();
+    if (lines.isEmpty) return null;
+    final String last = lines.last;
+    // 行格式：`<ISO8601> <json> <key>`；取第一个空格后到最后一个空格前的 JSON。
+    final int firstSpace = last.indexOf(' ');
+    final int lastSpace = last.lastIndexOf(' ');
+    if (firstSpace < 0 || lastSpace <= firstSpace) return null;
+    final String jsonPart = last.substring(firstSpace + 1, lastSpace).trim();
+    final Object? decoded = jsonDecode(jsonPart);
+    if (decoded is! Map) return null;
+    return <String, dynamic>{
+      'at': last.substring(0, firstSpace),
+      'counts': Map<String, dynamic>.from(decoded),
+    };
+  } catch (_) {
+    return null;
+  }
+}
 
 String? _validateNew(Map<String, dynamic> body) {
   if (_str(body['title']).isEmpty && _str(body['content']).isEmpty) {

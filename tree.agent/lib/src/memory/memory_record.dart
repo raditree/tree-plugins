@@ -109,12 +109,25 @@ class MemoryRecord {
     return sum;
   }
 
-  /// 是否满足"跨会话可复用"（D10）。L1 之外的层不参与此判定。
-  bool reusableUnder(MemoryConfig config) =>
-      level == MemoryLevel.l1 &&
-      status == MemoryStatus.active &&
+  /// **来源与分数是否达到 D10 的复用门槛**（与层级无关）。
+  ///
+  /// 层级语义由调用方决定：
+  /// - L2 满足它 ⇒ 具备**提升为 L1** 的资格（见 [promotableUnder]）；
+  /// - L1 满足它 ⇒ 是**可复用的长期记忆**（见 [reusableUnder]）。
+  ///
+  /// 早先把"层级 = L1"写进同一个判定，导致管道永远无法把 L2 提上来——两个语义
+  /// （够不够格 / 现在是不是）必须分开。
+  bool _meets(MemoryConfig config) =>
       sourceCount >= config.reuse.minSources &&
       scoreSum > config.reuse.minScoreSum;
+
+  /// L2 是否够格提升为 L1（管道用）。
+  bool promotableUnder(MemoryConfig config) =>
+      level == MemoryLevel.l2 && status == MemoryStatus.active && _meets(config);
+
+  /// 是否是可复用的 L1（注入 / 展示用）。
+  bool reusableUnder(MemoryConfig config) =>
+      level == MemoryLevel.l1 && status == MemoryStatus.active && _meets(config);
 
   /// 四维 score（惰性）：`w_i*importance + w_c*confidence + w_t*decay + w_r*relevance`。
   ///
