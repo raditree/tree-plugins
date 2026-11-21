@@ -194,6 +194,68 @@ void main() {
     expect(File(p.join(temp.path, 'notes', 'a.md')).readAsStringSync(), 'A BETA A');
   });
 
+  test('edit/write：CRLF 文件用 LF 片段编辑，写回仍是纯 CRLF', () async {
+    final StationToolRunner runner = runnerFor();
+    final File file = File(p.join(temp.path, 'notes', 'crlf.md'));
+    await io.writeFile('notes/crlf.md', 'one\r\ntwo\r\nthree\r\n');
+
+    final ToolOutcome edited = await runner.run(
+      const ToolInvocation(
+        id: 'e4',
+        name: 'edit',
+        arguments: <String, dynamic>{
+          'file_path': 'notes/crlf.md',
+          'old_text': 'one\ntwo',
+          'new_text': 'ONE\nTWO',
+        },
+        agentId: 'agt',
+        sessionId: 'session_default',
+      ),
+    );
+    expect(edited.isError, isFalse, reason: edited.content);
+    final String afterEdit = file.readAsStringSync();
+    expect(afterEdit, 'ONE\r\nTWO\r\nthree\r\n');
+    expect(
+      afterEdit.replaceAll('\r\n', '').contains('\n'),
+      isFalse,
+      reason: '写回后不允许出现裸 LF（行尾混排）',
+    );
+
+    final ToolOutcome written = await runner.run(
+      const ToolInvocation(
+        id: 'w4',
+        name: 'write',
+        arguments: <String, dynamic>{
+          'path': 'notes/crlf.md',
+          'content': 'x\ny\n',
+        },
+        agentId: 'agt',
+        sessionId: 'session_default',
+      ),
+    );
+    expect(written.isError, isFalse, reason: written.content);
+    expect(file.readAsStringSync(), 'x\r\ny\r\n');
+
+    // 新文件没有"已有风格"可沿用：按模型给的原文（LF）照写。
+    final ToolOutcome created = await runner.run(
+      const ToolInvocation(
+        id: 'w5',
+        name: 'write',
+        arguments: <String, dynamic>{
+          'path': 'notes/new.md',
+          'content': 'x\ny\n',
+        },
+        agentId: 'agt',
+        sessionId: 'session_default',
+      ),
+    );
+    expect(created.isError, isFalse, reason: created.content);
+    expect(
+      File(p.join(temp.path, 'notes', 'new.md')).readAsStringSync(),
+      'x\ny\n',
+    );
+  });
+
   test('terminal：hook 参数透传到执行器', () async {
     final StationToolRunner runner = runnerFor();
     await runner.run(

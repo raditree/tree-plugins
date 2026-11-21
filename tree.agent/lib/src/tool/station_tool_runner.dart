@@ -339,13 +339,56 @@ class StationToolRunner implements ToolRunner {
   ) async {
     final String path = (invocation.arguments['path'] ?? '').toString().trim();
     if (path.isEmpty) return const ToolOutcome('write 需要 path', isError: true);
+    final String raw = (invocation.arguments['content'] ?? '').toString();
+    // 覆盖已有文件时沿用它的换行风格：CRLF 文件不能被整篇写成 LF（否则行尾混排）。
+    final bool crlf = await _existingUsesCrlf(path, scope) ?? false;
     final Map<String, dynamic> result = await client('local.file.write', <String, dynamic>{
       'path': path,
-      'content': (invocation.arguments['content'] ?? '').toString(),
+      'content': crlf ? _toCrlf(raw) : raw,
     }, scope);
     final int bytes = (result['bytes_written'] as num?)?.toInt() ?? 0;
     return ToolOutcome('已写入 $path（$bytes 字节）');
   }
+
+  /// 目标文件已在用 CRLF 换行 ⇒ true；文件不存在 / 读不出来 ⇒ null（保持原样写）。
+  Future<bool?> _existingUsesCrlf(
+    String path,
+    Map<String, dynamic> scope,
+  ) async {
+    try {
+      final Map<String, dynamic> read = await client(
+        'local.file.read',
+        <String, dynamic>{'path': path, 'line_count': 1},
+        scope,
+      );
+      return _usesCrlf((read['content'] ?? '').toString());
+    } catch (_) {
+      // 探测只是"尽量沿用"，探测失败不挡写：真错误留给 write 自己报。
+      return null;
+    }
+  }
+
+  /// 文本的主导换行风格：CRLF 行数多于裸 LF ⇒ true。
+  ///
+  /// 允许传"只有首行"的读回（`line_count=1`）：这时没有 `\n` 可比，行尾的 `\r`
+  /// 就是 CRLF 的证据。
+  static bool _usesCrlf(String text) {
+    int crlf = 0;
+    for (int i = text.indexOf('\r\n'); i >= 0; i = text.indexOf('\r\n', i + 2)) {
+      crlf++;
+    }
+    int newlines = 0;
+    for (int i = text.indexOf('\n'); i >= 0; i = text.indexOf('\n', i + 1)) {
+      newlines++;
+    }
+    final int lf = newlines - crlf;
+    if (newlines == 0) return text.endsWith('\r');
+    return crlf > lf;
+  }
+
+  static String _toLf(String text) => text.replaceAll('\r\n', '\n');
+
+  static String _toCrlf(String text) => _toLf(text).replaceAll('\n', '\r\n');
 
   Future<ToolOutcome> _edit(
     ToolInvocation invocation,
@@ -362,9 +405,15 @@ class StationToolRunner implements ToolRunner {
       'path': path,
     }, scope);
     final String text = (read['content'] ?? '').toString();
-    final int occurrences = RegExp(RegExp.escape(oldText)).allMatches(text).length;
+    // 换行兼容：模型给的片段通常是 LF，而文件可能是 CRLF（Windows 常见）。
+    // 匹配在 LF 口径上做，写回前再按文件原有风格还原 ⇒ 不产出混排行尾。
+    final bool fileUsesCrlf = _usesCrlf(text);
+    final String haystack = fileUsesCrlf ? _toLf(text) : text;
+    final String needle = _toLf(oldText);
+    final String replacement = _toLf(newText);
+    final int occurrences = RegExp(RegExp.escape(needle)).allMatches(haystack).length;
     if (occurrences == 0) {
-      return ToolOutcome('未找到 old_text：$path', isError: true);
+      return ToolOutcome('未找到 old_text：$path（已做 LF/CRLF 兼容匹配）', isError: true);
     }
     if (occurrences > 1 && !replaceAll) {
       return ToolOutcome(
@@ -373,9 +422,10 @@ class StationToolRunner implements ToolRunner {
         isError: true,
       );
     }
-    final String next = replaceAll
-        ? text.replaceAll(oldText, newText)
-        : text.replaceFirst(oldText, newText);
+    final String updated = replaceAll
+        ? haystack.replaceAll(needle, replacement)
+        : haystack.replaceFirst(needle, replacement);
+    final String next = fileUsesCrlf ? _toCrlf(updated) : updated;
     final Map<String, dynamic> written = await client(
       'local.file.write',
       <String, dynamic>{'path': path, 'content': next},
