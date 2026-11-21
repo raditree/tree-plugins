@@ -318,6 +318,9 @@ class CompactionService {
     if (session == null) {
       return const CompactionResult(reason: 'no_active_session');
     }
+    // 手动压缩可能落在一个"本进程还没打开过"的会话上（REST 冷启动）：消息库是
+    // 异步装载的（`conversation.semdb`），不先装载就会把 6 条读成 0 条 —— 内置
+    // 路径报 `too_few_messages`，插件也拿到一份空前缀（切点恒 0）。装载是幂等的。
     if (!canCompact) {
       return const CompactionResult(reason: 'no_summarizer');
     }
@@ -327,8 +330,14 @@ class CompactionService {
         sessionId: session.sessionId,
       );
     }
+    // **先占位、再 await**：防双击的判据必须在第一个 await 之前成立（否则两次
+    // 并发调用会双双通过闸门，慢总结被跑两遍）。
     _compacting.add(_key(agentId, session.sessionId));
     try {
+      // 手动压缩可能落在一个"本进程还没打开过"的会话上（REST 冷启动）：消息库是
+      // 异步装载的（`conversation.semdb`），不先装载就会把 6 条读成 0 条 —— 内置
+      // 路径报 `too_few_messages`，插件也拿到一份空前缀（切点恒 0）。装载是幂等的。
+      await store.ensureMessagesLoaded(agentId, session.sessionId);
       return await _compact(agent, session);
     } finally {
       _compacting.remove(_key(agentId, session.sessionId));

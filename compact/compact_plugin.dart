@@ -352,6 +352,10 @@ class CompactPlugin {
   late final Map<String, String> identity = <String, String>{
     'agent_id': options.agentId,
     'session_id': '',
+    // 归属（team / mode）也一起记：手动压缩按钮下 `agent.compact` 时，核心
+    // 需要这份自报才能证明归属（A5 后核心不再持有 agent / team 数据）。
+    'team_id': '',
+    'mode_key': '',
   };
   List<int>? watermark; // 核心报的水位线：(已覆盖条数, 原文总条数)
   final List<Map<String, Object?>> records = <Map<String, Object?>>[];
@@ -514,8 +518,21 @@ class CompactPlugin {
     final Map<String, dynamic> ident = <String, dynamic>{
       'agent_id': agentId,
       'session_id': sessionId,
+      // 归属由**拥有该领域的插件**（tree.agent）随载荷捎来：核心 A5 后不再持有
+      // agent / team 数据，`station/command` 在未接 callSiteContext 时只能采信
+      // 请求里的自报；不带就得让用户去 plugins.yaml 声明一个 team，那会把单实例
+      // 插件锁死在一个团队上（跨团队的压缩全部失败）。
+      if (asString(payload['team_id']).isNotEmpty)
+        'team_id': asString(payload['team_id']),
+      if (asString(payload['mode_key']).isNotEmpty)
+        'mode_key': asString(payload['mode_key']),
     };
-    rememberIdentity(agentId, sessionId);
+    rememberIdentity(
+      agentId,
+      sessionId,
+      payload['team_id'],
+      payload['mode_key'],
+    );
     // **逐调用用量**：核心在载荷里捎来最近 N 行。放在每一处"不接管"**之前**——
     // 不接管时面板也要能看到"这次为什么没压"和"最近的调用都花了多少"。
     final int addedUsage = ingestRecentUsage(
@@ -1112,11 +1129,18 @@ class CompactPlugin {
   }
 
   /// 记住"最近一次见到的会话"：动作帧没带 `agent_id` 时按钮靠它找到目标。
-  void rememberIdentity(Object? agentId, [Object? sessionId]) {
+  void rememberIdentity(
+    Object? agentId, [
+    Object? sessionId,
+    Object? teamId,
+    Object? modeKey,
+  ]) {
     if (asString(agentId).isNotEmpty) identity['agent_id'] = asString(agentId);
     if (asString(sessionId).isNotEmpty) {
       identity['session_id'] = asString(sessionId);
     }
+    if (asString(teamId).isNotEmpty) identity['team_id'] = asString(teamId);
+    if (asString(modeKey).isNotEmpty) identity['mode_key'] = asString(modeKey);
   }
 
   /// 追加一条面板记录（**唯一**的写入点；字段表见 [collectRecords]）。
@@ -1360,6 +1384,11 @@ class CompactPlugin {
     final Map<String, dynamic> ident = <String, dynamic>{
       'agent_id': agentId,
       'session_id': sessionId,
+      // 归属同上：核心按这份自报证明 team / mode（未接 callSiteContext 时）。
+      if (asString(identity['team_id']).isNotEmpty)
+        'team_id': identity['team_id'],
+      if (asString(identity['mode_key']).isNotEmpty)
+        'mode_key': identity['mode_key'],
     };
     final Map<String, Object?> result = await exec(
       kCommandAgentCompact,

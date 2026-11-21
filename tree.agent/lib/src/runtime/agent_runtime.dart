@@ -119,6 +119,10 @@ class AgentRuntime {
     settingsSink = FileDomainSettingsSink(paths);
     settings.domain.sink = settingsSink;
     registry = SubagentRegistry(persistence: store);
+    // 运行时认人用的 store：临时员工（sub_…）只在名册里，必须经装饰器解析
+    // （`agent(sub_…)` / 它自己的历史 / 工作空间与执行站身份都走这里），
+    // 其余 id 原样转发给 [store]。
+    subagentStore = SubagentStore(inner: store, registry: registry);
     hub = WsHub(
       onBroadcast: (Map<String, dynamic> frame) {
         // 本地留痕（测试 / 排障），并**同时**走 A4 的事件站出口。
@@ -135,7 +139,7 @@ class AgentRuntime {
       broadcast: hub.broadcast,
     );
     subagentService = SubagentService(
-      store: SubagentStore(inner: store, registry: registry),
+      store: subagentStore,
       registry: registry,
       settings: settings,
     );
@@ -155,6 +159,10 @@ class AgentRuntime {
         agentOverrides: overridesFor,
       ),
     )..usageLog = usageLog;
+    // 压缩中转点（`system.relay.context.compact`）：压缩整个搬进本插件后，核心手上
+    // 不再有"该压了"这个时机，只能由这里把原料投给订阅者（内置 compact 插件）。
+    // 未接线 / 无订阅者 / 插件不接管 ⇒ hook 回 null，压缩服务回退内置摘要（fail-open）。
+    compaction.relayHook = _triggerCompactionRelay;
     // 宿主能力 `llm.call` 的落点：一次性调用，缺省硬设 JSON（显式 text 时改走
     // 对话同形态以复用前缀缓存）。账落在调用方给的会话上。
     llmCaller = LlmJsonCaller(
@@ -164,12 +172,8 @@ class AgentRuntime {
     terminalHooks = TerminalHookManager(
       client: _stationCommand,
       scopeFor: _stationScopeFor,
-      wake: (String agentId, String sessionId, String notice) =>
-          conversation.wake(
-            agentId: agentId,
-            sessionId: sessionId,
-            notice: notice,
-          ),
+      wake: (String agentId, String sessionId, String notice) => conversation
+          .wake(agentId: agentId, sessionId: sessionId, notice: notice),
     );
     // 工具执行器**一份**：生成循环与宿主 `tool.call` 共用同一张工具表
     // （内置子集 + spec + 贡献工具），两条入口不许各建一份（否则表会漂）。
@@ -203,7 +207,7 @@ class AgentRuntime {
     // 工具表快照的失效出口在引擎上（C6-b）；注入自定义引擎（测试）时没有快照。
     llmEngine = resolvedEngine is LlmAgentEngine ? resolvedEngine : null;
     conversation = ConversationService(
-      store: store,
+      store: subagentStore,
       hub: hub,
       settings: settings,
       questions: questions,
@@ -250,16 +254,17 @@ class AgentRuntime {
     );
 
     subagentService.runner = conversation.runSubagent;
-    subagentService.onFinished = (String owner, String session, String notice, SubagentTag tag) {
-      unawaited(
-        conversation.wake(
-          agentId: tag.id,
-          sessionId: session,
-          notice: notice,
-          subagent: tag,
-        ),
-      );
-    };
+    subagentService.onFinished =
+        (String owner, String session, String notice, SubagentTag tag) {
+          unawaited(
+            conversation.wake(
+              agentId: tag.id,
+              sessionId: session,
+              notice: notice,
+              subagent: tag,
+            ),
+          );
+        };
   }
 
   final AgentDataPaths paths;
@@ -271,6 +276,12 @@ class AgentRuntime {
   late final CoreSettings settings;
   late final FileDomainSettingsSink settingsSink;
   late final SubagentRegistry registry;
+
+  /// 能认出临时员工的 store（[SubagentStore] 装饰器）。
+  ///
+  /// **唯一**的 "agent 是谁" 解析口径：`agent(sub_…)`、它的历史、工作空间根、
+  /// 执行站身份、事件广播的 team 归属都从这里取；对普通 agent 逐项转发给 [store]。
+  late final SubagentStore subagentStore;
   late final WsHub hub;
   late final FileTodoStore todoStore;
   late final FileQuestionStore questionStore;
@@ -358,13 +369,15 @@ class AgentRuntime {
             (dynamic k, dynamic v) => MapEntry(k.toString(), v),
           )
         : const <String, dynamic>{};
-    String field(String key) => (frame[key] ?? data[key] ?? '').toString().trim();
+    String field(String key) =>
+        (frame[key] ?? data[key] ?? '').toString().trim();
     final String agentId = field('agent_id');
     final String sessionId = field('session_id');
     final String kind = (frame['type'] ?? 'event').toString().trim();
     if (kind.isEmpty) return;
-    final String mode =
-        (frame['mode_key'] ?? frame['mode'] ?? 'local').toString().trim();
+    final String mode = (frame['mode_key'] ?? frame['mode'] ?? 'local')
+        .toString()
+        .trim();
     final String teamId = _effectiveTeamOf(agentId);
     final Map<String, dynamic> scope = <String, dynamic>{
       'mode_key': mode == 'ssh' ? 'ssh' : 'local',
@@ -414,7 +427,7 @@ class AgentRuntime {
   /// ⇒ 交给核心 fail-closed 拒投，不猜一个 team 蒙混过去。
   String _effectiveTeamOf(String agentId) {
     if (agentId.isEmpty) return '';
-    final CoreAgent? agent = store.agent(agentId);
+    final CoreAgent? agent = subagentStore.agent(agentId);
     if (agent == null) return '';
     final String team = agent.teamId.trim();
     return team.isEmpty ? agent.id : team;
@@ -482,7 +495,10 @@ class AgentRuntime {
     }
     final CoreSession? existing = store.session(agent.id, sessionId);
     if (existing != null) return (session: existing, created: false);
-    final CoreSession created = store.createSession(agent.id, sessionId: sessionId)!;
+    final CoreSession created = store.createSession(
+      agent.id,
+      sessionId: sessionId,
+    )!;
     _broadcastSessionCreated(agent.id, created);
     return (session: created, created: true);
   }
@@ -514,27 +530,27 @@ class AgentRuntime {
     String sessionId = '',
     List<dynamic>? attachments,
   }) async {
-    if (store.agent(agentId) == null) return null;
+    if (subagentStore.agent(agentId) == null) return null;
     await refreshContributedTools(agentId: agentId);
-    final CoreAgent agent = store.agent(agentId)!;
+    final CoreAgent agent = subagentStore.agent(agentId)!;
     final (:CoreSession session, :bool created) = resolveSession(
       agent,
       sessionId,
       content,
     );
-    final Future<void> turn = conversation.handleUserMessage(
-      <String, dynamic>{
-        'agent_id': agentId,
-        'content': content,
-        'session_id': session.sessionId,
-        'attachments': attachments ?? const <dynamic>[],
-      },
-    );
+    final Future<void> turn = conversation.handleUserMessage(<String, dynamic>{
+      'agent_id': agentId,
+      'content': content,
+      'session_id': session.sessionId,
+      'attachments': attachments ?? const <dynamic>[],
+    });
     _lastTurn = turn;
     unawaited(
-      turn.whenComplete(() {
-        if (identical(_lastTurn, turn)) _lastTurn = null;
-      }).catchError((Object _) {}),
+      turn
+          .whenComplete(() {
+            if (identical(_lastTurn, turn)) _lastTurn = null;
+          })
+          .catchError((Object _) {}),
     );
     return <String, dynamic>{
       'success': true,
@@ -600,15 +616,16 @@ class AgentRuntime {
   /// ssh_executor 的约定 4）；链路健康 ⇒ 复用不动（与 `tunnel.reconnect` 对健康
   /// 通道是 no-op 同一口径）。先丢缓存句柄，保证调用方拿到的是这一轮真实可用的连接。
   Future<Map<String, dynamic>> reconnectSsh(String agentId) async {
-    final CoreAgent? agent = store.agent(agentId);
+    final CoreAgent? agent = subagentStore.agent(agentId);
     final SshConfig? ssh = agent == null
         ? null
         : teamSshConfigFor(agent, store.agent);
     if (ssh == null) {
       throw StateError('该 agent 不是 SSH 工作空间：没有可重连的远端链路');
     }
-    final _SshWorkspaceLease? dropped =
-        _sshLeases.remove(_sshLeaseKey(agentId, ssh));
+    final _SshWorkspaceLease? dropped = _sshLeases.remove(
+      _sshLeaseKey(agentId, ssh),
+    );
     final _SshWorkspaceLease lease = await _sshLeaseFor(agentId, ssh);
     return <String, dynamic>{
       'ok': true,
@@ -622,11 +639,14 @@ class AgentRuntime {
 
   /// `tool_runs` 工具：作用域 = 本 agent + 直属下级，关闭落到同一登记表。
   Future<ToolOutcome> runToolRuns(ToolInvocation invocation) async {
-    final String action =
-        (invocation.arguments['action'] ?? '').toString().trim().toLowerCase();
+    final String action = (invocation.arguments['action'] ?? '')
+        .toString()
+        .trim()
+        .toLowerCase();
     if (action == 'close') {
-      final String handle =
-          (invocation.arguments['handle'] ?? '').toString().trim();
+      final String handle = (invocation.arguments['handle'] ?? '')
+          .toString()
+          .trim();
       if (handle.isNotEmpty && terminalHooks.find(handle) != null) {
         return terminalHooks.cancel(handle);
       }
@@ -666,11 +686,13 @@ class AgentRuntime {
     Map<String, dynamic> scope,
   ) async {
     final String agentId = (scope['agent_id'] ?? '').toString();
-    if (agentId.isEmpty || store.agent(agentId) == null) {
+    if (agentId.isEmpty || subagentStore.agent(agentId) == null) {
       return <String, dynamic>{'text': 'agent 不存在：$agentId', 'is_error': true};
     }
     final String rawSession = (scope['session_id'] ?? '').toString();
-    final String sessionId = rawSession.isEmpty ? 'session_default' : rawSession;
+    final String sessionId = rawSession.isEmpty
+        ? 'session_default'
+        : rawSession;
     final ToolInvocation invocation = ToolInvocation(
       id: 'extra-tools-$command',
       name: command.split('.').first,
@@ -685,12 +707,16 @@ class AgentRuntime {
       case 'todo.update':
         final List<TodoItem> current = todoStore.read(agentId, sessionId);
         final List<Map<String, dynamic>> raw = <Map<String, dynamic>>[
-          for (final Object? item in (arguments['todos'] as List<dynamic>? ?? const <dynamic>[]))
+          for (final Object? item
+              in (arguments['todos'] as List<dynamic>? ?? const <dynamic>[]))
             if (item is Map)
               item.map((dynamic k, dynamic v) => MapEntry(k.toString(), v)),
         ];
         if (raw.isEmpty) {
-          return const <String, dynamic>{'text': 'todos 不能为空', 'is_error': true};
+          return const <String, dynamic>{
+            'text': 'todos 不能为空',
+            'is_error': true,
+          };
         }
         final Map<String, TodoItem> byId = <String, TodoItem>{
           for (final TodoItem item in current) item.id: item,
@@ -699,7 +725,10 @@ class AgentRuntime {
           final Map<String, dynamic> item = raw[i];
           final String content = (item['content'] ?? '').toString().trim();
           if (content.isEmpty) {
-            return <String, dynamic>{'text': '第 ${i + 1} 项缺少 content', 'is_error': true};
+            return <String, dynamic>{
+              'text': '第 ${i + 1} 项缺少 content',
+              'is_error': true,
+            };
           }
           final String id = (item['id'] ?? 't${i + 1}').toString();
           byId[id] = TodoItem(
@@ -711,31 +740,53 @@ class AgentRuntime {
           );
         }
         final List<TodoItem> next = command == 'todo.update'
-            ? <TodoItem>[for (final TodoItem item in current) byId[item.id] ?? item]
+            ? <TodoItem>[
+                for (final TodoItem item in current) byId[item.id] ?? item,
+              ]
             : byId.values.toList();
         todoStore.write(agentId, sessionId, next);
         return _todoReply(next);
       case 'todo.clear':
         todoStore.write(agentId, sessionId, <TodoItem>[]);
-        return const <String, dynamic>{'text': '已清空待办。', 'todos': <Map<String, dynamic>>[], 'is_error': false};
+        return const <String, dynamic>{
+          'text': '已清空待办。',
+          'todos': <Map<String, dynamic>>[],
+          'is_error': false,
+        };
       case 'question.ask':
         final List<AskedQuestion> asked = <AskedQuestion>[];
         final Object? rawQuestions = arguments['questions'];
         if (rawQuestions is List) {
           for (final Object? raw in rawQuestions) {
             if (raw is Map) {
-              asked.add(AskedQuestion.fromJson(
-                raw.map((dynamic k, dynamic v) => MapEntry(k.toString(), v)),
-              ));
+              asked.add(
+                AskedQuestion.fromJson(
+                  raw.map((dynamic k, dynamic v) => MapEntry(k.toString(), v)),
+                ),
+              );
             }
           }
         }
         if (asked.isEmpty) {
-          final String question = (arguments['question'] ?? '').toString().trim();
+          final String question = (arguments['question'] ?? '')
+              .toString()
+              .trim();
           if (question.isEmpty) {
-            return const <String, dynamic>{'text': 'question.ask 需要 question', 'is_error': true};
+            return const <String, dynamic>{
+              'text': 'question.ask 需要 question',
+              'is_error': true,
+            };
           }
-          asked.add(AskedQuestion.single(question));
+          // 单问简写**必须带上候选**：schema 里 question / options 是一对，
+          // 只取 question 会让前端拿不到按钮（用户会以为"候选没渲染"）。
+          final Object? rawOptions = arguments['options'];
+          final List<String> options = rawOptions is List
+              ? <String>[
+                  for (final Object? option in rawOptions)
+                    if (option != null) option.toString(),
+                ]
+              : const <String>[];
+          asked.add(AskedQuestion.single(question, options));
         }
         final QuestionOutcome outcome = await questions.ask(
           AskQuestionRequest(
@@ -745,14 +796,31 @@ class AgentRuntime {
             isCancelled: () => false,
           ),
         );
+        // fail-closed：唤醒不等于拿到了答案。非取消却一条答案都没收到时，绝不能
+        // 回一个"成功但空白"的结果（模型会以为答案丢了）；给可读错误让它重问。
+        if (!outcome.cancelled && outcome.answers.isEmpty) {
+          return <String, dynamic>{
+            'text':
+                '提问已被唤醒，但未取到任何作答内容（answers 为空）：'
+                '请重新提问，或请用户直接在消息里说明。',
+            'answers': outcome.answers,
+            'cancelled': false,
+            'is_error': true,
+          };
+        }
         return <String, dynamic>{
-          'text': outcome.cancelled ? '提问已取消（未作答）' : formatAnswerLines(asked, outcome.answers),
+          'text': outcome.cancelled
+              ? '提问已取消（未作答）'
+              : formatAnswerLines(asked, outcome.answers),
           'answers': outcome.answers,
           'cancelled': outcome.cancelled,
           'is_error': false,
         };
       case 'subagent.run':
-        final ToolOutcome r = await SubagentTool.run(invocation, subagentService);
+        final ToolOutcome r = await SubagentTool.run(
+          invocation,
+          subagentService,
+        );
         return <String, dynamic>{'text': r.content, 'is_error': r.isError};
       case 'agent.worker.run':
         return _runWorker(arguments, agentId, sessionId);
@@ -760,7 +828,10 @@ class AgentRuntime {
         final ToolOutcome r = await TeamTool.run(invocation, teamService);
         return <String, dynamic>{'text': r.content, 'is_error': r.isError};
       case 'message.run':
-        final ToolOutcome r = await MessageTool.run(invocation, messageDispatcher);
+        final ToolOutcome r = await MessageTool.run(
+          invocation,
+          messageDispatcher,
+        );
         return <String, dynamic>{'text': r.content, 'is_error': r.isError};
       case 'llm.call':
       case 'llm.embed':
@@ -854,7 +925,9 @@ class AgentRuntime {
     final Map<String, dynamic> target = rawTarget is Map
         ? Map<String, dynamic>.from(rawTarget)
         : <String, dynamic>{};
-    final String targetAgent = _text(target['agent_id'] ?? envelope['agent_id']);
+    final String targetAgent = _text(
+      target['agent_id'] ?? envelope['agent_id'],
+    );
     if (targetAgent.isEmpty) {
       return <String, dynamic>{
         'error': 'agent.message.send 需要 target.agent_id',
@@ -1004,8 +1077,9 @@ class AgentRuntime {
           summary: _text(arguments['summary']),
           purpose: _text(arguments['purpose']),
           sources: <String>[
-            for (final Object? item in (arguments['sources'] as List<dynamic>? ??
-                const <dynamic>[]))
+            for (final Object? item
+                in (arguments['sources'] as List<dynamic>? ??
+                    const <dynamic>[]))
               if (item != null) item.toString(),
           ],
           lineId: _text(arguments['line_id']),
@@ -1040,7 +1114,7 @@ class AgentRuntime {
     String sessionId,
   ) async {
     final String explicitModelId = _text(arguments['model_id']);
-    final CoreAgent? agent = store.agent(agentId);
+    final CoreAgent? agent = subagentStore.agent(agentId);
     final String? selectedModelId = llmCallModelId(
       explicitModelId: explicitModelId,
       agentModelId: agent?.modelId ?? '',
@@ -1078,8 +1152,8 @@ class AgentRuntime {
   /// 供调用方在建索引前判断"有没有 embedding 可用"（无则降级 lexical）。
   Future<Map<String, dynamic>> _llmEmbed(Map<String, dynamic> arguments) async {
     final List<String> inputs = <String>[
-      for (final Object? item in (arguments['inputs'] as List<dynamic>? ??
-          const <dynamic>[]))
+      for (final Object? item
+          in (arguments['inputs'] as List<dynamic>? ?? const <dynamic>[]))
         if (item != null && item.toString().isNotEmpty) item.toString(),
     ];
     final String requested = _text(arguments['model']);
@@ -1220,8 +1294,18 @@ class AgentRuntime {
       );
       return <String, dynamic>{
         'tool': tool,
-        'result': (forwarded['result'] ?? '').toString(),
-        'is_error': forwarded['is_error'] == true,
+        // 与 _contributedTool 同口径：plugin.toolCall 的结论在 payload 的下一层。
+        'result':
+            ((forwarded['payload'] is Map
+                        ? (forwarded['payload'] as Map)['result']
+                        : forwarded['result']) ??
+                    '')
+                .toString(),
+        'is_error':
+            (forwarded['payload'] is Map
+                ? (forwarded['payload'] as Map)['is_error']
+                : forwarded['is_error']) ==
+            true,
         // 转给贡献插件不算工具中转；本插件没有 relay 挂钩。
         'relayed': false,
       };
@@ -1257,7 +1341,10 @@ class AgentRuntime {
         'context_size': 0,
       };
     }
-    final CompactionResult result = await compaction.compact(agentId, sessionId);
+    final CompactionResult result = await compaction.compact(
+      agentId,
+      sessionId,
+    );
     return result.toJson();
   }
 
@@ -1292,8 +1379,7 @@ class AgentRuntime {
     };
   }
 
-  static String _text(Object? value) =>
-      value == null ? '' : '$value'.trim();
+  static String _text(Object? value) => value == null ? '' : '$value'.trim();
 
   static num? _number(Object? value) =>
       value is num ? value : num.tryParse('${value ?? ''}'.trim());
@@ -1305,7 +1391,9 @@ class AgentRuntime {
             for (final TodoItem item in todos)
               '${item.id} [${item.status}] ${item.progress}% ${item.content}',
           ].join('\n'),
-    'todos': <Map<String, dynamic>>[for (final TodoItem item in todos) item.toApiJson()],
+    'todos': <Map<String, dynamic>>[
+      for (final TodoItem item in todos) item.toApiJson(),
+    ],
     'is_error': false,
   };
 
@@ -1318,8 +1406,8 @@ class AgentRuntime {
     Map<String, dynamic> arguments,
     Map<String, dynamic> scope,
   ) {
-    final String agentId =
-        (arguments['agent_id'] ?? scope['agent_id'] ?? '').toString();
+    final String agentId = (arguments['agent_id'] ?? scope['agent_id'] ?? '')
+        .toString();
     if (command != kActivateExecutorCommand) {
       return Future<Map<String, dynamic>>.value(
         _activationFailure(agentId, '执行站不支持命令：$command'),
@@ -1337,7 +1425,7 @@ class AgentRuntime {
   Future<Map<String, dynamic>> activateAgentExecutor(String agentId) async {
     final String id = agentId.trim();
     if (id.isEmpty) return _activationFailure('', '缺少 agent_id');
-    final CoreAgent? agent = store.agent(id);
+    final CoreAgent? agent = subagentStore.agent(id);
     if (agent == null) return _activationFailure(id, 'agent 不存在：$id');
     final Map<String, dynamic> device = _deviceInfo();
     final SshConfig? ssh = teamSshConfigFor(agent, store.agent);
@@ -1432,9 +1520,10 @@ class AgentRuntime {
     }
     final String agentId = (scope['agent_id'] ?? '').toString();
     if (isLocalStationCommand(command) && agentId.isNotEmpty) {
-      final CoreAgent? agent = store.agent(agentId);
-      final SshConfig? ssh =
-          agent == null ? null : teamSshConfigFor(agent, store.agent);
+      final CoreAgent? agent = subagentStore.agent(agentId);
+      final SshConfig? ssh = agent == null
+          ? null
+          : teamSshConfigFor(agent, store.agent);
       if (ssh != null) {
         final String sshCommand = sshStationCommandFor(command)!;
         final _SshWorkspaceLease lease = await _sshLeaseFor(agentId, ssh);
@@ -1448,11 +1537,7 @@ class AgentRuntime {
           if (!_isLeaseUnknown(error)) rethrow;
           _sshLeases.remove(_sshLeaseKey(agentId, ssh));
           final _SshWorkspaceLease renewed = await _sshLeaseFor(agentId, ssh);
-          return client(
-            sshCommand,
-            _sshArguments(arguments, renewed),
-            scope,
-          );
+          return client(sshCommand, _sshArguments(arguments, renewed), scope);
         }
       }
       // 本机：租约由执行器插件持有（同一根只登记一次）。
@@ -1460,20 +1545,18 @@ class AgentRuntime {
       if (root.isNotEmpty) {
         final String leaseId = await _localLeaseFor(root, scope);
         try {
-          return await client(
-            command,
-            <String, dynamic>{...arguments, 'local_lease_id': leaseId},
-            scope,
-          );
+          return await client(command, <String, dynamic>{
+            ...arguments,
+            'local_lease_id': leaseId,
+          }, scope);
         } catch (error) {
           if (!_isLeaseUnknown(error)) rethrow;
           _localLeases.remove(root);
           final String renewed = await _localLeaseFor(root, scope);
-          return client(
-            command,
-            <String, dynamic>{...arguments, 'local_lease_id': renewed},
-            scope,
-          );
+          return client(command, <String, dynamic>{
+            ...arguments,
+            'local_lease_id': renewed,
+          }, scope);
         }
       }
     }
@@ -1491,10 +1574,7 @@ class AgentRuntime {
   ///
   /// 确定性 id：同一个根永远算出同一个 `local_lease_id`，插件重启后重登记也不会
   /// 换键；目录必须已存在（执行器拒登记不存在的目录），所以这里补建。
-  Future<String> _localLeaseFor(
-    String root,
-    Map<String, dynamic> scope,
-  ) async {
+  Future<String> _localLeaseFor(String root, Map<String, dynamic> scope) async {
     final String? cached = _localLeases[root];
     if (cached != null) return cached;
     final StationCommandClient? client = stationClient;
@@ -1527,11 +1607,8 @@ class AgentRuntime {
     String command,
     Map<String, dynamic> arguments, {
     String sessionId = '',
-  }) => _stationCommand(
-    command,
-    arguments,
-    _stationScopeFor(agentId, sessionId),
-  );
+  }) =>
+      _stationCommand(command, arguments, _stationScopeFor(agentId, sessionId));
 
   /// SSH 执行站命令参数：只带插件侧的远端租约句柄。
   ///
@@ -1545,10 +1622,7 @@ class AgentRuntime {
     final Map<String, dynamic> outgoing = <String, dynamic>{...arguments}
       ..remove('local_lease_id')
       ..remove('root');
-    return <String, dynamic>{
-      ...outgoing,
-      'ssh_lease_id': lease.leaseId,
-    };
+    return <String, dynamic>{...outgoing, 'ssh_lease_id': lease.leaseId};
   }
 
   /// 取（或登记）SSH 工作空间租约。
@@ -1566,18 +1640,12 @@ class AgentRuntime {
     final String leaseId = _sshLeaseId(ssh);
     final Map<String, dynamic> result;
     try {
-      result = await client(
-        'ssh.lease.register',
-        <String, dynamic>{
-          'ssh': ssh.toJson(),
-          'ssh_lease_id': leaseId,
-        },
-        _stationScopeFor(agentId, ''),
-      );
+      result = await client('ssh.lease.register', <String, dynamic>{
+        'ssh': ssh.toJson(),
+        'ssh_lease_id': leaseId,
+      }, _stationScopeFor(agentId, ''));
     } catch (error) {
-      throw WorkspaceIoException(
-        'SSH 工作空间租约登记失败（ssh_executor 执行站不可用？）：$error',
-      );
+      throw WorkspaceIoException('SSH 工作空间租约登记失败（ssh_executor 执行站不可用？）：$error');
     }
     final _SshWorkspaceLease lease = _SshWorkspaceLease(
       leaseId: (result['lease_id'] ?? leaseId).toString(),
@@ -1585,9 +1653,7 @@ class AgentRuntime {
       root: (result['root'] ?? '').toString().trim(),
     );
     if (lease.root.isEmpty || !lease.root.startsWith('/')) {
-      throw WorkspaceIoException(
-        'SSH 工作空间租约登记未返回远端绝对根（agent=$agentId）',
-      );
+      throw WorkspaceIoException('SSH 工作空间租约登记未返回远端绝对根（agent=$agentId）');
     }
     _sshLeases[key] = lease;
     return lease;
@@ -1634,12 +1700,11 @@ class AgentRuntime {
           blocked: kWorkerBlockedTools,
         );
       }
-      return toolPolicyFor(record.ownerAgentId).inherit(
-        block: kSubagentBlockedTools,
-      );
+      return toolPolicyFor(record.ownerAgentId)
+          .inherit(block: kSubagentBlockedTools);
     }
     final ToolPolicy own = ToolPolicy(
-      allowed: store.agent(agentId)?.toolPolicy?.toSet(),
+      allowed: subagentStore.agent(agentId)?.toolPolicy?.toSet(),
     );
     // 名册未装载（临时员工只在本会话可见）时仍按 id 前缀兜底：宁可少给工具，
     // 也不能因为"查不到主人"就放开员工不能用的协作类工具。
@@ -1654,8 +1719,9 @@ class AgentRuntime {
   /// 满足；SSH 的租约路径见 [_sshLeaseFor]（同样是插件侧租约，只是登记在
   /// `ssh_executor` 那张表里）。
   String _workspaceDirOf(String agentId) {
-    final CoreAgent? agent = store.agent(agentId);
-    if (agent == null) return TreePaths(paths.root).defaultWorkspaceDir(agentId);
+    final CoreAgent? agent = subagentStore.agent(agentId);
+    if (agent == null)
+      return TreePaths(paths.root).defaultWorkspaceDir(agentId);
     if (teamSshConfigFor(agent, store.agent) != null) return '';
     final TeamWorkspace shared = teamWorkspaceFor(agent, store.agent);
     return shared.configuredDir.isNotEmpty
@@ -1675,7 +1741,7 @@ class AgentRuntime {
     final StationTriggerClient? trigger = stationTrigger;
     if (trigger == null) return;
     // agent 不存在时拿不到可证明的归属，收集必被核心拒绝；保持空表即可。
-    if (store.agent(agentId) == null) return;
+    if (subagentStore.agent(agentId) == null) return;
     final String before = _contributedToolsSignature();
     try {
       final Map<String, dynamic> response = await trigger(
@@ -1703,6 +1769,205 @@ class AgentRuntime {
             '${jsonEncode(t.parameters)}',
       )
       .join('\u0000');
+
+  /// **上下文压缩中转点**（`system.relay.context.compact`）：把压缩服务手上的整份
+  /// 原料投给订阅者（内置 compact 插件），把回包翻译成 [CompactionRelayReply]。
+  ///
+  /// 返回 null = 这一轮由内置摘要接管（未接线 / 无订阅者 / 插件不接管 / 回包非法）。
+  /// 每一处"不接管"都会经 [CompactionService.noteRelaySkip] 记一句人话原因——用户
+  /// 最常问的正是"我装了压缩插件，为什么这次还是内置压的"。
+  ///
+  /// 为什么走 `station/trigger`：这个点位是**内置中转站**，核心在
+  /// `StationHubIds.pluginTriggerablePoints` 里显式放行了它（压缩的接入点已经搬进
+  /// 本插件，核心手上不再有"该压了"这个时机）。
+  Future<CompactionRelayReply?> _triggerCompactionRelay({
+    required CoreAgent agent,
+    required CoreSession session,
+    required String systemPrompt,
+    required int totalMessageCount,
+    required int compactedMessageCount,
+    required String existingSummary,
+    required Map<String, dynamic>? wireRequest,
+  }) async {
+    // 归属随载荷交给插件：核心 A5 后不持有 agent/team 数据，压缩插件再下
+    // `llm.call` / `fs.read` / `tool.call` 时只能靠这里的自报证明 team。
+    final Map<String, dynamic> scope = _stationScopeFor(
+      agent.id,
+      session.sessionId,
+    );
+    final Map<String, dynamic> payload = <String, dynamic>{
+      'agent_id': agent.id,
+      'session_id': session.sessionId,
+      'team_id': scope['team_id'],
+      'mode_key': scope['mode_key'],
+      'system_prompt': systemPrompt,
+      'total_message_count': totalMessageCount,
+      'compacted_message_count': compactedMessageCount,
+      'existing_summary': existingSummary,
+      // 引擎口径的线形请求（预先压缩态）：插件的唯一原料 + 前缀缓存来源。
+      'request': ?wireRequest,
+    };
+    // 用量是遥测：读不到 / 读崩都不该影响这次压缩（插件面板少一批行而已）。
+    try {
+      final UsageHistory history = await UsageLog.read(
+        TreePaths(paths.root),
+        agent.id,
+        session.sessionId,
+      );
+      const int limit = 20;
+      final List<UsageCall> calls = history.calls.length > limit
+          ? history.calls.sublist(history.calls.length - limit)
+          : history.calls;
+      payload['recent_usage'] = <Map<String, dynamic>>[
+        for (final UsageCall call in calls) call.toJson(),
+      ];
+      payload['usage_file'] = TreePaths(paths.root)
+          .usageFile(agent.id, session.sessionId);
+    } catch (_) {
+      // 不带这个键 = 插件不展示用量，压缩照走。
+    }
+    final StationTriggerClient? trigger = stationTrigger;
+    if (trigger == null) {
+      _noteCompactionSkip(
+        agent,
+        session,
+        '执行站未接线：压缩中转点不可用',
+        hasSubscriber: false,
+      );
+      return null;
+    }
+    try {
+      final Map<String, dynamic> reply = await trigger(
+        'system.relay.context.compact',
+        payload,
+        <String, dynamic>{
+          'purpose': 'context.compact',
+          'agent_id': agent.id,
+          'session_id': session.sessionId,
+        },
+        scope,
+      );
+      final Object? rawResult = reply['result'];
+      if (reply['ok'] != true || rawResult is! Map) {
+        _noteCompactionSkip(
+          agent,
+          session,
+          '压缩中转点调用失败：'
+          '${(reply['error'] ?? '').toString().trim().isEmpty ? '未给出原因' : reply['error']}',
+          hasSubscriber: false,
+        );
+        return null;
+      }
+      final Map<String, dynamic> result = rawResult.map(
+        (dynamic key, dynamic value) => MapEntry(key.toString(), value),
+      );
+      // 有订阅者但没接管时，分级位要说真话：会话通知只写这一类（见 relaySkipSink）。
+      final bool hasSubscriber = (result['plugin_id'] ?? '')
+          .toString()
+          .trim()
+          .isNotEmpty;
+      // **`handled:true` 不等于接管**：订阅者回 `payload:null` 时总线的结论是
+      // "已响应、放行原数据"——`data` 还是我们发出去的那份载荷（原样放行），
+      // 只有 `replaced:true` 才代表它真的换了整份上下文。判据必须用它，否则
+      // 插件那句"没有可压的内容"会被误报成"回包形状不对"。
+      final Object? rawData = result['data'];
+      if (result['replaced'] != true) {
+        final String reason = (result['reason'] ?? '').toString().trim();
+        _noteCompactionSkip(
+          agent,
+          session,
+          reason.isEmpty ? '插件没有回包（未接管这次压缩）' : reason,
+          hasSubscriber: hasSubscriber,
+        );
+        return null;
+      }
+      if (rawData is! Map) {
+        _noteCompactionSkip(
+          agent,
+          session,
+          '插件回包不是对象（回 ${rawData.runtimeType}）',
+          hasSubscriber: hasSubscriber,
+        );
+        return null;
+      }
+      final Map<String, dynamic> data = rawData.map(
+        (dynamic key, dynamic value) => MapEntry(key.toString(), value),
+      );
+      final Object? rawMessages = data['messages'];
+      if (rawMessages is! List || rawMessages.isEmpty) {
+        _noteCompactionSkip(
+          agent,
+          session,
+          '插件回包的 messages 不是非空数组',
+          hasSubscriber: hasSubscriber,
+        );
+        return null;
+      }
+      final List<Map<String, dynamic>> messages = <Map<String, dynamic>>[];
+      for (int i = 0; i < rawMessages.length; i++) {
+        final Object? item = rawMessages[i];
+        final String role = item is Map
+            ? (item['role'] ?? '').toString().trim()
+            : '';
+        if (item is! Map || role.isEmpty) {
+          _noteCompactionSkip(
+            agent,
+            session,
+            '插件回包第 $i 条消息不是合法对象（缺 role）',
+            hasSubscriber: true,
+          );
+          return null;
+        }
+        messages.add(
+          item.map(
+            (dynamic key, dynamic value) => MapEntry(key.toString(), value),
+          ),
+        );
+      }
+      final Object? rawCovered = data['covered_message_count'];
+      final int? covered = rawCovered is num ? rawCovered.toInt() : null;
+      if (covered == null) {
+        _noteCompactionSkip(
+          agent,
+          session,
+          '插件回包缺少 covered_message_count',
+          hasSubscriber: true,
+        );
+        return null;
+      }
+      return CompactionRelayReply(
+        messages: messages,
+        coveredMessageCount: covered,
+      );
+    } catch (error) {
+      _noteCompactionSkip(
+        agent,
+        session,
+        '压缩中转点异常：$error',
+        hasSubscriber: true,
+      );
+      return null;
+    }
+  }
+
+  /// 记一条"压缩为什么没走插件"（同时进 stderr 与压缩服务的原因账）。
+  void _noteCompactionSkip(
+    CoreAgent agent,
+    CoreSession session,
+    String reason, {
+    required bool hasSubscriber,
+  }) {
+    stderr.writeln(
+      '[tree.agent] 压缩未接管：$reason'
+      '（agent=${agent.id} session=${session.sessionId}）',
+    );
+    compaction.noteRelaySkip(
+      agent.id,
+      session.sessionId,
+      reason,
+      hasSubscriber: hasSubscriber,
+    );
+  }
 
   /// **LLM 三步中转**（AC-4）：调本插件自建的中转站，把订阅者回包翻译成
   /// [LlmRelayReply]。
@@ -1742,23 +2007,19 @@ class AgentRuntime {
       return LlmRelayReply(
         handled: true,
         data: payload is Map
-            ? payload.map(
-                (dynamic k, dynamic v) => MapEntry(k.toString(), v),
-              )
+            ? payload.map((dynamic k, dynamic v) => MapEntry(k.toString(), v))
             : null,
       );
     } catch (error) {
       // 中转点自身失败绝不打断生成：交给会话层 fail-open，并留一行可读日志。
-      stderr.writeln(
-        '[tree.agent] LLM 中转站 $point 调用失败（fail-open）：$error',
-      );
+      stderr.writeln('[tree.agent] LLM 中转站 $point 调用失败（fail-open）：$error');
       return const LlmRelayReply();
     }
   }
 
   /// 某个 agent 的工作空间 IO（经核心执行站；未接线时返回 null）。
   Future<WorkspaceIO?> workspaceIoFor(String agentId, String sessionId) async {
-    final CoreAgent? agent = store.agent(agentId);
+    final CoreAgent? agent = subagentStore.agent(agentId);
     if (agent == null) return null;
     if (stationClient == null) return null;
     final Map<String, dynamic> scope = _stationScopeFor(agentId, sessionId);
@@ -1788,7 +2049,7 @@ class AgentRuntime {
 
   /// 执行站命令的身份：agent 的真实归属（TOP 自己 / 团队）与工作空间模式。
   Map<String, dynamic> _stationScopeFor(String agentId, String sessionId) {
-    final CoreAgent? agent = store.agent(agentId);
+    final CoreAgent? agent = subagentStore.agent(agentId);
     if (agent == null) {
       throw StateError('agent 不存在：$agentId');
     }
@@ -1825,7 +2086,9 @@ class AgentRuntime {
     // 引擎持有传输连接池与图像上传器；关停时一并释放（幂等）。
     await llmEngine?.close();
     await store.close();
-    _byRoot.removeWhere((String _, AgentRuntime runtime) => identical(runtime, this));
+    _byRoot.removeWhere(
+      (String _, AgentRuntime runtime) => identical(runtime, this),
+    );
   }
 }
 

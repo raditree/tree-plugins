@@ -1,7 +1,9 @@
 import 'dart:io';
 
 import 'package:test/test.dart';
+import 'package:tree_agent_loop/src/agent/compaction_service.dart';
 import 'package:tree_agent_loop/src/agent/scripted_agent.dart';
+import 'package:tree_agent_loop/src/agent/subagent_service.dart';
 import 'package:tree_agent_loop/src/llm/llm_agent_engine.dart';
 import 'package:tree_agent_loop/src/llm/vision_files.dart';
 import 'package:tree_agent_loop/src/paths.dart';
@@ -9,6 +11,7 @@ import 'package:tree_agent_loop/src/runtime/agent_runtime.dart';
 import 'package:tree_agent_loop/src/store/file_store.dart';
 import 'package:tree_agent_loop/src/store/records.dart';
 import 'package:tree_agent_loop/src/store/tree_paths.dart';
+import 'package:tree_agent_loop/src/tool/subagent_tool.dart';
 import 'package:tree_agent_loop/src/tool/tool_policy.dart';
 import 'package:tree_agent_loop/src/workspace/workspace_io.dart';
 
@@ -21,7 +24,13 @@ void main() {
     paths = AgentDataPaths(temp.path);
     final FileTreeStore store = FileTreeStore(TreePaths(temp.path));
     store.putAgent(
-      CoreAgent(id: 'agt', name: '夹具', createdAt: 1, updatedAt: 1, modelId: 'm1'),
+      CoreAgent(
+        id: 'agt',
+        name: '夹具',
+        createdAt: 1,
+        updatedAt: 1,
+        modelId: 'm1',
+      ),
     );
     await store.flush();
     await store.close();
@@ -43,6 +52,44 @@ void main() {
       runtime.llmEngine?.visionResolver,
       isA<WorkspaceVisionFileResolver>(),
     );
+    await runtime.close();
+  });
+
+  test('运行时能认出临时员工（subagent 不再报"未注册或已被清理"）', () async {
+    final AgentRuntime runtime = AgentRuntime(
+      paths: paths,
+      engine: ScriptedAgent(chunkDelay: Duration.zero),
+    );
+    const String subId = 'sub_runtime_1';
+    runtime.registry.put(
+      CoreSubagent(
+        id: subId,
+        name: '临时员工',
+        ownerAgentId: 'agt',
+        sessionId: 's1',
+        parentId: 'agt',
+        level: 1,
+        agent: CoreAgent(
+          id: subId,
+          name: '临时员工',
+          createdAt: 1,
+          updatedAt: 1,
+          modelId: 'm1',
+        ),
+        createdAt: 1,
+        updatedAt: 1,
+      ),
+    );
+    expect(runtime.subagentStore.agent(subId), isNotNull);
+    final SubagentTurnResult result = await runtime.conversation.runSubagent(
+      const SubagentTurnRequest(
+        tag: SubagentTag(id: subId, name: '临时员工', parentId: 'agt', level: 1),
+        ownerAgentId: 'agt',
+        sessionId: 's1',
+        task: '列出工作空间根目录',
+      ),
+    );
+    expect(result.error, isNot(contains('未注册')));
     await runtime.close();
   });
 
@@ -95,8 +142,169 @@ void main() {
     expect(names, contains('plugin__extra-tools__hello_tool'));
   });
 
+  /// 压缩中转点的公共夹具：取 agent / 会话，并在用例结束时收尾。
+  Future<(AgentRuntime, CoreAgent, CoreSession)> compactFixture() async {
+    final AgentRuntime runtime = AgentRuntime(
+      paths: paths,
+      engine: ScriptedAgent(chunkDelay: Duration.zero),
+    );
+    return (
+      runtime,
+      runtime.store.agent('agt')!,
+      runtime.store.ensureDefaultSession('agt'),
+    );
+  }
+
+  test('压缩中转点：插件接管 ⇒ 回包翻译成整份上下文（含引擎口径的 request）', () async {
+    final (AgentRuntime runtime, CoreAgent agent, CoreSession session) =
+        await compactFixture();
+    String? seenStation;
+    Map<String, dynamic>? seenPayload;
+    Map<String, dynamic>? seenScope;
+    AgentRuntime.stationTrigger =
+        (
+          String stationId,
+          Object? payload,
+          Map<String, dynamic> meta,
+          Map<String, dynamic> scope, {
+          String? topic,
+        }) async {
+          seenStation = stationId;
+          seenPayload = payload is Map
+              ? payload.map((dynamic k, dynamic v) => MapEntry(k.toString(), v))
+              : null;
+          seenScope = scope;
+          return <String, dynamic>{
+            'ok': true,
+            'result': <String, dynamic>{
+              'handled': true,
+              'replaced': true,
+              'plugin_id': 'compact',
+              'data': <String, dynamic>{
+                'messages': <Map<String, dynamic>>[
+                  <String, dynamic>{'role': 'system', 'content': '插件摘要'},
+                  <String, dynamic>{'role': 'user', 'content': '最近一轮'},
+                ],
+                'covered_message_count': 3,
+              },
+            },
+          };
+        };
+    final CompactionRelayReply? reply = await runtime.compaction.relayHook!(
+      agent: agent,
+      session: session,
+      systemPrompt: '系统提示词',
+      totalMessageCount: 5,
+      compactedMessageCount: 2,
+      existingSummary: '上次摘要',
+      wireRequest: <String, dynamic>{
+        'model': 'm1',
+        'messages': <Map<String, dynamic>>[
+          <String, dynamic>{'role': 'user', 'content': '你好'},
+        ],
+      },
+    );
+    expect(seenStation, 'system.relay.context.compact');
+    expect(seenPayload!['agent_id'], 'agt');
+    expect(seenPayload!['team_id'], 'agt', reason: '核心不持有领域数据，归属由这里自报');
+    expect(seenPayload!['mode_key'], 'local');
+    expect(seenPayload!['total_message_count'], 5);
+    expect(seenPayload!['compacted_message_count'], 2);
+    expect(seenPayload!['existing_summary'], '上次摘要');
+    expect(seenPayload!['request'], isNotNull, reason: '线形请求是插件的唯一原料');
+    expect(seenScope!['team_id'], 'agt', reason: 'TOP 的团队就是自己');
+    expect(seenScope!['mode_key'], 'local');
+    expect(reply, isNotNull);
+    expect(reply!.coveredMessageCount, 3);
+    expect(reply.messages.length, 2);
+    expect(reply.messages.first['role'], 'system');
+    await runtime.close();
+  });
+
+  test('压缩中转点：订阅者回 null 载荷（原数据放行）⇒ 回 null 且原因原样保留', () async {
+    final (AgentRuntime runtime, CoreAgent agent, CoreSession session) =
+        await compactFixture();
+    AgentRuntime.stationTrigger =
+        (
+          String stationId,
+          Object? payload,
+          Map<String, dynamic> meta,
+          Map<String, dynamic> scope, {
+          String? topic,
+        }) async => <String, dynamic>{
+          'ok': true,
+          'result': <String, dynamic>{
+            // 总线口径：订阅者回 null 载荷 = "已响应、放行原数据"——
+            // handled 仍是 true，data 还是我们发出去的那份，只有 replaced=false。
+            'handled': true,
+            'replaced': false,
+            'data': <String, dynamic>{
+              'agent_id': 'agt',
+              'total_message_count': 5,
+            },
+            'plugin_id': 'compact',
+            'reason': '没有可压的内容（整段都要保留）',
+          },
+        };
+    final CompactionRelayReply? reply = await runtime.compaction.relayHook!(
+      agent: agent,
+      session: session,
+      systemPrompt: '系统提示词',
+      totalMessageCount: 5,
+      compactedMessageCount: 2,
+      existingSummary: '',
+      wireRequest: null,
+    );
+    expect(reply, isNull);
+    final ({String reason, bool hasSubscriber})? skip = runtime.compaction
+        .relaySkipOf('agt', session.sessionId);
+    expect(skip, isNotNull);
+    expect(skip!.reason, contains('没有可压的内容'));
+    expect(skip.hasSubscriber, isTrue, reason: '有订阅者却没接管才该写进会话通知');
+    await runtime.close();
+  });
+
+  test('压缩中转点：回包形状非法 ⇒ 不接管（不猜水位线）', () async {
+    final (AgentRuntime runtime, CoreAgent agent, CoreSession session) =
+        await compactFixture();
+    AgentRuntime.stationTrigger =
+        (
+          String stationId,
+          Object? payload,
+          Map<String, dynamic> meta,
+          Map<String, dynamic> scope, {
+          String? topic,
+        }) async => <String, dynamic>{
+          'ok': true,
+          'result': <String, dynamic>{
+            'handled': true,
+            'replaced': true,
+            'plugin_id': 'compact',
+            'data': <String, dynamic>{'messages': <Object?>[]},
+          },
+        };
+    final CompactionRelayReply? reply = await runtime.compaction.relayHook!(
+      agent: agent,
+      session: session,
+      systemPrompt: '系统提示词',
+      totalMessageCount: 5,
+      compactedMessageCount: 2,
+      existingSummary: '',
+      wireRequest: null,
+    );
+    expect(reply, isNull);
+    expect(
+      runtime.compaction.relaySkipOf('agt', session.sessionId)?.reason,
+      contains('messages'),
+    );
+    await runtime.close();
+  });
+
   test('sendMessage：新会话 + 落库 + 脚本回复 + 帧序列；第二次复用会话', () async {
-    final AgentRuntime runtime = AgentRuntime(paths: paths, engine: ScriptedAgent(chunkDelay: Duration.zero));
+    final AgentRuntime runtime = AgentRuntime(
+      paths: paths,
+      engine: ScriptedAgent(chunkDelay: Duration.zero),
+    );
     final Map<String, dynamic> first = (await runtime.sendMessage(
       agentId: 'agt',
       content: '你好',
@@ -112,10 +320,7 @@ void main() {
     // 新实例是冷缓存：同步读前先将会话库装载进内存（F1 起的固定姿势）。
     final FileTreeStore reader = FileTreeStore(TreePaths(paths.root));
     await reader.ensureMessagesLoaded('agt', sessionId);
-    final List<CoreMessage> messages = reader.sessionMessages(
-      'agt',
-      sessionId,
-    );
+    final List<CoreMessage> messages = reader.sessionMessages('agt', sessionId);
     expect(messages.first.role, 'user');
     expect(messages.first.content, '你好');
     expect(
@@ -131,7 +336,15 @@ void main() {
     final List<String> types = runtime.frames
         .map((Map<String, dynamic> f) => '${f['type']}')
         .toList();
-    expect(types, containsAll(<String>['msg_start', 'msg_chunk', 'msg_end', 'agent_status']));
+    expect(
+      types,
+      containsAll(<String>[
+        'msg_start',
+        'msg_chunk',
+        'msg_end',
+        'agent_status',
+      ]),
+    );
 
     final Map<String, dynamic> second = (await runtime.sendMessage(
       agentId: 'agt',
@@ -149,30 +362,31 @@ void main() {
       engine: ScriptedAgent(chunkDelay: Duration.zero),
     );
     final List<Map<String, dynamic>> calls = <Map<String, dynamic>>[];
-    AgentRuntime.stationClient = (
-      String command,
-      Map<String, dynamic> arguments,
-      Map<String, dynamic> scope,
-    ) async {
-      calls.add(<String, dynamic>{
-        'command': command,
-        'arguments': arguments,
-        'scope': scope,
-      });
-      if (command == 'local.lease.register') {
-        return <String, dynamic>{
-          'ok': true,
-          'lease_id': arguments['local_lease_id'],
-          'root': arguments['dir'],
+    AgentRuntime.stationClient =
+        (
+          String command,
+          Map<String, dynamic> arguments,
+          Map<String, dynamic> scope,
+        ) async {
+          calls.add(<String, dynamic>{
+            'command': command,
+            'arguments': arguments,
+            'scope': scope,
+          });
+          if (command == 'local.lease.register') {
+            return <String, dynamic>{
+              'ok': true,
+              'lease_id': arguments['local_lease_id'],
+              'root': arguments['dir'],
+            };
+          }
+          return <String, dynamic>{
+            'content': 'hello',
+            'total_lines': 1,
+            'start_line': 1,
+            'truncated': false,
+          };
         };
-      }
-      return <String, dynamic>{
-        'content': 'hello',
-        'total_lines': 1,
-        'start_line': 1,
-        'truncated': false,
-      };
-    };
     final WorkspaceIO? io = await runtime.workspaceIoFor(
       'agt',
       'session_default',
@@ -217,10 +431,7 @@ void main() {
   test('默认引擎是 LlmAgentEngine（生产路径）；未知 agent 返回 null（端点 404）', () async {
     final AgentRuntime runtime = AgentRuntime.forDataDir(paths.root);
     expect(runtime.conversation.engine, isA<LlmAgentEngine>());
-    expect(
-      await runtime.sendMessage(agentId: 'ghost', content: '你好'),
-      isNull,
-    );
+    expect(await runtime.sendMessage(agentId: 'ghost', content: '你好'), isNull);
   });
 
   test('cancel：TOP 级联自身 + 成员；成员只停自己；空态仍回摘要', () async {

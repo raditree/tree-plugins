@@ -2013,16 +2013,12 @@ class _MessagePanelState extends State<MessagePanel> {
   /// 处理内联提问卡片的作答：发送 `user_answer`（**逐题答案**）并标记已作答。
   ///
   /// 单问就是长度 1 的表；多问是一次交齐（未作答项为空串，核心算「未作答」）。
-  void _handleAskAnswer(String messageId, List<String> answers) {
+  ///
+  /// **作答成功才置"已作答"**：回传失败（核心不可达 / 问题已不在待答）时卡片保持
+  /// 可重答并提示原因，绝不先置位再补发——否则答案没回传，界面却显示已答。
+  Future<void> _handleAskAnswer(String messageId, List<String> answers) async {
     _asking = false;
-    final int idx = _window.indexOfId(messageId);
-    if (idx >= 0) {
-      setState(() {
-        final ChatMessage message = _window.at(idx)!;
-        message.answered = true;
-        message.answers = List<String>.of(answers);
-      });
-    }
+    if (_window.indexOfId(messageId) < 0) return;
     // 作答会驱动 agent 继续（resume 后可能立刻发起工具调用）：若前端曾重启/
     // 断连导致执行器注册丢失，先补注册（幂等）再发送答案，避免续轮工具调用
     // 撞上"前端执行器未启用"。本地/SSH 一并处理，fire-and-forget 不阻塞作答。
@@ -2032,15 +2028,30 @@ class _MessagePanelState extends State<MessagePanel> {
     }
     // A5 起 WS `user_answer` 已被核心移除（会回 error 帧）：作答走委派端点
     // `POST /api/questions/{qid}/answer`（tree.agent 承接）。
-    unawaited(() async {
-      try {
-        await ApiService.answerQuestion(messageId, answers);
-      } catch (error) {
-        _showSnackBar('作答失败：${_errorText(error)}');
+    try {
+      final Map<String, dynamic> reply = await ApiService.answerQuestion(
+        messageId,
+        answers,
+      );
+      // 以后端落库值回填（老核心没带 answers 时退回本地提交值）
+      final List<String> stored =
+          (reply['answers'] as List?)?.map((dynamic e) => e.toString()).toList() ??
+          answers;
+      if (!mounted) return;
+      final int idx = _window.indexOfId(messageId);
+      if (idx >= 0) {
+        setState(() {
+          final ChatMessage message = _window.at(idx)!;
+          message.answered = true;
+          message.answers = List<String>.of(stored);
+        });
       }
-    }());
-    // 通知右栏「问题回复」页标记该问题已回复
-    QuestionUpdateService.instance.notifyChanged();
+      // 通知右栏「问题回复」页标记该问题已回复
+      QuestionUpdateService.instance.notifyChanged();
+    } catch (error) {
+      if (!mounted) return;
+      _showSnackBar('作答失败：${_errorText(error)}（可重试作答）');
+    }
   }
 
   /// 请求停止当前 agent/会话的进行中任务

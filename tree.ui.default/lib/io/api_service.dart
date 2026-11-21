@@ -2520,9 +2520,13 @@ class ApiService {
   ///
   /// **多问题**：[answers] 是逐题答案（与提问的 `questions` 等长，未作答项传空串）；
   /// 单问就是长度 1 的表。
-  static Future<void> answerQuestion(String qid, List<String> answers) async {
-    await _postJson('/api/questions/$qid/answer', body: {'answers': answers});
-  }
+  ///
+  /// 返回后端回包（`{success, qid, status, answers}`）：`answers` 以**落库值**为准，
+  /// 调用方据此回填卡片，而不是假设本地提交值就是最终答案。
+  static Future<Map<String, dynamic>> answerQuestion(
+    String qid,
+    List<String> answers,
+  ) => _postJson('/api/questions/$qid/answer', body: {'answers': answers});
 
   /// 发送一条用户消息：`POST /api/agents/{agentId}/messages`（tree.agent 承接）。
   ///

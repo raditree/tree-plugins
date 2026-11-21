@@ -172,6 +172,15 @@ Future<Map<String, dynamic>> handleToolCall(
       scope,
     );
     final String text = (result['text'] ?? jsonEncode(result)).toString();
+    if (result['is_error'] != true && text.trim().isEmpty) {
+      // fail-closed：执行站回了成功但正文空白——不能把空结果当答案交回模型
+      // （提问回传事故的表现正是"工具结束了、result 为空"）。
+      return toolText(
+        '工具「$native」执行完成但没有回传任何结果文本（结果为空）；'
+        '请检查 tree.agent 与核心版本是否一致后重试。',
+        isError: true,
+      );
+    }
     return toolText(text, isError: result['is_error'] == true);
   } catch (error) {
     return toolText('执行失败：$error', isError: true);

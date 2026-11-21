@@ -58,7 +58,16 @@ void main() {
           'arguments': arguments,
           'scope': scope,
         });
-        return <String, dynamic>{'result': '来自插件的答案', 'is_error': false};
+        return <String, dynamic>{
+          // 真核心的形状（plugin_tool_call_station_test 钉住的那一层）：
+          // 外层执行站载荷，工具结论在 payload 里。
+          'ok': true,
+          'payload': <String, dynamic>{
+            'tool': 'query',
+            'result': '来自插件的答案',
+            'is_error': false,
+          },
+        };
       },
       scopeFor: (String agentId, String sessionId) => <String, dynamic>{
         'agent_id': agentId,
@@ -99,5 +108,44 @@ void main() {
       reason: '领域身份放 payload；核心不解析这些字段',
     );
     expect(calls.single['scope'], isEmpty, reason: '顶层 scope 留空');
+  });
+
+  test('贡献工具回包缺 result 时按失败处理（不把空结果当成功）', () async {
+    final StationToolRunner runner = StationToolRunner(
+      contributed: () => <ContributedTool>[
+        const ContributedTool(
+          pluginId: 'tree.sample',
+          name: 'query',
+          description: '查一条',
+          parameters: <String, dynamic>{'type': 'object'},
+        ),
+      ],
+      client: (String command, Map<String, dynamic> arguments, Map<String, dynamic> scope) async =>
+          <String, dynamic>{
+            'ok': true,
+            'payload': <String, dynamic>{
+              'tool': 'query',
+              'result': '   ',
+              'is_error': false,
+            },
+          },
+      scopeFor: (String agentId, String sessionId) => <String, dynamic>{
+        'agent_id': agentId,
+        'team_id': 'top',
+        'mode_key': 'local',
+        'session_id': sessionId,
+      },
+    );
+    final ToolOutcome outcome = await runner.run(
+      const ToolInvocation(
+        id: 'c2',
+        name: 'plugin__tree.sample__query',
+        arguments: <String, dynamic>{'id': 1},
+        agentId: 'agt',
+        sessionId: 's',
+      ),
+    );
+    expect(outcome.isError, isTrue);
+    expect(outcome.content, contains('没有回传任何结果文本'));
   });
 }

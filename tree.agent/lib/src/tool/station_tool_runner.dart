@@ -483,10 +483,25 @@ class StationToolRunner implements ToolRunner {
       },
       <String, dynamic>{},
     );
-    return ToolOutcome(
-      (result['result'] ?? '').toString(),
-      isError: result['is_error'] == true,
-    );
+    // **两层载荷**：执行站回包的外层是 `{ok, payload}`，`plugin.toolCall` 的
+    // 工具结论（tool / result / is_error / raw）躺在 `payload.payload` 里
+    // （tree_core 的 plugin_tool_call_station_test 逐字钉住了这个形状）。
+    // 只读外层 `result` 会永远拿到 null ⇒ 所有贡献工具都"跑完但没回传"。
+    final Object? rawInner = result['payload'];
+    final Map<String, dynamic> inner = rawInner is Map
+        ? rawInner.map((dynamic k, dynamic v) => MapEntry(k.toString(), v))
+        : result;
+    final String content = (inner['result'] ?? '').toString();
+    if (inner['is_error'] != true && content.trim().isEmpty) {
+      // fail-closed：插件回包缺 result（或空白）时**不能当成功**交给模型——
+      // 空结果曾表现为"工具跑完了但什么也没回传"，模型只能猜（见提问回传事故）。
+      return ToolOutcome(
+        '工具「${invocation.name}」执行完成但插件 ${match.pluginId} 没有回传任何结果文本'
+        '（result 为空）；请检查该插件与核心的版本是否一致后重试。',
+        isError: true,
+      );
+    }
+    return ToolOutcome(content, isError: inner['is_error'] == true);
   }
 
   @override
