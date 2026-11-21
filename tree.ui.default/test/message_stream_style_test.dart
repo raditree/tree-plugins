@@ -77,14 +77,18 @@ void main() {
 
   testWidgets('模型卡片顶部有身份条：品牌标 + agent 名 + 时间', (WidgetTester tester) async {
     await pumpList(tester, <ChatMessage>[
+      textMessage(id: 'u1', role: 'user', content: '问题'),
       textMessage(id: 'a1', role: 'agent', content: '正文'),
     ]);
     expect(find.text('TREE'), findsOneWidget, reason: '名字为空时退回品牌名');
-    expect(find.textContaining('10-02 21:39'), findsOneWidget, reason: '时间在身份条右侧');
+    expect(find.textContaining('10-02 21:39'), findsWidgets, reason: '时间在身份条右侧');
 
     await pumpList(
       tester,
-      <ChatMessage>[textMessage(id: 'a2', role: 'agent', content: '正文')],
+      <ChatMessage>[
+        textMessage(id: 'u2', role: 'user', content: '问题'),
+        textMessage(id: 'a2', role: 'agent', content: '正文'),
+      ],
       assistantName: '小助手',
     );
     expect(find.text('小助手'), findsOneWidget, reason: '有 agent 名时显示 agent 名');

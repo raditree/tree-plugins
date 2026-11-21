@@ -1630,24 +1630,12 @@ class _MessageListViewState extends State<_MessageListView> {
       return const SizedBox.shrink();
     }
     final Widget card = _buildMessageCard(context, index, message);
-    // 身份条挂在**整轮 assistant 回复的起始格**上（上面是用户消息或窗口顶），
-    // 而不是每条正文气泡各带一份：一轮里的工具/思考/正文读起来是一段。
-    final Widget? header =
-        _startsAssistantTurn(index, message) ? _buildTurnHeader(message) : null;
-    if (run == null || (!run.collapsed && index != run.head)) {
-      if (header == null) return card;
-      return Column(
-        crossAxisAlignment: CrossAxisAlignment.stretch,
-        children: <Widget>[header, card],
-      );
-    }
+    if (run == null || (!run.collapsed && index != run.head)) return card;
     // 控制条两态同高 ⇒ 展开/收起的高度增量只发生在它下方（TC-COLLAPSE-01 的
     // 结构性保证）；折叠态的组首格只画控制条（组内消息行隐藏）。
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: <Widget>[
-        // 身份条在折叠组控制条**上方**：折叠态也必须看得到是谁在说话
-        ?header,
         Padding(
           padding: const EdgeInsets.only(bottom: 4),
           child: CollapsedRunRow(
@@ -1664,22 +1652,24 @@ class _MessageListViewState extends State<_MessageListView> {
     );
   }
 
-  /// 这一格是不是**整轮 assistant 回复的第一格**（往上找最近一条可见消息，
-  /// 是用户消息或没有 ⇒ 是新一轮）。未加载的空槽与不进主消息流的临时员工
-  /// 消息都跳过，避免它们把身份条的位置带偏。
-  bool _startsAssistantTurn(int index, ChatMessage message) {
-    if (message.isUser) return false;
+  /// 往下找最近一条**进主消息流**的消息（跳过未加载空槽与临时员工消息）。
+  ChatMessage? _nextVisibleMessage(int index) {
     final bool Function(ChatMessage message)? visible = widget.visible;
-    for (int i = index - 1; i >= 0; i--) {
-      final ChatMessage? previous = widget.slots[i];
-      if (previous == null) continue;
-      if (visible != null && !visible(previous)) continue;
-      return previous.isUser;
+    for (int i = index + 1; i < widget.slots.length; i++) {
+      final ChatMessage? next = widget.slots[i];
+      if (next == null) continue;
+      if (visible != null && !visible(next)) continue;
+      return next;
     }
-    return true;
+    return null;
   }
 
   /// 一轮回复顶部的身份条：品牌标 + agent 名 + 这一轮起始消息的时间。
+  ///
+  /// 挂在**用户消息格的底部**：一行用户输入之后紧跟这一轮 assistant 的身份，
+  /// 视觉位置就是整轮回复的起始处。这样身份条的存在只取决于这一条用户消息
+  /// 自己的邻位，不会因为上方补页/淘汰而在一格消息的上下之间搬家，避免消息
+  /// 高度随窗口变化产生 26px 位移。
   Widget _buildTurnHeader(ChatMessage message) {
     return Padding(
       padding: const EdgeInsets.only(bottom: 6),
@@ -1732,6 +1722,17 @@ class _MessageListViewState extends State<_MessageListView> {
         padding: const EdgeInsets.only(bottom: 12),
         child: _MessageBubble(message: message),
       );
+      // 用户消息格的底部顶一条身份条 = 整轮 assistant 回复的起始位置。
+      // 只认「下一条进主消息流的消息确实是 agent」，一轮只顶一次（见 _buildTurnHeader）。
+      if (message.isUser) {
+        final ChatMessage? next = _nextVisibleMessage(index);
+        if (next != null && !next.isUser) {
+          child = Column(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: <Widget>[child, _buildTurnHeader(next)],
+          );
+        }
+      }
     }
     if (showSubagentTag) {
       child = Column(

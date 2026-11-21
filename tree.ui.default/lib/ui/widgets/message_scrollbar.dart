@@ -308,7 +308,11 @@ class _MessageScrollbarState extends State<MessageScrollbar> {
   }
 
   /// 松手 / 手势取消：解冻，拇指交回**实时坐标**，并请列表把落点收口到目标下标。
-  void _endDrag() {
+  ///
+  /// [settle] = false 用于"只是一次点击、拖拽识别器被 tap 竞争取消"的情形：
+  /// 此时 `_lastSeekIndex` 还是上一次的旧值（首次为 0），不能拿它去请求落点校正，
+  /// 否则会先把列表甩回顶部，再由 tap 自己的 seek 从顶部重算，落点就偏了。
+  void _endDrag({bool settle = true}) {
     final int settled = _lastSeekIndex;
     setState(() {
       _active = false;
@@ -320,7 +324,7 @@ class _MessageScrollbarState extends State<MessageScrollbar> {
       // 松手后直接对齐真实几何（不要平滑：那一段位移是列表真实落点，不是抖动）
       _shownTop = null;
     });
-    widget.onSeekSettled?.call(settled);
+    if (settle) widget.onSeekSettled?.call(settled);
   }
 
   @override
@@ -370,7 +374,9 @@ class _MessageScrollbarState extends State<MessageScrollbar> {
             onVerticalDragUpdate: (DragUpdateDetails d) =>
                 _seek(d.localPosition.dy, track),
             onVerticalDragEnd: (_) => _endDrag(),
-            onVerticalDragCancel: () => _endDrag(),
+            // 拖拽识别器被 tap 抢走时 `_dragTotal` 仍是 null（没真正开始拖）：
+            // 只复位，不拿旧下标请求落点校正（见 [_endDrag] 的 settle）。
+            onVerticalDragCancel: () => _endDrag(settle: _dragTotal != null),
             onTapDown: (TapDownDetails d) {
               // 单击 = 直接把那一带拉出来：不做抓取保持（下一帧拇指就归位到真实下标）
               _grab = thumb.length / 2;
