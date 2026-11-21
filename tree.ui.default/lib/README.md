@@ -689,6 +689,13 @@
     点击 → `FileOpenRequest`（全局请求）→ MainPage 展开右栏「文件」窗 → FilePanel 按 `workspaceId` 认领并在
     tab 条打开（同一请求只认领一次；作用域不匹配则忽略）。
 
+35. **任务栏身份统一：进程启动早期按 `TREE_APP_USER_MODEL_ID` 设置 AUMID**（2026-11-21，
+    [io/app_user_model.dart](io/app_user_model.dart)、[main.dart](main.dart)）：
+    Windows 下在 `runApp` 之前调用 `SetCurrentProcessExplicitAppUserModelID`（核心注入
+    `TREE_APP_USER_MODEL_ID`，缺省兜底 `Tree.Desktop`）；多窗口（`w1` / `w2`…）因此归到
+    **同一个任务栏按钮**，不再各自成组。非 Windows / 老核心 / FFI 失败一律空操作，绝不挡住界面启动；
+    常量值必须与核心的 `kAppUserModelId` 一致（运行时以环境变量为准）。
+
 ## 测试
 
 ```bash

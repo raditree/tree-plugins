@@ -7,6 +7,7 @@ import 'package:flutter/material.dart';
 import 'package:window_manager/window_manager.dart';
 
 import 'io/api_service.dart';
+import 'io/app_user_model.dart';
 import 'io/core_attachment.dart';
 import 'io/frame_router.dart';
 import 'io/single_instance.dart';
@@ -31,6 +32,13 @@ import 'ui/widgets/close_to_tray_dialog.dart';
 /// 3. 加载本地主题与窗口偏好，进入主界面；
 /// 4. 缺少附着信息时显示可操作的错误页（**绝不自行拉起核心**）。
 Future<void> main() async {
+  // 任务栏 / 通知身份：必须赶在任何窗口出现之前（Windows 进程内 API）。
+  // 核心（及开发者手动启动时的兜底）通过环境变量交下同一个 id，多窗口才会
+  // 归到同一个任务栏按钮；非 Windows / 老核心下是空操作。
+  applyAppUserModelId(
+    Platform.environment[kAppUserModelIdEnv] ?? kAppUserModelId,
+  );
+
   // shared_preferences / path_provider 等插件依赖绑定先初始化
   WidgetsFlutterBinding.ensureInitialized();
 
