@@ -2406,6 +2406,8 @@ class _MessagePanelState extends State<MessagePanel> {
                       // 历史页失败：显示原因 + 重试（不许退回欢迎空态——那是"真的没消息"的语义）。
                       if (_historyError.isNotEmpty) return _buildHistoryError();
                       return MessageList(
+                        // 现代卡片顶部身份条：当前 agent 的显示名（空则退回 TREE）
+                        assistantName: agent.name,
                         // **加载中**（切 agent / 首载 / 切会话）：窗口本来就是空的，
                         // 但这不是"没有消息"——列表据此渲染静态骨架而不是欢迎空态
                         // （用户 2026-10-03 症状 1）。

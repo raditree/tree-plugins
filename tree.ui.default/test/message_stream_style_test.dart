@@ -1,13 +1,14 @@
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 
+import 'package:tree_ui_default/ui/app_radius.dart';
 import 'package:tree_ui_default/ui/app_theme.dart';
 import 'package:tree_ui_default/ui/models/message.dart';
 import 'package:tree_ui_default/ui/widgets/message_list.dart';
 import 'package:tree_ui_default/ui/widgets/thinking_card.dart';
 
 /// 消息流的排版口径（[lib/README.md](../lib/README.md) 不变量 11）：
-/// 模型消息是**高亮块**（左侧中性竖条，无底色、没有整圈边框），
+/// 模型消息是**现代卡片**（1px 中性描边 + 大圆角 + 顶部身份条：品牌标 / agent 名 / 时间），
 /// 用户消息是**中性气泡**（中性底 + 1px 中性边框，不再用主色满色底）；
 /// 工具调用 / 思考各占一行（见 tool_row_detail_test.dart）。
 ChatMessage textMessage({
@@ -24,59 +25,78 @@ ChatMessage textMessage({
       isStreaming: streaming,
     );
 
-Future<void> pumpList(WidgetTester tester, List<ChatMessage> messages) async {
+Future<void> pumpList(
+  WidgetTester tester,
+  List<ChatMessage> messages, {
+  String assistantName = '',
+}) async {
   await tester.pumpWidget(MaterialApp(
-    home: Scaffold(body: MessageList(slots: messages)),
+    home: Scaffold(
+      body: MessageList(slots: messages, assistantName: assistantName),
+    ),
   ));
   await tester.pump();
 }
 
-/// 所有容器里那个「只画了左边框」的装饰（= 模型消息的高亮块）
-BoxDecoration? assistantHighlight(WidgetTester tester) {
+/// 整圈 1px 描边 + 大圆角的容器（= 模型消息的现代卡片）
+BoxDecoration? assistantCard(WidgetTester tester) {
   for (final Container c in tester.widgetList<Container>(find.byType(Container))) {
     final Decoration? d = c.decoration;
     if (d is! BoxDecoration) continue;
     final BoxBorder? border = d.border;
-    if (border is Border && border.left.width == 3) return d;
+    if (border is! Border) continue;
+    if (border.top.width == 1 &&
+        border.right.width == 1 &&
+        border.bottom.width == 1 &&
+        border.left.width == 1 &&
+        d.borderRadius == BorderRadius.circular(AppRadius.md)) {
+      return d;
+    }
   }
   return null;
 }
 
 void main() {
-  testWidgets('模型消息用左侧高亮条，不套整圈边框', (WidgetTester tester) async {
+  testWidgets('模型消息是现代卡片：1px 中性描边 + 大圆角，没有左侧竖条', (WidgetTester tester) async {
     await pumpList(tester, <ChatMessage>[
       textMessage(id: 'a1', role: 'agent', content: '这就是模型说的话'),
     ]);
 
-    final BoxDecoration? decoration = assistantHighlight(tester);
-    expect(decoration, isNotNull, reason: '模型消息要有高亮块');
-    final Border border = decoration!.border! as Border;
-    expect(border.left.width, 3);
-    expect(border.top, BorderSide.none, reason: '只有左边一条竖线，不是整圈盒子');
-    expect(border.right, BorderSide.none);
-    expect(border.bottom, BorderSide.none);
-    expect(
-      decoration.color,
-      isNull,
-      reason: '去绿后模型消息无底色（用户 2026-11-08：消息流一起中性化）',
-    );
+    final BoxDecoration? decoration = assistantCard(tester);
+    expect(decoration, isNotNull, reason: '模型消息要有整圈描边的卡片');
     final ColorScheme cs =
         Theme.of(tester.element(find.byType(MessageList))).colorScheme;
+    expect(decoration!.color, cs.surface, reason: '卡片底用 surface（与窗口底色区分）');
     expect(
-      border.left.color,
-      cs.outline,
-      reason: '竖条是中性描边色，不再用主色',
+      (decoration.border! as Border).top.color,
+      Theme.of(tester.element(find.byType(MessageList))).dividerColor,
+      reason: '描边是中性分割线色',
     );
     expect(find.text('这就是模型说的话'), findsOneWidget);
   });
 
-  testWidgets('用户消息是中性气泡：中性底 + 圆角 + 1px 边框，没有竖条',
+  testWidgets('模型卡片顶部有身份条：品牌标 + agent 名 + 时间', (WidgetTester tester) async {
+    await pumpList(tester, <ChatMessage>[
+      textMessage(id: 'a1', role: 'agent', content: '正文'),
+    ]);
+    expect(find.text('TREE'), findsOneWidget, reason: '名字为空时退回品牌名');
+    expect(find.textContaining('10-02 21:39'), findsOneWidget, reason: '时间在身份条右侧');
+
+    await pumpList(
+      tester,
+      <ChatMessage>[textMessage(id: 'a2', role: 'agent', content: '正文')],
+      assistantName: '小助手',
+    );
+    expect(find.text('小助手'), findsOneWidget, reason: '有 agent 名时显示 agent 名');
+    expect(find.text('TREE'), findsNothing);
+  });
+
+  testWidgets('用户消息是中性气泡：中性底 + 圆角 + 1px 边框，不是模型卡片',
       (WidgetTester tester) async {
     await pumpList(tester, <ChatMessage>[
       textMessage(id: 'u1', role: 'user', content: '这是我说的'),
     ]);
 
-    expect(assistantHighlight(tester), isNull, reason: '用户消息不该有高亮竖条');
     final ThemeData theme = Theme.of(tester.element(find.byType(MessageList)));
     final Color primary = theme.colorScheme.primary;
     BoxDecoration? bubble;

@@ -977,6 +977,8 @@ class _TeammateDetailPageState extends State<TeammateDetailPage> {
       case 'progress':
       default:
         return MessageList(
+          // 现代卡片顶部身份条：成员名（空则退回 TREE）
+          assistantName: (_member['name'] as String? ?? '').trim(),
           // 成员窗口是"实时流"（末尾一段 + 增量），不接窗口化补页：
           // 历史只在末尾一段（或定位目标那一段）内展示
           slots: _liveMessages,

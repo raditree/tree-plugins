@@ -20,8 +20,9 @@ import 'welcome_mark.dart';
 
 /// 消息列表组件（StatelessWidget）
 ///
-/// 渲染中栏消息列表。用户消息右对齐（中性气泡 + 1px 中性边框），agent 消息左对齐
-/// （中性高亮块：左侧 3px 竖条、无底色）。流式消息在内容末尾显示闪烁光标。
+/// 渲染中栏消息列表。用户消息右对齐（中性气泡 + 1px 中性边框）；agent 消息是
+/// 现代卡片：1px 中性描边 + 大圆角，顶部身份条（品牌标 / agent 名 / 时间），
+/// 正文不再用左侧竖条。流式消息在内容末尾显示闪烁光标。
 ///
 /// **槽位表**（用户 2026-10-04：「滑到哪加载哪，限制缓存长度，仅缓存窗口附近的消息」）：
 /// [slots] 按**全局下标**寻址（0 = 最旧那条），元素为 null 表示这一段还没取回来——
@@ -110,6 +111,9 @@ class MessageList extends StatelessWidget {
   /// 空窗口再载入历史）。加载中改渲染静态骨架（见 [_MessageListViewState.build]）。
   final bool loading;
 
+  /// 模型消息卡片顶部身份条上的名字（当前 agent 的显示名；空 = 品牌名 TREE）。
+  final String assistantName;
+
   const MessageList({
     super.key,
     required this.slots,
@@ -126,6 +130,7 @@ class MessageList extends StatelessWidget {
     this.onReloadTail,
     this.trailingCards = const <Widget>[],
     this.loading = false,
+    this.assistantName = '',
   });
 
   @override
@@ -145,6 +150,7 @@ class MessageList extends StatelessWidget {
       onReloadTail: onReloadTail,
       trailingCards: trailingCards,
       loading: loading,
+      assistantName: assistantName,
     );
   }
 }
@@ -165,6 +171,7 @@ class _MessageListView extends StatefulWidget {
   final VoidCallback? onReloadTail;
   final List<Widget> trailingCards;
   final bool loading;
+  final String assistantName;
 
   const _MessageListView({
     required this.slots,
@@ -181,6 +188,7 @@ class _MessageListView extends StatefulWidget {
     this.onReloadTail,
     this.trailingCards = const <Widget>[],
     this.loading = false,
+    this.assistantName = '',
   });
 
   @override
@@ -1684,7 +1692,10 @@ class _MessageListViewState extends State<_MessageListView> {
     } else {
       child = Padding(
         padding: const EdgeInsets.only(bottom: 12),
-        child: _MessageBubble(message: message),
+        child: _MessageBubble(
+          message: message,
+          assistantName: widget.assistantName,
+        ),
       );
     }
     if (showSubagentTag) {
@@ -1921,10 +1932,9 @@ class _SubagentTagBar extends StatelessWidget {
 
 /// 单条消息气泡
 ///
-/// 用户消息：右对齐，主色背景（浅色 #00904A + 白字 / 深色 #00FF8C + 墨绿字），
-/// 文字用 onPrimary，保证对比度。
-/// agent 消息：左对齐，背景 cs.surface（浅色白底 / 深色黑底），文字 onSurface
-/// （浅色墨绿 / 深色浅绿白），边框 dividerColor。
+/// 用户消息：右对齐，中性底 + 1px 中性边框 + 大圆角，文字用 onSurface。
+/// agent 消息：左对齐、铺满可用宽度，现代卡片（1px 中性描边 + 大圆角），
+/// 顶部身份条给「品牌标 + agent 名 + 时间」，正文用 onSurface。
 /// 流式消息在内容末尾追加闪烁光标（"|" 与空格每 500ms 交替）。
 /// 附件以小卡片形式展示在内容上方，含文件图标、文件名与大小。
 ///
@@ -1937,7 +1947,10 @@ class _SubagentTagBar extends StatelessWidget {
 class _MessageBubble extends StatefulWidget {
   final ChatMessage message;
 
-  const _MessageBubble({required this.message});
+  /// 顶部身份条上的名字（空 = 品牌名 TREE）
+  final String assistantName;
+
+  const _MessageBubble({required this.message, this.assistantName = ''});
 
   @override
   State<_MessageBubble> createState() => _MessageBubbleState();
@@ -2120,40 +2133,40 @@ class _MessageBubbleState extends State<_MessageBubble>
         return Align(
           alignment: isUser ? Alignment.centerRight : Alignment.centerLeft,
           child: ConstrainedBox(
-            constraints: BoxConstraints(maxWidth: maxBubbleWidth),
+            constraints: BoxConstraints(
+              maxWidth: maxBubbleWidth,
+              // 模型卡片铺满可用宽度（现代聊天里 assistant 是一整块），
+              // 用户气泡仍按内容收缩、靠右对齐。
+              minWidth: isUser ? 0 : maxBubbleWidth,
+            ),
             child: Container(
               padding: isUser
                   ? const EdgeInsets.symmetric(horizontal: 12, vertical: 8)
-                  : const EdgeInsets.fromLTRB(12, 8, 14, 8),
-              decoration: isUser
-                  ? BoxDecoration(
-                      color: userBubbleColor,
-                      borderRadius: BorderRadius.circular(_radius),
-                      border: Border.all(color: theme.dividerColor),
-                    )
-                  // 模型消息不给「边框盒子」，改成**高亮块**：左侧中性竖条，无底色。
-                  // 盒子会把消息流切成一格一格，去掉之后整轮对话读起来是连续的；
-                  // 竖条仍让人一眼认出「这段是模型说的」（中性色，不再抢主色）。
-                  : BoxDecoration(
-                      border: Border(
-                        left: BorderSide(
-                          color: cs.outline,
-                          width: 3,
-                        ),
-                      ),
-                    ),
+                  : const EdgeInsets.fromLTRB(14, 10, 14, 14),
+              decoration: BoxDecoration(
+                // 用户气泡：中性抬起底；模型卡片：surface 卡片 + 1px 中性描边。
+                color: isUser ? userBubbleColor : cs.surface,
+                borderRadius: BorderRadius.circular(_radius),
+                border: Border.all(color: theme.dividerColor),
+              ),
               child: Column(
                 crossAxisAlignment: CrossAxisAlignment.start,
                 mainAxisSize: MainAxisSize.min,
                 children: [
+                  if (!isUser) ...<Widget>[
+                    _buildAgentHeader(message),
+                    const SizedBox(height: 10),
+                  ],
                   if (message.attachments != null &&
                       message.attachments!.isNotEmpty) ...<Widget>[
                     _buildAttachments(),
                     const SizedBox(height: 6),
                   ],
                   _buildContent(message, isUser),
-                  const SizedBox(height: 4),
-                  _buildTime(message, isUser),
+                  if (isUser) ...<Widget>[
+                    const SizedBox(height: 4),
+                    _buildTime(message),
+                  ],
                 ],
               ),
             ),
@@ -2299,8 +2312,57 @@ class _MessageBubbleState extends State<_MessageBubble>
     );
   }
 
-  /// 构建时间戳（小号灰色文字，含日期：MM-dd HH:mm，跨年补年份）
-  Widget _buildTime(ChatMessage message, bool isUser) {
+  /// 模型卡片的顶部身份条：品牌标 + agent 名 + 时间（时间从底部挪到这里）。
+  ///
+  /// 品牌标沿用 [WelcomeMark] 的主题色渐变（不引入资源、随主题换色），
+  /// 名字为空时退回品牌名 TREE。
+  Widget _buildAgentHeader(ChatMessage message) {
+    final ColorScheme cs = Theme.of(context).colorScheme;
+    final String name =
+        widget.assistantName.trim().isEmpty ? 'TREE' : widget.assistantName.trim();
+    return Row(
+      children: <Widget>[
+        Container(
+          width: 20,
+          height: 20,
+          alignment: Alignment.center,
+          decoration: BoxDecoration(
+            borderRadius: BorderRadius.circular(AppRadius.xs),
+            gradient: LinearGradient(
+              colors: WelcomeMark.gradientOf(cs),
+              begin: Alignment.topLeft,
+              end: Alignment.bottomRight,
+            ),
+          ),
+          child: const Text(
+            'T',
+            style: TextStyle(
+              fontSize: 11,
+              fontWeight: FontWeight.w800,
+              color: Colors.white,
+              height: 1,
+            ),
+          ),
+        ),
+        const SizedBox(width: 8),
+        Text(
+          name,
+          maxLines: 1,
+          overflow: TextOverflow.ellipsis,
+          style: TextStyle(
+            fontSize: 12.5,
+            fontWeight: FontWeight.w700,
+            color: cs.onSurface,
+          ),
+        ),
+        const Spacer(),
+        _buildTime(message),
+      ],
+    );
+  }
+
+  /// 构建时间戳（小号次要文字，含日期：MM-dd HH:mm，跨年补年份）
+  Widget _buildTime(ChatMessage message) {
     final DateTime t = message.timestamp;
     final String mm = t.month.toString().padLeft(2, '0');
     final String dd = t.day.toString().padLeft(2, '0');
@@ -2309,9 +2371,7 @@ class _MessageBubbleState extends State<_MessageBubble>
     final String date = t.year == DateTime.now().year
         ? '$mm-$dd'
         : '${t.year}-$mm-$dd';
-    final Color color = isUser
-        ? Theme.of(context).colorScheme.onSurfaceVariant
-        : Theme.of(context).colorScheme.outline;
+    final Color color = Theme.of(context).colorScheme.onSurfaceVariant;
     return Text(
       '$date $hour:$minute',
       style: TextStyle(fontSize: 11, color: color),

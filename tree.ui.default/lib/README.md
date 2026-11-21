@@ -73,7 +73,8 @@
 11. **消息流是一行式：模型消息高亮、工具与思考各占一行，完整内容去右栏「详情」窗**
     （[ui/widgets/tool_call_card.dart](ui/widgets/tool_call_card.dart)、[ui/widgets/thinking_card.dart](ui/widgets/thinking_card.dart)、
     [ui/widgets/detail_panel.dart](ui/widgets/detail_panel.dart)、[ui/services/detail_selection.dart](ui/services/detail_selection.dart)）：
-    模型消息是**高亮块**（左侧 3px **中性描边色**竖条、**无底色**、**没有整圈边框**），
+    模型消息是**现代卡片**（1px 中性描边 + 大圆角 16 + 顶部身份条：品牌标 / agent 名 / 时间；
+    正文不再用左侧竖条，卡片铺满可用宽度），
     用户消息是**中性气泡**（中性底 `#2D2D2D` / 浅色 `#EEEEEE` + 1px 中性边框 + 圆角，
     文字走正文色）；绿色只留在交互态（工具/思考行悬停与选中、发送按钮、聚焦环，见下文「主题中性化」）；
     工具调用一行 =「中文标签 + 关键参数（等宽）」+ 行尾增量（编辑 / 写入按行数给 `+N -M`）、转圈或箭头；
