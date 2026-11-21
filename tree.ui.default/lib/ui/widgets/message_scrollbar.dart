@@ -85,10 +85,14 @@ bool messageScrollbarVisible({
   required int total,
   required int firstVisible,
   required int lastVisible,
+  int? visibleCount,
 }) {
-  final int visible = lastVisible < firstVisible
+  final int span = lastVisible < firstVisible
       ? 1
       : (lastVisible - firstVisible + 1);
+  // 长度看"真正画在屏幕上的条数"：折叠组整段只占一行，用下标跨度会让拇指忽长忽短
+  final int visible =
+      visibleCount != null && visibleCount > 0 ? visibleCount : span;
   final int maxFirst = total - visible;
   return (visible: visible, maxFirst: maxFirst < 0 ? 0 : maxFirst);
 }
@@ -99,6 +103,7 @@ ScrollbarThumb messageScrollbarThumb({
   required int total,
   required int firstVisible,
   required int lastVisible,
+  int? visibleCount,
   double minFraction = kMessageScrollbarMinFraction,
 }) {
   if (track <= 0) return const ScrollbarThumb(top: 0, length: 0);
@@ -106,6 +111,7 @@ ScrollbarThumb messageScrollbarThumb({
     total: total,
     firstVisible: firstVisible,
     lastVisible: lastVisible,
+    visibleCount: visibleCount,
   );
   final int visible = m.visible;
   double fraction = total <= 0 ? 1 : visible / total;
@@ -134,6 +140,7 @@ int messageScrollbarIndexAt({
   required int firstVisible,
   required int lastVisible,
   required double top,
+  int? visibleCount,
   double minFraction = kMessageScrollbarMinFraction,
 }) {
   if (total <= 0 || track <= 0) return 0;
@@ -142,6 +149,7 @@ int messageScrollbarIndexAt({
     total: total,
     firstVisible: firstVisible,
     lastVisible: lastVisible,
+    visibleCount: visibleCount,
     minFraction: minFraction,
   );
   final double room = track - thumb.length;
@@ -150,6 +158,7 @@ int messageScrollbarIndexAt({
     total: total,
     firstVisible: firstVisible,
     lastVisible: lastVisible,
+    visibleCount: visibleCount,
   ).maxFirst;
   if (maxFirst <= 0) return 0;
   final double frac = (top / room).clamp(0.0, 1.0);
@@ -199,6 +208,9 @@ class _MessageScrollbarState extends State<MessageScrollbar> {
   int? _dragFirst;
   int? _dragLast;
 
+  /// 拖拽期间冻结的"真正画在屏幕上的条数"（见 [MessageWindowCoordinate.rendered]）。
+  int? _dragRendered;
+
   /// 拖拽期间拇指该在的位置（占比 0..1，相对"拇指顶端能走的区间"）；null = 不在拖拽。
   ///
   /// 拖拽期间**拇指跟着指针走、不等列表**：落点是估算的（`下标 × 占位槽高度`，见
@@ -222,6 +234,10 @@ class _MessageScrollbarState extends State<MessageScrollbar> {
   int get _first => _dragFirst ?? widget.coordinate.value.first;
   int get _last => _dragLast ?? widget.coordinate.value.last;
 
+  /// 长度口径：真正画在屏幕上的条数（折叠组整段只占一行）。
+  int? get _rendered =>
+      _dragRendered ?? widget.coordinate.value.rendered;
+
   /// 拖拽 / 点击最后报出去的下标（松手时用它请求落点校正）。
   int _lastSeekIndex = 0;
 
@@ -230,6 +246,7 @@ class _MessageScrollbarState extends State<MessageScrollbar> {
         total: _total,
         firstVisible: _first,
         lastVisible: _last,
+        visibleCount: _rendered,
       );
 
   /// 把真实几何位置 [target] 平滑成**显示位置**（只影响画，不影响反解与拖拽）。
@@ -286,6 +303,7 @@ class _MessageScrollbarState extends State<MessageScrollbar> {
     _dragTotal = widget.coordinate.value.total;
     _dragFirst = widget.coordinate.value.first;
     _dragLast = widget.coordinate.value.last;
+    _dragRendered = widget.coordinate.value.rendered;
     _dragFraction = null;
   }
 
@@ -297,6 +315,7 @@ class _MessageScrollbarState extends State<MessageScrollbar> {
       _dragTotal = null;
       _dragFirst = null;
       _dragLast = null;
+      _dragRendered = null;
       _dragFraction = null;
       // 松手后直接对齐真实几何（不要平滑：那一段位移是列表真实落点，不是抖动）
       _shownTop = null;
@@ -360,6 +379,7 @@ class _MessageScrollbarState extends State<MessageScrollbar> {
                 total: _total,
                 firstVisible: _first,
                 lastVisible: _last,
+                visibleCount: _rendered,
                 top: _topFor(d.localPosition.dy, track, thumb),
               );
               _lastSeekIndex = index;

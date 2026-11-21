@@ -12,14 +12,13 @@
 //     `_assertShiftTarget`）虽然最终把位置摆对，但中间那一帧已经画给用户看了。
 //  ② **拇指不异常抖动**：均匀滚动下，拇指相邻帧的位移 ≤ 8px、长度变化 ≤ 2px，
 //     且方向不反复。
-//  ③ 顶/底**各一屏内只做诊断、不判**：那一带 `pixels` 会被 `maxScrollExtent` 的
-//     **估算**夹住（SDK `RenderSliverList.estimateMaxScrollOffset` =
-//     "末尾已布局偏移 + 已建子项平均高 × 剩余条数"，长正文/短工具混排时单帧能差上万），
-//     夹住时"内容位移 = 步长"不成立。实测 120px 步进 2028 次采样里 2 条（距底 264 /
-//     顶后第 1 步），40px 步进 5011 次里 2 条（都在距底 0）；要彻底消掉得给 sliver 一个
-//     稳定估算（自定义 `RenderSliverList.estimateMaxScrollOffset`），另立事项。
+//  ③ 顶/底**各一屏内只做诊断、不判**：那一带 `pixels` 会被 `maxScrollExtent` 夹住，
+//     夹住时"内容位移 = 步长"不成立。`maxScrollExtent` 的估算已改成"按槽位逐格累加"
+//     （`_MessageChildDelegate`，取代 SDK 的"已建段平均高 × 剩余条数"），摆动量不再
+//     随剩余条数放大；剩下的 2 条都在**距底 0**（贴底时脚下那几格换血，内容真的在变），
+//     属于窗口化懒加载的固有边界。实测 120px 步进 ~2000 次采样 / 40px ~5000 次里各 2 条。
 //
-// 这条用例是"长工具组折叠 + 窗口化懒加载"的压力闸门，钉住的四处修法：
+// 这条用例是"长工具组折叠 + 窗口化懒加载"的压力闸门，钉住的六处修法：
 //  · **坐标口径**改成"真正与视口相交的显示行"（`MessageList._visibleRangeFromRenderTree`）：
 //    按"本帧构建到的下标区间"算时，折叠的零高度组员会把区间撑大成百格，拇指跟着跳；
 //  · **补偿目标是绝对值**（`_BottomAnchorScrollController.shiftBasePixels`）：布局期间
@@ -34,6 +33,10 @@
 //    淘汰全在视口上方时改发 `padAboveStamp`（那是"上方变了"的同一种情形，兜底锚点也
 //    适用）；全在下方照旧发 `contentShiftStamp`（实测补偿量就是 0，但去掉这个信号后
 //    估算范围会缩回、pixels 被框架夹住，40px 步进里出现 531px 弹跳）。
+//  · **`maxScrollExtent` 的估算逐格累加**（`_MessageChildDelegate`）：SDK 的
+//    "已建段平均高 × 剩余条数"在窗口化列表里会被单条长正文放大成十万像素级摆动；
+//  · **拇指长度按"真正画在屏幕上的条数"**（`MessageWindowCoordinate.rendered`）：
+//    121 条的工具组折叠后只占一行却占 121 个下标，按下标跨度算会让长度忽长忽短。
 
 import 'dart:convert';
 import 'dart:io';

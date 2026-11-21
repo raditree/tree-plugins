@@ -58,6 +58,7 @@ class MessageWindowCoordinate {
     required this.last,
     required this.total,
     this.scrollDirection = 0,
+    this.rendered,
   });
 
   /// 视口内第一条的全局下标（-1 = 还没量出来）。
@@ -76,6 +77,13 @@ class MessageWindowCoordinate {
   /// 不参与 [==]（它只是随包带来的提示，不该单独触发一次坐标广播）。
   final int scrollDirection;
 
+  /// 真正**画在屏幕上**的条数（null = 没量 / 按 [first]..[last] 的跨度算）。
+  ///
+  /// 与 `last - first + 1` 不等：一段 121 条的工具组折叠后屏幕上是**一行**，却在
+  /// 下标空间里占 121 格。滑块的**长度**必须按这个数算，否则滚过折叠组时长度会
+  /// 忽长忽短（观感就是拇指在抖）。
+  final int? rendered;
+
   /// 还没量出来（首帧之前）。
   static const MessageWindowCoordinate unknown = MessageWindowCoordinate(
     first: -1,
@@ -87,7 +95,15 @@ class MessageWindowCoordinate {
   bool get known => first >= 0 && last >= first;
 
   /// 视口里看得见几条（未知时 0）。
-  int get visible => known ? last - first + 1 : 0;
+  ///
+  /// 有 [rendered] 就按"真正画在屏幕上的条数"算（折叠组整段只占一行）；
+  /// 没有才退回下标跨度。
+  int get visible {
+    if (!known) return 0;
+    final int? drawn = rendered;
+    if (drawn != null && drawn > 0) return drawn;
+    return last - first + 1;
+  }
 
   /// 滑块能指到的**最靠后下标**：`total - 看得见的条数`（"最后一条正好落在视口底" = 贴底），
   /// 与 [messageScrollbarThumb] 的分母同源。
@@ -105,10 +121,11 @@ class MessageWindowCoordinate {
       other is MessageWindowCoordinate &&
       other.first == first &&
       other.last == last &&
-      other.total == total;
+      other.total == total &&
+      other.rendered == rendered;
 
   @override
-  int get hashCode => Object.hash(first, last, total);
+  int get hashCode => Object.hash(first, last, total, rendered);
 
   @override
   String toString() =>

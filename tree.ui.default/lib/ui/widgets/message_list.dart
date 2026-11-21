@@ -191,6 +191,41 @@ class _MessageListView extends StatefulWidget {
 /// 都建立在"没加载的那一段每格一样高"这个前提上（见 [MessageScrollbar]）。
 const double kMessagePlaceholderExtent = 88;
 
+/// 消息流的子项委托：把 `maxScrollExtent` 的估算换成**按槽位逐格累加**。
+///
+/// SDK 默认（`SliverChildBuilderDelegate.estimateMaxScrollOffset`）是
+/// "**已建段平均高 × 剩余条数**"。窗口化列表里这一条会被放大成灾难：
+/// 已建段可能压着一条一万多像素的长正文，剩余条数却是几千格占位槽 ⇒ 估算单帧
+/// 能差出十万像素级，`maxScrollExtent` 随之大幅摆动；贴近底部/顶部时 `pixels`
+/// 被框架夹到新范围上，用户看到的就是"滚到边界突然跳一下"（2026-11-15）。
+///
+/// 这里改成逐格累加：占位槽**精确** 88px（[kMessagePlaceholderExtent]），零高度行
+/// 记 0，已加载消息用**上次布局实测的高度**（没测过才用稳定名义值）。误差因此只
+/// 落在"已加载但还没布局过"的那几行上（窗口里就几十格），不再乘以剩余条数。
+class _MessageChildDelegate extends SliverChildBuilderDelegate {
+  _MessageChildDelegate({
+    required NullableIndexedWidgetBuilder builder,
+    required int childCount,
+    required this.extentBelow,
+  }) : super(builder, childCount: childCount);
+
+  /// 从 [from] 到末尾的预期总高度（不含 [from] 之前的那一段）。
+  final double Function(int from) extentBelow;
+
+  @override
+  double estimateMaxScrollOffset(
+    int firstIndex,
+    int lastIndex,
+    double leadingScrollOffset,
+    double trailingScrollOffset,
+  ) {
+    if (childCount == null) return double.infinity;
+    final int start = lastIndex + 1;
+    if (start >= childCount!) return trailingScrollOffset;
+    return trailingScrollOffset + extentBelow(start);
+  }
+}
+
 /// 「刚补了页」时的**布局前快照**：视口顶 + 已布局子项的顶边（下标 → 内容坐标）。
 ///
 /// 与布局后再扫一遍配成对，用来量**实测**位移（见
@@ -444,9 +479,14 @@ class _BottomAnchorScrollPosition extends ScrollPositionWithSingleContext {
       double? target;
       if (resolved != null) {
         target = (base ?? pixels) + sinceArm + resolved;
-      } else if (estimatedDelta.abs() <= viewportDimension * 2) {
-        // 实测拿不到（还没布局过 / 锚点不在这一趟布局里）：退回估算值，
-        // 且**只在不超过两屏时采信**——宁可不补，也不要错补上千像素。
+      } else if (resolveShift == null &&
+          estimatedDelta.abs() <= viewportDimension * 2) {
+        // **连快照都没有**（还没布局过）：退回估算值，且只在不超过两屏时采信。
+        //
+        // 有快照却量不到锚点时**不许**走这里：`maxScrollExtent` 的差 ≠ "视口上方
+        // 长高了多少"——补页落在视口下方同样会让它变大（实测按它补会把内容推走
+        // 几百像素），何况这个差值里还混着"某条长正文刚被测出真高"这种纯估算噪声。
+        // 那条路径交给帧后重试（`retryShiftRequested`）与"整段在视口上方"的兜底锚点。
         target = pixels + estimatedDelta;
       } else if (resolveShift != null) {
         // 实测彻底拿不到（这一趟布局里没有"高度没变"的锚点）：请求帧后重试一次。
@@ -517,6 +557,18 @@ class _MessageListViewState extends State<_MessageListView> {
   /// itemBuilder 收集不到整段可见区间。
   int _builtFirst = -1;
   int _builtLast = -1;
+
+  /// 下标 → 上一次布局实测的高度（帧后量，见 [_measureBuiltExtents]）。
+  /// 只给"已加载但这一帧没被布局"的槽位当估算依据（见 [_MessageChildDelegate]）。
+  final Map<int, double> _measuredExtent = <int, double>{};
+
+  /// 每个下标的**确定**高度累计：`_exactPrefix[i]` = 前 i 格中"能当场定死"的
+  /// 那些格之和（占位槽 88 / 零高度行 0）。高度未知的格（真消息 / 末尾卡片）
+  /// 记在 [_unknownExtent] 里、按 [_measuredExtent] 或名义值另算。
+  List<double> _exactPrefix = const <double>[0];
+
+  /// 高度未知的下标（升序）：只遍历这些，不遍历整表。
+  List<int> _unknownExtent = const <int>[];
 
   /// 视口在整份历史里的坐标（帧后刷新）。
   ///
@@ -747,6 +799,8 @@ class _MessageListViewState extends State<_MessageListView> {
     _retryShift();
     // 布局阶段算好的绝对目标，帧后再核一次（见 [assertPixels]）
     _assertShiftTarget();
+    // 这一趟布局出来的真实高度：`maxScrollExtent` 的估算要用它（见 [_extentBelow]）
+    _measureBuiltExtents();
     // **空槽位表没有坐标可报**：这一刻 `_builtFirst/_builtLast` 里是上一份内容的残留，
     // 报上去只会让面板为"还不存在的窗口"发一串补页请求（切 agent 时实测：
     // 新 agent 的窗口刚被清空，就照着旧坐标发了 from=… 的请求）。
@@ -759,8 +813,10 @@ class _MessageListViewState extends State<_MessageListView> {
     // 后者含视口上下各一段缓存、以及折叠组里那些零高度的组员：长工具组折叠时，
     // 滚过它的一帧里 `first/last` 会成百格地跳，右侧拇指就跟着跳
     // （用户 2026-11-15「展开工具调用后拇指乱跳」）。见 [_visibleRangeFromRenderTree]。
-    final MessageRange? authoritative =
-        _visibleRangeFromRenderTree() ?? _builtRangeFromRenderTree();
+    final ({MessageRange range, int rendered})? visible =
+        _visibleRangeFromRenderTree();
+    final MessageRange? authoritative = visible?.range ??
+        _builtRangeFromRenderTree();
     final int first;
     final int last;
     if (authoritative != null) {
@@ -782,6 +838,8 @@ class _MessageListViewState extends State<_MessageListView> {
       last: last.clamp(first, widget.slots.length - 1),
       total: widget.slots.length,
       scrollDirection: dir,
+      // 真正画在屏幕上的条数（折叠组整段占一个下标跨度、屏幕上也只占一行）
+      rendered: visible?.rendered,
     );
     if (next == _coordinate.value) return;
     _coordinate.value = next;
@@ -803,13 +861,19 @@ class _MessageListViewState extends State<_MessageListView> {
   /// 相交。逐行扫（视口里就那么几十格），结果稳定 ⇒ 匀速滚动时拇指单调、单步位移小。
   ///
   /// 一格都量不到（还没布局 / 内容全零高度）时返回 null，调用方退回构建区间。
-  MessageRange? _visibleRangeFromRenderTree() {
+  ///
+  /// 返回值里的 [MessageRange] 是"首/末可见下标"，**另外还有"真正画在屏幕上的条数"**
+  /// ——两者不等：一段 121 条的工具组折叠后是**一行**，它占的却是 121 个下标；
+  /// 拇指长度若按"下标跨度"算（`last - first + 1`），一进这种区间就会从 6% 涨到
+  /// 10%+ 再掉回来（观感是拇指变长变短地抖，2026-11-15）。
+  ({MessageRange range, int rendered})? _visibleRangeFromRenderTree() {
     final RenderSliverList? target = _sliverListFromRenderTree();
     if (target == null || !target.attached) return null;
     final double top = target.constraints.scrollOffset;
     final double bottom = top + target.constraints.remainingPaintExtent;
     int? first;
     int? last;
+    int rendered = 0;
     RenderBox? item = target.firstChild;
     while (item != null) {
       final double? at = target.childScrollOffset(item);
@@ -822,6 +886,7 @@ class _MessageListViewState extends State<_MessageListView> {
         if (extent > 0.5 && at < bottom - 0.01 && at + extent > top + 0.01) {
           first ??= data.index!;
           last = data.index!;
+          rendered++;
         }
       }
       item = target.childAfter(item);
@@ -829,9 +894,12 @@ class _MessageListViewState extends State<_MessageListView> {
     if (first == null || last == null) return null;
     final int slotCount = widget.slots.length;
     if (slotCount <= 0) return null;
-    return MessageRange(
-      first.clamp(0, slotCount - 1),
-      (last + 1).clamp(1, slotCount),
+    return (
+      range: MessageRange(
+        first.clamp(0, slotCount - 1),
+        (last + 1).clamp(1, slotCount),
+      ),
+      rendered: rendered,
     );
   }
 
@@ -1361,8 +1429,111 @@ class _MessageListViewState extends State<_MessageListView> {
     return false;
   }
 
-  /// 下标所在折叠组（run）的信息；不在组里返回 null。
+  /// 整表算一遍"每个下标的确定高度"（[build] 里调用，O(槽位数)）。
   ///
+  /// 只有三类能当场定死：占位槽（[kMessagePlaceholderExtent]，精确）、
+  /// 不进主消息流的行（0）、折叠组里被收起的组员（0）。其余（真消息 / 末尾卡片）
+  /// 记为 -1，由 [_measuredExtent] 或 [_nominalExtent] 兜底。
+  ///
+  /// 为什么在 build 里算而不是在估算回调里：估算回调在**布局**里被调用（每帧可能
+  /// 几次），这里一次算好前缀和，回调只剩"前缀和相减 + 遍历未知那几十格"。
+  void _rebuildExtentPlan() {
+    final List<ChatMessage?> slots = widget.slots;
+    final int total = slots.length + widget.trailingCards.length;
+    // 清掉"已经不再是真消息"的旧实测值：槽位被淘汰回占位槽（null）后，那个高度
+    // 属于另一条内容，留着只会把估算带偏；换会话（总长变短）也一样。
+    _measuredExtent.removeWhere(
+      (int index, double _) =>
+          index >= total ||
+          (index < slots.length && slots[index] == null),
+    );
+    final List<double> exact = List<double>.filled(total, -1);
+    final bool Function(ChatMessage message)? visible = widget.visible;
+    int i = 0;
+    while (i < slots.length) {
+      final ChatMessage? m = slots[i];
+      if (m == null) {
+        exact[i] = kMessagePlaceholderExtent;
+        i++;
+        continue;
+      }
+      if (visible != null && !visible(m)) {
+        exact[i] = 0;
+        i++;
+        continue;
+      }
+      if (!_groupableAt(i)) {
+        i++;
+        continue;
+      }
+      int tail = i;
+      while (tail + 1 < slots.length && _groupableAt(tail + 1)) {
+        tail++;
+      }
+      // 折叠组只有组首画控制条（高度未知）；组员是零高度
+      if (_runAt(i)?.collapsed ?? false) {
+        for (int k = i + 1; k <= tail; k++) {
+          exact[k] = 0;
+        }
+      }
+      i = tail + 1;
+    }
+    final List<double> prefix = List<double>.filled(total + 1, 0);
+    final List<int> unknown = <int>[];
+    for (int k = 0; k < total; k++) {
+      final double e = exact[k];
+      if (e < 0) {
+        unknown.add(k);
+        prefix[k + 1] = prefix[k];
+      } else {
+        prefix[k + 1] = prefix[k] + e;
+      }
+    }
+    _exactPrefix = prefix;
+    _unknownExtent = unknown;
+  }
+
+  /// 从 [from] 到末尾的**预期**总高度（[from] 之前的不算）。
+  double _extentBelow(int from) {
+    final int slotCount = widget.slots.length;
+    final int total = slotCount + widget.trailingCards.length;
+    if (total <= 0) return 0;
+    final int start = from.clamp(0, total);
+    if (_exactPrefix.length != total + 1) return 0;
+    double sum = _exactPrefix[total] - _exactPrefix[start];
+    for (final int i in _unknownExtent) {
+      if (i < start) continue;
+      // 实测过就用实测值；从没布局过的按**占位槽高度**算（不是"已建段平均高"）：
+      // 窗口只热视口附近，离得远的那一段本来就还是占位槽。
+      sum += _measuredExtent[i] ?? kMessagePlaceholderExtent;
+    }
+    return sum;
+  }
+
+  /// 帧后量一遍这一趟**真被布局过**的子项高度（供 [_extentBelow] 用）。
+  ///
+  /// 与 [_visibleRangeFromRenderTree] 同一次扫法：`childScrollOffset == null` 的是
+  /// 被 `AutomaticKeepAlive` 留在树里的屏外子项，它们的 `size` 属于上一次布局，
+  /// 不采信。
+  void _measureBuiltExtents() {
+    final RenderSliverList? list = _sliverListFromRenderTree();
+    if (list == null || !list.attached) return;
+    RenderBox? item = list.firstChild;
+    while (item != null) {
+      final double? at = list.childScrollOffset(item);
+      final ParentData? data = item.parentData;
+      if (at != null && data is SliverMultiBoxAdaptorParentData) {
+        final int? index = data.index;
+        if (index != null) {
+          // 帧后扫（不在布局里）⇒ 读 size 是安全的
+          _measuredExtent[index] = item.size.height;
+        }
+      }
+      item = list.childAfter(item);
+    }
+  }
+
+  /// 下标所在折叠组（run）的信息；不在组里返回 null。
   /// 纯渲染层现算：只向两侧走**组本身的长度**（O(run)），不做全表扫描
   /// （规格 §5.5「折叠不得反噬渲染」）；简述计数只读显示行里本来就有的字段。
   _RunInfo? _runAt(int index) {
@@ -1570,6 +1741,9 @@ class _MessageListViewState extends State<_MessageListView> {
     // 本帧构建到哪由 _buildItem 收集（只是兜底）+ 渲染树读取（权威），见 [_flushCoordinate]。
     // 首帧也要安排一次：否则空表 / 全占位时坐标一直是 unknown（拇指不画）。
     _scheduleCoordinateFlush();
+    // 高度估算计划（占位槽/零高度行定死、真消息留待实测）：`maxScrollExtent` 的
+    // 估算要用它（见 [_MessageChildDelegate]），必须在建委托之前算好。
+    _rebuildExtentPlan();
     return Stack(
       children: <Widget>[
         // 滚动通知：切换跟随/阅读模式（见 _onScrollNotification）
@@ -1584,7 +1758,7 @@ class _MessageListViewState extends State<_MessageListView> {
           // 物理/越界指示/拖拽设备都保留。
           child: ScrollConfiguration(
             behavior: ScrollConfiguration.of(context).copyWith(scrollbars: false),
-            child: ListView.builder(
+            child: ListView.custom(
               key: _listKey,
               controller: _controller,
               // 常规（非反转）布局：offset 0 = 顶部（最旧），maxScrollExtent = 底部。
@@ -1597,8 +1771,12 @@ class _MessageListViewState extends State<_MessageListView> {
                 top: 12,
                 bottom: 12,
               ),
-              itemCount: slotCount + widget.trailingCards.length,
-              itemBuilder: _buildItem,
+              // 子项委托换掉 SDK 的"平均高 × 剩余条数"估算（见 [_MessageChildDelegate]）
+              childrenDelegate: _MessageChildDelegate(
+                builder: _buildItem,
+                childCount: slotCount + widget.trailingCards.length,
+                extentBelow: _extentBelow,
+              ),
             ),
           ),
         ),
