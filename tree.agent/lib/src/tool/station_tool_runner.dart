@@ -1,4 +1,7 @@
+import 'dart:convert';
+
 import '../memory/memory_tool.dart' show kMemoryToolName, memoryToolSpec;
+import 'image_digest.dart';
 import 'spec_tool.dart';
 import 'terminal_hook_manager.dart';
 import 'tool_policy.dart';
@@ -6,6 +9,12 @@ import 'tool_run_registry.dart';
 import 'tool_runner.dart';
 import '../station/tool_contributions.dart';
 import '../workspace/station_command.dart';
+
+/// `read` 走按字节通道时，一次默认取多少（64 KiB ⇒ base64 约 87 KB 文本）。
+///
+/// 为什么不直接借执行站的 8 MiB 上限：那是「一次读多少原文」的上限，落到文本里
+/// 要乘 4/3，一整张图塞进来会把上下文挤爆。要更多就自己递进 offset。
+const int _readChunkBytes = 64 * 1024;
 
 /// 通过核心执行站执行的**内置工具子集**（read / write / list / grep / terminal）。
 ///
@@ -114,6 +123,15 @@ class StationToolRunner implements ToolRunner {
               'path': <String, dynamic>{'type': 'string', 'description': '工作空间相对路径'},
               'start_line': <String, dynamic>{'type': 'integer'},
               'line_count': <String, dynamic>{'type': 'integer'},
+              'offset': <String, dynamic>{
+                'type': 'integer',
+                'description': '二进制分块起点（字节，默认 0）。给了它或 length 就走按字节取'
+                    '（任何文件都能取，如图片 / 压缩包），回 base64。',
+              },
+              'length': <String, dynamic>{
+                'type': 'integer',
+                'description': '二进制分块长度（字节，默认 64 KiB），配合 offset 递进取完整内容。',
+              },
             },
             'required': <String>['path'],
           },
@@ -322,13 +340,22 @@ class StationToolRunner implements ToolRunner {
   ) async {
     final String path = (invocation.arguments['path'] ?? '').toString().trim();
     if (path.isEmpty) return const ToolOutcome('read 需要 path', isError: true);
+    // 带 offset / length ⇒ 走执行站的**按字节通道**：二进制（图片 / 压缩包 /
+    // 可执行文件…）也能把内容取出来看，而不是只有一句「这不是文本」。
+    final Object? offsetArg = invocation.arguments['offset'];
+    final Object? lengthArg = invocation.arguments['length'];
+    final bool chunked = offsetArg != null || lengthArg != null;
     final Map<String, dynamic> result = await client('local.file.read', <String, dynamic>{
       'path': path,
-      if (invocation.arguments['start_line'] != null)
+      if (chunked) 'raw': true,
+      if (chunked) 'offset': _intArg(offsetArg) ?? 0,
+      if (chunked) 'length': _intArg(lengthArg) ?? _readChunkBytes,
+      if (!chunked && invocation.arguments['start_line'] != null)
         'start_line': invocation.arguments['start_line'],
-      if (invocation.arguments['line_count'] != null)
+      if (!chunked && invocation.arguments['line_count'] != null)
         'line_count': invocation.arguments['line_count'],
     }, scope);
+    if (chunked) return _chunkOutcome(path, result);
     final String text = (result['content'] ?? '').toString();
     final int? size = (result['size'] as num?)?.toInt();
     final int totalLines = (result['total_lines'] as num?)?.toInt() ?? 0;
@@ -349,11 +376,23 @@ class StationToolRunner implements ToolRunner {
     // 也是同一种形态（`content` 空、`total_lines` 有值）。三种情况必须分开说，
     // 否则错的是**提示本身**——模型会照着假信息继续往下编。
     if (result['base64'] != null) {
+      final String base64Text = (result['base64'] ?? '').toString();
+      // 按**魔数**认图（不看扩展名）：认得出就把这张图交给引擎，让模型真的看见。
+      final ImageDigest? digest = imageDigestOf(_headBytes(base64Text, 128));
+      if (digest != null) {
+        return ToolOutcome(
+          '（图像）$path：${digest.label}'
+          '${size == null ? '' : '，$sizeText'}。'
+          '图像内容随这一批一起交给模型看；模型 / 端点不支持视觉时会另附一句说明。'
+          '要按字节取原图请带 offset / length（base64 分块）。',
+          images: <String>[path],
+        );
+      }
       return ToolOutcome(
         '（二进制文件，未按文本显示）$path：'
         '${size == null ? '' : '$sizeText，'}它不是空文件——内容是二进制'
-        '（图片 / 压缩包 / 可执行文件等，UTF-8 解不出来），read 只读文本。'
-        '要看内容请换能处理它的工具（例如终端里的相应命令）。',
+        '（压缩包 / 可执行文件 / 不认识的图像格式…，UTF-8 解不出来），read 只读文本。'
+        '要按字节取内容请带 offset / length（一次一块 base64，可递进取完）。',
       );
     }
     if (size == 0) return ToolOutcome('（空文件）$path：0 字节');
@@ -363,6 +402,56 @@ class StationToolRunner implements ToolRunner {
       '把 start_line 改小（或省略）再读。',
       isError: true,
     );
+  }
+
+  /// 分块回包 → 模型可读文本：一句头（offset / 本块字节 / 文件总字节 / eof）+ base64 正文。
+  ToolOutcome _chunkOutcome(String path, Map<String, dynamic> result) {
+    final String base64Text = (result['base64'] ?? '').toString();
+    final int size = (result['size'] as num?)?.toInt() ?? 0;
+    final int offset = (result['offset'] as num?)?.toInt() ?? 0;
+    final bool eof = result['eof'] == true;
+    final int bytes = _base64Bytes(base64Text);
+    final String head = '（二进制分块）$path：offset=$offset，本块 $bytes 字节，'
+        '文件共 $size 字节，eof=$eof';
+    if (base64Text.isEmpty) {
+      return ToolOutcome('$head\n\n（这一块是空的：offset 已经越过文件末尾）');
+    }
+    return ToolOutcome(
+      '$head\n\n$base64Text\n\n'
+      '（base64 原文。取下一块把 offset 加上 $bytes；文本文件仍用不带 offset / length 的 read。）',
+    );
+  }
+
+  /// 参数的宽松取整：模型偶尔把数字写成字符串（`"2048"`），不该因此报错。
+  static int? _intArg(Object? value) {
+    if (value == null) return null;
+    if (value is num) return value.toInt();
+    return int.tryParse(value.toString().trim());
+  }
+
+  /// base64 正文对应的字节数（解不开就按长度估算，绝不因此失败）。
+  static int _base64Bytes(String text) {
+    if (text.isEmpty) return 0;
+    try {
+      return base64Decode(text).length;
+    } catch (_) {
+      return text.length * 3 ~/ 4;
+    }
+  }
+
+  /// 只解 base64 的**头几十字节**：认格式与宽高不需要整份字节
+  /// （8 MiB 的图不必为了读一个 IHDR 白解一遍）。
+  static List<int> _headBytes(String base64Text, int want) {
+    if (base64Text.isEmpty) return const <int>[];
+    // 4 的整数倍才切得开（base64 的边界）
+    final int chars = ((want + 2) ~/ 3) * 4;
+    final String head =
+        base64Text.length <= chars ? base64Text : base64Text.substring(0, chars);
+    try {
+      return base64Decode(head);
+    } catch (_) {
+      return const <int>[];
+    }
   }
 
   Future<ToolOutcome> _write(

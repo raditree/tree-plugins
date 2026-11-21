@@ -1,5 +1,7 @@
 import 'dart:async';
+import 'dart:convert';
 import 'dart:io';
+import 'dart:typed_data';
 
 import 'package:path/path.dart' as p;
 import 'package:test/test.dart';
@@ -388,6 +390,78 @@ void main() {
         isNot(contains('（空文件）')),
         reason: '模型会照着假信息继续往下编，这条不许回退',
       );
+    });
+
+
+    test('带 offset / length：走按字节通道，回 base64 分块与 eof', () async {
+      final List<Map<String, dynamic>> args = <Map<String, dynamic>>[];
+      final StationToolRunner runner = StationToolRunner(
+        client: (String command, Map<String, dynamic> arguments,
+            Map<String, dynamic> scope) async {
+          args.add(arguments);
+          return <String, dynamic>{
+            'path': 'bin/a.dat',
+            'base64': base64Encode(<int>[1, 2, 3, 4]),
+            'offset': 0,
+            'size': 10,
+            'eof': false,
+          };
+        },
+        scopeFor: (String agentId, String sessionId) => <String, dynamic>{
+          'agent_id': agentId,
+          'mode_key': 'local',
+        },
+      );
+      final ToolOutcome outcome = await runner.run(
+        const ToolInvocation(
+          id: 'r2',
+          name: 'read',
+          arguments: <String, dynamic>{
+            'path': 'bin/a.dat',
+            'offset': 0,
+            'length': 4,
+          },
+          agentId: 'agt',
+          sessionId: 'session_default',
+        ),
+      );
+      expect(args.single['raw'], isTrue, reason: '必须走执行站的按字节通道');
+      expect(args.single['offset'], 0);
+      expect(args.single['length'], 4);
+      expect(outcome.content, contains('二进制分块'));
+      expect(outcome.content, contains('本块 4 字节'));
+      expect(outcome.content, contains('文件共 10 字节'));
+      expect(outcome.content, contains('eof=false'));
+      expect(outcome.content, contains(base64Encode(<int>[1, 2, 3, 4])));
+      expect(outcome.images, isEmpty, reason: '按字节取的是原文，不是给模型看的图像');
+    });
+
+    test('读到图片：报格式与宽高，并把路径交给引擎（images）', () async {
+      // 真 PNG 头：8 字节签名 + IHDR（808×88）
+      const int w = 808, h = 88;
+      final Uint8List png = Uint8List.fromList(<int>[
+        0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A,
+        0x00, 0x00, 0x00, 0x0D,
+        0x49, 0x48, 0x44, 0x52,
+        (w >> 24) & 0xFF, (w >> 16) & 0xFF, (w >> 8) & 0xFF, w & 0xFF,
+        (h >> 24) & 0xFF, (h >> 16) & 0xFF, (h >> 8) & 0xFF, h & 0xFF,
+        8, 6, 0, 0, 0,
+      ]);
+      final ToolOutcome outcome = await readWith(<String, dynamic>{
+        'path': '.input/a.png',
+        'size': png.length,
+        'content': '',
+        'total_lines': 0,
+        'start_line': 1,
+        'truncated': false,
+        'base64': base64Encode(png),
+      });
+      expect(outcome.isError, isFalse, reason: outcome.content);
+      expect(outcome.content, contains('图像'));
+      expect(outcome.content, contains('PNG 808×88'));
+      expect(outcome.images, <String>['.input/a.png'],
+          reason: '路径要交给引擎，模型才可能真看见这张图');
+      expect(outcome.content, isNot(contains('（空文件）')));
     });
 
     test('真正的空文件：保留「（空文件）」，并给出 0 字节', () async {

@@ -50,12 +50,16 @@ class FakeToolRunner implements ToolRunner {
     this.result = '工具结果',
     this.error,
     this.shouldThrow = false,
+    this.images = const <String>[],
   });
 
   final List<ToolSpec> specs;
   final String result;
   final Object? error;
   final bool shouldThrow;
+
+  /// 这次调用「顺手交给模型看的图像」（工作空间相对路径）。
+  final List<String> images;
 
   final List<ToolInvocation> invocations = <ToolInvocation>[];
 
@@ -73,7 +77,7 @@ class FakeToolRunner implements ToolRunner {
     invocations.add(invocation);
     if (shouldThrow) throw StateError('工具炸了');
     if (error != null) return ToolOutcome('$error', isError: true);
-    return ToolOutcome(result);
+    return ToolOutcome(result, images: images);
   }
 
   @override

@@ -12,6 +12,7 @@ void main() {
     double tokenScale = defaultTokenScale,
     ToolResultGate? gate,
     Future<List<LlmMessage>?> Function({required bool force})? compact,
+    ToolImageResolver? imagesFor,
   }) => LlmSession(
     transport: transport,
     model: 'demo',
@@ -21,6 +22,7 @@ void main() {
     tokenScale: tokenScale,
     resultGate: gate,
     compactContext: compact,
+    imagesFor: imagesFor,
   );
 
   Future<List<AgentEvent>> collect(Stream<AgentEvent> stream) =>
@@ -231,6 +233,91 @@ void main() {
         '终于收工',
       );
       expect(transport.turnsUsed, rounds + 1);
+    });
+  });
+
+
+  group('工具读到的图像（read 认出来的图片）', () {
+    test('这一批结果之后追加一条带图像块的 user 消息', () async {
+      final FakeTransport transport = FakeTransport(<List<LlmStreamEvent>>[
+        toolCallScript(name: 'read', arguments: '{"path":".input/a.png"}'),
+        textScript('看到了'),
+      ]);
+      final FakeToolRunner tools = FakeToolRunner(
+        specs: const <ToolSpec>[
+          ToolSpec(name: 'read', description: '读文件'),
+        ],
+        result: '（图像）.input/a.png：PNG 808×88',
+        images: const <String>['.input/a.png'],
+      );
+      final List<String> asked = <String>[];
+      final List<AgentEvent> events = await collect(
+        session(
+          transport,
+          tools: tools,
+          imagesFor: (String path) async {
+            asked.add(path);
+            return <LlmContentPart>[
+              LlmContentPart.imageUrl('data:image/png;base64,AAAA'),
+            ];
+          },
+        ).run(
+          messages: <LlmMessage>[const LlmMessage.user('看一眼 a.png')],
+          agentId: 'agt',
+          sessionId: 'ses',
+          isCancelled: () => false,
+        ),
+      );
+
+      expect(asked, <String>['.input/a.png'], reason: '路径要交给引擎去解析成内容块');
+      final List<LlmMessage> second = transport.requests[1].messages;
+      final int toolAt = second.indexWhere((LlmMessage m) => m.isToolResult);
+      final int imageAt = second.lastIndexWhere(
+        (LlmMessage m) => m.contentParts.isNotEmpty,
+      );
+      expect(toolAt, greaterThanOrEqualTo(0));
+      expect(
+        imageAt,
+        greaterThan(toolAt),
+        reason: '同一批的 tool 消息必须紧跟那条 assistant（中间插 user 会被端点 400），'
+            '图像只能排在整批之后',
+      );
+      expect(second[imageAt].role, LlmRole.user);
+      expect(
+        second[imageAt].contentParts.single.imageDataUrl,
+        'data:image/png;base64,AAAA',
+      );
+      expect(events.last, isA<AgentDone>());
+    });
+
+    test('视觉没开 / 送不进去：如实说明，不让模型以为自己看见了', () async {
+      final FakeTransport transport = FakeTransport(<List<LlmStreamEvent>>[
+        toolCallScript(name: 'read', arguments: '{"path":".input/a.png"}'),
+        textScript('好'),
+      ]);
+      final FakeToolRunner tools = FakeToolRunner(
+        specs: const <ToolSpec>[
+          ToolSpec(name: 'read', description: '读文件'),
+        ],
+        result: '（图像）.input/a.png：PNG 808×88',
+        images: const <String>['.input/a.png'],
+      );
+      // 不传 imagesFor ⇒ 等于视觉没接线
+      await collect(
+        session(transport, tools: tools).run(
+          messages: <LlmMessage>[const LlmMessage.user('看一眼 a.png')],
+          agentId: 'agt',
+          sessionId: 'ses',
+          isCancelled: () => false,
+        ),
+      );
+
+      final LlmMessage note = transport.requests[1].messages.last;
+      expect(note.role, LlmRole.user);
+      expect(note.content, contains('没能作为图像送进本模型'));
+      expect(note.content, contains('.input/a.png'));
+      expect(note.content, contains('offset / length'), reason: '要给出能取到内容的路');
+      expect(note.contentParts, isEmpty);
     });
   });
 

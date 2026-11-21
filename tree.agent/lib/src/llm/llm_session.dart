@@ -80,6 +80,66 @@ typedef ToolResultProbe =
       required String toolCallId,
     });
 
+/// 把工具读到的**图像**解析成端点内容块（引擎注入；null = 本模型没开视觉）。
+///
+/// 会话只认这个签名：它不认识工作空间在哪、也不认识视觉怎么上传——那是引擎的事。
+/// 工具层只交出路径（`ToolOutcome.images`），引擎把它变成 `file` / `image_url`
+/// 内容块，会话负责**在这一批工具结果之后**追加（顺序错了端点会 400）。
+typedef ToolImageResolver = Future<List<LlmContentPart>> Function(String path);
+
+/// 工具读到的图像 → 追加给模型的消息（能送进去的送图像，送不进去的**如实说明**）。
+///
+/// 为什么单独抽成纯函数：这条链路的「诚实」最要紧——工具那句「图像随这一批交给
+/// 模型看」必须能兑现；兑现不了（视觉没开 / 端点不支持 / 超内联上限）就得另附一句
+/// 说明，绝不能让模型以为自己看见了。单测直接打这里。
+Future<List<LlmMessage>> toolImageMessages({
+  required List<String> paths,
+  required ToolImageResolver? resolver,
+  void Function(String message)? log,
+}) async {
+  if (paths.isEmpty) return const <LlmMessage>[];
+  final List<String> shown = <String>[];
+  final List<LlmContentPart> parts = <LlmContentPart>[];
+  final List<String> failed = <String>[];
+  for (final String path in paths) {
+    if (resolver == null) {
+      failed.add(path);
+      continue;
+    }
+    try {
+      final List<LlmContentPart> got = await resolver(path);
+      if (got.isEmpty) {
+        failed.add(path);
+      } else {
+        shown.add(path);
+        parts.addAll(got);
+      }
+    } catch (error) {
+      failed.add(path);
+      log?.call('工具读到的图像没能送进模型（$path）：$error');
+    }
+  }
+  final List<LlmMessage> out = <LlmMessage>[];
+  if (parts.isNotEmpty) {
+    out.add(
+      LlmMessage(
+        role: LlmRole.user,
+        content: "（下面是工具读到的图像：${shown.join('、')}）",
+        contentParts: parts,
+      ),
+    );
+  }
+  if (failed.isNotEmpty) {
+    out.add(
+      LlmMessage.user(
+        "（图像 ${failed.join('、')} 没能作为图像送进本模型：视觉未开启 / "
+        '端点不支持 / 超过内联上限。要按字节取内容请用 read 的 offset / length。）',
+      ),
+    );
+  }
+  return out;
+}
+
 /// 工具调用看门狗的默认检查间隔（探针 + 留痕）：
 /// 与登记表的 warning 阈值同量级，但更密一点——**先留痕、再等到阈值才 warning**，
 /// 这样"卡住"这件事在会话出事之前就已经在 `core.log` 里。
@@ -164,6 +224,7 @@ class LlmSession {
     this.llmHandler,
     this.llmRequestRewriter,
     this.toolResultProbe,
+    this.imagesFor,
     this.toolWatchdogInterval = defaultToolWatchdogInterval,
     this.llmRequestRegistrar,
     this.requestSilenceTimeout = defaultRequestSilenceTimeout,
@@ -233,6 +294,10 @@ class LlmSession {
   /// 工具结果的**探针**（见 [ToolResultProbe]）：工具调用久不返回时用它**对账**——
   /// 存储里已有真实结果就采用它让批收尾。null = 不对账（只留痕、继续等显式取消）。
   final ToolResultProbe? toolResultProbe;
+
+  /// 工具读到的图像 → 端点内容块（见 [ToolImageResolver]）；null = 不送图像，
+  /// 只给模型一句「没能作为图像送进本模型」。
+  final ToolImageResolver? imagesFor;
 
   /// 工具调用看门狗的检查间隔（测试可注入更短的值）。
   final Duration toolWatchdogInterval;
@@ -714,6 +779,9 @@ class LlmSession {
           thinkingTurn: thinkingTurn,
         ),
       );
+      // 这一批工具读到的图像（**批结束后**统一追加：同一批并行的 tool 消息
+      // 必须紧跟那条 assistant，中间插一条 user 会被端点 400）。
+      final List<String> pendingImages = <String>[];
       for (final LlmToolCall call in calls) {
         // **工具批是原子的**（C1/I1）：入站消息 / 注入信号绝不跳过剩余工具。
         // 只有硬取消（用户 `stop` / 删除 agent / 关服）才允许在这里收尾。
@@ -776,6 +844,18 @@ class LlmSession {
             // 状态只进模型上下文；UI 的工具卡片仍显示原始结果（AgentToolEnd）
             content: modelContent,
             toolCallId: call.id,
+          ),
+        );
+        for (final String image in outcome.images) {
+          if (!pendingImages.contains(image)) pendingImages.add(image);
+        }
+      }
+      if (pendingImages.isNotEmpty) {
+        inFlight.addAll(
+          await toolImageMessages(
+            paths: pendingImages,
+            resolver: imagesFor,
+            log: log,
           ),
         );
       }

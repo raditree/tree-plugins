@@ -86,6 +86,21 @@ tree.agent 发一次 `local.lease.register {dir}` 登记工作空间，后续命
 另外 `truncated` 必须在正文后如实标注（半篇当全篇比报错更坑）。钉子见
 `test/station_tools_test.dart` 的「「没有文本」不等于「空文件」」一组。
 
+**二进制要留一条「看得见内容」的路**（2026-11-21 同批）：只说「这不是文本」等于把门关上。
+两条路，按需要的粒度分开用：
+
+- **按字节取**：`read` 带 `offset` / `length` ⇒ 走执行站的 `raw` 通道，回
+  `（二进制分块）path：offset=… 本块 N 字节 … eof=…` + base64 正文（缺省一块 64 KiB，
+  自己递进 offset）。任何二进制都能取：压缩包、可执行文件、不认识的图像格式。
+- **图像给模型看**：`read` 按**魔数**（不看扩展名）认出 PNG / JPEG / GIF / WebP 时，
+  正文给「（图像）path：PNG 808×88，11047 字节」（尺寸由 `lib/src/tool/image_digest.dart`
+  零依赖解析头部得到），并把路径放进 `ToolOutcome.images`。引擎在**这一批工具结果全部回灌
+  之后**（同一批并行的 tool 消息必须紧跟那条 assistant，中间插 user 会被端点 400）用它走
+  与用户附件**同一条**视觉链路（上传拿 `file_id` / 回退内联 base64），追加一条带图像块的
+  user 消息；视觉没开 / 端点不支持 / 超内联上限 ⇒ 追加一句「没能作为图像送进本模型」——
+  **绝不让模型以为自己看见了**（`toolImageMessages`，钉子见 `test/llm_session_test.dart`
+  的「工具读到的图像」一组）。
+
 SSH：tree.agent 在 SSH 模式先向 `ssh_executor` 自建站
 （`plugin.ssh_executor.execute.ssh_workspace`）发 `ssh.lease.register` 取远端根，随后
 **只换前缀**：`local.file.*` / `local.exec.command` → `ssh.file.*` / `ssh.exec.command`，

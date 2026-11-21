@@ -326,6 +326,22 @@ class LlmAgentEngine implements AgentEngine {
       // 工具久不返回时的**对账探针**（见 ToolResultProbe）：存储里已有真实结果就采用它，
       // 让批能收尾；没有就继续等显式取消（用户 / 插件 / agent 的 tool_runs）。
       toolResultProbe: toolResultProbe,
+      // 工具读到的图像（`read` 认出来的图片）走与用户附件**同一条**视觉链路：
+      // 上传拿 file_id，拿不到就内联 base64；没开视觉 ⇒ 传 null，会话会替工具
+      // 如实说一句「没能作为图像送进本模型」。
+      imagesFor: (config.ifVision && visionResolver != null)
+          ? (String path) => _visionParts(
+              visionResolver,
+              config,
+              context.agentId,
+              <Map<String, dynamic>>[
+                <String, dynamic>{
+                  'path': path,
+                  'name': path.replaceAll('\\', '/').split('/').last,
+                },
+              ],
+            )
+          : null,
       // 「运行中的 LLM 请求」登记（沉默才登记；关闭即取消这一跳）。
       llmRequestRegistrar: llmRequestRegistrar,
       maxSeqlen: config.effectiveMaxSeqlen,

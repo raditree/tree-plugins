@@ -53,13 +53,26 @@ class ToolInvocation {
 
 /// 工具执行结果。
 class ToolOutcome {
-  const ToolOutcome(this.content, {this.isError = false});
+  const ToolOutcome(
+    this.content, {
+    this.isError = false,
+    this.images = const <String>[],
+  });
 
   /// 回灌给模型的结果文本（Markdown 或纯文本均可）。
   final String content;
 
   /// 是否为错误结果（不影响消息格式，仅用于日志/UI 着色）。
   final bool isError;
+
+  /// 这次调用**顺手交给模型看的图像**（工作空间相对路径）。
+  ///
+  /// 为什么单独占一格：工具结果是纯文本（OpenAI 的 `role: tool` 只收文本），
+  /// 模型看不见二进制。`read` 读到图片时把路径放这里，引擎在**这一批工具结果
+  /// 全部回灌之后**把它解析成图像内容块追加进请求（见
+  /// `llm_session.dart` 的 `toolImageMessages`）。工具层不认识端点的视觉协议，
+  /// 引擎不认识工作空间——两边只在这一格上握手。空 = 这次调用没有图像。
+  final List<String> images;
 }
 
 /// 工具执行器。
