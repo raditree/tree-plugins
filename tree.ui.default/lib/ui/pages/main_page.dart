@@ -23,6 +23,7 @@ import '../widgets/agent_config_panel.dart';
 import '../widgets/agent_list.dart';
 import '../widgets/create_agent_dialog.dart';
 import '../widgets/detail_panel.dart';
+import '../widgets/dev_inspector_window.dart';
 import '../widgets/download_panel.dart';
 import '../widgets/file_panel.dart';
 import '../widgets/mcp_config_panel.dart';
@@ -2038,6 +2039,14 @@ class _MainPageState extends State<MainPage> with WidgetsBindingObserver {
             workspace: '${lineData?['workspace_dir'] ?? ''}',
           );
         },
+      ),
+      RightPanelEntry(
+        id: 'devInspector',
+        label: '开发控制台',
+        icon: Icons.account_tree_outlined,
+        // 树 + 详情：宽一点才看得见 widget 全名
+        preferredWidth: 620,
+        bodyBuilder: (BuildContext context) => const DevInspectorWindow(),
       ),
       RightPanelEntry(
         id: 'settings',
