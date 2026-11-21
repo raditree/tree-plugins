@@ -11,8 +11,11 @@ import 'dart:io';
 import 'dart:math' as math;
 
 import 'memory_config.dart';
+import '../runtime/agent_runtime.dart';
+import '../store/records.dart' show CoreSession;
 import 'memory_db.dart';
 import 'memory_record.dart';
+import 'memory_section.dart';
 
 /// 委派信封形状（与主 delegate 同口径）。
 typedef MemoryReply = Map<String, dynamic>;
@@ -212,18 +215,9 @@ Future<MemoryReply?> handleMemoryRoute({
     });
   }
 
-  // ── 系统提示词快照查看器（M4 接快照段；M2 明确标注未接线）──────────────
+  // ── 系统提示词快照查看器（M4：钉住字节 + 各段来源 + dirty 提示）──────────
   if (_matches(promptSnapshotPattern, path) && method == 'GET') {
-    return _json(200, <String, dynamic>{
-      'ok': true,
-      'ready': false,
-      'reason': 'prompt-snapshot 由 M4（记忆段注入 + 快照查看器）接线，本切片尚未实现',
-      'agent_id': agentId,
-      'session_id': _str(params['sessionId']),
-      'system_prompt': '',
-      'sections': <dynamic>[],
-      'dirty_sources': <dynamic>[],
-    });
+    return _promptSnapshot(agentId, _str(params['sessionId']), dataDir);
   }
 
   // ── 检索（POST：M2 lexical，M3 接向量后走混合）──────────────────────────
@@ -342,6 +336,69 @@ Future<MemoryReply?> handleMemoryRoute({
 }
 
 // ── 小工具 ───────────────────────────────────────────────────────────────
+
+/// 系统提示词快照查看器（D3：只读）。
+///
+/// 返回：
+/// - `system_prompt`：会话**钉住的那串字节**（真正发给模型的那份），空 = 还没钉过；
+/// - `sections`：按已知章节标题反推的各段来源与字符数（供用户看清"黑箱"里有什么）；
+/// - `dirty_sources`：来源已变但快照未重建的段（改了记忆 / 提示词），提示开新会话或压缩；
+/// - `next_rebuild_hint`：一句话告诉用户怎么让改动生效。
+///
+/// **只读**：不支持 PATCH（编辑走"自己的提示词源"与记忆管理页）。
+Future<MemoryReply> _promptSnapshot(
+  String agentId,
+  String sessionId,
+  String dataDir,
+) async {
+  // 读会话钉住的系统提示词（经 store；session 不存在时为空），并用**同一个
+  // runtime、同一套 token 口径**算"如果现在重建会是什么样"——否则查看器与真实
+  // 注入各算一套，dirty 会恒报或漏报。
+  String pinned = '';
+  int pinnedAt = 0;
+  String currentMemorySection = '';
+  try {
+    final AgentRuntime runtime = AgentRuntime.forDataDir(dataDir);
+    final CoreSession? session = runtime.store.session(agentId, sessionId);
+    pinned = session?.systemPromptPinned ?? '';
+    pinnedAt = session?.systemPromptPinnedAt ?? 0;
+    currentMemorySection = await runtime.refreshMemorySection(agentId);
+  } catch (_) {
+    // store 不可用：仍回空快照，不阻断查看器。
+  }
+
+  final List<Map<String, dynamic>> sections =
+      splitPromptSections(pinned);
+
+  final List<String> dirty = <String>[];
+  if (pinned.isNotEmpty) {
+    // 记忆段是否已变：从钉住值里**同口径提取**该段再比对（不是 contains——
+    // 段变短或为空时会误判）。
+    final String pinnedMemory = memorySectionOfPrompt(pinned);
+    if (pinnedMemory != currentMemorySection.trim()) {
+      dirty.add(currentMemorySection.trim().isEmpty
+          ? '记忆（快照里已有记忆段，但当前记忆为空）'
+          : '记忆（当前记忆段与快照不一致，可能已更新）');
+    }
+  }
+
+  return _json(200, <String, dynamic>{
+    'ok': true,
+    'ready': true,
+    'agent_id': agentId,
+    'session_id': sessionId.isEmpty ? 'session_default' : sessionId,
+    'system_prompt': pinned,
+    'chars': pinned.length,
+    'pinned_at': pinnedAt > 0
+        ? DateTime.fromMillisecondsSinceEpoch(pinnedAt).toIso8601String()
+        : '',
+    'sections': sections,
+    'dirty_sources': dirty,
+    'next_rebuild_hint': pinned.isEmpty
+        ? '本会话还没钉过快照：发出第一条消息时生成。'
+        : '改了提示词 / 记忆后不会自动生效——开新会话或压缩一次才会重建。',
+  });
+}
 
 /// 读 pipeline.log 最后一行（上次 tick 的计数）；无文件 / 坏行返回 null。
 Future<Map<String, dynamic>?> _readLastTick(MemoryDb db) async {

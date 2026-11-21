@@ -1,3 +1,4 @@
+import '../memory/memory_tool.dart' show kMemoryToolName, memoryToolSpec;
 import 'spec_tool.dart';
 import 'terminal_hook_manager.dart';
 import 'tool_policy.dart';
@@ -19,6 +20,7 @@ class StationToolRunner implements ToolRunner {
     this.contributed,
     this.toolRunsRunner,
     this.specRunner,
+    this.memoryRunner,
     this.hooks,
     this.policyFor,
     this.toolRuns,
@@ -40,6 +42,9 @@ class StationToolRunner implements ToolRunner {
   /// 真正的工作空间解析在运行时里（要按 agent 走本机 / SSH 执行站）；工具层只
   /// 负责声明与把调用转过去。
   final Future<ToolOutcome> Function(ToolInvocation invocation)? specRunner;
+
+  /// `memory`（分级记忆，AGENT-MEM M4）的执行回调（未接线时不声明该工具）。
+  final Future<ToolOutcome> Function(ToolInvocation invocation)? memoryRunner;
 
   /// terminal hook 管理器（start/status/cancel + 完成唤醒）。
   final TerminalHookManager? hooks;
@@ -201,6 +206,7 @@ class StationToolRunner implements ToolRunner {
           },
         ),
         if (specRunner != null) SpecTool.spec(),
+        if (memoryRunner != null) memoryToolSpec(),
         if (toolRunsRunner != null)
           ToolSpec(
             name: 'tool_runs',
@@ -281,6 +287,12 @@ class StationToolRunner implements ToolRunner {
               specRunner;
           return runner == null
               ? const ToolOutcome('spec 工具未接线', isError: true)
+              : await runner(invocation);
+        case kMemoryToolName:
+          final Future<ToolOutcome> Function(ToolInvocation)? runner =
+              memoryRunner;
+          return runner == null
+              ? const ToolOutcome('memory 工具未接线', isError: true)
               : await runner(invocation);
         case 'list':
           return await _list(invocation, scope);

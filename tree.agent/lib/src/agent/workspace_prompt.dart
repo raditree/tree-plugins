@@ -34,6 +34,18 @@ TeamWorkspace? Function(CoreAgent agent)? teamWorkspaceProvider;
 /// 摘要里不会再有规范正文，也没有任何机制把它重新注入——参考实现靠的正是这一章。
 String Function(CoreAgent agent, String sessionId)? selectedSpecsProvider;
 
+/// 记忆注入段提供者（AGENT-MEM M4 / D1）：返回**已经拼好**的 `## 记忆…` 段
+/// （空串 = 不注入）。
+///
+/// 与 [specIndexProvider] 同一接线理由（提示词在会话生成与压缩估算两处拼装，
+/// 必须逐字一致）。区别在**时机**（D1）：记忆段只在**快照重建**时计算一次并随
+/// 快照钉住，之后异步管道怎么更新都不改当前会话的字节——所以这里只读缓存，
+/// 真正的刷新由 `ConversationService.promptStatePrewarm` 在钉住前 await 完成。
+///
+/// **provider 内不做 IO**：读库是异步的，而本函数是同步拼装的一环；缓存为空时
+/// 返回空串（本轮不注入），由预热补齐。
+String Function(CoreAgent agent, String sessionId)? memorySectionProvider;
+
 /// 工作空间系统提示词提供者（`<工作空间>/.self/system_prompt.md`）。
 ///
 /// 与 [specIndexProvider] 同一接线理由：提示词在**两处**被拼装（会话生成与压缩
@@ -165,6 +177,10 @@ String systemPromptWithWorkspace(
         ? (selectedSpecsProvider?.call(agent, sessionId) ?? '')
         : selectedSpecs,
   );
-  final String tail = '$suffix$index$hook';
+  // 记忆段（AGENT-MEM M4）：**最后**一节，与 memory_section.dart 的
+  // kPromptSectionTitles 顺序一致；空串不产生空段（未接记忆库时字节不变）。
+  final String memory = (memorySectionProvider?.call(agent, sessionId) ?? '')
+      .trimRight();
+  final String tail = '$suffix$index$hook$memory';
   return base.isEmpty ? tail : '$base\n\n$tail';
 }

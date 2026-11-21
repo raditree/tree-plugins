@@ -4,6 +4,8 @@ import 'dart:io';
 import 'package:test/test.dart';
 
 import 'package:tree_agent_loop/src/delegate.dart';
+import 'package:tree_agent_loop/src/runtime/agent_runtime.dart';
+import 'package:tree_agent_loop/src/store/records.dart';
 
 Future<Map<String, dynamic>> _call(
   String method,
@@ -225,7 +227,7 @@ void main() {
     expect((_body(miss)['results'] as List).isEmpty, isTrue);
   });
 
-  test('prompt-snapshot M2 阶段回 ready:false（诚实标注未接线）', () async {
+  test('prompt-snapshot M4 接实：回钉住字节 + sections + 重建提示', () async {
     final Map<String, dynamic> snap = await _call(
       'GET',
       '/api/agents/$agentId/sessions/s1/prompt-snapshot',
@@ -233,8 +235,57 @@ void main() {
       params: <String, String>{'agentId': agentId, 'sessionId': 's1'},
     );
     expect(_status(snap), 200);
-    expect(_body(snap)['ready'], isFalse);
-    expect(_body(snap)['reason'], contains('M4'));
+    final Map<String, dynamic> body = _body(snap);
+    expect(body['ready'], isTrue);
+    expect(body['system_prompt'], isA<String>());
+    expect(body['sections'], isA<List<dynamic>>());
+    expect(body['dirty_sources'], isA<List<dynamic>>());
+    // 未钉过时给出「还没生成」提示；钉过时给出「开新会话或压缩」提示。
+    expect('${body['next_rebuild_hint']}', isNotEmpty);
+  });
+
+  test('prompt-snapshot：sections 带 source；钉住有记忆段但当前为空 ⇒ dirty', () async {
+    const String pinned = '自己的提示词\n\n'
+        '## 工作空间（软约束）\n\n- 根目录\n\n'
+        '## 记忆（本次快照，按 score 排序）\n\n- 记住这条';
+    final AgentRuntime runtime = AgentRuntime.forDataDir(dataDir);
+    runtime.store.putAgent(
+      CoreAgent(
+        id: agentId,
+        name: '夹具',
+        createdAt: 1,
+        updatedAt: 1,
+        modelId: 'm1',
+      ),
+    );
+    runtime.store.createSession(agentId, sessionId: 's1');
+    runtime.store.setPinnedSystemPrompt(agentId, 's1', pinned);
+    await runtime.store.flush();
+    await AgentRuntime.debugCloseAll();
+
+    final Map<String, dynamic> snap = await _call(
+      'GET',
+      '/api/agents/$agentId/sessions/s1/prompt-snapshot',
+      dataDir,
+      params: <String, String>{'agentId': agentId, 'sessionId': 's1'},
+    );
+    final Map<String, dynamic> body = _body(snap);
+    expect(body['system_prompt'], pinned);
+    final List<dynamic> sections = body['sections'] as List<dynamic>;
+    expect(sections, isNotEmpty);
+    for (final dynamic item in sections) {
+      expect((item as Map).containsKey('source'), isTrue);
+    }
+    final Map<dynamic, dynamic> memorySection = sections
+        .cast<Map<dynamic, dynamic>>()
+        .firstWhere((Map<dynamic, dynamic> s) =>
+            '${s['name']}'.contains('记忆'));
+    expect(memorySection['source'], '记忆（L0/L1/L2）');
+    expect(
+      (body['dirty_sources'] as List<dynamic>).join(),
+      contains('记忆'),
+      reason: '当前记忆为空而快照里有记忆段 ⇒ 必须提示 dirty',
+    );
   });
 
   test('非法参数回 400（空 query / 缺 agentId）', () async {

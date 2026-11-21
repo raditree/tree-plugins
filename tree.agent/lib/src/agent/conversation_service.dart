@@ -431,6 +431,7 @@ class ConversationService {
 
     final CoreMessage appended = _appendInbound(agent, session, envelope);
     _broadcastInbound(agent, session, envelope, appended);
+    memoryTickRequest?.call(agent.id, session.sessionId);
 
     // 站点命令要"入队即回执"：返回 `queued` 让调用方知道它是排在在途轮次之后。
     final bool queued =
@@ -566,6 +567,7 @@ class ConversationService {
     final CoreSession session = _resolveSession(agent, sessionId, content);
     await store.ensureMessagesLoaded(agent.id, session.sessionId);
     _appendInbound(agent, session, envelope);
+    memoryTickRequest?.call(agent.id, session.sessionId);
     await _submitInbound(
       envelope,
       session,
@@ -1306,6 +1308,11 @@ class ConversationService {
       subagentId: subagent?.id ?? '',
     );
     _running.remove(runKey);
+    // 记忆管道（AGENT-MEM M4）：本轮消息已全部落库，触发一次异步消化。
+    // 临时员工跳过——它的消息落在父会话历史里，父会话下一跳会一起带上。
+    if (subagent == null) {
+      memoryTickRequest?.call(agent.id, session.sessionId);
+    }
     // 本轮结束仍未取走的待注入消息：它们已经在历史里（下一次生成会读到），
     // 台账在这里收尾即可——不能留成 pending 让崩溃恢复重放。
     _settlePendingInputs(runKey, agent.id, session.sessionId);
@@ -2186,6 +2193,12 @@ class ConversationService {
   ///
   /// 不接线的语义 = 不预热（测试、无 Spec 服务的场景，行为与接线前逐字一致）。
   Future<void> Function(String agentId, String sessionId)? promptStatePrewarm;
+
+  /// 消息落库后的记忆管道触发钩子（AGENT-MEM M4）。
+  ///
+  /// 语义只有一句："这个会话又有了新消息"。触发方（`AgentRuntime`）负责
+  /// fire-and-forget 与失败日志——**绝不能**在这里 await，否则管道会拖慢回答。
+  void Function(String agentId, String sessionId)? memoryTickRequest;
 
   /// 构造引擎看到的运行上下文（生成前与工具循环内压缩后共用同一份装配逻辑）。
   AgentRunContext _contextOf(

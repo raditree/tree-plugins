@@ -31,6 +31,7 @@ const String kToolGroupWrite = 'write';
 const String kToolGroupCommand = 'command';
 const String kToolGroupCollab = 'collab';
 const String kToolGroupWorkflow = 'workflow';
+const String kToolGroupMemory = 'memory';
 const String kToolGroupPlugin = 'plugin';
 
 /// 分组的显示名与顺序（顺序即 UI 渲染顺序）。
@@ -40,6 +41,7 @@ const Map<String, String> kToolGroupLabels = <String, String>{
   kToolGroupCommand: '命令',
   kToolGroupCollab: '协作',
   kToolGroupWorkflow: '待办与规范',
+  kToolGroupMemory: '记忆',
   kToolGroupPlugin: '插件 / MCP',
 };
 
@@ -64,6 +66,8 @@ String toolGroupOf(String toolName) {
     case 'spec':
     case 'tool_runs':
       return kToolGroupWorkflow;
+    case 'memory':
+      return kToolGroupMemory;
     default:
       return kToolGroupPlugin;
   }

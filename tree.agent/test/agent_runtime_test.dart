@@ -6,6 +6,9 @@ import 'package:tree_agent_loop/src/agent/scripted_agent.dart';
 import 'package:tree_agent_loop/src/agent/subagent_service.dart';
 import 'package:tree_agent_loop/src/llm/llm_agent_engine.dart';
 import 'package:tree_agent_loop/src/llm/vision_files.dart';
+import 'package:tree_agent_loop/src/memory/memory_db.dart';
+import 'package:tree_agent_loop/src/memory/memory_pipeline.dart';
+import 'package:tree_agent_loop/src/memory/memory_pipeline_types.dart';
 import 'package:tree_agent_loop/src/paths.dart';
 import 'package:tree_agent_loop/src/runtime/agent_runtime.dart';
 import 'package:tree_agent_loop/src/store/file_store.dart';
@@ -53,6 +56,71 @@ void main() {
       isA<WorkspaceVisionFileResolver>(),
     );
     await runtime.close();
+  });
+
+  test('记忆管道钩子：消息落库后触发 tick；单飞；异常不阻断回答', () async {
+    final MemoryDb db = await MemoryDbRegistry.openAt(temp.path, 'agt');
+    final List<String> reads = <String>[];
+    final MemoryPipeline pipeline = MemoryPipeline(
+      db: db,
+      readMessages: (String agentId, String sessionId, int watermark) async {
+        reads.add('$agentId|$sessionId@$watermark');
+        return const <PipelineMessage>[];
+      },
+      llm: ({
+        required String prompt,
+        String? system,
+        bool json = false,
+        int? maxTokens,
+      }) async =>
+          const LlmOutcome.ok(''),
+      embedder: (List<String> inputs) async => <List<double>>[],
+      clock: () => 0,
+    );
+
+    final AgentRuntime runtime = AgentRuntime(
+      paths: paths,
+      engine: ScriptedAgent(chunkDelay: Duration.zero),
+    );
+    runtime.memoryPipelineFactory = (String _) async => pipeline;
+    final Map<String, dynamic> sent = (await runtime.sendMessage(
+      agentId: 'agt',
+      content: '你好',
+    ))!;
+    await runtime.waitIdle();
+    expect(sent['success'], isTrue);
+    expect(reads, isNotEmpty, reason: '入站 / 轮次收尾至少触发一次');
+
+    // 单飞：并发两次 tick，后到的那次报"已在运行"。
+    final List<PipelineTickResult> results = await Future.wait(
+      <Future<PipelineTickResult>>[
+        pipeline.tick(agentId: 'agt', sessionId: 's1'),
+        pipeline.tick(agentId: 'agt', sessionId: 's1'),
+      ],
+    );
+    expect(
+      results.any((PipelineTickResult r) =>
+          r.errors.any((String e) => e.contains('已在运行'))),
+      isTrue,
+    );
+    await runtime.close();
+
+    // 工厂抛异常 ⇒ 钩子吞掉并记日志，回答链路不受影响。
+    final AgentRuntime broken = AgentRuntime(
+      paths: paths,
+      engine: ScriptedAgent(chunkDelay: Duration.zero),
+    );
+    broken.memoryPipelineFactory =
+        (String _) async => throw StateError('boom');
+    final Map<String, dynamic> ok = (await broken.sendMessage(
+      agentId: 'agt',
+      content: '照常回复',
+    ))!;
+    await broken.waitIdle();
+    expect(ok['success'], isTrue);
+    await broken.close();
+    MemoryDbRegistry.forgetForTest(temp.path, 'agt');
+    await db.database.close();
   });
 
   test('运行时能认出临时员工（subagent 不再报"未注册或已被清理"）', () async {

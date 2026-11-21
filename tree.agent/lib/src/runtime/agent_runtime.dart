@@ -9,9 +9,18 @@ import '../agent/agent_instance.dart';
 import '../agent/compaction_service.dart';
 import '../agent/conversation_service.dart';
 import '../agent/memory_service.dart';
+import '../memory/memory_config.dart';
+import '../memory/memory_db.dart';
+import '../memory/memory_pipeline.dart';
+import '../memory/memory_pipeline_types.dart';
+import '../memory/memory_pipeline_wiring.dart';
+import '../memory/memory_record.dart';
+import '../memory/memory_section.dart';
+import '../memory/memory_tool.dart';
 import '../agent/question_broker.dart';
 import '../agent/question_store.dart';
 import '../agent/subagent_service.dart';
+import '../agent/workspace_prompt.dart';
 import '../agent_store.dart';
 import '../compat/protocol_types.dart';
 import '../llm/embedding_client.dart';
@@ -53,6 +62,7 @@ import '../tool/tool_run_registry.dart';
 import '../tool/tool_runs_scope.dart';
 import '../tool/tool_runs_tool.dart';
 import '../tool/tool_runner.dart';
+import '../util/tokens.dart' as tokens;
 import '../worker/worker_spec.dart';
 import '../workspace/station_command.dart';
 import '../workspace/station_compat_io.dart';
@@ -181,6 +191,7 @@ class AgentRuntime {
       contributed: () => contributedTools,
       toolRunsRunner: runToolRuns,
       specRunner: _runSpecTool,
+      memoryRunner: _runMemoryTool,
       hooks: terminalHooks,
       client: _stationCommand,
       scopeFor: _stationScopeFor,
@@ -265,6 +276,16 @@ class AgentRuntime {
             ),
           );
         };
+    // ── AGENT-MEM M4：记忆段注入 + 异步管道触发 ──────────────────────────
+    // ① 记忆段只在**快照重建**时生效（D1）：钉住前先 await 把段算进缓存，
+    //    同步拼装函数再从 provider 读缓存，两处（会话生成 / 压缩估算）自动同字节。
+    conversation.promptStatePrewarm = (String agentId, String sessionId) async {
+      await refreshMemorySection(agentId);
+    };
+    memorySectionProvider =
+        (CoreAgent agent, String _) => _memorySections[agent.id] ?? '';
+    // ② 消息落库后跑一次异步管道（单飞 + 失败只记日志，不阻断回答）。
+    conversation.memoryTickRequest = _requestMemoryTick;
   }
 
   final AgentDataPaths paths;
@@ -310,6 +331,20 @@ class AgentRuntime {
 
   /// 模型池 embedding 客户端（MP-5）：`llm.embed` 宿主命令的唯一出口。
   late final EmbeddingClient _embeddingClient = EmbeddingClient();
+
+  /// 记忆注入段缓存（AGENT-MEM M4 / D1）：`agentId` → 已拼好的 `## 记忆…` 段。
+  ///
+  /// 进程级共享：`memorySectionProvider` 是全局函数、拿不到数据根，只能按 agentId
+  /// 存。生产单数据根无歧义；测试里多个临时数据根靠 [close] 回收本实例写入且未被
+  /// 他人覆盖的值（[_writtenSections] 指纹）来隔离。
+  static final Map<String, String> _memorySections = <String, String>{};
+  final Map<String, String> _writtenSections = <String, String>{};
+
+  /// 记忆管道工厂（测试可注入打桩；生产走 [MemoryPipelineDeps]）。
+  Future<MemoryPipeline> Function(String agentId)? memoryPipelineFactory;
+
+  final Map<String, Future<MemoryPipeline>> _memoryPipelines =
+      <String, Future<MemoryPipeline>>{};
 
   /// 已广播的帧（有上限，测试/排障用；运行期真正出口是 A4 的站内主题）。
   final List<Map<String, dynamic>> frames = <Map<String, dynamic>>[];
@@ -678,6 +713,90 @@ class AgentRuntime {
     );
     return SpecTool.run(invocation, specService, io);
   }
+
+  /// `memory` 工具（AGENT-MEM M4）：写库 / 检索 / 归档，落在数据根记忆库。
+  ///
+  /// 与 REST（memory_delegate）同一存储（[MemoryDb]），UI 与模型看到同一份。
+  Future<ToolOutcome> _runMemoryTool(ToolInvocation invocation) async {
+    final MemoryDb db = await MemoryDbRegistry.openAt(
+      paths.root,
+      invocation.agentId,
+      log: (String message) => stderr.writeln('[tree.agent] $message'),
+    );
+    final String text = await runMemoryTool(
+      db: db,
+      agentId: invocation.agentId,
+      sessionId: invocation.sessionId,
+      arguments: invocation.arguments,
+    );
+    return ToolOutcome(text);
+  }
+
+  /// 重算并缓存某 agent 的记忆注入段（AGENT-MEM M4 / D1）。
+  ///
+  /// 只由 [ConversationService.promptStatePrewarm] 在**钉住前**调用：快照一旦钉住，
+  /// 后续管道更新不再改当前会话字节。token 口径与模型侧一致
+  /// （`settings.model(...).tokenScale`，见 `util/tokens.dart`）。
+  Future<String> refreshMemorySection(String agentId) async {
+    final CoreAgent? agent = store.agent(agentId);
+    if (agent == null) return '';
+    final MemoryDb db = await MemoryDbRegistry.openAt(
+      paths.root,
+      agentId,
+      log: _memoryLog,
+    );
+    final MemoryConfig config = await db.readConfig();
+    final List<MemoryRecord> records = await db.readAll();
+    final double scale =
+        settings.model(agent.modelId)?.tokenScale ?? tokens.defaultTokenScale;
+    final String section = buildMemorySection(
+      records: records,
+      config: config,
+      tokenScale: scale,
+    );
+    _memorySections[agentId] = section;
+    _writtenSections[agentId] = section;
+    return section;
+  }
+
+  /// 记忆管道的生产触发（fire-and-forget）：不阻塞对话，失败只写日志。
+  void _requestMemoryTick(String agentId, String sessionId) {
+    unawaited(_tickMemory(agentId, sessionId));
+  }
+
+  Future<void> _tickMemory(String agentId, String sessionId) async {
+    try {
+      final MemoryPipeline pipeline = await _memoryPipelineOf(agentId);
+      final PipelineTickResult result =
+          await pipeline.tick(agentId: agentId, sessionId: sessionId);
+      if (result.errors.isNotEmpty &&
+          !result.errors.every((String e) => e.contains('已在运行'))) {
+        _memoryLog('记忆管道（$agentId|$sessionId）：${result.errors.join('；')}');
+      }
+    } catch (error) {
+      _memoryLog('记忆管道失败（$agentId|$sessionId）：$error');
+    }
+  }
+
+  /// 按 agent 懒建管道并复用（单飞在 [MemoryPipeline.tick] 内）。
+  Future<MemoryPipeline> _memoryPipelineOf(String agentId) =>
+      _memoryPipelines.putIfAbsent(agentId, () {
+        final Future<MemoryPipeline> Function(String agentId)? factory =
+            memoryPipelineFactory;
+        if (factory != null) return factory(agentId);
+        final CoreAgent? agent = store.agent(agentId);
+        return MemoryPipelineDeps(
+          llmCaller: llmCaller,
+          domain: settings.domain,
+          dataRoot: paths.root,
+        ).build(
+          agentId,
+          agentModelId: agent?.modelId ?? '',
+          log: _memoryLog,
+        );
+      });
+
+  void _memoryLog(String message) => stderr.writeln('[tree.agent] $message');
 
   /// 领域工具原语（extra-tools 插件经自建执行站调用）。
   Future<Map<String, dynamic>> handleAgentToolCommand(
@@ -1720,8 +1839,9 @@ class AgentRuntime {
   /// `ssh_executor` 那张表里）。
   String _workspaceDirOf(String agentId) {
     final CoreAgent? agent = subagentStore.agent(agentId);
-    if (agent == null)
+    if (agent == null) {
       return TreePaths(paths.root).defaultWorkspaceDir(agentId);
+    }
     if (teamSshConfigFor(agent, store.agent) != null) return '';
     final TeamWorkspace shared = teamWorkspaceFor(agent, store.agent);
     return shared.configuredDir.isNotEmpty
@@ -2086,6 +2206,14 @@ class AgentRuntime {
     // 引擎持有传输连接池与图像上传器；关停时一并释放（幂等）。
     await llmEngine?.close();
     await store.close();
+    // 记忆段缓存是进程级共享的：只回收本实例写入、且未被其它数据根覆盖的值。
+    for (final MapEntry<String, String> entry in _writtenSections.entries) {
+      if (_memorySections[entry.key] == entry.value) {
+        _memorySections.remove(entry.key);
+      }
+    }
+    _writtenSections.clear();
+    _memoryPipelines.clear();
     _byRoot.removeWhere(
       (String _, AgentRuntime runtime) => identical(runtime, this),
     );

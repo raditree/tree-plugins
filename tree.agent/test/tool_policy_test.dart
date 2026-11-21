@@ -74,6 +74,8 @@ void main() {
       expect(toolGroupOf('plugin__extra-tools__set_todo_list'),
           kToolGroupWorkflow);
       expect(toolGroupOf('plugin__extra-tools__team'), kToolGroupCollab);
+      expect(toolGroupOf('memory'), kToolGroupMemory);
+      expect(kToolGroupLabels[kToolGroupMemory], '记忆');
       expect(toolGroupOf('plugin__mcp__search'), kToolGroupPlugin);
       expect(toolGroupOf('anything-else'), kToolGroupPlugin);
     });

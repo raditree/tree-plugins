@@ -183,6 +183,23 @@ class MemoryDb {
     });
   }
 
+  /// 按 **记忆 id** 恢复最近一条归档（key 是 `<id>::v<version>::<millis>`，
+  /// 调用方只拿得到 id）。找不到返回 null。
+  Future<MemoryRecord?> restoreById(
+    String id, {
+    MemoryLevel originalLevel = MemoryLevel.l2,
+  }) async {
+    final List<RecordSnapshot<String, Map<String, Object?>>> rows =
+        await _archive.find(database);
+    RecordSnapshot<String, Map<String, Object?>>? best;
+    for (final RecordSnapshot<String, Map<String, Object?>> row in rows) {
+      if (row.key != id && !row.key.startsWith('$id::')) continue;
+      if (best == null || row.key.compareTo(best.key) > 0) best = row;
+    }
+    if (best == null) return null;
+    return restore(best.key, originalLevel: originalLevel);
+  }
+
   /// 归档里恢复一条（回到 active store；level 保持条目的原 level——archive() 里把 level
   /// 写成 l4 了，恢复时用 [originalLevel] 指定，缺省 l2）。
   Future<MemoryRecord?> restore(String archiveKey, {MemoryLevel originalLevel = MemoryLevel.l2}) async {

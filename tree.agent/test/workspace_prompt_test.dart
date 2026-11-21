@@ -190,4 +190,33 @@ void main() {
       expect(systemPromptWithWorkspace(agent), startsWith('## 工作空间'));
     });
   });
+
+  group('记忆段注入（AGENT-MEM M4）', () {
+    test('未接 provider 时字节不变；接上后追加在最后且两处同字节', () {
+      final CoreAgent agent = makeAgent()..systemPrompt = '个人指令';
+      final String before = systemPromptWithWorkspace(agent, sessionId: 's1');
+      expect(before, isNot(contains('## 记忆')));
+
+      addTearDown(() => memorySectionProvider = null);
+      memorySectionProvider = (CoreAgent _, String _) =>
+          '\n\n## 记忆（本次快照，按 score 排序）\n\n- 记住这条';
+      final String after = systemPromptWithWorkspace(agent, sessionId: 's1');
+      expect(after, contains('记住这条'));
+      expect(after, endsWith('- 记住这条'));
+      expect(
+        after.indexOf('## 记忆'),
+        greaterThan(after.indexOf('## 工作空间')),
+        reason: '记忆段是最后一节（与 kPromptSectionTitles 顺序一致）',
+      );
+      expect(
+        systemPromptWithWorkspace(agent, sessionId: 's1'),
+        after,
+        reason: '会话生成与压缩估算共用同一函数 ⇒ 必须逐字一致',
+      );
+
+      // 空白 provider = 不注入（字节回到接线前）
+      memorySectionProvider = (CoreAgent _, String _) => '   ';
+      expect(systemPromptWithWorkspace(agent, sessionId: 's1'), before);
+    });
+  });
 }
