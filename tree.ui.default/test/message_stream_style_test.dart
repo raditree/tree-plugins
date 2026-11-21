@@ -118,6 +118,34 @@ void main() {
     expect(find.text('这是我说的'), findsOneWidget);
   });
 
+  testWidgets('身份条只出现在整轮回复起始格（工具行开头也算）', (WidgetTester tester) async {
+    await pumpList(tester, <ChatMessage>[
+      textMessage(id: 'u1', role: 'user', content: '问题'),
+      textMessage(id: 'a1', role: 'agent', content: '第一段'),
+      textMessage(id: 'a2', role: 'agent', content: '第二段'),
+    ]);
+    expect(find.text('TREE'), findsOneWidget, reason: '一轮多段正文只顶一次身份条');
+
+    await pumpList(tester, <ChatMessage>[
+      textMessage(id: 'u2', role: 'user', content: '问题'),
+      ChatMessage(
+        id: 't1',
+        role: 'agent',
+        content: '',
+        timestamp: DateTime(2026, 10, 2, 21, 39),
+        kind: 'tool',
+        toolName: 'read',
+        toolArguments: const <String, dynamic>{'file_path': 'a.dart'},
+      ),
+      textMessage(id: 'a3', role: 'agent', content: '结论'),
+    ]);
+    expect(
+      find.text('TREE'),
+      findsOneWidget,
+      reason: '这一轮从工具行开始：身份条顶在工具行上方，正文不再重复',
+    );
+  });
+
   testWidgets('模型消息按 markdown 渲染（正文用 w500 与更大行距）',
       (WidgetTester tester) async {
     await pumpList(tester, <ChatMessage>[

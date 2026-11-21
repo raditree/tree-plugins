@@ -1630,12 +1630,24 @@ class _MessageListViewState extends State<_MessageListView> {
       return const SizedBox.shrink();
     }
     final Widget card = _buildMessageCard(context, index, message);
-    if (run == null || (!run.collapsed && index != run.head)) return card;
+    // 身份条挂在**整轮 assistant 回复的起始格**上（上面是用户消息或窗口顶），
+    // 而不是每条正文气泡各带一份：一轮里的工具/思考/正文读起来是一段。
+    final Widget? header =
+        _startsAssistantTurn(index, message) ? _buildTurnHeader(message) : null;
+    if (run == null || (!run.collapsed && index != run.head)) {
+      if (header == null) return card;
+      return Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: <Widget>[header, card],
+      );
+    }
     // 控制条两态同高 ⇒ 展开/收起的高度增量只发生在它下方（TC-COLLAPSE-01 的
     // 结构性保证）；折叠态的组首格只画控制条（组内消息行隐藏）。
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: <Widget>[
+        // 身份条在折叠组控制条**上方**：折叠态也必须看得到是谁在说话
+        ?header,
         Padding(
           padding: const EdgeInsets.only(bottom: 4),
           child: CollapsedRunRow(
@@ -1649,6 +1661,32 @@ class _MessageListViewState extends State<_MessageListView> {
         ),
         if (!run.collapsed) card,
       ],
+    );
+  }
+
+  /// 这一格是不是**整轮 assistant 回复的第一格**（往上找最近一条可见消息，
+  /// 是用户消息或没有 ⇒ 是新一轮）。未加载的空槽与不进主消息流的临时员工
+  /// 消息都跳过，避免它们把身份条的位置带偏。
+  bool _startsAssistantTurn(int index, ChatMessage message) {
+    if (message.isUser) return false;
+    final bool Function(ChatMessage message)? visible = widget.visible;
+    for (int i = index - 1; i >= 0; i--) {
+      final ChatMessage? previous = widget.slots[i];
+      if (previous == null) continue;
+      if (visible != null && !visible(previous)) continue;
+      return previous.isUser;
+    }
+    return true;
+  }
+
+  /// 一轮回复顶部的身份条：品牌标 + agent 名 + 这一轮起始消息的时间。
+  Widget _buildTurnHeader(ChatMessage message) {
+    return Padding(
+      padding: const EdgeInsets.only(bottom: 6),
+      child: _AgentTurnHeader(
+        name: widget.assistantName,
+        timestamp: message.timestamp,
+      ),
     );
   }
 
@@ -1692,10 +1730,7 @@ class _MessageListViewState extends State<_MessageListView> {
     } else {
       child = Padding(
         padding: const EdgeInsets.only(bottom: 12),
-        child: _MessageBubble(
-          message: message,
-          assistantName: widget.assistantName,
-        ),
+        child: _MessageBubble(message: message),
       );
     }
     if (showSubagentTag) {
@@ -1930,6 +1965,82 @@ class _SubagentTagBar extends StatelessWidget {
   }
 }
 
+/// 一整轮 assistant 回复顶部的身份条（品牌标 + agent 名 + 时间）。
+///
+/// 挂在**这一轮的第一格**上，而不是每条正文气泡各带一份；品牌标沿用
+/// [WelcomeMark] 的主题色渐变（不引入资源、随主题换色），名字为空时退回 TREE。
+class _AgentTurnHeader extends StatelessWidget {
+  const _AgentTurnHeader({required this.name, required this.timestamp});
+
+  /// agent 显示名（空 = 品牌名 TREE）
+  final String name;
+
+  /// 这一轮起始消息的时间
+  final DateTime timestamp;
+
+  @override
+  Widget build(BuildContext context) {
+    final ColorScheme cs = Theme.of(context).colorScheme;
+    final String shown = name.trim().isEmpty ? 'TREE' : name.trim();
+    return Row(
+      children: <Widget>[
+        Container(
+          width: 20,
+          height: 20,
+          alignment: Alignment.center,
+          decoration: BoxDecoration(
+            borderRadius: BorderRadius.circular(AppRadius.xs),
+            gradient: LinearGradient(
+              colors: WelcomeMark.gradientOf(cs),
+              begin: Alignment.topLeft,
+              end: Alignment.bottomRight,
+            ),
+          ),
+          child: const Text(
+            'T',
+            style: TextStyle(
+              fontSize: 11,
+              fontWeight: FontWeight.w800,
+              color: Colors.white,
+              height: 1,
+            ),
+          ),
+        ),
+        const SizedBox(width: 8),
+        Expanded(
+          child: Text(
+            shown,
+            maxLines: 1,
+            overflow: TextOverflow.ellipsis,
+            style: TextStyle(
+              fontSize: 12.5,
+              fontWeight: FontWeight.w700,
+              color: cs.onSurface,
+            ),
+          ),
+        ),
+        const SizedBox(width: 8),
+        Text(
+          _formatMessageTime(timestamp),
+          style: TextStyle(fontSize: 11, color: cs.onSurfaceVariant),
+        ),
+      ],
+    );
+  }
+}
+
+/// 消息时间戳文案：MM-dd HH:mm（跨年补年份）。
+String _formatMessageTime(DateTime t) {
+  final String mm = t.month.toString().padLeft(2, '0');
+  final String dd = t.day.toString().padLeft(2, '0');
+  final String hour = t.hour.toString().padLeft(2, '0');
+  final String minute = t.minute.toString().padLeft(2, '0');
+  final String date = t.year == DateTime.now().year
+      ? '$mm-$dd'
+      : '${t.year}-$mm-$dd';
+  return '$date $hour:$minute';
+}
+
 /// 单条消息气泡
 ///
 /// 用户消息：右对齐，中性底 + 1px 中性边框 + 大圆角，文字用 onSurface。
@@ -1947,10 +2058,7 @@ class _SubagentTagBar extends StatelessWidget {
 class _MessageBubble extends StatefulWidget {
   final ChatMessage message;
 
-  /// 顶部身份条上的名字（空 = 品牌名 TREE）
-  final String assistantName;
-
-  const _MessageBubble({required this.message, this.assistantName = ''});
+  const _MessageBubble({required this.message});
 
   @override
   State<_MessageBubble> createState() => _MessageBubbleState();
@@ -2153,10 +2261,6 @@ class _MessageBubbleState extends State<_MessageBubble>
                 crossAxisAlignment: CrossAxisAlignment.start,
                 mainAxisSize: MainAxisSize.min,
                 children: [
-                  if (!isUser) ...<Widget>[
-                    _buildAgentHeader(message),
-                    const SizedBox(height: 10),
-                  ],
                   if (message.attachments != null &&
                       message.attachments!.isNotEmpty) ...<Widget>[
                     _buildAttachments(),
@@ -2309,55 +2413,6 @@ class _MessageBubbleState extends State<_MessageBubble>
         content: Text('已复制全文'),
         duration: Duration(seconds: 1),
       ),
-    );
-  }
-
-  /// 模型卡片的顶部身份条：品牌标 + agent 名 + 时间（时间从底部挪到这里）。
-  ///
-  /// 品牌标沿用 [WelcomeMark] 的主题色渐变（不引入资源、随主题换色），
-  /// 名字为空时退回品牌名 TREE。
-  Widget _buildAgentHeader(ChatMessage message) {
-    final ColorScheme cs = Theme.of(context).colorScheme;
-    final String name =
-        widget.assistantName.trim().isEmpty ? 'TREE' : widget.assistantName.trim();
-    return Row(
-      children: <Widget>[
-        Container(
-          width: 20,
-          height: 20,
-          alignment: Alignment.center,
-          decoration: BoxDecoration(
-            borderRadius: BorderRadius.circular(AppRadius.xs),
-            gradient: LinearGradient(
-              colors: WelcomeMark.gradientOf(cs),
-              begin: Alignment.topLeft,
-              end: Alignment.bottomRight,
-            ),
-          ),
-          child: const Text(
-            'T',
-            style: TextStyle(
-              fontSize: 11,
-              fontWeight: FontWeight.w800,
-              color: Colors.white,
-              height: 1,
-            ),
-          ),
-        ),
-        const SizedBox(width: 8),
-        Text(
-          name,
-          maxLines: 1,
-          overflow: TextOverflow.ellipsis,
-          style: TextStyle(
-            fontSize: 12.5,
-            fontWeight: FontWeight.w700,
-            color: cs.onSurface,
-          ),
-        ),
-        const Spacer(),
-        _buildTime(message),
-      ],
     );
   }
 
