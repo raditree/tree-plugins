@@ -187,7 +187,8 @@ tree.agent 的 agent / 工具在 SSH 工作空间上跑时，**不能**再落到
   - `ssh.file.read` / `write` / `list` / `grep` / `delete` / `mkdir` / `writeBytes` / `rename`：
     参数与返回**逐条对齐** `local_executor` 的 `local.file.*`（路径一律是**工作空间内相对路径**，
     插件拼上远端根并做越界校验，再翻译成 `fs.*`；`file.read` 的分块拉取 / 行切片 /
-    512 KiB 截断 / 二进制 base64 与 `local_executor` 同口径）；
+    512 KiB 截断 / 二进制 base64 与 `local_executor` 同口径，**文本模式也回 `size`**
+    （上层靠它区分「空文件」与「非 UTF-8 的二进制」，两边必须同时有）；
     - `read{raw:true, offset, length}`：**分块下载通道**，二进制原样回 `{base64, offset, size, eof}`，
       不受文本模式 8 MiB 上限约束（files 插件的大文件下载 / PDF 头尾定读走这条）；
     - `writeBytes{append:true}`：分块写的后续块（首块截断重建）；

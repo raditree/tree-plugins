@@ -369,6 +369,9 @@ class LocalExecutor {
         cappedBySize || content.length > _kMaxReadTextChars;
     return <String, dynamic>{
       'path': _relative(root, path),
+      // 字节数：调用方要靠它区分「空文件」与「非 UTF-8 的二进制」
+      // （2026-11-21：一张 11 KB 的 PNG 因为这里没有 size 被上层报成了空文件）。
+      'size': size,
       'content': content.length > _kMaxReadTextChars
           ? content.substring(0, _kMaxReadTextChars)
           : content,

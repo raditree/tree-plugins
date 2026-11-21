@@ -106,7 +106,8 @@ class StationToolRunner implements ToolRunner {
   List<ToolSpec> _buildSpecs() => <ToolSpec>[
         ToolSpec(
           name: 'read',
-          description: '读取工作空间内的文件（相对路径；可指定起始行与行数）。',
+          description: '读取工作空间内的文本文件（相对路径；可指定起始行与行数）。'
+              '二进制文件不返回内容，会如实说明字节数与非文本。',
           parameters: <String, dynamic>{
             'type': 'object',
             'properties': <String, dynamic>{
@@ -329,8 +330,39 @@ class StationToolRunner implements ToolRunner {
         'line_count': invocation.arguments['line_count'],
     }, scope);
     final String text = (result['content'] ?? '').toString();
-    if (text.isEmpty) return ToolOutcome('（空文件）$path');
-    return ToolOutcome(text);
+    final int? size = (result['size'] as num?)?.toInt();
+    final int totalLines = (result['total_lines'] as num?)?.toInt() ?? 0;
+    final int startLine = (result['start_line'] as num?)?.toInt() ?? 1;
+    final String sizeText = size == null ? '' : '$size 字节';
+    if (text.isNotEmpty) {
+      if (result['truncated'] != true) return ToolOutcome(text);
+      // 截断必须明说：模型拿到半篇却以为读全了，比直接报错更坑
+      return ToolOutcome(
+        '$text\n\n…（已截断：文件共 $totalLines 行'
+        '${size == null ? '' : ' / $sizeText'}，本次只回了一段；'
+        '接着读请用 start_line / line_count 分段取）',
+      );
+    }
+    // **「没有文本」不等于「空文件」**（2026-11-21 的真实事故：一张 11 KB 的 PNG
+    // 被报成「（空文件）」，于是 agent 对用户说"这文件读出来是空的"）。执行站对
+    // 非 UTF-8 的内容把字节放在 base64 里、`content` 留空；`start_line` 越过末尾
+    // 也是同一种形态（`content` 空、`total_lines` 有值）。三种情况必须分开说，
+    // 否则错的是**提示本身**——模型会照着假信息继续往下编。
+    if (result['base64'] != null) {
+      return ToolOutcome(
+        '（二进制文件，未按文本显示）$path：'
+        '${size == null ? '' : '$sizeText，'}它不是空文件——内容是二进制'
+        '（图片 / 压缩包 / 可执行文件等，UTF-8 解不出来），read 只读文本。'
+        '要看内容请换能处理它的工具（例如终端里的相应命令）。',
+      );
+    }
+    if (size == 0) return ToolOutcome('（空文件）$path：0 字节');
+    return ToolOutcome(
+      '（没有可读文本）$path：文件共 $totalLines 行'
+      '${size == null ? '' : ' / $sizeText'}，本次从第 $startLine 行开始读 ⇒ 越界。'
+      '把 start_line 改小（或省略）再读。',
+      isError: true,
+    );
   }
 
   Future<ToolOutcome> _write(

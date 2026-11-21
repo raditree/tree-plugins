@@ -313,6 +313,8 @@ Future<int> selfTest() async {
     );
     check.check(read['content'], 'hello\nworld\n', 'local.file.read 读回内容');
     check.check(read['total_lines'], 3, 'local.file.read 总行数');
+    // 文本模式也要回字节数：上层靠它把「空文件」与「非 UTF-8 的二进制」分开。
+    check.check(read['size'], 12, 'local.file.read 返回字节数');
 
     final Map<String, dynamic> listed = await run(
       'local.file.list',

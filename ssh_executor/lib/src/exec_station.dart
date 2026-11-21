@@ -458,6 +458,9 @@ class SshWorkspaceExecutor {
         read.truncatedByCap || content.length > _kMaxReadTextChars;
     return <String, dynamic>{
       'path': _relativePath(lease, path),
+      // 与本机侧同口径：文本模式也回文件字节数，上层靠它区分
+      // 「空文件」与「非 UTF-8 的二进制」（见 docs/exec_station_contract.md §2.2）。
+      'size': (stat['size'] as num?)?.toInt() ?? 0,
       'content': content.length > _kMaxReadTextChars
           ? content.substring(0, _kMaxReadTextChars)
           : content,

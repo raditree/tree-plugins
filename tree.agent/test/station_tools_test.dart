@@ -342,6 +342,110 @@ void main() {
     });
   });
 
+  group('read：「没有文本」不等于「空文件」', () {
+    // 2026-11-21 的真实事故：一张 11 KB 的 PNG 被 read 报成「（空文件）」，
+    // agent 于是对用户说"这文件读出来是空的"。执行站对非 UTF-8 的内容把字节放
+    // 在 base64 里、content 留空；start_line 越过末尾也是同一种形态。三种情况
+    // 必须分开说，否则错的是**提示本身**。
+    StationToolRunner runnerReturning(Map<String, dynamic> payload) =>
+        StationToolRunner(
+          client: (String command, Map<String, dynamic> arguments,
+                  Map<String, dynamic> scope) =>
+              Future<Map<String, dynamic>>.value(payload),
+          scopeFor: (String agentId, String sessionId) => <String, dynamic>{
+            'agent_id': agentId,
+            'mode_key': 'local',
+          },
+        );
+
+    Future<ToolOutcome> readWith(Map<String, dynamic> payload) =>
+        runnerReturning(payload).run(
+          const ToolInvocation(
+            id: 'r1',
+            name: 'read',
+            arguments: <String, dynamic>{'path': '.input/a.png'},
+            agentId: 'agt',
+            sessionId: 'session_default',
+          ),
+        );
+
+    test('二进制（PNG）：说清是二进制与字节数，绝不再说「空文件」', () async {
+      final ToolOutcome outcome = await readWith(<String, dynamic>{
+        'path': '.input/a.png',
+        'size': 11047,
+        'content': '',
+        'total_lines': 0,
+        'start_line': 1,
+        'truncated': false,
+        'base64': 'iVBORw0KGgo=',
+      });
+      expect(outcome.isError, isFalse, reason: outcome.content);
+      expect(outcome.content, contains('二进制'));
+      expect(outcome.content, contains('11047 字节'));
+      expect(outcome.content, contains('不是空文件'));
+      expect(
+        outcome.content,
+        isNot(contains('（空文件）')),
+        reason: '模型会照着假信息继续往下编，这条不许回退',
+      );
+    });
+
+    test('真正的空文件：保留「（空文件）」，并给出 0 字节', () async {
+      final ToolOutcome outcome = await readWith(<String, dynamic>{
+        'path': '.self/empty.md',
+        'size': 0,
+        'content': '',
+        'total_lines': 0,
+        'start_line': 1,
+        'truncated': false,
+      });
+      expect(outcome.content, contains('（空文件）'));
+      expect(outcome.content, contains('0 字节'));
+    });
+
+    test('start_line 越过末尾：报越界并要求改小，不叫空文件', () async {
+      final ToolOutcome outcome = await readWith(<String, dynamic>{
+        'path': '.self/big.md',
+        'size': 9000,
+        'content': '',
+        'total_lines': 520,
+        'start_line': 520,
+        'truncated': false,
+      });
+      expect(outcome.isError, isTrue);
+      expect(outcome.content, contains('越界'));
+      expect(outcome.content, contains('520 行'));
+      expect(outcome.content, isNot(contains('（空文件）')));
+    });
+
+    test('只读到一段（truncated）：如实标注行数与字节数', () async {
+      final ToolOutcome outcome = await readWith(<String, dynamic>{
+        'path': '.self/big.md',
+        'size': 4096,
+        'content': 'a\nb\n',
+        'total_lines': 900,
+        'start_line': 1,
+        'truncated': true,
+      });
+      expect(outcome.content, startsWith('a\nb\n'));
+      expect(outcome.content, contains('已截断'));
+      expect(outcome.content, contains('900 行'));
+      expect(outcome.content, contains('4096 字节'));
+    });
+
+    test('正常读到文本：原样返回，不加任何包装', () async {
+      final ToolOutcome outcome = await readWith(<String, dynamic>{
+        'path': '.self/a.md',
+        'size': 5,
+        'content': 'hello',
+        'total_lines': 1,
+        'start_line': 1,
+        'truncated': false,
+      });
+      expect(outcome.content, 'hello');
+    });
+  });
+
   test('grep / terminal：回包格式化成模型可读文本', () async {
     final StationToolRunner runner = runnerFor();
     final ToolOutcome grep = await runner.run(

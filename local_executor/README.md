@@ -11,7 +11,7 @@
 | 命令 | 作用 |
 | --- | --- |
 | `local.lease.register` | 登记本机工作空间（`{dir, local_lease_id?}`）→ `{lease_id, root}` |
-| `local.file.read` | 读文本/二进制（二进制回 base64；`raw/offset/length` 分块） |
+| `local.file.read` | 读文本/二进制（**两种模式都回 `size` 字节数**；二进制另回 base64；`raw/offset/length` 分块） |
 | `local.file.write` | 写文本（自动建父目录） |
 | `local.file.list` | 列目录（可限深度/条数，另回 `details`） |
 | `local.file.grep` | 正则/字面搜索 |
@@ -24,6 +24,10 @@
 调用方（tree.agent）**先发 `local.lease.register` 登记 `{dir}`**，之后每条命令带
 `local_lease_id`。**`root` 只来自插件自己的租约表**：arguments 里塞进来的
 `root` / `workspace_root` 一律忽略（自检里有一条钉子专门注入假 `root` 证明它不生效）。
+
+`file.read` 的文本模式**必带回文件字节数 `size`**（与 `ssh_executor` 同口径）：非 UTF-8 的
+内容只回 `base64`、`content` 为空，调用方必须靠 `size` 才分得清「空文件」与「二进制」——
+少了这一格，上层就会把一张 11 KB 的 PNG 报成「（空文件）」（2026-11-21 的真实事故）。
 
 命令名带 `local.` 前缀是**必须的**：核心 `station/command` 按命令名**全局**查执行站，
 `ssh_executor` 用同后缀的 `ssh.*`，无前缀的同名会被核心拒绝。

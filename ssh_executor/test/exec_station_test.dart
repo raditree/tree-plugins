@@ -401,6 +401,8 @@ void main() {
     expect(result['start_line'], 2);
     expect(result['truncated'], isFalse);
     expect(result['path'], 'notes/a.txt');
+    // 文本模式也回字节数（与本机侧同口径）：上层据此区分空文件与二进制
+    expect(result['size'], 12);
     expect(agent.calls.every((call) => call.connId == 'conn-1'), isTrue);
   });
 
@@ -413,6 +415,7 @@ void main() {
     );
     expect(result['base64'], '//4=');
     expect(result['content'], '');
+    expect(result['size'], 2, reason: '二进制也要给字节数：上层才能说"不是空文件"');
   });
 
   test('file.read{raw}：分块通道（offset/length/eof）不受文本上限约束', () async {

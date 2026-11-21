@@ -79,6 +79,13 @@ tree.agent 发一次 `local.lease.register {dir}` 登记工作空间，后续命
 **租约表在执行器那边**（契约 §8.3）：核心不再持有 `workspace/register` 那套簿记，也不再
 往 arguments 里注入 `root`。
 
+**`read` 的提示必须如实**（2026-11-21）：执行站对非 UTF-8 的内容只回 `base64`、`content` 为空，
+`start_line` 越过末尾也是同一种形态。工具层不许把「没有文本」一律说成「（空文件）」——
+那样模型会拿假信息继续编（当时它就是这么对用户说「这张 png 读出来是空的」）。三种情况分开说：
+二进制 ⇒ 说明字节数与「不是空文件」；`size == 0` ⇒ 才是空文件；其余 ⇒ 报 `start_line` 越界；
+另外 `truncated` 必须在正文后如实标注（半篇当全篇比报错更坑）。钉子见
+`test/station_tools_test.dart` 的「「没有文本」不等于「空文件」」一组。
+
 SSH：tree.agent 在 SSH 模式先向 `ssh_executor` 自建站
 （`plugin.ssh_executor.execute.ssh_workspace`）发 `ssh.lease.register` 取远端根，随后
 **只换前缀**：`local.file.*` / `local.exec.command` → `ssh.file.*` / `ssh.exec.command`，
