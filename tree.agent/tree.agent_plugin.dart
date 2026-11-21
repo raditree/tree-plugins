@@ -1303,7 +1303,7 @@ Future<int> selfTest() async {
       'models-info：覆盖项',
       actual: '${infoBody['overrides']}',
     );
-    // P2 工具白名单：未配置 = null（全量默认）；目录是内置 8 项、全部可用。
+    // P2 工具白名单：未配置 = null（全量默认）；目录是内置 9 项、全部可用。
     check.that(
       infoBody.containsKey('tool_policy') && infoBody['tool_policy'] == null,
       'models-info：tool_policy 缺省 = null',
@@ -1313,8 +1313,8 @@ Future<int> selfTest() async {
         infoBody['tool_catalog'] as List<dynamic>? ?? const <dynamic>[];
     check.that(
       catalog.map((dynamic e) => '${(e as Map)['name']}').join(',') ==
-          'read,write,list,grep,terminal,edit,spec,tool_runs',
-      'models-info：工具目录 = 内置 8 项',
+          'read,write,list,grep,terminal,edit,spec,memory,tool_runs',
+      'models-info：工具目录 = 内置 9 项',
       actual: '${catalog.map((dynamic e) => '${(e as Map)['name']}').toList()}',
     );
     check.that(
@@ -1327,8 +1327,8 @@ Future<int> selfTest() async {
       actual: '$catalog',
     );
     check.that(
-      (infoBody['tool_groups'] as List<dynamic>?)?.length == 6,
-      'models-info：工具分组 6 组',
+      (infoBody['tool_groups'] as List<dynamic>?)?.length == 7,
+      'models-info：工具分组 7 组',
       actual: '${infoBody['tool_groups']}',
     );
 
