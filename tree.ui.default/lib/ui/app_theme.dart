@@ -156,9 +156,11 @@ class AppTheme {
         radius: const Radius.circular(AppRadius.pill),
       ),
       chipTheme: ChipThemeData(shape: const StadiumBorder()),
-      // 文字选区仍带主题色（属"选中"类），与用户消息块区分开。
+      // 文字选区跟主题色走（属"选中"类），但**半透明**：不透明色块把底下
+      // 的字压成剪影，是"老"的根源（用户 2026-11-21：「这个看上去好老啊」）。
+      // 一层 20% 的深主色既看得见选中范围，又不吃掉正文与行距。
       textSelectionTheme: TextSelectionThemeData(
-        selectionColor: ThemeService.deriveContainerLight(accent),
+        selectionColor: deep.withValues(alpha: 0.20),
         selectionHandleColor: deep,
       ),
       useMaterial3: false,
@@ -255,10 +257,12 @@ class AppTheme {
         radius: const Radius.circular(AppRadius.pill),
       ),
       chipTheme: ChipThemeData(shape: const StadiumBorder()),
-      // 深色模式下用 cyan 选区，避免与绿色主色/深色背景隐形。
-      textSelectionTheme: const TextSelectionThemeData(
-        selectionColor: Color(0xFF4DD0E1),
-        selectionHandleColor: Color(0xFF00ACC1),
+      // 深色下也跟主题色走、同样半透明：原来那块 `#4DD0E1` 不透明高饱和青
+      // 覆盖整段正文，观感像十年前的选区（用户 2026-11-21 的截图）。薄涂 30%
+      // 在深灰底上够醒目，也不会把字吃掉；手柄仍用实色（要能拖得住）。
+      textSelectionTheme: TextSelectionThemeData(
+        selectionColor: accent.withValues(alpha: 0.30),
+        selectionHandleColor: accent,
       ),
       useMaterial3: false,
     );

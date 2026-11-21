@@ -12,8 +12,9 @@ import 'package:tree_ui_default/ui/widgets/message_list.dart';
 /// 验证改造后：
 /// - 助手消息 markdown 段落/代码块可框选复制（Ctrl+C 写入剪贴板）；
 /// - 用户消息 SelectableText 可框选复制；
-/// - 助手消息 hover 显示「复制全文」按钮，点击复制完整 markdown 原文并提示；
-/// - 流式输出中不显示复制按钮。
+/// - 助手消息 hover 显示「复制」键，点击复制完整 markdown 原文，键就地翻成
+///   「已复制」（不再弹 SnackBar），1.4s 后自己复位；
+/// - 流式输出中不显示复制键。
 void main() {
   const String mdContent = '第一段文字内容AAAA用于选择测试。\n\n第二段文字内容BBBB用于选择测试。';
   const String mdCode = '普通段落文字DDDD。\n\n```dart\nfinal int codeAAA = 1;\n```\n\n结尾段落EEEE。';
@@ -159,26 +160,34 @@ void main() {
     expect(clipboardText, contains('用户消息内容'));
   });
 
-  desktopTest('助手消息：hover 显示「复制全文」按钮，点击复制完整原文', (WidgetTester tester) async {
+  desktopTest('助手消息：hover 显示「复制」键，点击复制完整原文并就地在键上反馈',
+      (WidgetTester tester) async {
     installClipboardMock(tester);
     await tester.pumpWidget(listOf(<ChatMessage>[agentMsg(mdContent)]));
     await tester.pumpAndSettle();
 
-    // 未 hover：按钮不显示
+    // 未 hover：键不显示
     expect(find.text('复制'), findsNothing);
 
     final TestGesture g = await hoverOn(tester, textWith('第一段').first);
-    expect(find.text('复制'), findsOneWidget, reason: 'hover 后应显示复制按钮');
+    expect(find.text('复制'), findsOneWidget, reason: 'hover 后应显示复制键');
 
     await tester.tap(find.text('复制'));
     await tester.pump();
     await tester.pump(const Duration(milliseconds: 100));
 
     expect(clipboardText, mdContent, reason: '应复制完整 markdown 原文');
-    expect(find.text('已复制全文'), findsOneWidget, reason: '应提示已复制');
+    expect(find.text('已复制'), findsOneWidget,
+        reason: '反馈落在键自己身上（不弹 SnackBar 盖正文）');
+    expect(find.text('复制'), findsNothing, reason: '同一时刻只画一个标签');
+
+    // 1.4s 后自己复位（不断言"永远显示"：键是动作入口，不是状态展示）
+    await tester.pump(const Duration(milliseconds: 1600));
+    expect(find.text('复制'), findsOneWidget, reason: '复位后又能再复制一次');
+    expect(find.text('已复制'), findsNothing);
 
     await g.removePointer();
-    await tester.pumpAndSettle(); // 等 SnackBar 计时结束，避免遗留 timer
+    await tester.pumpAndSettle();
   });
 
   desktopTest('流式输出中不显示「复制全文」按钮', (WidgetTester tester) async {

@@ -38,6 +38,12 @@ void main() {
       expect(isNeutral(cs.onSurfaceVariant), isTrue, reason: '次要文字');
       expect(isNeutral(theme.dividerColor), isTrue, reason: '分割线');
       expect(isNeutral(cs.outline), isTrue, reason: '默认描边');
+      expect(isNeutral(cs.outlineVariant), isTrue, reason: '细分隔线');
+      expect(
+        cs.outlineVariant,
+        AppTheme.neutralBorder,
+        reason: '不传时 ColorScheme 会回退到 onBackground（纯白）',
+      );
       expect(isNeutral(theme.appBarTheme.backgroundColor!), isTrue, reason: 'AppBar 底');
       expect(
         isNeutral(theme.appBarTheme.foregroundColor!),
@@ -93,6 +99,12 @@ void main() {
       expect(isNeutral(cs.onSurfaceVariant), isTrue, reason: '次要文字');
       expect(isNeutral(theme.dividerColor), isTrue, reason: '分割线');
       expect(isNeutral(cs.outline), isTrue, reason: '默认描边');
+      expect(isNeutral(cs.outlineVariant), isTrue, reason: '细分隔线');
+      expect(
+        cs.outlineVariant,
+        AppTheme.lightBorder,
+        reason: '不传时 ColorScheme 会回退到 onBackground（纯黑）',
+      );
       expect(isNeutral(theme.appBarTheme.backgroundColor!), isTrue, reason: 'AppBar 底');
     });
 
@@ -113,6 +125,34 @@ void main() {
         isNeutral((enabled! as OutlineInputBorder).borderSide.color),
         isTrue,
       );
+    });
+  });
+
+  group('文字选区：跟主题色，但半透明薄涂', () {
+    /// 用户 2026-11-21 的截图「这个看上去好老啊」：选区是一整块不透明高饱和青，
+    /// 把正文压成剪影。口径：选区 = 主题色 + 半透明（0.15~0.45 之间），
+    /// 既看得见选中范围，也不吃掉正文与行距。
+    void expectSoftTint(Color selection, Color hue, String label) {
+      expect(selection.a, lessThan(1.0), reason: '$label：必须半透明');
+      expect(selection.a, greaterThan(0.15), reason: '$label：太淡就看不见选中范围');
+      expect(
+        selection.withValues(alpha: 1.0),
+        hue,
+        reason: '$label：色相跟主题色走（不再写死 cyan）',
+      );
+    }
+
+    test('深色：主题色三成，手柄仍是实色', () {
+      final ThemeData theme = AppTheme.dark(accent);
+      expectSoftTint(theme.textSelectionTheme.selectionColor!, accent, '深色选区');
+      expect(theme.textSelectionTheme.selectionHandleColor, accent);
+    });
+
+    test('浅色：深主色两成，手柄仍是实色', () {
+      final ThemeData theme = AppTheme.light(accent);
+      final Color deep = ThemeService.deriveDeep(accent);
+      expectSoftTint(theme.textSelectionTheme.selectionColor!, deep, '浅色选区');
+      expect(theme.textSelectionTheme.selectionHandleColor, deep);
     });
   });
 }
