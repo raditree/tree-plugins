@@ -80,6 +80,12 @@
     用户消息是**中性气泡**（中性底 `#2D2D2D` / 浅色 `#EEEEEE` + 1px 中性边框 + 圆角 16，右下角收一档到 6：
     聊天气泡的收角，文字走正文色）；绿色只留在交互态（工具/思考行悬停与选中、发送按钮、聚焦环、
     文字选区，见下文「主题中性化」）；
+    **选择是一整棵树**（用户 2026-11-21：「同一个 markdown 渲染块被割裂开了」）：
+    [markdown_view.dart](ui/widgets/markdown_view.dart) 不再用 markdown 包自带的
+    `selectable: true`（那是「每块一个 `SelectableText`」，跨块拖选在块边界就断、复制只拿到半截），
+    改成 `selectable: false` + 外层一个 `SelectionArea`——段落 / 标题 / 引用 / 表格 / 代码块
+    同属一个选区，一次拖到哪选到哪，Ctrl+C 也是整段；代码块因此用 `Text.rich` 而不是自建
+    `SelectableText`（自建会在选择树里另立一块）。链接点击不受影响（有真点击用例钉住）。
     工具调用一行 =「中文标签 + 关键参数（等宽）」+ 行尾增量（编辑 / 写入按行数给 `+N -M`）、转圈或箭头；
     **临时员工**（`subagent`）的消息与工具行在**这一段开头**画一条标记「临时员工「名」 · 层级 N」
     （[ui/models/message.dart](ui/models/message.dart) 的 `subagentId` / `subagentName` / `subagentParentId` /
@@ -194,8 +200,10 @@
     悄悄在本机给远端 agent 起一个终端。关面板 / 换 agent / 断连都会把 shell 收掉。
     **右下角那个圆键是两态的**（用户 2026-10-04）：agent **正在生成且输入框为空**时它是
     **停止键**（实心圆 + 白色圆角方块，[ui/widgets/stop_button.dart](ui/widgets/stop_button.dart)），
-    一开始打字就换回发送键——发送本身就意味着"中止在途那一轮并另起一轮"，没必要先停再发；
-    成员面板的输入行同一个口径（在那里顺手暂停 teammates）。
+    一开始打字就换回发送键。生成中按发送**不立刻发**（用户 2026-11-21「做等待发送槽」）：
+    消息先进输入框上方的**等待发送槽**（显示「等待发送 · 预览 · ~token」，可「取出修改」或
+    取消），等这一轮跑完（可插入时机）再由面板真正发出去；成员面板的输入行同一个两态键口径
+    （在那里顺手暂停 teammates）。
     （会话历史的**窗口化加载**——滑到哪加载哪、限制缓存长度、滑块按全局下标算、"回到底部"直接重载——
     见不变量 19。）
     **回滚缓冲**：主屏整屏滚动时被顶出去的行进历史（上限 2000 行；备用屏与滚动区域内部的滚动不进——
@@ -761,6 +769,9 @@ flutter test                 # 仓库根的 test/：组件 + 假核心 HTTP/WS �
 `test/terminal_selection_test.dart`（终端选区纯逻辑：反向拖拽规范化、单行 / 多行 / 跨历史与当前屏、行尾空格裁掉、宽字符两半合一个字、
 越界与空表夹住不抛、`columnsIn` 的首行 / 中间行 / 末行区间）、
 `test/composer_primary_action_test.dart`（右下角那个键两态：生成中且空 = 停止键并回调、一开始打字换回发送键、删空转回、不在生成中始终是发送键、没接停止回调就不显示）、
+`test/message_panel_pending_send_test.dart`（等待发送槽：生成中按发送**一个请求都不发**、消息进槽；agent_status 报空闲后才真正 POST 一次；
+取消后空闲也不发）、
+`test/message_input_test.dart` 里的「等待发送槽」组（槽内的「等待发送 · 预览 · ~token」、点 × 取消、「取出修改」把正文与附件接回输入框且不覆盖已有草稿）、
 `test/terminal_send_command_test.dart`（`#TSend`：引号 / 裸文本 / `@路径` / 混写 / 带空格路径的解析，以及按键拦截的吞与补发：整行扣住、发现不是指令时原样补发、退格只吃本地缓存、其它按键前先补发、`#TSend` 单独一行 = 空指令）、
 `test/terminal_panel_test.dart`（终端面板：打开就发 `terminal_open` 与尺寸并抢焦点、ready 显示 shell/cwd、
 输出进缓冲、键盘译码（回车 / 方向键 / Ctrl+C）、Ctrl+J 交给外层、error 与 exit 的显示、别的会话 id 的帧被丢、

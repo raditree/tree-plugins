@@ -2369,10 +2369,11 @@ class _MessageBubbleState extends State<_MessageBubble>
       );
     }
     // agent 消息渲染 markdown（模型输出默认 markdown 格式）
-    // - selectable: true → 段落/代码块内可任意框选复制（Flutter 3.7 下
-    //   SelectionArea 无法选择 flutter_markdown 输出的 RichText，故启用
-    //   markdown 自带选择模式；跨段落一次性拖选不受支持）
-    // - hover 显示「复制全文」按钮（跨段落整条复制兜底）
+    // - 选择由 MarkdownView 外层的 SelectionArea 负责：**一条消息是一个选区**，
+    //   段落 / 标题 / 代码块 / 表格一次拖到底都能选中（老实现是每块一个
+    //   SelectableText，跨块拖选会在块边界断掉——用户 2026-11-21：
+    //   「同一个 markdown 渲染块被割裂开了」）
+    // - hover 显示「复制」键（整条原文一次复制，见底部动作行）
     return _buildMarkdownContent(message, textColor);
   }
 
@@ -2388,7 +2389,7 @@ class _MessageBubbleState extends State<_MessageBubble>
   ///
   /// 排版与代码块口径统一在 [MarkdownView]：标题层级、表格、引用、代码块
   /// 语言条 / 复制键 / 着色，以及正文里的工作区路径可点击；`selectable` 默认开着
-  /// ⇒ 段落 / 代码块内可框选复制（跨段落整条复制用底部的「复制」键）。
+  /// ⇒ 整条消息是一个连续选区（跨段落、跨代码块都能一次拖选）。
   Widget _buildMarkdownContent(ChatMessage message, Color textColor) {
     return MarkdownView(
       data: message.content,

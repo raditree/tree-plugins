@@ -64,9 +64,14 @@ class MarkdownView extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final ColorScheme cs = Theme.of(context).colorScheme;
-    return MarkdownBody(
+    final Widget body = MarkdownBody(
       data: data,
-      selectable: selectable,
+      // **选择交给外层 [SelectionArea]，不交给 markdown 包**：包里的
+      // `selectable: true` 是"每块一个 `SelectableText`"（段落一块、标题一块、
+      // 代码块一块），一次拖拽跨块时只有起点那块被选中——表现就是"同一个 markdown
+      // 渲染块被割裂开"、复制也只拿到半截（用户 2026-11-21 的截图）。
+      // SelectionArea 是一棵选择树：段落 / 标题 / 代码块 / 表格都在同一个选区里。
+      selectable: false,
       styleSheet: _styleSheetFor(
         context,
         fontSize: bodyFontSize,
@@ -93,6 +98,8 @@ class MarkdownView extends StatelessWidget {
         color: checked ? cs.primary : cs.outline,
       ),
     );
+    if (!selectable) return body;
+    return SelectionArea(child: body);
   }
 
   /// 打开链接：工作区文件 → 右栏；其它 http(s) 链接维持原样（本仓没有外部打开器）。
@@ -413,7 +420,9 @@ class _CodeBlockCardState extends State<_CodeBlockCard> {
             controller: _hScroll,
             scrollDirection: Axis.horizontal,
             padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
-            child: SelectableText.rich(span),
+            // 用 `Text.rich` 而不是自己 `SelectableText`：代码块要跟正文**同一个
+            // 选区**（自己起 SelectableText 会在选择树里另立一块，选区跨到它就断）。
+            child: Text.rich(span),
           ),
         ),
       ],

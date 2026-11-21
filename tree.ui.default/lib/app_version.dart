@@ -13,7 +13,8 @@ import 'io/core_attachment.dart';
 /// 2026-11-10：pubspec 已在 S5 升到 `1.0.6+1`，常量同步（发版前审查修复漂移）。
 /// 2026-11-11：产线创建配置页 + 中栏工作台（切片 2/3）⇒ 升 `1.0.8`。
 /// 2026-11-21：消息卡片改现代外观（复制键落到底部动作行 + 选区半透明）⇒ 升 `1.0.16`。
-const String kAppVersion = '1.0.16';
+/// 2026-11-21：Markdown 选择改一棵树（SelectionArea）⇒ 升 `1.0.17`。
+const String kAppVersion = '1.0.17';
 
 /// 应用构建号（pubspec `version:` 的 `+` 后半段，同一处测试钉住）。
 ///

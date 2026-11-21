@@ -33,11 +33,22 @@ void main() {
       }
     }
 
+    // 选择交给外层 SelectionArea 之后，块内文本是 `Text.rich` / `RichText`，
+    // 不再是每块一个 SelectableText——两种都要收集（老形态留着不影响）。
     for (final SelectableText text in tester.widgetList<SelectableText>(
       find.byType(SelectableText),
     )) {
       final InlineSpan? span = text.textSpan;
       if (span != null) walk(span);
+    }
+    for (final Text text in tester.widgetList<Text>(find.byType(Text))) {
+      final InlineSpan? span = text.textSpan;
+      if (span != null) walk(span);
+    }
+    for (final RichText text in tester.widgetList<RichText>(
+      find.byType(RichText),
+    )) {
+      walk(text.text);
     }
     return out;
   }
@@ -120,6 +131,21 @@ void main() {
     await tester.pump();
     expect(FileOpenRequest.instance.path, 'docs/pluginization/recon.md');
     expect(FileOpenRequest.instance.revision, before + 1);
+  });
+
+  testWidgets('SelectionArea 里链接仍能真点开（不是直接调 recognizer）',
+      (WidgetTester tester) async {
+    final int before = FileOpenRequest.instance.revision;
+    // 整段就是这一个链接：点组件中心必然落在链接上
+    await pumpMarkdown(tester, '[work-log](work-log.md)', baseDir: 'docs');
+    await tester.tap(find.text('work-log', findRichText: true));
+    await tester.pumpAndSettle();
+    expect(
+      FileOpenRequest.instance.revision,
+      before + 1,
+      reason: 'SelectionArea 不能把链接的 tap 吃掉（点开文件是主流程）',
+    );
+    expect(FileOpenRequest.instance.path, 'docs/work-log.md');
   });
 
   testWidgets('Markdown 相对链接按基准目录解析', (WidgetTester tester) async {
