@@ -272,6 +272,10 @@ class MessageWindow {
   /// 已加载消息的 id → 全局下标（放置/追加时维护，淘汰时移除）。
   final Map<String, int> _indexById = <String, int>{};
 
+  /// 最近一次 [evict] 淘汰掉的下标（按升序）。面板按它在视口哪一侧来判断
+  /// 该发哪种补偿信号（见 `MessagePanel._evictFarSlots`）。
+  final List<int> lastEvicted = <int>[];
+
   /// 槽位表长度 = 这份会话流一共多少条（0 = 还没拉过历史）。
   int get total => _slots.length;
 
@@ -491,6 +495,7 @@ class MessageWindow {
     final int tail = keepTail ?? tailKeep;
     final int tailFrom = _slots.length - tail;
     int removed = 0;
+    lastEvicted.clear();
     for (int i = 0; i < _slots.length; i++) {
       final ChatMessage? m = _slots[i];
       if (m == null) continue;
@@ -507,6 +512,7 @@ class MessageWindow {
       if (m.isStreaming || m.toolRunning) continue;
       _slots[i] = null;
       _indexById.remove(m.id);
+      lastEvicted.add(i);
       removed++;
     }
     return removed;

@@ -10,9 +10,14 @@
 //     会让内容总高在一帧里变上万像素，`pixels` 跟着补偿是**正确**行为，用户看到的是
 //     那一格有没有被推走。**必须量布局那一帧**：帧后校正（`_retryShift` /
 //     `_assertShiftTarget`）虽然最终把位置摆对，但中间那一帧已经画给用户看了。
-//     顶/底各一屏内不判（那里 pixels 会被估算范围夹住，补偿没有落点）。
 //  ② **拇指不异常抖动**：均匀滚动下，拇指相邻帧的位移 ≤ 8px、长度变化 ≤ 2px，
 //     且方向不反复。
+//  ③ 顶/底**各一屏内只做诊断、不判**：那一带 `pixels` 会被 `maxScrollExtent` 的
+//     **估算**夹住（SDK `RenderSliverList.estimateMaxScrollOffset` =
+//     "末尾已布局偏移 + 已建子项平均高 × 剩余条数"，长正文/短工具混排时单帧能差上万），
+//     夹住时"内容位移 = 步长"不成立。实测 120px 步进 2028 次采样里 2 条（距底 264 /
+//     顶后第 1 步），40px 步进 5011 次里 2 条（都在距底 0）；要彻底消掉得给 sliver 一个
+//     稳定估算（自定义 `RenderSliverList.estimateMaxScrollOffset`），另立事项。
 //
 // 这条用例是"长工具组折叠 + 窗口化懒加载"的压力闸门，钉住的四处修法：
 //  · **坐标口径**改成"真正与视口相交的显示行"（`MessageList._visibleRangeFromRenderTree`）：
@@ -24,7 +29,11 @@
 //    换成折叠组员时，屏幕内容不动但"视口顶那一格"的全局下标会一次跳几十格；
 //  · **"整段在视口上方"的补页有兜底锚点**（`_resolveShiftAbove(aboveOnly: true)`）：
 //    长正文/长工具组把视口占满时，下一条子项根本不在这一趟布局里，常规锚点量不到 ⇒
-//    整帧放弃补偿 ⇒ 视口被推走（实测 294px，用户 2026-11-15「滚着滚着往下跳」）。
+//    整帧放弃补偿 ⇒ 视口被推走（实测 294px，用户 2026-11-15「滚着滚着往下跳」）；
+//  · **淘汰也按落在视口哪一侧发信号**（`MessagePanel._evictFarSlots` + `MessageWindow.lastEvicted`）：
+//    淘汰全在视口上方时改发 `padAboveStamp`（那是"上方变了"的同一种情形，兜底锚点也
+//    适用）；全在下方照旧发 `contentShiftStamp`（实测补偿量就是 0，但去掉这个信号后
+//    估算范围会缩回、pixels 被框架夹住，40px 步进里出现 531px 弹跳）。
 
 import 'dart:convert';
 import 'dart:io';
@@ -505,6 +514,7 @@ void main() {
       const double step = 120;
       final List<String> jumps = <String>[];
       final List<String> firstFrameJumps = <String>[];
+      final List<String> edgeJumps = <String>[];
       final List<double> thumbSteps = <double>[];
       final List<double> thumbLenDeltas = <double>[];
       final List<String> thumbReversals = <String>[];
@@ -595,7 +605,7 @@ void main() {
               pos.pixels > pos.maxScrollExtent - pos.viewportDimension ||
               before < pos.viewportDimension ||
               before > max - pos.viewportDimension;
-          if (!clamped && !atEdge) {
+          if (!clamped) {
             final double expected = up ? step : -step;
             for (final ({int index, double y, double h}) a in anchors) {
               final double? afterY = _screenYOfIndex(tester, a.index);
@@ -606,8 +616,24 @@ void main() {
                 // 设计口径只保证它**以下**整段不动，换下一格当锚
                 continue;
               }
-              pageSamples++;
               final double moved = afterY - a.y;
+              if (atEdge) {
+                // 边界带：只做诊断（判据不覆盖），用来确认这一带到底有没有"真跳"
+                if ((moved - expected).abs() > 1.0) {
+                  edgeJumps.add(
+                    '第 $i 步（${up ? '上' : '下'}滚）下标 ${a.index} 位移 '
+                    '${moved.toStringAsFixed(0)} ≠ ${expected.toStringAsFixed(0)}'
+                    '（pixels ${before.toStringAsFixed(0)} → '
+                    '${pos.pixels.toStringAsFixed(0)}；'
+                    '距顶 ${pos.pixels.toStringAsFixed(0)}；'
+                    '距底 ${(pos.maxScrollExtent - pos.pixels).toStringAsFixed(0)}；'
+                    'max ${max.toStringAsFixed(0)} → '
+                    '${pos.maxScrollExtent.toStringAsFixed(0)}）',
+                  );
+                }
+                break;
+              }
+              pageSamples++;
               if ((moved - expected).abs() > 1.0) {
                 final MessageList w1 = tester.widget<MessageList>(
                   find.byType(MessageList),
@@ -666,7 +692,9 @@ void main() {
         '拇指最大单步位移 ${maxThumbStep.toStringAsFixed(1)}px；'
         '拇指最大长度变化 ${maxThumbLen.toStringAsFixed(1)}px；'
         '拇指反向 ${thumbReversals.length} 次；'
-        '视口顶格最高 ${maxVisibleH.toStringAsFixed(0)}px、>300px 的步 $tallVisibleSteps 次',
+        '视口顶格最高 ${maxVisibleH.toStringAsFixed(0)}px、>300px 的步 $tallVisibleSteps 次；'
+        '边界带诊断 ${edgeJumps.length} 条'
+        '${edgeJumps.isEmpty ? '' : '：${edgeJumps.take(6).join(' ｜ ')}'}',
       );
       for (final String j in jumps.take(6)) {
         // ignore: avoid_print

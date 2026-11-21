@@ -1275,11 +1275,26 @@ class _MessagePanelState extends State<MessagePanel> {
       keepAlso: <MessageRange>[?locate, ?_expandedRunKeep],
     );
     if (removed == 0) return;
+    // 淘汰同样改了内容高度（远处的真消息换回 88px 占位槽）。补偿信号要按淘汰落在
+    // 视口哪一侧分：
+    //  · **全在视口上方**（长会话上滚时的常态）⇒ 发 `padAboveStamp`：视口里/下方
+    //    一条都没动，列表可以走"上补页"那套兜底锚点（长正文把视口占满、下一条不在
+    //    这一趟布局里时也量得到）。老口径一律发 `contentShiftStamp`，常规锚点量不到
+    //    就整帧不补 ⇒ pixels 停在原位而 maxScrollExtent 已经缩了 ⇒ 被框架夹到底
+    //    （实测 2488px 的收缩直接把人弹到底部）。
+    //  · **全在视口下方** ⇒ 视口上方的高度没变，不需要补偿；只刷新坐标。
+    final bool anyAbove = _window.lastEvicted.any((int i) => i < _visibleFrom);
     setState(() {
       _bottomJump = false;
-      // 淘汰同样改了内容高度（远处的真消息换回 88px 占位槽）：发一次补偿信号，
-      // 让列表按实测锚点把"用户正在读的那一段"钉住（A2：淘汰独占这一帧）。
-      _contentShiftStamp++;
+      if (anyAbove) {
+        _padAboveStamp++;
+      } else {
+        // 全在视口下方：**照旧发** contentShiftStamp。这一侧的高度变化不影响视口
+        // （实测补偿量就是 0），但去掉这个信号后，下面那一段的高度变短会让列表的
+        // 估算范围缩回去，pixels 被框架夹到新范围上（实测 40px 步进里出现 531px 的
+        // 弹跳，信号只剩 revision）。信号留着，补偿量由锚点实测为 0。
+        _contentShiftStamp++;
+      }
       _scrollRevision++;
     });
     SubagentTranscript.instance.sync(_window.loadedList);
