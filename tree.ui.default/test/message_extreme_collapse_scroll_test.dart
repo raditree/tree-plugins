@@ -1,23 +1,30 @@
 // EXTREME-COLLAPSE-01（用户 2026-11-15 点名）。
 //
 // 现场：**20 组工具调用、每组 121 条工具**；用户输入 3 次；terminal hook 提示 7 次；
-// 提问 3 次（一问 / 三问 / 五问）。展开**第 11 组**，然后匀速从底部滚到顶部、再折返
-// 滚到底部。全程两条判据：
+// 提问 3 次（一问 / 三问 / 五问）；**分隔用的正文按真实体量给**（多段 + 列表 + 代码块
+// + 表格，最高一万多像素——一条回答比一屏高好几倍是常态，见 [_answerMarkdown]）。
+// 展开**第 11 组**，然后匀速从底部滚到顶部、再折返滚到底部。全程三条判据：
 //
-//  ① **页面不跳**：每个 120px 步进里，"视口顶附近某一格**高度没变**的内容"在屏幕上的
-//     位移必须正好是一个步长（±1px）。只看像素位移不可靠：补页/淘汰会让内容总高在
-//     一帧里变上万像素，`pixels` 跟着补偿是**正确**行为，用户看到的是那一格有没有被推走。
+//  ① **页面不跳（布局那一帧也不跳）**：每个 120px 步进里，"视口顶附近某一格**高度没变**
+//     的内容"在屏幕上的位移必须正好是一个步长（±1px）。只看像素位移不可靠：补页/淘汰
+//     会让内容总高在一帧里变上万像素，`pixels` 跟着补偿是**正确**行为，用户看到的是
+//     那一格有没有被推走。**必须量布局那一帧**：帧后校正（`_retryShift` /
+//     `_assertShiftTarget`）虽然最终把位置摆对，但中间那一帧已经画给用户看了。
+//     顶/底各一屏内不判（那里 pixels 会被估算范围夹住，补偿没有落点）。
 //  ② **拇指不异常抖动**：均匀滚动下，拇指相邻帧的位移 ≤ 8px、长度变化 ≤ 2px，
 //     且方向不反复。
 //
-// 这条用例是"长工具组折叠 + 窗口化懒加载"的压力闸门，钉住的三处修法：
+// 这条用例是"长工具组折叠 + 窗口化懒加载"的压力闸门，钉住的四处修法：
 //  · **坐标口径**改成"真正与视口相交的显示行"（`MessageList._visibleRangeFromRenderTree`）：
 //    按"本帧构建到的下标区间"算时，折叠的零高度组员会把区间撑大成百格，拇指跟着跳；
 //  · **补偿目标是绝对值**（`_BottomAnchorScrollController.shiftBasePixels`）：布局期间
 //    框架自己也会做一次 `scrollOffsetCorrection`（`ViewportOffset.correctBy` 直接改
 //    `_pixels`），按"当前 pixels + 位移"叠加就会补两遍，视口反而被推走；
 //  · **拇指显示位置限速 + 反向死区**（`MessageScrollbar._smoothTop`）：补页把一片占位槽
-//    换成折叠组员时，屏幕内容不动但"视口顶那一格"的全局下标会一次跳几十格。
+//    换成折叠组员时，屏幕内容不动但"视口顶那一格"的全局下标会一次跳几十格；
+//  · **"整段在视口上方"的补页有兜底锚点**（`_resolveShiftAbove(aboveOnly: true)`）：
+//    长正文/长工具组把视口占满时，下一条子项根本不在这一趟布局里，常规锚点量不到 ⇒
+//    整帧放弃补偿 ⇒ 视口被推走（实测 294px，用户 2026-11-15「滚着滚着往下跳」）。
 
 import 'dart:convert';
 import 'dart:io';
@@ -101,6 +108,35 @@ class _FakeCore {
   }
 }
 
+/// 一条**真实体量**的 agent 回答（标题 + 多段 + 列表 + 代码块 + 表格）。
+///
+/// [paragraphs] 决定高度：每段约 3 行 × 22px，长短组之间差一个数量级——
+/// 这正是真机会话的形状（内容高度不规则，单条可能比一屏高好几倍）。
+String _answerMarkdown(int g, int paragraphs) {
+  final StringBuffer b = StringBuffer('## 第 $g 组收尾\n\n');
+  for (int i = 0; i < paragraphs; i++) {
+    b.write(
+      '第 ${i + 1} 段：这一轮把「组 $g」的 ${i + 1} 号问题定位到渲染层，'
+      '视口顶那一格在补页前后高度不同，补偿量只能按实测锚点算；'
+      '按估算值补会一次推走上千像素，按"当前 pixels + 位移"补又会补两遍。\n\n',
+    );
+    if (i == 2) {
+      b.write('- 锚点：视口里第一条**这一帧高度没变**的内容\n');
+      b.write('- 补偿：锚点底边的实测位移（绝对值，不叠加）\n');
+      b.write('- 淘汰：整段钉住展开组，别让组首换人\n\n');
+    }
+    if (i == 5 && g.isEven) {
+      b.write('```dart\nvoid sweep() {\n');
+      for (int k = 0; k < 6; k++) {
+        b.write('  pos.jumpTo(pos.pixels + $k); // 第 $k 步采样\n');
+      }
+      b.write('}\n```\n\n');
+    }
+  }
+  b.write('| 指标 | 值 |\n| --- | --- |\n| 组 | $g |\n| 段数 | $paragraphs |\n');
+  return b.toString();
+}
+
 /// 20 组 × 121 工具 + 20 条分隔（3 用户 / 7 hook 提示 / 3 提问 + 7 正文）。
 List<Map<String, dynamic>> _scenario() {
   final List<Map<String, dynamic>> rows = <Map<String, dynamic>>[];
@@ -144,6 +180,11 @@ List<Map<String, dynamic>> _scenario() {
       };
 
   // 分隔序列：用户 3 次、hook 7 次、提问 3 次（1/3/5 问），其余用正文分隔
+  //
+  // 正文**按真实体量给**（用户 2026-11-15）：一行字的"正文"只有 60~90px，等于把
+  // "一条回答比一屏还高"这一档整个漏掉——实际会话里 agent 的回答常常几千像素，
+  // 视口里只有一两行真实内容、补页/淘汰一次就是成百上千像素的高度差。这里按
+  // [5, 80, 10, 120, 30, 90, 6, 150] 段轮换（约 200px ~ 1.2 万 px，长短不规则）。
   final Set<int> userAt = <int>{2, 8, 15};
   final Set<int> hookAt = <int>{0, 3, 6, 9, 12, 16, 19};
   final Map<int, int> askAt = <int, int>{5: 1, 11: 3, 17: 5};
@@ -164,13 +205,13 @@ List<Map<String, dynamic>> _scenario() {
     }
     // 每组之后一条分隔（切断折叠组；同时也是"用户输入 / hook / 提问"的落点）
     if (userAt.contains(g)) {
-      rows.add(text('用户输入 ${userAt.toList().indexOf(g) + 1}', role: 'user'));
+      rows.add(text(_answerMarkdown(g, 2), role: 'user'));
     } else if (hookAt.contains(g)) {
       rows.add(hookNotice(++hookNo));
     } else if (askAt.containsKey(g)) {
       rows.add(ask(++askNo, askAt[g]!));
     } else {
-      rows.add(text('第 $g 组收尾正文'));
+      rows.add(text(_answerMarkdown(g, const <int>[5, 80, 10, 120, 30, 90, 6, 150][g % 8])));
     }
   }
   return rows;
@@ -463,10 +504,13 @@ void main() {
       // ── 匀速往返采样 ───────────────────────────────────────────────
       const double step = 120;
       final List<String> jumps = <String>[];
+      final List<String> firstFrameJumps = <String>[];
       final List<double> thumbSteps = <double>[];
       final List<double> thumbLenDeltas = <double>[];
       final List<String> thumbReversals = <String>[];
       int pageSamples = 0;
+      int tallVisibleSteps = 0;
+      double maxVisibleH = 0;
 
       Future<void> sweep({required bool up}) async {
         for (int i = 0; i < 4000; i++) {
@@ -492,21 +536,65 @@ void main() {
           // 再排一次布局（`MessageList` 的 `_assertShiftTarget` / `_retryShift` 在帧后
           // 才校正偏移，那一帧的位移要下一帧才画出来——少这一帧，恰好被校的步会被误判）
           await tester.pump();
+
+          // ①' **用户真正看到的第一帧**：补偿必须在这一帧就位。
+          //
+          // 帧后校正（`_retryShift` / `_assertShiftTarget`）虽然最终把位置摆对，但中间
+          // 那一帧已经画给用户看了——高度差越大（长正文 / 长工具组）越显眼，观感就是
+          // "滚着滚着突然往下跳一下"。所以位移判据必须量**布局那一帧**，不是三帧之后。
+          // 边界（顶/底一屏内）不判：那两处视口**没有地方可以让补偿**
+          // （贴近底时 pixels 会被估算的最大范围夹住，贴近顶时只能停在 0），
+          // "内容位移 = 步长"本来就不成立。
+          final double edge0 = pos.viewportDimension;
+          final bool atEdge0 = pos.pixels < edge0 ||
+              pos.pixels > pos.maxScrollExtent - edge0 ||
+              before < edge0 ||
+              before > max - edge0;
+          if (!clamped && !atEdge0) {
+            final double expected0 = up ? step : -step;
+            for (final ({int index, double y, double h}) a in anchors) {
+              final double? y1 = _screenYOfIndex(tester, a.index);
+              final double? h1 = _heightOfIndex(tester, a.index);
+              if (y1 == null || h1 == null) continue;
+              if ((h1 - a.h).abs() > 0.5) continue;
+              final double moved = y1 - a.y;
+              if ((moved - expected0).abs() > 1.0) {
+                final MessageList wf = tester.widget<MessageList>(
+                  find.byType(MessageList),
+                );
+                firstFrameJumps.add(
+                  '第 $i 步（${up ? '上' : '下'}滚）首帧下标 ${a.index} 的屏幕位移 '
+                  '${moved.toStringAsFixed(1)}px ≠ ${expected0.toStringAsFixed(0)}px'
+                  '（revΔ ${wf.revision - w0.revision} '
+                  'padΔ ${wf.padAboveStamp - w0.padAboveStamp} '
+                  'shiftΔ ${wf.contentShiftStamp - w0.contentShiftStamp}）',
+                );
+              }
+              break;
+            }
+          }
+
           await tester.pump();
           await tester.pump();
           if (i % 3 == 0) await _flyIO(tester, rounds: 1);
 
+          // 观测：这一趟视口顶那一格有多高（钉住"长正文真的进过视口"）
+          for (final ({int index, double y, double h}) a in anchors) {
+            if (a.h > maxVisibleH) maxVisibleH = a.h;
+          }
+          if (anchors.isNotEmpty && anchors.first.h > 300) tallVisibleSteps++;
+
           // ① 页面不跳：视口顶附近**某一格高度没变**的内容，屏幕位移必须正好等于步长
           //    （上滚 = 内容整体往下走 = 屏幕 y 变大）
           //
-          //    边界附近（顶/底两屏步长内）不判：走到顶之后视口**没有地方可以让补偿**
-          //    （内容在顶上长高也只能把 pixels 夹在 0），"内容位移 = 步长"本来就不成立；
-          //    这一带本来也没有"滚动到一段内容中间"的语义（那些行就是列表的开头/结尾）。
-          const double edge = 2 * step;
-          final bool atEdge = pos.pixels < edge ||
-              pos.pixels > pos.maxScrollExtent - edge ||
-              before < edge ||
-              before > max - edge;
+          //    边界附近（顶/底一屏内）不判：走到顶之后视口**没有地方可以让补偿**
+          //    （内容在顶上长高也只能把 pixels 夹在 0，"逼近底时会被估算的最大范围夹住"），
+          //    "内容位移 = 步长"本来就不成立；这一带也没有"滚动到一段内容中间"的语义
+          //    （那些行就是列表的开头/结尾）。
+          final bool atEdge = pos.pixels < pos.viewportDimension ||
+              pos.pixels > pos.maxScrollExtent - pos.viewportDimension ||
+              before < pos.viewportDimension ||
+              before > max - pos.viewportDimension;
           if (!clamped && !atEdge) {
             final double expected = up ? step : -step;
             for (final ({int index, double y, double h}) a in anchors) {
@@ -532,7 +620,10 @@ void main() {
                   '（pixels $before → ${pos.pixels.toStringAsFixed(0)}；'
                   'max ${max.toStringAsFixed(0)} → '
                   '${pos.maxScrollExtent.toStringAsFixed(0)}；'
-                  '信号 ${stamp0 == stamp1 ? '无' : '有'}）',
+                  '信号 ${stamp0 == stamp1 ? '无' : '有'} '
+                  'revΔ ${w1.revision - w0.revision} '
+                  'padΔ ${w1.padAboveStamp - w0.padAboveStamp} '
+                  'shiftΔ ${w1.contentShiftStamp - w0.contentShiftStamp}）',
                 );
               }
               break;
@@ -574,7 +665,8 @@ void main() {
         'EXTREME-COLLAPSE-01 采样：页面判据取样 $pageSamples 次、跳变 ${jumps.length} 条；'
         '拇指最大单步位移 ${maxThumbStep.toStringAsFixed(1)}px；'
         '拇指最大长度变化 ${maxThumbLen.toStringAsFixed(1)}px；'
-        '拇指反向 ${thumbReversals.length} 次',
+        '拇指反向 ${thumbReversals.length} 次；'
+        '视口顶格最高 ${maxVisibleH.toStringAsFixed(0)}px、>300px 的步 $tallVisibleSteps 次',
       );
       for (final String j in jumps.take(6)) {
         // ignore: avoid_print
@@ -586,6 +678,12 @@ void main() {
       }
 
       // ── 判据 ──────────────────────────────────────────────────────
+      expect(
+        firstFrameJumps,
+        isEmpty,
+        reason: '布局那一帧就跳了（共 ${firstFrameJumps.length} 条）：'
+            '${firstFrameJumps.take(6).join(' ｜ ')}',
+      );
       expect(
         jumps,
         isEmpty,

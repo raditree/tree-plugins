@@ -308,6 +308,15 @@ class _BottomAnchorScrollController extends ScrollController {
   /// 请求帧后重试一次（渲染树这时已经稳定，锚点通常已经在布局范围里）。
   bool retryShiftRequested = false;
 
+  /// 这一次补偿的**变化范围**：true = 只有「整段在视口上方」的补页（`padAboveStamp`）。
+  ///
+  /// 为什么单独记：那种帧里**视口里/视口下方的行一条都没动**（面板按上报的
+  /// `visibleFrom` 判定过 `pageEnd <= first`），所以视口顶那一行本身就是可靠锚点，
+  /// 不需要再靠"下一条同框出现"来反证它高度没变。而长正文/长工具组场景里视口常常
+  /// 只装得下一两行、下一条根本不在布局范围里 ⇒ 旧口径量不到锚点 ⇒ 退回估算又被
+  /// 限幅丢弃 ⇒ 视口被补页那一下推走几百像素（用户 2026-11-15「滚着滚着往下跳」）。
+  bool shiftAboveOnly = false;
+
   /// 这一帧算出来的**绝对目标**：帧后再核一次（null = 没有要核的）。
   ///
   /// 为什么还要核：`correctPixels` 之后我们返回 false 让 RenderViewport 同帧重跑布局，
@@ -625,7 +634,12 @@ class _MessageListViewState extends State<_MessageListView> {
     // 见 [_snapshotShiftAnchor] 与 [_BottomAnchorScrollPosition]。
     if (oldWidget.padAboveStamp != widget.padAboveStamp ||
         oldWidget.contentShiftStamp != widget.contentShiftStamp) {
-      _beginShiftCompensation();
+      // 只有「整段在视口上方」这一种：视口里/下方一条都没动，锚点可以直接用
+      // 视口顶那一行（不必反证它高度没变，见 [_BottomAnchorScrollController.shiftAboveOnly]）
+      final bool padOnly =
+          oldWidget.padAboveStamp != widget.padAboveStamp &&
+              oldWidget.contentShiftStamp == widget.contentShiftStamp;
+      _beginShiftCompensation(padOnly: padOnly);
     }
     if (oldWidget.revision != widget.revision) {
       // 槽位表变了：刷新一次视口坐标（面板可能还要按它补页 / 淘汰）
@@ -943,7 +957,12 @@ class _MessageListViewState extends State<_MessageListView> {
   ///
   /// 补偿量 = 锚点**底边**的实测位移（= 它下一条子项顶边的差）：于是锚点**以下整段**
   /// 在屏幕上的位置也不动（N5 断言 ②）。
-  double? _resolveShiftAbove(_BuiltTopsSnapshot before) {
+  ///
+  /// [aboveOnly] = 这一帧只有「整段在视口上方」的补页（见
+  /// [_BottomAnchorScrollController.shiftAboveOnly]）：常规锚点量不到时（长正文/
+  /// 长工具组把视口占满，下一条根本不在这一趟布局里）允许退一步——补页只动视口
+  /// **上方**，所以视口顶那一行本身没被换过，直接量它顶边的差即可。
+  double? _resolveShiftAbove(_BuiltTopsSnapshot before, {bool aboveOnly = false}) {
     final Map<int, double> after = _builtTopsFromRenderTree();
     if (before.tops.isEmpty || after.isEmpty) return null;
 
@@ -1000,8 +1019,37 @@ class _MessageListViewState extends State<_MessageListView> {
       }
     });
     final int? anchor = below ?? above;
-    if (anchor == null) return null;
-    return shiftOf(anchor);
+    if (anchor != null) return shiftOf(anchor);
+    if (!aboveOnly) return null;
+
+    // 兜底（只补页在视口上方时）：视口及以下一条都没被换过，取"视口顶之上/之内
+    // 两次快照都在的第一行"的**顶边**差 = 上方总高度变化。
+    // 注意不能拿它替代常规锚点：这一行自己的高度也可能是在这一帧才长出来的
+    // （视口顶压着的那一格正好被补页换掉时），按顶边算会少补它自身那一段。
+    int? nearest;
+    double? nearestTop;
+    before.tops.forEach((int index, double top) {
+      if (top < before.viewportTop - 0.01) return;
+      if (!after.containsKey(index)) return;
+      if (nearestTop == null || top < nearestTop!) {
+        nearest = index;
+        nearestTop = top;
+      }
+    });
+    if (nearest == null) {
+      before.tops.forEach((int index, double top) {
+        if (!after.containsKey(index)) return;
+        if (nearestTop == null || top > nearestTop!) {
+          nearest = index;
+          nearestTop = top;
+        }
+      });
+    }
+    if (nearest == null) return null;
+    final double? was = before.tops[nearest];
+    final double? now = after[nearest];
+    if (was == null || now == null) return null;
+    return now - was;
   }
 
   /// 开始一次"补页补偿"：布局前拍照 + 把解析器挂到控制器上（布局时消费一次）。
@@ -1009,22 +1057,28 @@ class _MessageListViewState extends State<_MessageListView> {
   /// 两个信号都走这里：[padAboveStamp]（整段在视口上方）与 [contentShiftStamp]
   /// （横跨视口顶 / 落在视口里）——补偿口径是同一套，锚点由
   /// [_resolveShiftAbove] 按"用户当时在看哪一条"现场判定。
-  void _beginShiftCompensation() {
+  void _beginShiftCompensation({bool padOnly = false}) {
     final _BuiltTopsSnapshot? snapshot = _snapshotBuiltTops();
     _pendingShiftSnapshot = snapshot;
+    _pendingShiftAboveOnly = padOnly;
     _controller.retryShiftRequested = false;
+    _controller.shiftAboveOnly = padOnly;
     // 绝对目标的基准：布防这一刻的滚动位置（此后的用户滚动量单独累计，见
     // [_BottomAnchorScrollController.scrollSinceArm]）
     _controller.shiftBasePixels =
         _controller.hasClients ? _controller.position.pixels : null;
     _controller.scrollSinceArm = 0;
-    _controller.resolveShiftAbove =
-        snapshot == null ? null : () => _resolveShiftAbove(snapshot);
+    _controller.resolveShiftAbove = snapshot == null
+        ? null
+        : () => _resolveShiftAbove(snapshot, aboveOnly: padOnly);
     _controller.shiftAbove = true;
   }
 
   /// 布局阶段没量出来的那次补偿的**布局前快照**（帧后重试用，见 [_retryShift]）。
   _BuiltTopsSnapshot? _pendingShiftSnapshot;
+
+  /// 上面那次补偿是否属于「只有视口上方的补页」（见 [_retryShift]）。
+  bool _pendingShiftAboveOnly = false;
 
   /// 布局阶段没量出补偿量时，帧后**再量一次**并校正偏移。
   ///
@@ -1040,7 +1094,8 @@ class _MessageListViewState extends State<_MessageListView> {
     _controller.retryShiftRequested = false;
     final _BuiltTopsSnapshot? before = _pendingShiftSnapshot;
     if (before == null || !mounted || !_controller.hasClients) return;
-    final double? shift = _resolveShiftAbove(before);
+    final double? shift =
+        _resolveShiftAbove(before, aboveOnly: _pendingShiftAboveOnly);
     if (shift == null) return;
     final double? base = _controller.shiftBasePixels;
     final ScrollPosition pos = _controller.position;
