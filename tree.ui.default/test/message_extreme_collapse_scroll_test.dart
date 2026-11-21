@@ -494,6 +494,11 @@ void main() {
             '（pixels=${pos.pixels.toStringAsFixed(0)} / max=${pos.maxScrollExtent.toStringAsFixed(0)}；'
             'range=${_builtRange(tester)}）',
       );
+      // 「找到」不等于「点得到」：滚到它附近时这一行可能刚好卡在视口边缘被裁掉半截，
+      // tap 的中心点落在裁剪区外就会点空（报 `would not hit test`）。消息卡片的高度
+      // 一变（比如卡片底部多了动作行），落点就差这几像素——先把它摆进视口再点。
+      await tester.ensureVisible(onStage);
+      await tester.pump();
       await tester.tap(onStage);
       await tester.pump();
       await _flyIO(tester, rounds: 3);
