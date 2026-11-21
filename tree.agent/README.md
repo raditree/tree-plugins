@@ -158,6 +158,7 @@ lib/src/tool/message_tool.dart  message 工具声明
 lib/src/util/liveness.dart       心跳活性跟踪/部分结果收口
 lib/src/tool/team_tool.dart     team 工具声明
 lib/src/tool/tool_runs_scope.dart  运行中工具的作用域（上级可见下级）
+lib/src/memory/               分级记忆库（M1）：memory_config（D7~D11 全部阈值）/ memory_record（schema + 四维 score + D10 可复用）/ memory_db（Sembast + version 自增 + 归档 + registry）/ memory_migrator（旧 memory.md 迁移）；数据根 `<dataRoot>/memory/<agent_id>/`
 lib/src/agent/private_paths.dart  .self 私有目录口径（privateSelfDir / mapPrivatePath / 迁移）
 lib/src/agent/workspace_prompt.dart 工作空间软约束段/基础段/Spec 注入
 lib/src/agent/compaction_service.dart 上下文压缩（切点/手动/自动/预算/中转点）

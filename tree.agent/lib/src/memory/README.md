@@ -1,0 +1,52 @@
+# 分级记忆库（memory/，AGENT-MEM M1）
+
+> 方案：桌面仓 `docs/pluginization/agent-memory-upgrade-plan.md`。本期只落**存储骨架**；
+> 异步管道（M3）、`memory` 工具与快照注入（M4）、REST / UI（M2 / M5）后续切片接上。
+
+## 职责
+
+- 把跨会话长期记忆从 `.self/memory.md`（一个 markdown）升级为数据根下的**结构化分级库**：
+  `<dataRoot>/memory/<agent_id>/records.semdb`（+ `config.json` / `pipeline.log` / `migrated.json`）。
+- 托管 L0~L4 五层条目的 schema、四维 score 计算、version 自增 / 归档、以及旧文件一次性迁移。
+- **不负责**：何时注入快照（M4）、何时异步归纳（M3）、UI / REST（M2 / M5）——本模块是纯存储 + 领域模型。
+
+## 入口
+
+| 文件 | 用途 |
+| --- | --- |
+| `memory_config.dart` | `MemoryConfig`（D7~D11 全部阈值）+ `ScoreWeights` / `ReuseConfig` / `ClusterConfig`；`fromJson` 读容忍、`validate` 写严格 |
+| `memory_record.dart` | `MemoryRecord` / `MemorySource` schema + `score()` 惰性计算 + `reusableUnder()`（D10） |
+| `memory_db.dart` | `MemoryDb`（CRUD / version 自增 / 归档 / config）+ `MemoryDbRegistry`（每 agent 一库的句柄缓存） |
+| `memory_migrator.dart` | `MemoryMigrator`：旧 `.self/memory.md` 按 `##` 章节导入 + 幂等标记 + legacy 系统提示词备份 |
+
+外接口统一从 `package:tree_agent_loop/tree_agent_loop.dart` export（`memory/` 四个文件）。
+
+## 不变量（assertions）
+
+1. **tag / type / version 三者必备**：缺任一个的条目视为损坏，`MemoryRecord.tryFromJson` 返回 null，
+   `readAll` 跳过并累积到 `lastCorrupt` 由调用方记日志——不静默补默认值（红线：不留静默失败）。
+2. **version 只由存储层自增**：`MemoryDb.put(asCorrection: true)` 先原子把旧 version 落 archive，
+   再写 version+1 的新条目；工具 / UI / 领域模型都不得手填 version。
+3. **score 惰性、可注入时钟**：条目只存四维原始分量与 `last_decay_at`，衰减在 `score()` 读取时算，
+   不写盘、不改字节——分数变化不得触发系统提示词快照重建（D1）。
+4. **L0 frozen / 各层半衰期从配置读**：不再有第二个半衰期常量；默认 `0/180/30` 天（D7）。
+5. **D10 可复用**：`MemoryRecord.reusableUnder()` 仅对 L1 + active 生效，
+   需 `sourceCount ≥ minSources` 且 `scoreSum > minScoreSum`；同会话多来源取最高分、不重复累加。
+6. **每个阈值都是配置字段**：`MemoryConfig` 覆盖方案 D7~D11 全部权重 / 阈值 / 预算 / TOP N，
+   无硬编码常量；UI 记忆管理页（M5）直接编辑（D11）。
+7. **迁移幂等 + 原文件保留**：`migrated.json` 存在即跳过；旧 `memory.md` / `system_prompt.md`
+   不删除（system_prompt 与 yaml 不同则落 `legacy_system_prompt.md.bak`）。
+8. **记忆脱离工作空间**：记忆存数据根（D2），不经过 `PrivateWorkspaceIO` 的 `.self/xxx` 翻译；
+   SSH agent 的记忆也写本机——迁移时通过注入的 `MemoryFileReader` 读远端旧文件，读不到则跳过并记日志。
+9. **失败可读**：旧文件读不到、条目写失败、config 损坏都走日志 / 回包，不阻塞启动（红线）。
+
+## 测试
+
+```powershell
+cd plugins/tree.agent
+<dart> test test/memory_config_test.dart test/memory_record_test.dart test/memory_db_test.dart
+```
+
+覆盖：默认值与校验（D7~D11）/ 读容忍写严格 / 四维加权与指数衰减（假时钟）/ schema 强制字段 /
+D10 来源累加 / version 自增与归档 / 损坏条目跳过 / 迁移幂等与 legacy 备份。
+全部用临时目录 + 假时钟 + 注入的 file reader，不依赖真实网络 / LLM / 睡眠。
