@@ -19,6 +19,7 @@ import '../services/onboarding_state.dart';
 import '../services/onboarding_steps.dart';
 import '../services/terminal_toggle_request.dart';
 import '../widgets/activity_bar_item.dart';
+import '../widgets/agent_config_panel.dart';
 import '../widgets/agent_list.dart';
 import '../widgets/create_agent_dialog.dart';
 import '../widgets/detail_panel.dart';
@@ -26,7 +27,6 @@ import '../widgets/download_panel.dart';
 import '../widgets/file_panel.dart';
 import '../widgets/mcp_config_panel.dart';
 import '../widgets/message_panel.dart';
-import '../widgets/model_info_panel.dart';
 import '../widgets/onboarding_guide.dart';
 import '../widgets/plugin_panel.dart';
 import '../widgets/production_line_panel.dart';
@@ -1954,10 +1954,10 @@ class _MainPageState extends State<MainPage> with WidgetsBindingObserver {
       ),
       RightPanelEntry(
         id: 'modelInfo',
-        label: '模型信息',
+        label: 'agent 配置',
         icon: Icons.smart_toy_outlined,
-        // 模型参数表
-        preferredWidth: 480,
+        // 模型参数表 + 工具表 + 记忆配置（四个 tab），窄了要来回滚
+        preferredWidth: 600,
         bodyBuilder: (BuildContext context) {
           // 产线上下文以产线角色为目标（D5）：四个角色的模型都在 line.yaml 里，
           // 即使同时选着 Agent 也不该把它当成 Agent 的模型配置页。
@@ -1969,7 +1969,11 @@ class _MainPageState extends State<MainPage> with WidgetsBindingObserver {
           }
           return agentId.isEmpty
               ? _buildNoAgentHint()
-              : ModelInfoPanel(agentId: agentId);
+              : AgentConfigPanel(
+                  key: ValueKey<String>('agent-config-$agentId'),
+                  agentId: agentId,
+                  sessionId: _currentSessionId,
+                );
         },
       ),
       RightPanelEntry(

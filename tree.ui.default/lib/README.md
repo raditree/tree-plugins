@@ -16,7 +16,7 @@
 | [ui/pages/main_page.dart](ui/pages/main_page.dart) | 三栏骨架、agent 列表（顶层 agent + 团队成员）、会话切换、插件槽位作用域 |
 | [ui/widgets/message_panel.dart](ui/widgets/message_panel.dart) | 中栏消息流：分段渲染、工具/思考**一行式**（完整内容见右栏「详情」窗）、提问卡片（**一次可问多道题**：逐题作答后一次交齐）、断线重播去重、按 agent+会话过滤 |
 | [ui/widgets/teammates_window_page.dart](ui/widgets/teammates_window_page.dart) | 团队成员拓扑与成员工作进度窗口 |
-| [ui/widgets/](ui/widgets/) | **右栏窗口宿主（[right_panel_host.dart](ui/widgets/right_panel_host.dart)，见不变量 28）** / 文件面板（**VS Code 型资源管理器** [file_tree.dart](ui/widgets/file_tree.dart) + 类型图标纯函数 [file_tree_icon.dart](ui/widgets/file_tree_icon.dart)）/ 查看器（源码高亮 + 编辑保存 + 分屏，见 [split_panes.dart](ui/widgets/split_panes.dart)）/ **集成终端（[terminal_panel.dart](ui/widgets/terminal_panel.dart)，Ctrl+J）**/ 消息输入框（[message_input.dart](ui/widgets/message_input.dart) + [attachment_preview.dart](ui/widgets/attachment_preview.dart) + 无边框输入样式 [input_style.dart](ui/widgets/input_style.dart)）/ 右栏详情（[detail_panel.dart](ui/widgets/detail_panel.dart)）、PDF 预览、Spec、待办、提问、插件（面板 + **插件/站点详情页** [plugin_detail_page.dart](ui/widgets/plugin_detail_page.dart)，见不变量 27）、MCP、模型信息、Git 历史、设置页 |
+| [ui/widgets/](ui/widgets/) | **右栏窗口宿主（[right_panel_host.dart](ui/widgets/right_panel_host.dart)，见不变量 28）** / 文件面板（**VS Code 型资源管理器** [file_tree.dart](ui/widgets/file_tree.dart) + 类型图标纯函数 [file_tree_icon.dart](ui/widgets/file_tree_icon.dart)）/ 查看器（源码高亮 + 编辑保存 + 分屏，见 [split_panes.dart](ui/widgets/split_panes.dart)）/ **集成终端（[terminal_panel.dart](ui/widgets/terminal_panel.dart)，Ctrl+J）**/ 消息输入框（[message_input.dart](ui/widgets/message_input.dart) + [attachment_preview.dart](ui/widgets/attachment_preview.dart) + 无边框输入样式 [input_style.dart](ui/widgets/input_style.dart)）/ 右栏详情（[detail_panel.dart](ui/widgets/detail_panel.dart)）、PDF 预览、Spec、待办、提问、插件（面板 + **插件/站点详情页** [plugin_detail_page.dart](ui/widgets/plugin_detail_page.dart)，见不变量 27）、MCP、**agent 配置（四 tab：模型 / 工具 / 记忆 / 提示词，[agent_config_panel.dart](ui/widgets/agent_config_panel.dart)）**、设置页 |
 | [ui/services/](ui/services/) | 重播守卫、下载中心、会话重命名、插件 UI 槽位注册、主题、**共享编辑缓冲（[editor_buffer.dart](ui/services/editor_buffer.dart)）**、**代码高亮（[code_highlight.dart](ui/services/code_highlight.dart)）**、**行号槽布局（[code_gutter_layout.dart](ui/services/code_gutter_layout.dart)：逐视觉行给号，软换行的续行留空）**、**编辑器偏好（[editor_settings.dart](ui/services/editor_settings.dart)）**、详情选中（[detail_selection.dart](ui/services/detail_selection.dart)）、**团队级模式与目录合成（[team_scope_view.dart](ui/services/team_scope_view.dart)）**、**工作空间相对路径纯函数与条目名校验（[workspace_paths.dart](ui/services/workspace_paths.dart)）** |
 
 ## 不变量（assertions）
@@ -330,10 +330,11 @@
     [ui/services/onboarding_state.dart](ui/services/onboarding_state.dart)、
     [ui/widgets/onboarding_guide.dart](ui/widgets/onboarding_guide.dart)、
     [ui/services/onboarding_requests.dart](ui/services/onboarding_requests.dart)，**用户断言 2026-10-04**）：
-    顺序**就是用户定的顺序**（不要顺手重排）：模型配置（设置页）→ 创建 agent → 配置模型信息 →
+    顺序**就是用户定的顺序**（不要顺手重排）：模型配置（设置页）→ 创建 agent → 配置 agent
+    （模型 / 工具 / 记忆 / 提示词）→
     配置工作目录 → 启用插件 → 文件浏览 → Ctrl+J → demo 输入（「创建一名成员，负责插件开发」）。
     ① **浮层是非模态的**（盖在中栏上方一小块）：每一步的「带我过去」都要打开**真实界面**——设置页的
-    「自定义模型」一节、建 agent 对话框、右栏「模型信息」/「文件」窗（窗口宿主，见不变量 28）、插件管理面板、集成终端、
+    「自定义模型」一节、建 agent 对话框、右栏「agent 配置」/「文件」窗（窗口宿主，见不变量 28）、插件管理面板、集成终端、
     工作目录选择器；模态对话框会把那些界面挡在外面，用户只能对着引导发愣；
     ② **只做导航、不替用户决定**：除最后一步外「带我过去」只是把人带到地方；最后一步把 demo 那句话
     **填进输入框**（光标就位、**不自动发送**，用户看清了自己按发送）；
@@ -590,9 +591,17 @@
       点一项打开并聚焦，chip 上可关闭；**「+」跟在最后一个 chip 之后**（在这条横向滚动行内，标签多时随视图
       一起滚），不钉在最右端——它就是"再加一个窗口"，位置该在窗口序列末端（用户 2026-10-19：「窗口的「+」
       固定在右侧不够人性」）；折叠键（chevron）仍钉在最右；
-    - **窗口种类由主页面算好传入**（`List<RightPanelEntry>`）：9 个内置（文件 / MCP 配置 / 模型信息 / 问题回复 /
+    - **窗口种类由主页面算好传入**（`List<RightPanelEntry>`）：9 个内置（文件 / MCP 配置 / **agent 配置** / 问题回复 /
       正在执行的 tool / 详情 / 设置 / **Git 历史** / **Todo**）。片 E 起不再有插件声明的
       `panel` 槽位：窗口与浮层都由 UI 插件自己负责，主机**不认识**任何具体窗口；
+    - **「agent 配置」页是四 tab 的配置宿主**（`modelInfo` 这个窗口 id 保留，兼容引导与测试定位）：
+      模型配置 / 工具配置 / 记忆管理 / 系统提示词
+      （[ui/widgets/agent_config_panel.dart](ui/widgets/agent_config_panel.dart)）。
+      四个子面板用 `IndexedStack` 常挂、**各自只保存自己负责的字段**（模型段 PATCH 模型与参数覆盖、
+      工具段只 PATCH `tool_policy`、记忆段 PATCH `memory-config`、提示词段只 PATCH `agent.system_prompt`），
+      避免跨 tab 把对方加载时的旧值覆盖回去；记忆配置的全部阈值 / 权重 / 预算 / TOP N 都在记忆 tab 可改
+      （无硬编码常量），模型选择（embedding / 提取 LLM）只在模型 tab 写同一份 `config.json`；
+      系统提示词 tab 的下半是**只读快照查看器**（段来源 / 字符数 / dirty 提示，不支持直接编辑字节）；
     - **「文件」窗**在未选 agent 时显示「请先在左侧选择或创建一个 Agent」（其余窗口照常可用）；
       「文件」窗支持**多文件同时存在**（tab 条，见不变量 16 ⑩）；其 markdown 预览用**真渲染器**
       （`flutter_markdown_plus` 的 `MarkdownBody`，与中栏消息同源）：代码块 / 表格 / 引用等内置块正常渲染
@@ -645,7 +654,7 @@
       目标宽与当前宽**取大**——已经更宽就不动；
     - **用户拖过右栏分隔条**（`_beginSideDrag(false)` → `_rightWidthUserOverride`）后，本会话内忽略所有
       `preferredWidth`；中栏折叠（右栏承接空间）时也不参与；
-    - 期望宽度表：设置 720 / 文件 560 / MCP 520 / 模型信息 480 / 详情与 toolRuns 460 / questions 与 todo 400。
+    - 期望宽度表：设置 720 / 文件 560 / agent 配置 600 / MCP 520 / 详情与 toolRuns 460 / questions 与 todo 400。
 
 32. **模型池按 kind 分三类，消费方只列 chat**（MP-3 / MP-4，[ui/services/model_pool.dart](ui/services/model_pool.dart)、
     [ui/pages/settings_page.dart](ui/pages/settings_page.dart)、[ui/widgets/create_agent_dialog.dart](ui/widgets/create_agent_dialog.dart)、
@@ -656,7 +665,7 @@
       新增请求必带 `kind` + `protocol`，编辑不带；embedding 必填 `dimensions > 0`，
       decision 必填 `confidence_threshold ∈ (0,1)`；`base_url` / `api_key` 编辑留空 = 保留原值，密钥永不回显；
     - 模型列表显示 kind 徽标，embedding 追加「· N 维」、decision 追加「· 阈值 X」；
-    - 创建 Agent / 右栏「模型信息」/ 团队成员模型分配**只列 chat**；没有 chat 模型时提示
+    - 创建 Agent / 右栏「agent 配置 → 模型配置」/ 团队成员模型分配**只列 chat**；没有 chat 模型时提示
       「没有可用的对话模型，请先在设置页新增 chat 模型」。前端过滤只是体验层，
       后端绑定校验仍须拒绝非 chat（MP-2）。
 

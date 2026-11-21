@@ -161,25 +161,39 @@ class _FilePanelState extends State<FilePanel> {
     });
   }
 
-  /// 一键重置工作空间里的系统提示词 / Spec。
+  /// 一键重置工作空间里的 Spec（核心侧先备份 `.bak.<n>` 再写回默认内容）。
   ///
-  /// 核心侧语义：现有文件先备份成 `.bak.<n>`，再写回默认内容（Spec 的自定义文件
-  /// 一并清理，备份里可找回）。这里不弹二次确认——"一键"就是它的用法，且备份保证可逆。
-  Future<void> _resetWorkspace(String target) async {
+  /// 系统提示词不再走"播种文件"：M5 起提示词源是 `agent.system_prompt`，
+  /// 重置 = 清空它（见 [_resetSystemPromptSource]）。
+  Future<void> _resetSpec() async {
     final String agentId = widget.teamId ?? '';
     if (agentId.isEmpty) {
       _showSnackBar('未选中 agent，无法重置');
       return;
     }
     try {
-      await ApiService.resetAgentWorkspace(agentId, target: target);
+      await ApiService.resetAgentWorkspace(agentId, target: 'spec');
       if (!mounted) return;
-      _showSnackBar(
-        target == 'spec'
-            ? '已重置 Spec（旧文件已备份为 .bak.<n>）'
-            : '已重置系统提示词（旧文件已备份为 .bak.<n>）',
-      );
-      if (target != 'system_prompt') _refreshFileTree();
+      _showSnackBar('已重置 Spec（旧文件已备份为 .bak.<n>）');
+      _refreshFileTree();
+    } catch (error) {
+      if (!mounted) return;
+      _showSnackBar('重置失败：$error');
+    }
+  }
+
+  /// 重置 agent 自己的提示词源：清空 `agent.system_prompt`（不再播种
+  /// `.self/system_prompt.md`）。已钉住的快照不受影响，下次重建才生效。
+  Future<void> _resetSystemPromptSource() async {
+    final String agentId = widget.teamId ?? '';
+    if (agentId.isEmpty) {
+      _showSnackBar('未选中 agent，无法重置');
+      return;
+    }
+    try {
+      await ApiService.updateAgent(agentId, systemPrompt: '');
+      if (!mounted) return;
+      _showSnackBar('已清空 agent 自己的提示词源（下次快照重建生效）');
     } catch (error) {
       if (!mounted) return;
       _showSnackBar('重置失败：$error');
@@ -617,11 +631,11 @@ class _FilePanelState extends State<FilePanel> {
         width: 22,
         height: 22,
         child: IconButton(
-          tooltip: '重置系统提示词（备份 .bak.<n>）',
+          tooltip: '重置自己的提示词源（清空 agent.system_prompt）',
           visualDensity: VisualDensity.compact,
           padding: EdgeInsets.zero,
           icon: const Icon(Icons.assignment_return_outlined, size: 16),
-          onPressed: () => _resetWorkspace('system_prompt'),
+          onPressed: _resetSystemPromptSource,
         ),
       ),
       SizedBox(
@@ -632,7 +646,7 @@ class _FilePanelState extends State<FilePanel> {
           visualDensity: VisualDensity.compact,
           padding: EdgeInsets.zero,
           icon: const Icon(Icons.rule_folder_outlined, size: 16),
-          onPressed: () => _resetWorkspace('spec'),
+          onPressed: _resetSpec,
         ),
       ),
       // 同步按钮自带菜单，压到与头部图标同高，别把目录头撑高。

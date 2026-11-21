@@ -1,28 +1,35 @@
 import 'package:flutter/material.dart';
 
 import '../../io/api_service.dart';
+import '../../io/memory_api.dart';
 import '../app_radius.dart';
 import '../services/model_pool.dart';
 
-/// 模型信息面板（右栏「模型信息」Tab）
+/// agent 配置页里本面板负责的段（AGENT-MEM M5）。
 ///
-/// 展示当前 agent 的模型配置：
-/// - 模型下拉：从可用模型池中选择（复用创建 Agent 对话框的交互风格）
-/// - 系统提示词编辑：保存时提交 `PATCH /api/agents/{id}`
-/// - 当前模型 info 卡片：max_seqlen / thinking / if_vision / base_url（脱敏）
+/// 模型与工具原本挤在同一个「模型信息」页里、共用一次 PATCH；拆成两个 tab 后
+/// 每段只保存自己的字段（模型段 = 模型 / 参数覆盖 / 记忆用模型；工具段 = `tool_policy`），
+/// 避免在 A tab 保存把 B tab 的旧值覆盖回去。
+enum ModelInfoSection { model, tools }
+
+/// agent 模型配置面板（右栏「agent 配置 → 模型配置 / 工具配置」）
 ///
-/// 数据源：`GET /api/agents/{id}/models-info`、`PATCH /api/agents/{id}`。
+/// - 模型段：模型下拉 + 记忆用 embedding / 提取 LLM 选择器 + 模型参数覆盖 + 模型 info 卡片
+/// - 工具段：工具白名单勾选（按后端 tool_groups 分组）
+///
+/// 数据源：`GET /api/agents/{id}/models-info`、`PATCH /api/agents/{id}`；
+/// 记忆用模型选择器读写 `GET/PATCH /api/agents/{id}/memory-config`。
 class ModelInfoPanel extends StatefulWidget {
   /// 所属顶层 agent ID
   final String agentId;
 
-  /// 初始系统提示词（来自 Agent 对象，models-info 返回后优先用其覆盖）
-  final String? initialSystemPrompt;
+  /// 本面板只渲染哪一段（默认模型段）。
+  final ModelInfoSection section;
 
   const ModelInfoPanel({
     super.key,
     required this.agentId,
-    this.initialSystemPrompt,
+    this.section = ModelInfoSection.model,
   });
 
   @override
@@ -48,8 +55,20 @@ class _ModelInfoPanelState extends State<ModelInfoPanel> {
   /// 是否正在保存
   bool _saving = false;
 
-  /// 系统提示词控制器
-  final TextEditingController _promptController = TextEditingController();
+  /// 模型池全量（含 embedding / decision），记忆用模型选择器按 kind 过滤。
+  List<Map<String, dynamic>> _allModels = <Map<String, dynamic>>[];
+
+  /// 记忆配置里的 embedding 模型（裸 `model_id`，空 = 不启用向量）。
+  String _embeddingModelId = '';
+
+  /// 记忆配置里的提取 / 摘要 LLM（裸 `model_id`，空 = 跟随 agent 主模型）。
+  String _extractLlmModelId = '';
+
+  /// 记忆配置是否已读到（读失败时只显示提示，不阻塞模型配置）。
+  bool _memoryConfigLoaded = false;
+
+  /// 记忆配置读取失败原因（空 = 没失败）。
+  String _memoryConfigError = '';
 
   /// 模型参数覆盖控制器（留空 = 不覆盖，用模型默认）
   final TextEditingController _maxSeqlenController = TextEditingController();
@@ -93,7 +112,6 @@ class _ModelInfoPanelState extends State<ModelInfoPanel> {
   @override
   void initState() {
     super.initState();
-    _promptController.text = widget.initialSystemPrompt ?? '';
     // 未选 Agent 时直接渲染空态：不要拿空 id 去拼 `/api/agents//models-info`
     // （那会被核心当成未知接口并显示成"加载失败"，STAB-PL-4）。
     if (widget.agentId.trim().isEmpty) {
@@ -106,7 +124,6 @@ class _ModelInfoPanelState extends State<ModelInfoPanel> {
 
   @override
   void dispose() {
-    _promptController.dispose();
     _maxSeqlenController.dispose();
     _maxOutputController.dispose();
     super.dispose();
@@ -152,17 +169,15 @@ class _ModelInfoPanelState extends State<ModelInfoPanel> {
       //  模型下拉始终回退到模型池第一个 —— 已修正为 agent）
       final Map<String, dynamic>? current =
           (data['agent'] as Map<String, dynamic>?)?.cast<String, dynamic>();
+      final List<Map<String, dynamic>> rawList = <Map<String, dynamic>>[
+        for (final dynamic e in rawModels)
+          Map<String, dynamic>.from(e as Map<dynamic, dynamic>),
+      ];
       if (!mounted) return;
       setState(() {
         // 模型信息面板只列 chat 模型：embedding/decision 不能作为 Agent 主模型。
-        _models = chatModelsOf(
-          rawModels
-              .map(
-                (dynamic e) =>
-                    Map<String, dynamic>.from(e as Map<dynamic, dynamic>),
-              )
-              .toList(),
-        );
+        _allModels = rawList;
+        _models = chatModelsOf(rawList);
         // 当前 agent 绑定的模型优先；无则回退模型池第一个。
         // 资源身份用 `provider/model_id`（裸 id 跨 provider 重名时不再唯一）。
         final String? boundModelId = current?['model_id'] as String?;
@@ -172,11 +187,6 @@ class _ModelInfoPanelState extends State<ModelInfoPanel> {
         _selectedModelId = boundInPool
             ? boundModelId
             : (_models.isNotEmpty ? modelKeyOf(_models.first) : null);
-        // models-info 返回的 system_prompt 优先于初始值
-        final String? serverPrompt = current?['system_prompt'] as String?;
-        if (serverPrompt != null) {
-          _promptController.text = serverPrompt;
-        }
         // 回填该 agent 的模型参数覆盖（null / 空 = 未覆盖 → 控件留空）
         final Map<String, dynamic> overrides =
             (data['overrides'] as Map<String, dynamic>?)
@@ -243,10 +253,43 @@ class _ModelInfoPanelState extends State<ModelInfoPanel> {
         _loading = false;
         _loadError = '$e';
       });
+      return;
+    }
+    // 记忆用模型（embedding / 提取 LLM）只在模型段展示：读失败给可读提示，
+    // 不阻塞模型本身的配置（选择器回退为"未配置"）。
+    if (widget.section == ModelInfoSection.model) {
+      await _loadMemoryConfig();
     }
   }
 
-  /// 保存模型、系统提示词与模型参数覆盖修改（PATCH）
+  /// 读记忆配置里的两个模型选择（`GET .../memory-config`）。
+  Future<void> _loadMemoryConfig() async {
+    try {
+      final Map<String, dynamic> data = await MemoryApi.getConfig(
+        widget.agentId,
+      );
+      final Map<String, dynamic> cfg =
+          (data['config'] as Map<dynamic, dynamic>?)?.map(
+            (dynamic k, dynamic v) => MapEntry(k.toString(), v),
+          ) ??
+          <String, dynamic>{};
+      if (!mounted) return;
+      setState(() {
+        _embeddingModelId = '${cfg['embedding_model'] ?? ''}'.trim();
+        _extractLlmModelId = '${cfg['extract_llm_model'] ?? ''}'.trim();
+        _memoryConfigLoaded = true;
+        _memoryConfigError = '';
+      });
+    } catch (e) {
+      if (!mounted) return;
+      setState(() {
+        _memoryConfigLoaded = false;
+        _memoryConfigError = '$e';
+      });
+    }
+  }
+
+  /// 保存模型段（含记忆用模型）或工具段（各自只 PATCH 自己负责的字段）。
   ///
   /// 覆盖语义：控件留空 = 不修改该项（后端 `null` = 保留原值）。需要把某项
   /// 恢复为模型默认时，用「清除自定义参数」按钮整体重置（[clearOverrides]）。
@@ -255,13 +298,38 @@ class _ModelInfoPanelState extends State<ModelInfoPanel> {
     setState(() {
       _saving = true;
     });
+    if (widget.section == ModelInfoSection.tools) {
+      try {
+        await ApiService.updateAgent(
+          widget.agentId,
+          // 工具白名单：没动过 = 不下发（保持"未配置 = 全量默认"）；
+          // 点过「恢复默认」= 下 null；否则下发勾选清单（空清单 = 全关）。
+          toolPolicy: _toolsTouched && !_toolsResetToDefault
+              ? (_toolsSelected.toList()..sort())
+              : null,
+          clearToolPolicy: _toolsResetToDefault,
+        );
+        if (!mounted) return;
+        _showSnackBar('工具配置已保存');
+        _load();
+      } catch (e) {
+        if (!mounted) return;
+        _showSnackBar('保存失败：$e');
+      } finally {
+        if (mounted) {
+          setState(() {
+            _saving = false;
+          });
+        }
+      }
+      return;
+    }
     try {
       // 思考回传是三态：没改就不下发；改成"跟随模型"要显式清除覆盖
       final bool thinkingChanged = _thinkingOverride != _thinkingInitial;
       await ApiService.updateAgent(
         widget.agentId,
         modelId: _selectedModelId,
-        systemPrompt: _promptController.text.trim(),
         reasoningEffort: _reasoningEffort.isEmpty ? null : _reasoningEffort,
         maxSeqlen: clearOverrides
             ? null
@@ -277,13 +345,15 @@ class _ModelInfoPanelState extends State<ModelInfoPanel> {
         clearThinking:
             !clearOverrides && thinkingChanged && _thinkingOverride.isEmpty,
         clearOverrides: clearOverrides,
-        // 工具白名单：没动过 = 不下发（保持"未配置 = 全量默认"）；
-        // 点过「恢复默认」= 下 null；否则下发勾选清单（空清单 = 全关）。
-        toolPolicy: _toolsTouched && !_toolsResetToDefault
-            ? (_toolsSelected.toList()..sort())
-            : null,
-        clearToolPolicy: _toolsResetToDefault,
       );
+      // 记忆用模型属 `memory-config`（不是 agent 字段）：只在读到配置后整份回写
+      // 这两个键——管道下一次 tick 生效（D11）。
+      if (_memoryConfigLoaded) {
+        await MemoryApi.updateConfig(widget.agentId, <String, dynamic>{
+          'embedding_model': _embeddingModelId,
+          'extract_llm_model': _extractLlmModelId,
+        });
+      }
       if (!mounted) return;
       _showSnackBar(clearOverrides ? '已恢复模型默认参数' : '保存成功');
       _load();
@@ -335,7 +405,7 @@ class _ModelInfoPanelState extends State<ModelInfoPanel> {
         children: <Widget>[
           Expanded(
             child: Text(
-              '模型信息',
+              widget.section == ModelInfoSection.tools ? '工具配置' : '模型配置',
               style: TextStyle(
                 fontSize: 13,
                 fontWeight: FontWeight.w600,
@@ -345,6 +415,7 @@ class _ModelInfoPanelState extends State<ModelInfoPanel> {
           ),
           if (!_loading && _loadError == null)
             FilledButton.icon(
+              key: ValueKey<String>('model-save-${widget.section.name}'),
               onPressed: _saving ? null : _save,
               icon: _saving
                   ? const SizedBox(
@@ -364,7 +435,7 @@ class _ModelInfoPanelState extends State<ModelInfoPanel> {
     );
   }
 
-  /// 主体：加载中 / 出错 / 内容
+  /// 主体：加载中 / 出错 / 内容（模型段或工具段）
   Widget _buildBody() {
     if (_needsAgent) {
       return Center(
@@ -387,7 +458,12 @@ class _ModelInfoPanelState extends State<ModelInfoPanel> {
     if (_loadError != null) {
       return _buildError();
     }
-    final cs = Theme.of(context).colorScheme;
+    return widget.section == ModelInfoSection.tools
+        ? _buildToolsBody(Theme.of(context).colorScheme)
+        : _buildModelBody(Theme.of(context).colorScheme);
+  }
+
+  Widget _buildModelBody(ColorScheme cs) {
     return ListView(
       padding: const EdgeInsets.all(10),
       children: <Widget>[
@@ -399,22 +475,13 @@ class _ModelInfoPanelState extends State<ModelInfoPanel> {
         const SizedBox(height: 6),
         _buildModelDropdown(),
         const SizedBox(height: 14),
-        // 系统提示词编辑
+        // 记忆用模型（D11：落在 memory-config，不占 agent 字段）
         const Text(
-          '系统提示词',
+          '记忆用模型',
           style: TextStyle(fontSize: 13, fontWeight: FontWeight.w600),
         ),
         const SizedBox(height: 6),
-        TextField(
-          controller: _promptController,
-          maxLines: 5,
-          minLines: 3,
-          decoration: const InputDecoration(
-            hintText: '描述该 Agent 的角色与职责',
-            isDense: true,
-            border: OutlineInputBorder(),
-          ),
-        ),
+        _buildMemoryModelsSection(cs),
         const SizedBox(height: 14),
         // 模型参数覆盖（思考强度 / 输入长度 / 输出长度 / 压缩阈值）
         Row(
@@ -438,7 +505,22 @@ class _ModelInfoPanelState extends State<ModelInfoPanel> {
         const SizedBox(height: 6),
         _buildOverridesSection(cs),
         const SizedBox(height: 14),
-        // 工具白名单（P2）：未勾选的工具不出现、强行调用被拒。
+        // 当前模型信息卡片
+        const Text(
+          '模型详情',
+          style: TextStyle(fontSize: 13, fontWeight: FontWeight.w600),
+        ),
+        const SizedBox(height: 6),
+        _buildInfoCard(cs),
+      ],
+    );
+  }
+
+  /// 工具段：白名单勾选（按后端 tool_groups 分组）。
+  Widget _buildToolsBody(ColorScheme cs) {
+    return ListView(
+      padding: const EdgeInsets.all(10),
+      children: <Widget>[
         Row(
           children: <Widget>[
             const Expanded(
@@ -464,15 +546,109 @@ class _ModelInfoPanelState extends State<ModelInfoPanel> {
         ),
         const SizedBox(height: 6),
         _buildToolSection(cs),
-        const SizedBox(height: 14),
-        // 当前模型信息卡片
-        const Text(
-          '模型详情',
-          style: TextStyle(fontSize: 13, fontWeight: FontWeight.w600),
-        ),
-        const SizedBox(height: 6),
-        _buildInfoCard(cs),
       ],
+    );
+  }
+
+  /// 记忆用模型选择器：embedding（kind=embedding）与提取 / 摘要 LLM（kind=chat）。
+  ///
+  /// 值用**裸 `model_id`**：后端 `DomainSettings.model(id)` 按裸 id 查池
+  /// （`memory_pipeline_wiring.dart`），传 `provider/model_id` 会查不到。
+  Widget _buildMemoryModelsSection(ColorScheme cs) {
+    if (_memoryConfigError.isNotEmpty) {
+      return Text(
+        '记忆配置读取失败：$_memoryConfigError（保存时不会覆盖记忆配置）',
+        style: TextStyle(fontSize: 11, color: cs.error),
+      );
+    }
+    if (!_memoryConfigLoaded) {
+      return const SizedBox(
+        height: 20,
+        child: Align(
+          alignment: Alignment.centerLeft,
+          child: SizedBox(
+            width: 14,
+            height: 14,
+            child: CircularProgressIndicator(strokeWidth: 2),
+          ),
+        ),
+      );
+    }
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: <Widget>[
+        _buildKindModelDropdown(
+          label: 'embedding 模型（向量检索；空 = 不启用，降级 lexical）',
+          value: _embeddingModelId,
+          emptyLabel: '不启用（lexical 降级）',
+          kind: kModelKindEmbedding,
+          onChanged: (String value) =>
+              setState(() => _embeddingModelId = value),
+        ),
+        const SizedBox(height: 10),
+        _buildKindModelDropdown(
+          label: '提取 / 摘要 LLM（空 = 跟随 agent 主模型）',
+          value: _extractLlmModelId,
+          emptyLabel: '跟随 agent 主模型',
+          kind: kModelKindChat,
+          onChanged: (String value) =>
+              setState(() => _extractLlmModelId = value),
+        ),
+        const SizedBox(height: 4),
+        Text(
+          '保存后写入该 agent 的记忆配置（memory-config），下一次管道 tick / '
+          '快照重建生效——已钉住的快照不会被追溯改写。',
+          style: TextStyle(fontSize: 11, color: cs.outline),
+        ),
+      ],
+    );
+  }
+
+  /// 按 kind 过滤的模型下拉（值 = 裸 `model_id`，按 id 去重）。
+  Widget _buildKindModelDropdown({
+    required String label,
+    required String value,
+    required String emptyLabel,
+    required String kind,
+    required ValueChanged<String> onChanged,
+  }) {
+    final Map<String, Map<String, dynamic>> byId =
+        <String, Map<String, dynamic>>{};
+    for (final Map<String, dynamic> m in _allModels) {
+      if (modelKindOf(m) != kind) continue;
+      final String id = (m['model_id'] as String? ?? '').trim();
+      if (id.isNotEmpty) byId.putIfAbsent(id, () => m);
+    }
+    final List<String> ids = byId.keys.toList();
+    // 配置里的值可能已不在模型池（模型被删 / 改了 kind）：保留为一项并提示，
+    // 否则 Dropdown 的 value 不在 items 里会直接断言失败。
+    final bool stale = value.isNotEmpty && !ids.contains(value);
+    return DropdownButtonFormField<String>(
+      key: ValueKey<String>('memory-model-$kind'),
+      initialValue: value,
+      isExpanded: true,
+      decoration: InputDecoration(
+        labelText: label,
+        isDense: true,
+        border: const OutlineInputBorder(),
+      ),
+      items: <DropdownMenuItem<String>>[
+        DropdownMenuItem<String>(value: '', child: Text(emptyLabel)),
+        for (final String id in ids)
+          DropdownMenuItem<String>(
+            value: id,
+            child: Text(
+              '${byId[id]?['name'] ?? id}',
+              overflow: TextOverflow.ellipsis,
+            ),
+          ),
+        if (stale)
+          DropdownMenuItem<String>(
+            value: value,
+            child: Text('$value（不在模型池）'),
+          ),
+      ],
+      onChanged: (String? next) => onChanged(next ?? ''),
     );
   }
 

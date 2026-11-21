@@ -1,7 +1,7 @@
 /// 新手引导的**步骤表**（纯数据，可单测）。
 ///
 /// 用户 2026-10-04 定稿的首次使用顺序：
-/// **模型配置（设置页）→ 创建 agent → 配置模型信息 → 配置工作目录 → 启用插件 → 文件浏览 →
+/// **模型配置（设置页）→ 创建 agent → 配置 agent（模型 / 工具 / 记忆 / 提示词）→ 配置工作目录 → 启用插件 → 文件浏览 →
 /// Ctrl+J → demo 输入（「创建一名成员，负责插件开发」）**。
 ///
 /// 三条口径：
@@ -59,10 +59,10 @@ const List<OnboardingStep> kOnboardingSteps = <OnboardingStep>[
   ),
   OnboardingStep(
     id: OnboardingStepId.agentModel,
-    title: '3/8 · 确认它的模型信息',
-    body: '右栏「模型信息」页是它的运行参数：模型、系统提示词、上下文与输出上限都在那里；'
-        '改完立即生效（下一轮对话就用新参数）。',
-    actionLabel: '打开右栏 · 模型信息',
+    title: '3/8 · 确认它的 agent 配置',
+    body: '右栏「agent 配置」页是它的运行参数：模型、工具、记忆与系统提示词分在四个 tab；'
+        '模型与工具改完立即生效（下一轮对话就用新参数），提示词改动在下次快照重建生效。',
+    actionLabel: '打开 agent 配置',
   ),
   OnboardingStep(
     id: OnboardingStepId.workspace,
