@@ -2323,7 +2323,7 @@ class _MessageBubbleState extends State<_MessageBubble>
   /// 构建消息内容（流式时追加闪烁光标）
   Widget _buildContent(ChatMessage message, bool isUser) {
     // 用户气泡已是中性底（用户 2026-11-08：消息流去绿），文字用正文色；
-    // 模型消息同样用正文色，两者靠气泡/竖条区分角色，不再靠主色。
+    // 模型消息同样用正文色，两者靠气泡 / 卡片区分角色，不再靠主色。
     final Color textColor = Theme.of(context).colorScheme.onSurface;
     final String text = message.content;
     // 流式：只画「已揭示」的那一截，没揭示到的部分在账上等着逐帧放出来
@@ -2417,7 +2417,7 @@ class _MessageBubbleState extends State<_MessageBubble>
   /// 为什么**恒定占位、只在悬停时填入**：复制键原来浮在正文右上角
   /// （`Positioned(top: -8, right: -8)`），一出现就压住第一行字，还是块不透明的
   /// 小铁片——那是这张卡片最"老"的一处（用户 2026-11-21 的截图「这个看上去好老啊」）。
-  /// 挪到正文下方既不挡字，也不想改高度：行高恒定，悬停进出、流式封口（这一格
+  /// 挪到正文下方既不挡字，也不改高度：行高恒定，悬停进出、流式封口（这一格
   /// 从"流式中"变"已封口"）都不会让气泡跳动。
   Widget _buildActionRow(ChatMessage message) {
     // 流式输出中不显示复制（内容还在变）
