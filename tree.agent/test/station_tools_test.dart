@@ -32,9 +32,14 @@ void main() {
       switch (command) {
         case 'local.file.read':
           final content = await io.readFile(arguments['path'].toString());
+          final int? count = (arguments['line_count'] as num?)?.toInt();
+          // 与 local_executor 同口径：line_count 只回前 N 行（首行保留行尾的 \r）。
+          final String text = count != null && count > 0
+              ? content.text.split('\n').take(count).join('\n')
+              : content.text;
           return <String, dynamic>{
             'path': arguments['path'],
-            'content': content.text,
+            'content': text,
             'total_lines': content.text.split('\n').length,
             'start_line': 1,
             'truncated': false,
