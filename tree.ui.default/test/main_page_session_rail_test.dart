@@ -68,6 +68,23 @@ void main() {
     }
   }
 
+  /// 等到 [done] 成立（真 I/O 的完成时刻不受控：全量跑时更慢，不能只等固定轮数）
+  Future<void> waitFor(
+    WidgetTester tester,
+    bool Function() done, {
+    String what = '异步结果',
+    int rounds = 60,
+  }) async {
+    for (int i = 0; i < rounds; i++) {
+      if (done()) return;
+      await tester.runAsync(
+        () => Future<void>.delayed(const Duration(milliseconds: 25)),
+      );
+      await tester.pump();
+    }
+    fail('等不到$what（$rounds 轮仍未就绪）');
+  }
+
   Future<void> pumpMainPage(WidgetTester tester, {Size size = desktop}) async {
     tester.view.physicalSize = size;
     tester.view.devicePixelRatio = 1.0;
@@ -90,13 +107,15 @@ void main() {
   /// 活动栏第二颗键（Agent 列表：挤位列的开关，不是面板）
   Finder agentRailItem() => find.byTooltip('Agent 列表');
 
-  /// 摘掉页面：让 MessagePanel / 插件面板的定时器（运行态重试、工作中轮询、WS 收尾）
-  /// 随 dispose 收掉，不然用真 I/O 跑过的用例会在收尾时报"还有定时器挂着"
+  /// 摘掉页面：让 MessagePanel / 插件面板的定时器（运行态重试、工作中轮询、
+  /// 执行器 ensureTeam 的 5s 超时兜底、WS 收尾）在收尾前全部落地，
+  /// 不然用真 I/O 跑过的用例会报"还有定时器挂着"
   Future<void> disposePage(WidgetTester tester) async {
-    await tester.pump(const Duration(seconds: 1));
+    // 先把 5s 一类的超时兜底烧掉（真实 I/O 在这台机器上未必能在测试里跑完）
+    await tester.pump(const Duration(seconds: 6));
     await tester.pumpWidget(const SizedBox());
     await tester.pump();
-    // WS 的 close 会在 fake 时钟里排一颗定时器：给足时间让它落地
+    // WS 的 close 会在 fake 时钟里再排一颗定时器：同样给足时间
     await tester.pump(const Duration(seconds: 6));
   }
 
@@ -188,12 +207,24 @@ void main() {
     await pumpMainPage(tester);
     await tester.tap(agentRailItem());
     await tester.pumpAndSettle();
-    expect(find.text('契门'), findsOneWidget, reason: '假核心给了两个 agent');
+    await waitFor(
+      tester,
+      () => find.text('契门').evaluate().isNotEmpty,
+      what: 'Agent 列表（假核心的 /api/agents）',
+    );
 
     await tester.tap(find.text('契门'));
     // 选中后中栏会去拉会话 / 历史（真 socket）：用 flyIO 而不是 pumpAndSettle
     // ——后者的"不再有帧"条件永远等不到（中栏有轮询与重试计时器）
-    await flyIO(tester);
+    await waitFor(
+      tester,
+      () => SessionListBridge.instance.agentId == 'agent_a' &&
+          find
+              .byKey(const ValueKey<String>('session-row-s2'))
+              .evaluate()
+              .isNotEmpty,
+      what: '选中 agent 后的会话列表',
+    );
 
     expect(tester.takeException(), isNull);
     expect(agentColumnWidth(tester), 0, reason: '选择后折叠该页（用户口径 3）');
@@ -211,12 +242,31 @@ void main() {
     await pumpMainPage(tester);
     await tester.tap(agentRailItem());
     await tester.pumpAndSettle();
+    await waitFor(
+      tester,
+      () => find.text('契门').evaluate().isNotEmpty,
+      what: 'Agent 列表（假核心的 /api/agents）',
+    );
     await tester.tap(find.text('契门'));
-    await flyIO(tester);
+    await waitFor(
+      tester,
+      () => find
+          .byKey(const ValueKey<String>('session-row-s2'))
+          .evaluate()
+          .isNotEmpty,
+      what: '选中 agent 后的会话列表',
+    );
     expect(find.byKey(const ValueKey<String>('session-row-s3')), findsNothing);
 
     await tester.tap(find.byKey(const ValueKey<String>('session-create')));
-    await flyIO(tester);
+    await waitFor(
+      tester,
+      () => find
+          .byKey(const ValueKey<String>('session-row-s3'))
+          .evaluate()
+          .isNotEmpty,
+      what: '新建的会话（POST /api/agents/agent_a/sessions）',
+    );
 
     expect(core.called('POST', '/api/agents/agent_a/sessions'), isTrue);
     expect(find.byKey(const ValueKey<String>('session-row-s3')), findsOneWidget,
