@@ -698,8 +698,8 @@
     [ui/widgets/markdown_view.dart](ui/widgets/markdown_view.dart)、[ui/services/file_open_request.dart](ui/services/file_open_request.dart)）：
     中栏消息、思考详情、Markdown 文件预览统一走 `MarkdownView`——标题层级 / 段落间距 / 表格 / 引用由共享
     `MarkdownStyleSheet` 定义，代码块由 `pre` builder 渲染成「语言条 + 复制键 + 按语言着色」的卡片；
-    **消息正文的字号 / 行距 / 字重（14 / 1.55 / w500）保持原基线**——它被 `message_extreme_collapse_scroll_test`
-    按像素钉住，改字高会动到窗口化懒加载的补偿基线。
+    **消息正文的字号 / 行距 / 字重（14 / 1.55 / w500）保持原基线**——它直接决定消息高度，
+    窗口化懒加载的补偿与滑块几何都以它为基线，改字高要同步复核滚动相关用例。
     路径识别走 markdown 内联语法（**不改原文**，`MarkdownBody.data` 仍是用户输入）：行内代码里的路径与正文裸路径
     （至少两段、末段带扩展名；URL / 目录不算）生成 `tree-file:` 链接，相对链接按当前 Markdown 文件所在目录解析；
     点击 → `FileOpenRequest`（全局请求）→ MainPage 展开右栏「文件」窗 → FilePanel 按 `workspaceId` 认领并在
