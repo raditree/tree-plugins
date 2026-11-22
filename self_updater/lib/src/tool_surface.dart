@@ -14,6 +14,7 @@ abstract final class SelfUpdaterTool {
     'state': PluginCommands.state,
     'restart': PluginCommands.restart,
     'suspend': PluginCommands.suspend,
+    'resume': PluginCommands.resume,
   };
 
   /// **不得**出现在 action 里的命令：快照的转储/取回是生命周期原语，只由插件自己
@@ -39,10 +40,12 @@ abstract final class SelfUpdaterTool {
         'enum': <String>[...actions.keys],
         'description':
             '要做什么：list = 列出所有插件（id / 是否启用 / 阶段 / 第几世 / 活性）；'
-            'state = 看一个插件的运行态；'
+            'state = 看一个插件的运行态（含它按哪条 command 拉起）；'
             'restart = 热重启（默认尽量保留状态；只重启已装好的成品，不重新编译/打包，'
             '改完源码要先构建产物并安装/更新）；'
-            'suspend = 只请求转储挂起，不换进程',
+            'suspend = 挂起并**释放文件锁**（先转储，再让进程优雅退出；换完文件用 resume 拉起；'
+            '目标不要是正在执行本次会话的插件）；'
+            'resume = 把挂起的插件拉起并取回快照（没有快照则冷启动）',
       },
       'plugin_id': <String, Object>{
         'type': 'string',
@@ -59,7 +62,7 @@ abstract final class SelfUpdaterTool {
       'wait_ready': <String, Object>{
         'type': 'boolean',
         'description':
-            'restart 后是否再读一次 plugin.state 把「新一世的阶段/代际」附进结果'
+            'restart / resume 后是否再读一次 plugin.state 把「新一世的阶段/代际」附进结果'
             '（缺省 true）。重启自己时无效：应答必须先发给正在退出的我',
       },
     },
@@ -68,9 +71,13 @@ abstract final class SelfUpdaterTool {
 
   /// 工具描述（原样进模型工具表 ⇒ 这就是模型看到的说明书）。
   static const String description =
-      '热重启一个插件进程（含重启我自己所在的插件），可保留可续跑状态。'
+      '热重启 / 挂起恢复一个插件进程（含重启我自己所在的插件），可保留可续跑状态。'
       'restart 只按配置里的启动命令把已经装好的那件成品重新拉起来：不编译、不打包、不安装；'
       '改完插件源码必须先构建产物并安装/更新，否则重启的还是旧成品（源码改动不会生效）。'
+      '要换掉正在运行的成品（exe 被进程锁住）走两段：先 action=suspend'
+      '（转储后进程优雅退出、文件锁释放），覆盖文件后再 action=resume'
+      '（拉起并取回快照）；挂起期间站点请求暂存、恢复后重放。'
+      'suspend 的目标不要是正在驱动本次会话的插件：它的进程一退，就没有入口再发 resume 了。'
       '重启期间核心照常响应这个插件的站点请求（暂存后重放），会话不因此失败；'
       '失败一律以可读原因返回，不会把一个插件拖成整个框架。';
 

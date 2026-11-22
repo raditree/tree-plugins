@@ -231,10 +231,24 @@ class SelfUpdaterLoop {
         isError: true,
       );
     }
+    // 自挂起是死路：本插件的工具进程会随 suspend 退出，而 resume 只能由**还活着的**
+    // 调用方再发一次。与其让模型挂完自己再发现没人能拉起，不如当场拒并给指路。
+    if (command == PluginCommands.suspend &&
+        pluginId == SelfUpdaterIdentity.pluginId) {
+      return _toolText(
+        '不能挂起我自己（self_updater）：suspend 之后这个工具进程就没了，'
+        '没有任何入口再发 resume。要更新 self_updater 自身请走面板「停用」或安装通道，'
+        '再用「热重启/启用」拉起',
+        isError: true,
+      );
+    }
     final Map<String, dynamic> arguments = <String, dynamic>{
       if (pluginId.isNotEmpty) 'plugin_id': pluginId,
       if (command == PluginCommands.restart && args.containsKey('keep_state'))
         'keep_state': args['keep_state'] == true,
+      // 工具侧的 suspend 语义就是「挂起并释放文件锁」：不带这一位，模型会以为
+      // 挂起后文件已经可写，实际进程还锁着成品。
+      if (command == PluginCommands.suspend) 'release_lock': true,
     };
 
     final bool selfRestart =
@@ -251,10 +265,12 @@ class SelfUpdaterLoop {
       );
     }
 
-    // 「等就绪」走的是**读数**而不是时长：重启命令本身已经把新一世拉到 ready，
+    // 「等就绪」走的是**读数**而不是时长：重启/恢复命令本身已经把新一世拉到 ready，
     // 这里只是把它的阶段/代际附进结果，让模型看得到"续上的是第几世"。
     final bool wantReady = args['wait_ready'] != false;
-    if (command == PluginCommands.restart && wantReady) {
+    final bool settles = command == PluginCommands.restart ||
+        command == PluginCommands.resume;
+    if (settles && wantReady) {
       if (selfRestart) {
         outcome = <String, dynamic>{
           ...outcome,
