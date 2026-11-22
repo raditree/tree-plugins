@@ -9,6 +9,7 @@ import 'package:flutter/services.dart';
 import '../app_radius.dart';
 import '../app_theme.dart';
 import '../models/message.dart';
+import '../scroll_damping_service.dart';
 import '../services/message_window.dart';
 import 'collapsed_run_row.dart';
 import 'hook_notice_card.dart';
@@ -88,15 +89,21 @@ class MessageList extends StatelessWidget {
   /// 折叠组里零高度的组员——否则长工具组折叠/展开时区间会成百格地跳。
   final void Function(int first, int last)? onWindowChanged;
 
-  /// 展开中的折叠组的**槽位区间**（`[组首, 组尾+1)`；null = 没有展开组）。
+  /// 展开中的折叠组的**槽位区间**（每项 `[组首, 组尾+1)`；空 = 没有展开组）。
   ///
-  /// 面板据此在淘汰时**整段钉住**这一组：展开组一旦被窗口打洞（真消息 → 88px 占位槽），
-  /// 分组边界就变了 —— 组首一换，展开态判定就对不上，整组瞬间塌回一行，
-  /// 视口跟着跳一大截（长组滚到一半时最明显）。
+  /// 至多 [kMaxExpandedRuns] 个。面板据此在淘汰时**整段钉住**这些组：展开组一旦
+  /// 被窗口打洞（真消息 → 88px 占位槽），分组边界就变了 —— 组首一换，展开态判定
+  /// 就对不上，整组瞬间塌回一行，视口跟着跳一大截（长组滚到一半时最明显）。
   ///
   /// 回调可能在本帧布局**之前**同步发出（组边界是渲染层现算的），接收方只许
   /// 记字段、不许 setState。
-  final ValueChanged<MessageRange?>? onExpandedRunChanged;
+  final ValueChanged<List<MessageRange>>? onExpandedRunsChanged;
+
+  /// agent 是否正在工作（主视角看 `own_running`，临时员工视角看它自己）。
+  ///
+  /// 工作期间**底部若干张**工具 / 思考卡片豁免折叠：用户要看得见此刻在干什么，
+  /// 而不是只剩一行「折叠 n 次工具调用」。
+  final bool working;
 
   /// 「回到底部」：请面板重载末尾一段（空 = 退回旧的平滑回底行为）。
   final VoidCallback? onReloadTail;
@@ -126,10 +133,11 @@ class MessageList extends StatelessWidget {
     this.padAboveStamp = 0,
     this.contentShiftStamp = 0,
     this.onWindowChanged,
-    this.onExpandedRunChanged,
+    this.onExpandedRunsChanged,
     this.onReloadTail,
     this.trailingCards = const <Widget>[],
     this.loading = false,
+    this.working = false,
     this.assistantName = '',
   });
 
@@ -146,10 +154,11 @@ class MessageList extends StatelessWidget {
       padAboveStamp: padAboveStamp,
       contentShiftStamp: contentShiftStamp,
       onWindowChanged: onWindowChanged,
-      onExpandedRunChanged: onExpandedRunChanged,
+      onExpandedRunsChanged: onExpandedRunsChanged,
       onReloadTail: onReloadTail,
       trailingCards: trailingCards,
       loading: loading,
+      working: working,
       assistantName: assistantName,
     );
   }
@@ -167,10 +176,11 @@ class _MessageListView extends StatefulWidget {
   final int padAboveStamp;
   final int contentShiftStamp;
   final void Function(int first, int last)? onWindowChanged;
-  final ValueChanged<MessageRange?>? onExpandedRunChanged;
+  final ValueChanged<List<MessageRange>>? onExpandedRunsChanged;
   final VoidCallback? onReloadTail;
   final List<Widget> trailingCards;
   final bool loading;
+  final bool working;
   final String assistantName;
 
   const _MessageListView({
@@ -184,10 +194,11 @@ class _MessageListView extends StatefulWidget {
     this.padAboveStamp = 0,
     this.contentShiftStamp = 0,
     this.onWindowChanged,
-    this.onExpandedRunChanged,
+    this.onExpandedRunsChanged,
     this.onReloadTail,
     this.trailingCards = const <Widget>[],
     this.loading = false,
+    this.working = false,
     this.assistantName = '',
   });
 
@@ -198,6 +209,15 @@ class _MessageListView extends StatefulWidget {
 /// 占位槽的高度（px）。**固定值**：滑块的下标换算、以及"拖到某个下标"的落点估算
 /// 都建立在"没加载的那一段每格一样高"这个前提上（见 [MessageScrollbar]）。
 const double kMessagePlaceholderExtent = 88;
+
+/// 全局同时展开的折叠组上限（用户 2026-11-22：一个不够，改为至多两个）。
+const int kMaxExpandedRuns = 2;
+
+/// agent 工作期间，底部**这么多张**工具/思考卡片豁免折叠。
+///
+/// 用户 2026-11-22：「只有正在运行的那一张不折叠」看不见最近一串动作；工作期间
+/// 把底部 5 张都摊开，收工后恢复「有就折叠」。
+const int kWorkingTailExempt = 5;
 
 /// 消息流的子项委托：把 `maxScrollExtent` 的估算换成**按槽位逐格累加**。
 ///
@@ -264,11 +284,10 @@ class _RunInfo {
   final int head;
   final int tail;
 
-  /// 组标识 = 组首条消息 id（展开态记它；全局同时只展开一个）
+  /// 组标识 = 组首条消息 id（展开态记它；全局至多 [kMaxExpandedRuns] 个）
   final String runId;
 
-  /// 是否处于折叠态（「有就折叠」：默认折叠，只有 [_MessageListViewState._expandedAnchorId]
-  /// 命中的那一组展开）
+  /// 是否处于折叠态（「有就折叠」：默认折叠，只有展开列表里命中该组的那几个展开）
   final bool collapsed;
 
   /// 组内已完成工具条数 / 思考段条数 / 按 `toolLabel` 分类的工具计数
@@ -394,6 +413,17 @@ class _BottomAnchorScrollPosition extends ScrollPositionWithSingleContext {
   });
 
   final _BottomAnchorScrollController controller;
+
+  /// 滚轮/触控板每一格的位移按设置里的阻尼系数缩放（用户 2026-11-22）。
+  ///
+  /// 只动 [pointerScroll]（滚轮信号），**不动拖拽/滑条/程序跳转**：阻尼是对
+  /// "一格滚多少"的调节，不是给所有位移乘系数。系数在事件发生时现读，改设置
+  /// 立即生效、不需要重建列表。
+  @override
+  void pointerScroll(double delta) {
+    final double factor = ScrollDampingService.instance.factor;
+    super.pointerScroll(factor == 1.0 ? delta : delta * factor);
+  }
 
   /// 用户/程序发起的滚动量（`setPixels` / `jumpTo` 都会报；框架自己的
   /// `correctBy` 不报——补偿的绝对目标要把这两者分开，见 [shiftBasePixels]）。
@@ -610,62 +640,108 @@ class _MessageListViewState extends State<_MessageListView> {
 
   /// 当前展开的折叠组（锚点 = 展开时组首那条消息）。
   ///
-  /// 全局同时只允许一个展开组（规格 Q5）：点开新组时旧组自动收起。展开态是
-  /// O(1) 的单个 id + 下标，渲染负担上限 = 一个 run + 视口。
+  /// 全局至多 [kMaxExpandedRuns] 个：点开新组且已满时，**最早展开**的那组自动收起
+  /// （用户 2026-11-22：一个不够，改成至多两个）。展开态是 id + 下标的小列表，
+  /// 渲染负担上限 = 两个 run + 视口。
   ///
   /// 判定"这一段是不是展开组"用**锚点下标是否落在 [head, tail] 内**，而不是
   /// "组首 id 相等"：补页可能在组首之前接进更多工具/思考（组首换人），按 id 判
   /// 会把用户正看着的展开组当场判成折叠，视口跳一大截。
-  String? _expandedAnchorId;
+  final List<String> _expandedAnchorIds = <String>[];
 
-  /// 展开锚点的槽位下标（-1 = 没有展开组）。
-  int _expandedAnchor = -1;
+  /// 展开锚点的槽位下标（与 [_expandedAnchorIds] 一一对应，允许 -1 = 待重定位）。
+  final List<int> _expandedAnchors = <int>[];
 
   /// 上一次报给面板的展开组区间（去重用；组边界沿锚点现算，不缓存组首）。
-  MessageRange? _reportedExpandedRun;
+  List<MessageRange> _reportedExpandedRuns = const <MessageRange>[];
+
+  /// 工作期间底部豁免折叠的槽位下标（[kWorkingTailExempt]，见 [MessageList.working]）。
+  final Set<int> _workingTailExempt = <int>{};
+
+  /// 锚点是否落在这一段 run 内（= 这一组处于展开态）。
+  bool _isExpandedRun(int head, int tail) {
+    for (final int anchor in _expandedAnchors) {
+      if (anchor >= head && anchor <= tail) return true;
+    }
+    return false;
+  }
+
+  /// 重新计算"工作期间底部豁免折叠"的下标集合。
+  ///
+  /// 从尾部往前数 [kWorkingTailExempt] 张工具/思考卡片（含正在跑的/流式的：
+  /// 它们本来就不可折叠，但也要占豁免名额，免得豁免全落到更老的行上）；临时员工
+  /// 消息不进主消息流，不占名额。遇到未加载槽（null）就停——更老的那一段还不知道。
+  void _rebuildWorkingTailExempt() {
+    _workingTailExempt.clear();
+    if (!widget.working) return;
+    final List<ChatMessage?> slots = widget.slots;
+    final bool Function(ChatMessage message)? visible = widget.visible;
+    int need = kWorkingTailExempt;
+    for (int i = slots.length - 1; i >= 0 && need > 0; i--) {
+      final ChatMessage? m = slots[i];
+      if (m == null) break;
+      if (visible != null && !visible(m)) continue;
+      if (m.kind == 'tool' || m.kind == 'thinking') {
+        _workingTailExempt.add(i);
+        need--;
+      }
+    }
+  }
 
   /// 把"展开中的折叠组的槽位区间"报给面板（面板据此在淘汰时整段钉住）。
   ///
   /// 为什么不钉：长组里只要有一格被淘汰回 88px 占位槽，组就被切成两段——
   /// 后一段的组首换了 id，展开态判定（[_RunInfo.collapsed]）就对不上，
   /// 整组塌回一行，视口瞬跳。
-  void _publishExpandedRun() {
-    final String? id = _expandedAnchorId;
-    MessageRange? range;
-    if (id != null) {
-      final List<ChatMessage?> slots = widget.slots;
-      int anchor = _expandedAnchor;
+  void _publishExpandedRuns() {
+    final List<ChatMessage?> slots = widget.slots;
+    // 倒序删除，避免下标前移
+    for (int i = _expandedAnchorIds.length - 1; i >= 0; i--) {
+      final String id = _expandedAnchorIds[i];
+      int anchor = _expandedAnchors[i];
       if (anchor < 0 || anchor >= slots.length || slots[anchor]?.id != id) {
         // 只在这种"缓存失效"的稀有路径上扫一次（锚点一般稳定：面板已钉住它）
         anchor = slots.indexWhere((ChatMessage? m) => m?.id == id);
       }
-      if (anchor < 0) {
-        // 锚点已经不在了（窗口整表换过内容）：展开态没有落点，按"没有展开组"上报
-        _expandedAnchorId = null;
-        _expandedAnchor = -1;
+      if (anchor < 0 || !_groupableAt(anchor)) {
+        // 锚点已经不在了（窗口整表换过内容）/ 已被工作态豁免划出可折叠区：
+        // 这一组没有落点，摘掉
+        _expandedAnchorIds.removeAt(i);
+        _expandedAnchors.removeAt(i);
       } else {
-        _expandedAnchor = anchor;
-        int from = anchor;
-        while (_groupableAt(from - 1)) {
-          from--;
-        }
-        int to = anchor;
-        while (_groupableAt(to + 1)) {
-          to++;
-        }
-        range = MessageRange(from, to + 1);
+        _expandedAnchors[i] = anchor;
       }
-    } else {
-      _expandedAnchor = -1;
     }
-    if (range == _reportedExpandedRun) return;
-    _reportedExpandedRun = range;
-    widget.onExpandedRunChanged?.call(range);
+    final List<MessageRange> ranges = <MessageRange>[];
+    for (final int anchor in _expandedAnchors) {
+      int from = anchor;
+      while (_groupableAt(from - 1)) {
+        from--;
+      }
+      int to = anchor;
+      while (_groupableAt(to + 1)) {
+        to++;
+      }
+      final MessageRange range = MessageRange(from, to + 1);
+      if (!ranges.contains(range)) ranges.add(range);
+    }
+    if (_listEquals(ranges, _reportedExpandedRuns)) return;
+    _reportedExpandedRuns = ranges;
+    widget.onExpandedRunsChanged?.call(List<MessageRange>.unmodifiable(ranges));
+  }
+
+  static bool _listEquals(List<MessageRange> a, List<MessageRange> b) {
+    if (a.length != b.length) return false;
+    for (int i = 0; i < a.length; i++) {
+      if (a[i] != b[i]) return false;
+    }
+    return true;
   }
 
   @override
   void initState() {
     super.initState();
+    _rebuildWorkingTailExempt();
     _controller = _BottomAnchorScrollController(
       shouldFollow: () => !_userDetached,
     );
@@ -701,13 +777,18 @@ class _MessageListViewState extends State<_MessageListView> {
               oldWidget.contentShiftStamp == widget.contentShiftStamp;
       _beginShiftCompensation(padOnly: padOnly);
     }
-    if (oldWidget.revision != widget.revision) {
+    if (oldWidget.revision != widget.revision ||
+        oldWidget.working != widget.working) {
+      // 槽位表 / 工作态变了：豁免集合与展开组边界都跟着变
+      _rebuildWorkingTailExempt();
       // 槽位表变了：刷新一次视口坐标（面板可能还要按它补页 / 淘汰）
-      _scheduleCoordinateFlush();
-      _pruneItemKeys();
+      if (oldWidget.revision != widget.revision) {
+        _scheduleCoordinateFlush();
+        _pruneItemKeys();
+      }
       // 展开组可能因为补页接进了更多成员 ⇒ 区间要跟着往两边长，
       // 面板才能在**这一帧之后**的淘汰里把整段钉住（必须早于淘汰发生）。
-      _publishExpandedRun();
+      _publishExpandedRuns();
       if (widget.bottomJump) {
         // 重载（切会话 / 切 agent / 回到底部 / 清空重拉）：恢复跟随并直达底部
         _jumpToBottomSettling();
@@ -1216,11 +1297,15 @@ class _MessageListViewState extends State<_MessageListView> {
     final _RunInfo? run = _runAt(idx);
     if (run != null && run.collapsed) {
       setState(() {
-        _expandedAnchorId = run.runId;
-        _expandedAnchor = run.head;
+        _expandedAnchorIds.add(run.runId);
+        _expandedAnchors.add(run.head);
+        while (_expandedAnchorIds.length > kMaxExpandedRuns) {
+          _expandedAnchorIds.removeAt(0);
+          _expandedAnchors.removeAt(0);
+        }
       });
-      // 展开组整段钉住（与点开折叠行走同一条口径，见 [_publishExpandedRun]）
-      _publishExpandedRun();
+      // 展开组整段钉住（与点开折叠行走同一条口径，见 [_publishExpandedRuns]）
+      _publishExpandedRuns();
       WidgetsBinding.instance.addPostFrameCallback((_) {
         if (mounted) _scrollToMessage(id);
       });
@@ -1423,14 +1508,16 @@ class _MessageListViewState extends State<_MessageListView> {
   /// 这条槽位能不能进折叠组（规格 §3.2.1）。
   ///
   /// 已完成工具（`kind=='tool'` 且不在跑）与思考段（`kind=='thinking'`）可入组；
-  /// **跑着的/流式的永不参与折叠**（用户要看得见进行中状态），null 槽（还没加载）
-  /// 与不进主消息流的槽位（临时员工）都是组边界（组在其处闭合）。
+  /// **跑着的/流式的永不参与折叠**（用户要看得见进行中状态）；agent 工作期间底部
+  /// [kWorkingTailExempt] 张也豁免（见 [_rebuildWorkingTailExempt]）；null 槽（还没
+  /// 加载）与不进主消息流的槽位（临时员工）都是组边界（组在其处闭合）。
   bool _groupableAt(int index) {
     if (index < 0 || index >= widget.slots.length) return false;
     final ChatMessage? m = widget.slots[index];
     if (m == null) return false;
     final bool Function(ChatMessage message)? visible = widget.visible;
     if (visible != null && !visible(m)) return false;
+    if (_workingTailExempt.contains(index)) return false;
     if (m.isStreaming) return false;
     if (m.kind == 'thinking') return true;
     if (m.kind == 'tool') return !m.toolRunning;
@@ -1576,7 +1663,7 @@ class _MessageListViewState extends State<_MessageListView> {
       // 展开态按**锚点下标落不落在这一段里**判，不按"组首 id 相等"：
       // 补页可能在组首之前接进更多工具/思考（组首 id 变了），按 id 判会把用户
       // 正看着的展开组当场判成折叠 —— 内容突然塌回一行，视口跳一大截。
-      collapsed: _expandedAnchor < head || _expandedAnchor > tail,
+      collapsed: !_isExpandedRun(head, tail),
       toolCount: toolCount,
       thinkingCount: thinkingCount,
       toolCountsByLabel: toolCountsByLabel,
@@ -1587,16 +1674,30 @@ class _MessageListViewState extends State<_MessageListView> {
   /// 保证上方内容零位移（TC-COLLAPSE-01）。控制条两态同高 ⇒ 增量只发生在它下方；
   /// 组横跨视口顶时由实测锚点精确补偿，净位移仍为 0。
   ///
-  /// 展开后立刻把区间报给面板（[_publishExpandedRun]）：面板从下一帧起会把它整段
-  /// 钉在缓存里，避免滚动时淘汰在组中间打洞、整组塌陷引发视口跳变。
+  /// 展开上限 [kMaxExpandedRuns]：已满时**最早展开**的那组自动收起。
+  /// 展开后立刻把全部区间报给面板（[_publishExpandedRuns]）：面板从下一帧起会把它
+  /// 整段钉在缓存里，避免滚动时淘汰在组中间打洞、整组塌陷引发视口跳变。
   void _toggleRun(_RunInfo run) {
     _beginShiftCompensation();
     setState(() {
-      final bool expanding = run.collapsed;
-      _expandedAnchorId = expanding ? run.runId : null;
-      _expandedAnchor = expanding ? run.head : -1;
+      if (run.collapsed) {
+        _expandedAnchorIds.add(run.runId);
+        _expandedAnchors.add(run.head);
+        while (_expandedAnchorIds.length > kMaxExpandedRuns) {
+          _expandedAnchorIds.removeAt(0);
+          _expandedAnchors.removeAt(0);
+        }
+      } else {
+        final int at = _expandedAnchors.indexWhere(
+          (int anchor) => anchor >= run.head && anchor <= run.tail,
+        );
+        if (at >= 0) {
+          _expandedAnchorIds.removeAt(at);
+          _expandedAnchors.removeAt(at);
+        }
+      }
     });
-    _publishExpandedRun();
+    _publishExpandedRuns();
   }
 
   /// 一个槽位（或末尾的插件内联卡片）。
@@ -1789,7 +1890,9 @@ class _MessageListViewState extends State<_MessageListView> {
     // 首帧也要安排一次：否则空表 / 全占位时坐标一直是 unknown（拇指不画）。
     _scheduleCoordinateFlush();
     // 高度估算计划（占位槽/零高度行定死、真消息留待实测）：`maxScrollExtent` 的
-    // 估算要用它（见 [_MessageChildDelegate]），必须在建委托之前算好。
+    // 估算要用它（见 [_MessageChildDelegate]），必须在建委托之前算好；豁免集合
+    // 参与 `_groupableAt`，必须比它更早算。
+    _rebuildWorkingTailExempt();
     _rebuildExtentPlan();
     return Stack(
       children: <Widget>[

@@ -192,8 +192,10 @@ String toolLineValue(ChatMessage m) {
     case 'read':
     case 'write':
     case 'edit':
-      // 核心 schema 的键名是 file_path（不是 path），见 builtin_tools.dart 的 read/write/edit
-      return arg('file_path');
+      // read / write 的 schema 键是 `path`，edit 是 `file_path`（见核心 /
+      // tree.agent 的工具声明）；两边都认，否则读取/写入卡片只剩标签两个字。
+      final String filePath = arg('file_path');
+      return filePath.isNotEmpty ? filePath : arg('path');
     case 'grep': {
       final String pattern = arg('pattern');
       final String path = arg('path');

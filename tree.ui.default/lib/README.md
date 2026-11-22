@@ -13,11 +13,13 @@
 | [io/api_service.dart](io/api_service.dart) | 全部 REST 端点的封装（唯一出网口） |
 | [io/websocket_service.dart](io/websocket_service.dart) | WS 连接与重连、**10s 心跳**、帧分发 |
 | [io/local_executor_service.dart](io/local_executor_service.dart) · [io/ssh_executor_service.dart](io/ssh_executor_service.dart) | per-team 执行模式配置（local/ssh 的读写与注册）；命令本身由核心执行 |
-| [ui/pages/main_page.dart](ui/pages/main_page.dart) | 三栏骨架、agent 列表（顶层 agent + 团队成员）、会话切换、插件槽位作用域 |
-| [ui/widgets/message_panel.dart](ui/widgets/message_panel.dart) | 中栏消息流：分段渲染、工具/思考**一行式**（完整内容见右栏「详情」窗）、提问卡片（**一次可问多道题**：逐题作答后一次交齐）、断线重播去重、按 agent+会话过滤 |
+| [ui/pages/main_page.dart](ui/pages/main_page.dart) | 三栏骨架、**左栏常驻「会话」+ 按需挤出的「Agent 列表」列**（见不变量 36）、插件槽位作用域 |
+| [ui/widgets/message_panel.dart](ui/widgets/message_panel.dart) | 中栏消息流：分段渲染、工具/思考**一行式**（完整内容见右栏「详情」窗）、提问卡片（**一次可问多道题**：逐题作答后一次交齐）、断线重播去重、按 agent+会话过滤；**会话状态的真源**（底下经 [session_list_bridge.dart](ui/services/session_list_bridge.dart) 发布给左栏会话列表） |
+| [ui/widgets/session_list_panel.dart](ui/widgets/session_list_panel.dart) | 左栏常驻「会话」面板：标题 + 最后活跃时间、新建 / 重命名 / 删除；**自己不存状态**，数据与操作全经 [session_list_bridge.dart](ui/services/session_list_bridge.dart) 与中栏往返（见不变量 36） |
 | [ui/widgets/teammates_window_page.dart](ui/widgets/teammates_window_page.dart) | 团队成员拓扑与成员工作进度窗口 |
+| [ui/scroll_damping_service.dart](ui/scroll_damping_service.dart) | 消息列表滚轮阻尼（设置页「滚动阻尼」；只缩放 `pointerScroll`，不动拖拽/滑条/程序跳转） |
 | [ui/widgets/](ui/widgets/) | **右栏窗口宿主（[right_panel_host.dart](ui/widgets/right_panel_host.dart)，见不变量 28）** / 文件面板（**VS Code 型资源管理器** [file_tree.dart](ui/widgets/file_tree.dart) + 类型图标纯函数 [file_tree_icon.dart](ui/widgets/file_tree_icon.dart)）/ 查看器（源码高亮 + 编辑保存 + 分屏，见 [split_panes.dart](ui/widgets/split_panes.dart)）/ **集成终端（[terminal_panel.dart](ui/widgets/terminal_panel.dart)，Ctrl+J）**/ 消息输入框（[message_input.dart](ui/widgets/message_input.dart) + [attachment_preview.dart](ui/widgets/attachment_preview.dart) + 无边框输入样式 [input_style.dart](ui/widgets/input_style.dart)）/ 右栏详情（[detail_panel.dart](ui/widgets/detail_panel.dart)）、PDF 预览、Spec、待办、提问、插件（面板 + **插件/站点详情页** [plugin_detail_page.dart](ui/widgets/plugin_detail_page.dart)，见不变量 27）、MCP、**agent 配置（四 tab：模型 / 工具 / 记忆 / 提示词，[agent_config_panel.dart](ui/widgets/agent_config_panel.dart)）**、设置页 |
-| [ui/services/](ui/services/) | 重播守卫、下载中心、会话重命名、插件 UI 槽位注册、主题、**共享编辑缓冲（[editor_buffer.dart](ui/services/editor_buffer.dart)）**、**代码高亮（[code_highlight.dart](ui/services/code_highlight.dart)）**、**行号槽布局（[code_gutter_layout.dart](ui/services/code_gutter_layout.dart)：逐视觉行给号，软换行的续行留空）**、**编辑器偏好（[editor_settings.dart](ui/services/editor_settings.dart)）**、详情选中（[detail_selection.dart](ui/services/detail_selection.dart)）、**团队级模式与目录合成（[team_scope_view.dart](ui/services/team_scope_view.dart)）**、**工作空间相对路径纯函数与条目名校验（[workspace_paths.dart](ui/services/workspace_paths.dart)）** |
+| [ui/services/](ui/services/) | 重播守卫、下载中心、会话重命名、插件 UI 槽位注册、主题、**会话列表数据桥（[session_list_bridge.dart](ui/services/session_list_bridge.dart)：中栏发布、左栏只读）**、**共享编辑缓冲（[editor_buffer.dart](ui/services/editor_buffer.dart)）**、**代码高亮（[code_highlight.dart](ui/services/code_highlight.dart)）**、**行号槽布局（[code_gutter_layout.dart](ui/services/code_gutter_layout.dart)：逐视觉行给号，软换行的续行留空）**、**编辑器偏好（[editor_settings.dart](ui/services/editor_settings.dart)）**、详情选中（[detail_selection.dart](ui/services/detail_selection.dart)）、**团队级模式与目录合成（[team_scope_view.dart](ui/services/team_scope_view.dart)）**、**工作空间相对路径纯函数与条目名校验（[workspace_paths.dart](ui/services/workspace_paths.dart)）** |
 
 ## 不变量（assertions）
 
@@ -710,6 +712,47 @@
     **同一个任务栏按钮**，不再各自成组。非 Windows / 老核心 / FFI 失败一律空操作，绝不挡住界面启动；
     常量值必须与核心的 `kAppUserModelId` 一致（运行时以环境变量为准）。
 
+36. **左栏常驻的是「会话」，Agent 列表是**按需挤出的选择器**（用户 2026-11-22：
+    「大多数情况下，用户根本不用这个列表（用户更倾向于创建会话），希望改成点击 agent
+    列表后在左侧弹 agent 列表，现在 agent 列表的位置放会话，支持创建等操作各类，
+    选择后折叠该页」；三条形态口径同轮追问确认：挤位式 / 活动栏两颗键 / 选完收起）
+    （[ui/pages/main_page.dart](ui/pages/main_page.dart)、[ui/widgets/session_list_panel.dart](ui/widgets/session_list_panel.dart)、
+    [ui/services/session_list_bridge.dart](ui/services/session_list_bridge.dart)，
+    `test/main_page_session_rail_test.dart` 与 `test/session_list_panel_test.dart` 钉住）：
+    - **活动栏第一颗键是「会话」**（`_leftPanel == 0` 这一格现在画会话列表），第二颗才是
+      「Agent 列表」——它不再是面板，而是**挤位列的开关**（再点收回）；插件 / 下载 / 产线依次后移；
+    - **Agent 列是挤位式的**：`SizedBox(key: 'main-agent-column')` **常驻**在活动栏与会话列表之间
+      （宽度 0 = 收着），展开时会话列表被**往右挤**而不是被浮层盖住；它的宽度只由"窗口养不养得起"
+      决定（期望 240、下限 160，最小窗口 1024 + 右栏展开时 `48+160+200+240+360+12 = 1020 ≤ 1024`
+      仍不溢出），**先让路的是它自己**，绝不把中栏 360 的底线挤破；宽度 0 时不挂载内容
+      （否则两个面板各有一句「点击空白处折叠左栏」，手势与断言都会撞车）；
+    - **选完就收**：选中 agent（或新建成功）/ 点标题栏箭头 / 点列表下方空白处都收起这一列，
+      并把左栏切回会话面板 —— 它只是选择器，选完就该让位给会话；收起这一列**不等于**收起左栏；
+    - **会话面板不持有会话状态**：数据与操作全部经 [SessionListBridge](ui/services/session_list_bridge.dart)
+      与中栏往返（中栏在 build 里排帧后发布快照，覆盖切 agent / 加载 / 新建 / 删除 / WS 的
+      `session_created`、`session_renamed` 全部路径；快照没变不发通知；`release(owner)` 只认自己
+      那一份发布权，旧实例清不掉新实例的数据）。会话列表项**只有标题 + 最后活跃时间**
+      （用户选的是"简洁"这一档），右键 / 长按给重命名 / 删除（默认会话不给）；
+    - **空态都要能折叠左栏**：没选 agent（给「打开 Agent 列表」直达键）、没有会话、会话列表
+      加载失败（如实写原因，不显示「暂无会话」）三种空态里点任意空白处都触发折叠，与有列表时
+      同一套手势语言。
+
+37. **消息列表的五条小口径（用户 2026-11-22 一次点名，[ui/widgets/message_list.dart](ui/widgets/message_list.dart)、
+    [ui/widgets/thinking_card.dart](ui/widgets/thinking_card.dart)、[ui/widgets/tool_call_card.dart](ui/widgets/tool_call_card.dart)、
+    [ui/scroll_damping_service.dart](ui/scroll_damping_service.dart)）**：
+    - **思考摘要进显示数据**：thinking 正文仍属详细数据（`content` 置空），但写入侧把**首行去 markdown
+      后截断 40 字**存进 `preview`；切 agent 重载历史后卡片显示这一行（`thinkingSummary` 同口径 40 字），
+      不再只有「点击查看详情」；
+    - **至多同时展开两个折叠组**（`kMaxExpandedRuns = 2`）：点开第三个时收最早展开的那组；展开组区间
+      改成列表上报，面板淘汰时逐个整段钉住；
+    - **工作期间底部 5 张豁免折叠**（`kWorkingTailExempt = 5`）：不再只有"正在运行的那一张"可见；
+      豁免从尾部往前数工具/思考卡片（临时员工消息不占名额，未加载槽即停），收工后恢复「有就折叠」；
+    - **滚动阻尼可调**：设置页「外观 → 滚动阻尼」写 `ui_scroll_damping`（默认 0.8），只对消息列表的
+      滚轮/触控板生效（`_BottomAnchorScrollPosition.pointerScroll` 乘系数）；文件树 / 终端 / 滑条拖拽不受影响。
+    - **read / write 的路径键是 `path`**（edit 是 `file_path`）：UI 的 `toolLineValue` 与 tree.agent 的
+      `toolLinePreview` 两边都认，写入侧与旧历史回填（[conversation_db.dart](../../tree.agent/lib/src/store/conversation_db.dart)）
+      同一口径——读取/写入卡片至少显示文件名。
+
 ## 测试
 
 ```bash
@@ -722,6 +765,12 @@ flutter test                 # 仓库根的 test/：组件 + 假核心 HTTP/WS �
 卡片上的开关不误跳详情页、站点页必定重新 GET、禁用发 `disabled=true` 而不是退订、改配置不把 int 写成 "8"、
 内置站只改上限）、`test/plugin_admin_api_test.dart`（真起假核心：新增插件带 `description`、站点三端点的路径转义与 body 形状）、
 `test/main_page_sidebar_width_test.dart`（三栏宽度：只有下限、合计预算、拖一侧对侧让位）、
+`test/main_page_session_rail_test.dart`（左栏改造：Agent 列默认收着、点活动栏挤出且会话列表被往右挤、
+选完 agent 自动收起、最小窗口下先收窄自己不溢出、会话列表「+」直接建会话）、
+`test/session_list_panel_test.dart`（会话面板：标题 + 相对时间、点项转交中栏、没选 agent 置灰新建、
+三种空态都能点空白处折叠、加载失败如实说、bridge 的内容去重与 owner 身份校验）、
+`test/scroll_damping_service_test.dart`（滚动阻尼：默认 0.8、越界夹紧、写盘键名稳定）、
+`test/message_collapse_test.dart`（折叠：至多两个同时展开、工作期底部 5 张豁免、展开区间上报与组首换人）、
 `test/main_page_window_width_test.dart`（右栏按窗口内容自适应：开设置放宽到 720、窄窗口只到预算允许的最大值、
 用户拖窄后不再被放宽且设置页降级 chip 导航、中栏折叠时不改宽度）、
 `test/settings_nav_test.dart`（设置页左目录：默认「外观」、点目录切分类、三档响应式（176 / 44 / chip）、

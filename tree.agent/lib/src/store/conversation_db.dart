@@ -14,7 +14,8 @@ import 'tree_paths.dart';
 /// - `messages_display`：key = `seq`（int，**agent 全局单调** ⇒ 会话内单调，排序
 ///   唯一依据，替代 timestamp 排序），记录只放"渲染一行卡片头"的轻字段；
 ///   `content` 只对**气泡类**消息存正文（tool / thinking 置空——thinking 正文是
-///   详细数据，点开才查）。
+///   详细数据，点开才查）；`preview` 存**一行摘要**（tool 的关键参数、thinking 的
+///   首行截断），切 agent / 重载历史后卡片仍能显示那一行。
 /// - `messages_detail`：key = `msg_id`，value = `{seq, session_id, payload}`，
 ///   payload 是整份 `CoreMessage.toJson()`（tool_arguments / tool_result /
 ///   thinking 正文 / attachments / questions / usage 等重负载全在这里）。
@@ -220,7 +221,9 @@ class ConversationDb {
       'timestamp': m.timestamp,
       'tool_name': m.toolName ?? '',
       'tool_call_id': m.toolCallId ?? '',
-      'preview': m.isTool ? toolLinePreview(m) : '',
+      'preview': m.isTool
+          ? toolLinePreview(m)
+          : (m.isThinking ? thinkingLinePreview(m.content) : ''),
       'content': isBubble ? m.content : '',
       'answered': m.answered,
       'llm_hidden': m.llmHidden,
@@ -234,16 +237,30 @@ class ConversationDb {
 
   /// 与主仓 `lib/ui/widgets/tool_call_card.dart` 的 `toolLineValue` 同口径：
   /// 这条工具调用最关键的那个参数（路径 / 命令 / 查询词…）；取不到退回结果摘要。
-  static String toolLinePreview(CoreMessage m) {
-    final String name = m.toolName ?? '';
-    final Map<String, dynamic> args = m.toolArguments ?? <String, dynamic>{};
+  static String toolLinePreview(CoreMessage m) => toolLinePreviewFromParts(
+    m.toolName ?? '',
+    m.toolArguments,
+    m.toolResult,
+  );
+
+  /// [toolLinePreview] 的纯字段形态：旧数据回填时只有详细 payload（没有
+  /// `CoreMessage` 实例），也要能按同一口径重算。
+  static String toolLinePreviewFromParts(
+    String name,
+    Map<String, dynamic>? arguments,
+    String toolResult,
+  ) {
+    final Map<String, dynamic> args = arguments ?? <String, dynamic>{};
     String arg(String key) => (args[key] ?? '').toString();
 
     switch (name) {
       case 'read':
       case 'write':
       case 'edit':
-        return arg('file_path');
+        // read / write 的 schema 键是 `path`，edit 是 `file_path`（见
+        // `station_tool_runner.dart` 的工具声明）；两边都认，别再让卡片空着。
+        final String filePath = arg('file_path');
+        return filePath.isNotEmpty ? filePath : arg('path');
       case 'grep':
         final String pattern = arg('pattern');
         final String path = arg('path');
@@ -303,8 +320,87 @@ class ConversationDb {
           final String text = first?.toString() ?? '';
           if (text.isNotEmpty) return text;
         }
-        return _resultPreview(m.toolResult);
+        return _resultPreview(toolResult);
     }
+  }
+
+  /// 思考段的一行摘要：**首行**去 markdown 标记后截断 40 字。
+  ///
+  /// thinking 正文属详细数据（显示行 `content` 置空），但卡片行仍要看得见
+  /// 「想了什么」；以前只在内存里留，切一次 agent 就只剩「点击查看详情」。
+  static String thinkingLinePreview(String content) {
+    // 巨型 thinking 实测单段 10 万+ 字：只看头部窗口，别为 40 字扫全文。
+    const int window = 512;
+    final String head = content.length > window
+        ? content.substring(0, window)
+        : content;
+    final String line = head
+        .split('\n')
+        .firstWhere(
+          (String l) => l.trim().isNotEmpty,
+          orElse: () => head,
+        )
+        .trim();
+    final String cleaned = line
+        .replaceAll(RegExp(r'[#*`>|-]'), '')
+        .replaceAll(RegExp(r'\s+'), ' ')
+        .trim();
+    const int maxChars = 40;
+    return cleaned.length > maxChars
+        ? cleaned.substring(0, maxChars)
+        : cleaned;
+  }
+
+  /// 旧数据回填：给 `preview` 为空的历史显示行补上摘要。
+  ///
+  /// 两个来源都曾漏写过：read / write 的键名取错（写进库里的是空串）、thinking
+  /// 从未缓存摘要。补页读到这一页时按详细数据重算一次并写回库，之后就是常数；
+  /// 不回填的话，用户切 agent 后看到的历史卡片永远空着。
+  ///
+  /// [limit] 是单次最多补多少条：一页可能有两千行，全部逐条查详细库会拖慢补页；
+  /// 没补到的下一页继续（每次只挑出真正为空的，补过就不会再命中）。
+  Future<void> backfillPreviews(
+    List<Map<String, dynamic>> rows, {
+    int limit = 500,
+  }) async {
+    final List<({int seq, Map<String, Object?> row})> updates =
+        <({int seq, Map<String, Object?> row})>[];
+    for (final Map<String, dynamic> row in rows) {
+      if (updates.length >= limit) break;
+      if ('${row['preview'] ?? ''}'.isNotEmpty) continue;
+      final String kind = '${row['kind'] ?? ''}';
+      if (kind != 'tool' && kind != 'thinking') continue;
+      final String id = '${row['msg_id'] ?? ''}';
+      if (id.isEmpty) continue;
+      final Map<String, dynamic>? detail = await detailRow(id);
+      if (detail == null) continue;
+      final Map<String, dynamic> payload = Map<String, dynamic>.from(
+        detail['payload'] as Map,
+      );
+      final String preview = kind == 'thinking'
+          ? thinkingLinePreview(payload['content'] as String? ?? '')
+          : toolLinePreviewFromParts(
+              payload['tool_name'] as String? ?? '',
+              (payload['tool_arguments'] as Map?)?.map(
+                (Object? k, Object? v) => MapEntry(k.toString(), v),
+              ),
+              payload['tool_result'] as String? ?? '',
+            );
+      if (preview.isEmpty) continue;
+      row['preview'] = preview;
+      final num? seq = row['seq'] as num?;
+      if (seq == null) continue;
+      updates.add((
+        seq: seq.toInt(),
+        row: Map<String, Object?>.from(row),
+      ));
+    }
+    if (updates.isEmpty) return;
+    await database.transaction((Transaction txn) async {
+      for (final ({int seq, Map<String, Object?> row}) update in updates) {
+        await _display.record(update.seq).put(txn, update.row);
+      }
+    });
   }
 
   /// 结果的一句话摘要（对应 UI 侧 `toolResultPreview` 的简化版：

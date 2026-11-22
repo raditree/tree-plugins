@@ -1,0 +1,257 @@
+import 'package:flutter/material.dart';
+import 'package:flutter_test/flutter_test.dart';
+import 'package:tree_ui_default/ui/models/session.dart';
+import 'package:tree_ui_default/ui/services/session_list_bridge.dart';
+import 'package:tree_ui_default/ui/widgets/session_list_panel.dart';
+
+/// 左栏「会话列表」面板的回归测试（用户 2026-11-22：「现在 agent 列表的位置放会话，
+/// 支持创建等操作各类」）。
+///
+/// 口径：
+/// - 面板**不持有会话状态**：数据与操作全部经 [SessionListBridge] 与中栏往返，
+///   所以这里直接对 bridge 发布快照 / 断言回调；
+/// - 列表项**只有标题 + 最后活跃时间**（用户选的是"简洁"这一档）；
+/// - 空态（没选 agent / 没有会话 / 加载失败）都要说清原因，且**点空白处仍能折叠左栏**；
+/// - 发布方身份校验：旧实例的 release 不许清掉新实例的快照。
+ChatSession session(
+  String id, {
+  String title = '',
+  int updatedAt = 0,
+  bool isDefaultTitle = false,
+}) => ChatSession(
+  sessionId: id,
+  title: title.isEmpty ? (isDefaultTitle ? '默认会话' : id) : title,
+  updatedAt: updatedAt,
+);
+
+void main() {
+  const Object kOwner = 'message-panel-a';
+
+  /// 发布一份快照（[kOwner] 身份）
+  void publish({
+    Object owner = kOwner,
+    String agentId = 'agent_a',
+    String agentName = '契门',
+    List<ChatSession> sessions = const <ChatSession>[],
+    String currentSessionId = 'session_default',
+    bool locked = false,
+    String error = '',
+    ValueChanged<ChatSession>? select,
+    Future<void> Function()? create,
+    Future<void> Function(ChatSession)? rename,
+    Future<void> Function(ChatSession)? remove,
+  }) {
+    SessionListBridge.instance.publish(
+      owner: owner,
+      agentId: agentId,
+      agentName: agentName,
+      sessions: sessions,
+      currentSessionId: currentSessionId,
+      locked: locked,
+      error: error,
+      select: select ?? (ChatSession _) {},
+      create: create ?? () async {},
+      rename: rename ?? (ChatSession _) async {},
+      remove: remove ?? (ChatSession _) async {},
+    );
+  }
+
+  setUp(() {
+    final Object? owner = SessionListBridge.instance.owner;
+    if (owner != null) SessionListBridge.instance.release(owner);
+  });
+
+  Future<void> pumpPanel(
+    WidgetTester tester, {
+    VoidCallback? onCollapse,
+    VoidCallback? onOpenAgentList,
+  }) async {
+    await tester.pumpWidget(
+      MaterialApp(
+        home: Scaffold(
+          body: SizedBox(
+            width: 260,
+            height: 600,
+            child: SessionListPanel(
+              onCollapse: onCollapse,
+              onOpenAgentList: onOpenAgentList,
+            ),
+          ),
+        ),
+      ),
+    );
+    await tester.pump();
+  }
+
+  testWidgets('标题是「会话」，有 agent 时列出它的会话（标题 + 相对时间）',
+      (WidgetTester tester) async {
+    final DateTime now = DateTime.now();
+    publish(
+      sessions: <ChatSession>[
+        session(
+          'session_default',
+          title: '默认会话',
+          updatedAt: now.millisecondsSinceEpoch,
+          isDefaultTitle: true,
+        ),
+        session(
+          's2',
+          title: '迁移方案',
+          updatedAt: now
+              .subtract(const Duration(minutes: 3))
+              .millisecondsSinceEpoch,
+        ),
+      ],
+      currentSessionId: 's2',
+    );
+    await pumpPanel(tester);
+
+    expect(find.text('会话'), findsOneWidget);
+    expect(find.text('契门'), findsOneWidget, reason: '会话是按 agent 分的，写清是谁的');
+    expect(find.byKey(const ValueKey<String>('session-row-session_default')),
+        findsOneWidget);
+    expect(find.byKey(const ValueKey<String>('session-row-s2')), findsOneWidget);
+    expect(find.text('迁移方案'), findsOneWidget);
+    expect(find.text('3 分钟前'), findsOneWidget, reason: '第二行只给最后活跃时间');
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('点某个会话 → 交给中栏去切（面板自己不存状态）',
+      (WidgetTester tester) async {
+    final List<String> selected = <String>[];
+    publish(
+      sessions: <ChatSession>[session('s1'), session('s2', title: '第二轮')],
+      currentSessionId: 's1',
+      select: (ChatSession s) => selected.add(s.sessionId),
+    );
+    await pumpPanel(tester);
+
+    await tester.tap(find.byKey(const ValueKey<String>('session-row-s2')));
+    await tester.pump();
+
+    expect(selected, <String>['s2']);
+  });
+
+  testWidgets('「+」转交新建会话（没选 agent 时置灰，点了也没有回调）',
+      (WidgetTester tester) async {
+    int created = 0;
+    publish(
+      sessions: <ChatSession>[session('s1')],
+      create: () async => created++,
+    );
+    await pumpPanel(tester);
+
+    await tester.tap(find.byKey(const ValueKey<String>('session-create')));
+    await tester.pump();
+    expect(created, 1);
+
+    // 没选 agent：按钮不可用
+    publish(agentId: '', agentName: '');
+    await tester.pump();
+    await tester.tap(find.byKey(const ValueKey<String>('session-create')));
+    await tester.pump();
+    expect(created, 1, reason: '没有 agent 时新建会话按钮置灰');
+  });
+
+  testWidgets('没有会话 → 说「暂无会话」，空白处仍可折叠左栏',
+      (WidgetTester tester) async {
+    int collapsed = 0;
+    publish(sessions: const <ChatSession>[]);
+    await pumpPanel(tester, onCollapse: () => collapsed++);
+
+    expect(find.text('暂无会话'), findsOneWidget);
+    await tester.tap(find.text('点击空白处折叠左栏'));
+    await tester.pump();
+    expect(collapsed, 1);
+  });
+
+  testWidgets('没选 agent → 提示 + 直达键；点空白处同样能折叠左栏',
+      (WidgetTester tester) async {
+    int opened = 0;
+    int collapsed = 0;
+    publish(agentId: '', agentName: '', sessions: const <ChatSession>[]);
+    await pumpPanel(
+      tester,
+      onCollapse: () => collapsed++,
+      onOpenAgentList: () => opened++,
+    );
+
+    expect(find.text('请先选择一个 Agent'), findsOneWidget);
+    await tester.tap(find.byKey(const ValueKey<String>('session-pick-agent')));
+    await tester.pump();
+    expect(opened, 1);
+
+    await tester.tap(find.text('点击空白处折叠左栏'));
+    await tester.pump();
+    expect(collapsed, 1);
+  });
+
+  testWidgets('加载失败要如实说，而不是显示「暂无会话」',
+      (WidgetTester tester) async {
+    publish(sessions: const <ChatSession>[], error: '核心进程不可达');
+    await pumpPanel(tester);
+
+    expect(find.textContaining('会话列表加载失败：核心进程不可达'), findsOneWidget);
+    expect(find.text('暂无会话'), findsNothing);
+  });
+
+  testWidgets('「切换」把用户送去 Agent 列表', (WidgetTester tester) async {
+    int opened = 0;
+    publish(sessions: <ChatSession>[session('s1')]);
+    await pumpPanel(tester, onOpenAgentList: () => opened++);
+
+    await tester
+        .tap(find.byKey(const ValueKey<String>('session-switch-agent')));
+    await tester.pump();
+    expect(opened, 1);
+  });
+
+  group('SessionListBridge', () {
+    test('内容没变不通知（中栏每帧都会发布一次）', () {
+      int notified = 0;
+      void onChange() => notified++;
+      SessionListBridge.instance.addListener(onChange);
+      addTearDown(() => SessionListBridge.instance.removeListener(onChange));
+
+      publish(sessions: <ChatSession>[session('s1', title: 'A')]);
+      publish(sessions: <ChatSession>[session('s1', title: 'A')]);
+      expect(notified, 1, reason: '同样的快照只通知一次');
+
+      publish(sessions: <ChatSession>[session('s1', title: 'B')]);
+      expect(notified, 2, reason: '标题变了要通知');
+    });
+
+    test('旧实例的 release 清不掉新实例的发布（owner 身份校验）', () {
+      publish(owner: 'old', sessions: <ChatSession>[session('s1')]);
+      publish(owner: 'new', sessions: <ChatSession>[session('s1')]);
+
+      SessionListBridge.instance.release('old');
+      expect(SessionListBridge.instance.owner, 'new');
+      expect(SessionListBridge.instance.sessions.length, 1);
+
+      SessionListBridge.instance.release('new');
+      expect(SessionListBridge.instance.owner, isNull);
+      expect(SessionListBridge.instance.hasAgent, isFalse);
+      expect(SessionListBridge.instance.sessions, isEmpty);
+    });
+
+    test('操作转交中栏：新发布方接管回调', () async {
+      final List<String> log = <String>[];
+      publish(
+        owner: 'old',
+        select: (ChatSession s) => log.add('old:${s.sessionId}'),
+      );
+      publish(
+        owner: 'new',
+        select: (ChatSession s) => log.add('new:${s.sessionId}'),
+        create: () async => log.add('new:create'),
+      );
+
+      SessionListBridge.instance.selectSession(session('s9'));
+      SessionListBridge.instance.createSession();
+      await Future<void>.delayed(Duration.zero);
+
+      expect(log, <String>['new:s9', 'new:create']);
+    });
+  });
+}

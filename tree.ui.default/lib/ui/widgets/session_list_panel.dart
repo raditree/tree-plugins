@@ -1,0 +1,385 @@
+import 'package:flutter/material.dart';
+
+import '../app_radius.dart';
+import '../models/session.dart';
+import '../services/session_list_bridge.dart';
+import 'agent_list_format.dart';
+
+/// 左栏「会话列表」面板（用户 2026-11-22：「现在 agent 列表的位置放会话，
+/// 支持创建等操作各类」）。
+///
+/// 它**不持有任何会话状态**：数据与操作全部经 [SessionListBridge] 与中栏
+/// [MessagePanel] 往返（见该类的文档）。这样切 agent / WS 推来 `session_created`
+/// `session_renamed` 时不会出现"左栏与中栏各一份、谁先谁后"的分叉。
+///
+/// 交互：
+/// - 顶部标题栏：「会话」+ 新建会话（`session-create`）+ 折叠左侧栏；
+/// - 当前 agent 一行（`session-current-agent`，点「切换」去开 Agent 列表）——
+///   会话是**按 agent** 的，不写清现在是谁的会话，用户只能靠猜；
+/// - 列表项：**标题 + 最后活跃时间**（用户口径：简洁就好），点一下切会话，
+///   右键 / 长按给「重命名 / 删除」（默认会话不给，[ChatSession.isDefault]）；
+/// - 列表下方空白区：点一下折叠左栏（与 Agent 列表同一套手势语言）。
+class SessionListPanel extends StatefulWidget {
+  /// 构造。
+  const SessionListPanel({super.key, this.onCollapse, this.onOpenAgentList});
+
+  /// 折叠左栏（点标题栏箭头或列表下方空白处触发）。
+  final VoidCallback? onCollapse;
+
+  /// 打开 Agent 列表（没选 agent 时的空态按钮、当前 agent 行的「切换」）。
+  final VoidCallback? onOpenAgentList;
+
+  @override
+  State<SessionListPanel> createState() => _SessionListPanelState();
+}
+
+class _SessionListPanelState extends State<SessionListPanel> {
+  /// 最近一次右键 / 长按位置（用于菜单定位）
+  Offset? _lastTapPos;
+
+  SessionListBridge get _bridge => SessionListBridge.instance;
+
+  /// 右键 / 长按某个会话：弹「重命名 / 删除」
+  Future<void> _showItemMenu(ChatSession session) async {
+    if (session.isDefault) return; // 默认会话不可重命名 / 删除
+    final RenderBox overlay =
+        Overlay.of(context).context.findRenderObject() as RenderBox;
+    final Offset tapPos = _lastTapPos ??
+        Offset(overlay.size.width - 200, overlay.size.height / 2);
+    _lastTapPos = null;
+    final RelativeRect position = RelativeRect.fromLTRB(
+      tapPos.dx,
+      tapPos.dy,
+      overlay.size.width - tapPos.dx,
+      overlay.size.height - tapPos.dy,
+    );
+    final ColorScheme cs = Theme.of(context).colorScheme;
+    final String? action = await showMenu<String>(
+      context: context,
+      position: position,
+      items: <PopupMenuEntry<String>>[
+        PopupMenuItem<String>(
+          value: 'rename',
+          child: Row(
+            mainAxisSize: MainAxisSize.min,
+            children: <Widget>[
+              Icon(Icons.edit_outlined,
+                  size: 18, color: cs.onSurfaceVariant),
+              const SizedBox(width: 8),
+              const Text('重命名会话'),
+            ],
+          ),
+        ),
+        PopupMenuItem<String>(
+          value: 'delete',
+          child: Row(
+            mainAxisSize: MainAxisSize.min,
+            children: <Widget>[
+              Icon(Icons.delete_outline, size: 18, color: cs.error),
+              const SizedBox(width: 8),
+              Text('删除会话', style: TextStyle(color: cs.error)),
+            ],
+          ),
+        ),
+      ],
+    );
+    if (action == 'rename') {
+      _bridge.renameSession(session);
+    } else if (action == 'delete') {
+      _bridge.deleteSession(session);
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return AnimatedBuilder(
+      animation: _bridge,
+      builder: (BuildContext context, Widget? _) {
+        return Container(
+          color: Theme.of(context).scaffoldBackgroundColor,
+          child: Column(
+            children: <Widget>[
+              _buildHeader(),
+              _buildAgentLine(),
+              Expanded(child: _buildList()),
+            ],
+          ),
+        );
+      },
+    );
+  }
+
+  /// 标题栏：「会话」+ 新建 + 折叠
+  Widget _buildHeader() {
+    final ColorScheme cs = Theme.of(context).colorScheme;
+    final bool canCreate = _bridge.hasPublisher && _bridge.hasAgent;
+    return Container(
+      height: 48,
+      padding: const EdgeInsets.only(left: 16, right: 4),
+      decoration: BoxDecoration(
+        color: cs.surface,
+        border: Border(
+          bottom: BorderSide(color: Theme.of(context).dividerColor, width: 1),
+        ),
+      ),
+      child: Row(
+        children: <Widget>[
+          const Expanded(
+            child: Text(
+              '会话',
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis,
+              style: TextStyle(fontSize: 16, fontWeight: FontWeight.w600),
+            ),
+          ),
+          IconButton(
+            key: const ValueKey<String>('session-create'),
+            tooltip: canCreate ? '新建会话' : '先选一个 Agent 再新建会话',
+            onPressed: canCreate ? _bridge.createSession : null,
+            icon: const Icon(Icons.add_circle_outline),
+            color: cs.primary,
+          ),
+          IconButton(
+            key: const ValueKey<String>('session-collapse'),
+            tooltip: '折叠左侧栏',
+            icon: const Icon(Icons.chevron_left),
+            onPressed: widget.onCollapse,
+          ),
+        ],
+      ),
+    );
+  }
+
+  /// 当前 Agent 一行：会话是按 agent 分的，得写清现在看的是谁的会话
+  Widget _buildAgentLine() {
+    if (!_bridge.hasAgent) return const SizedBox.shrink();
+    final ColorScheme cs = Theme.of(context).colorScheme;
+    final String name = _bridge.agentName.isEmpty ? '(未命名)' : _bridge.agentName;
+    return Container(
+      key: const ValueKey<String>('session-current-agent'),
+      height: 30,
+      padding: const EdgeInsets.only(left: 14, right: 6),
+      decoration: BoxDecoration(
+        border: Border(
+          bottom: BorderSide(color: Theme.of(context).dividerColor, width: 0.5),
+        ),
+      ),
+      child: Row(
+        children: <Widget>[
+          Icon(Icons.groups_outlined, size: 14, color: cs.onSurfaceVariant),
+          const SizedBox(width: 6),
+          Expanded(
+            child: Text(
+              name,
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis,
+              style: TextStyle(
+                fontSize: 12,
+                color: cs.onSurfaceVariant,
+                fontWeight: FontWeight.w500,
+              ),
+            ),
+          ),
+          if (widget.onOpenAgentList != null)
+            TextButton(
+              key: const ValueKey<String>('session-switch-agent'),
+              onPressed: widget.onOpenAgentList,
+              style: TextButton.styleFrom(
+                minimumSize: const Size(0, 24),
+                padding: const EdgeInsets.symmetric(horizontal: 8),
+                tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+              ),
+              child: const Text('切换', style: TextStyle(fontSize: 12)),
+            ),
+        ],
+      ),
+    );
+  }
+
+  Widget _buildList() {
+    final bool hasAgent = _bridge.hasAgent;
+    final List<ChatSession> sessions = _bridge.sessions;
+    return CustomScrollView(
+      slivers: <Widget>[
+        if (hasAgent)
+          SliverList(
+            delegate: SliverChildBuilderDelegate(
+              (BuildContext context, int index) {
+                // 奇数索引为分隔线，偶数索引为会话项
+                final int itemIndex = index ~/ 2;
+                if (index.isOdd) {
+                  return Divider(
+                    height: 1,
+                    thickness: 1,
+                    color: Theme.of(context).dividerColor,
+                    indent: 4,
+                    endIndent: 12,
+                  );
+                }
+                final ChatSession session = sessions[itemIndex];
+                return GestureDetector(
+                  onSecondaryTapDown: (TapDownDetails details) {
+                    _lastTapPos = details.globalPosition;
+                  },
+                  onSecondaryTap: () => _showItemMenu(session),
+                  onLongPressStart: (LongPressStartDetails details) {
+                    _lastTapPos = details.globalPosition;
+                  },
+                  onLongPress: () => _showItemMenu(session),
+                  child: _buildSessionRow(session),
+                );
+              },
+              childCount: sessions.isEmpty ? 0 : sessions.length * 2 - 1,
+            ),
+          ),
+        SliverFillRemaining(
+          hasScrollBody: false,
+          child: hasAgent ? _buildPlaceholder() : _buildNoAgentHint(),
+        ),
+      ],
+    );
+  }
+
+  /// 单个会话项：标题 + 最后活跃时间（简洁口径）
+  Widget _buildSessionRow(ChatSession session) {
+    final ColorScheme cs = Theme.of(context).colorScheme;
+    final bool selected = session.sessionId == _bridge.currentSessionId;
+    final String time = relativeTime(
+      session.updatedAt > 0
+          ? DateTime.fromMillisecondsSinceEpoch(session.updatedAt)
+          : null,
+    );
+    return Padding(
+      padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 2),
+      child: InkWell(
+        key: ValueKey<String>('session-row-${session.sessionId}'),
+        onTap: () => _bridge.selectSession(session),
+        borderRadius: BorderRadius.circular(AppRadius.sm),
+        child: Container(
+          padding: const EdgeInsets.fromLTRB(10, 9, 10, 9),
+          decoration: BoxDecoration(
+            color: selected
+                ? cs.primaryContainer.withValues(alpha: 0.40)
+                : null,
+            borderRadius: BorderRadius.circular(AppRadius.sm),
+          ),
+          child: Row(
+            children: <Widget>[
+              Icon(
+                session.isDefault
+                    ? Icons.lock_outline
+                    : Icons.chat_bubble_outline,
+                size: 15,
+                color: selected ? cs.primary : cs.onSurfaceVariant,
+              ),
+              const SizedBox(width: 8),
+              Expanded(
+                child: Text(
+                  session.title.isEmpty ? '新会话' : session.title,
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: TextStyle(
+                    fontSize: 13,
+                    color: selected ? cs.primary : cs.onSurface,
+                    fontWeight: selected ? FontWeight.w600 : FontWeight.normal,
+                  ),
+                ),
+              ),
+              if (time.isNotEmpty) ...<Widget>[
+                const SizedBox(width: 6),
+                Text(
+                  time,
+                  style: TextStyle(fontSize: 11, color: cs.onSurfaceVariant),
+                ),
+              ],
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+
+  /// 列表下方空白区：点一下折叠左栏（与 Agent 列表同一套手势语言）
+  Widget _buildPlaceholder() {
+    final ColorScheme cs = Theme.of(context).colorScheme;
+    final String error = _bridge.error;
+    return GestureDetector(
+      behavior: HitTestBehavior.translucent,
+      onTap: widget.onCollapse,
+      child: Container(
+        width: double.infinity,
+        alignment: Alignment.center,
+        padding: const EdgeInsets.only(top: 24, bottom: 40),
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: <Widget>[
+            if (error.isNotEmpty) ...<Widget>[
+              Text(
+                '会话列表加载失败：$error',
+                textAlign: TextAlign.center,
+                style: TextStyle(fontSize: 12, color: cs.error),
+              ),
+              const SizedBox(height: 10),
+            ] else if (_bridge.sessions.isEmpty) ...<Widget>[
+              Text(
+                '暂无会话',
+                style: TextStyle(fontSize: 14, color: cs.onSurfaceVariant),
+              ),
+              const SizedBox(height: 10),
+            ],
+            Icon(Icons.chevron_left, size: 20, color: cs.outline),
+            const SizedBox(height: 4),
+            Text(
+              '点击空白处折叠左栏',
+              style: TextStyle(fontSize: 11, color: cs.outline),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
+  /// 还没选 agent：说清要做什么，并给一个直达键
+  ///
+  /// 与"有 agent"的空态共用同一块可点区域：**点任意空白处都能折叠左栏**——
+  /// 这条手势语言在两个空态之间不该有差别（否则用户会以为左栏坏了）。
+  Widget _buildNoAgentHint() {
+    final ColorScheme cs = Theme.of(context).colorScheme;
+    return GestureDetector(
+      behavior: HitTestBehavior.translucent,
+      onTap: widget.onCollapse,
+      child: Container(
+        width: double.infinity,
+        alignment: Alignment.center,
+        padding: const EdgeInsets.only(top: 24, bottom: 40),
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: <Widget>[
+            Icon(Icons.forum_outlined, size: 28, color: cs.outline),
+            const SizedBox(height: 10),
+            Text(
+              '请先选择一个 Agent',
+              style: TextStyle(fontSize: 13, color: cs.onSurfaceVariant),
+            ),
+            const SizedBox(height: 6),
+            if (widget.onOpenAgentList != null)
+              TextButton.icon(
+                key: const ValueKey<String>('session-pick-agent'),
+                onPressed: widget.onOpenAgentList,
+                icon: const Icon(Icons.groups_outlined, size: 16),
+                label:
+                    const Text('打开 Agent 列表', style: TextStyle(fontSize: 12)),
+              ),
+            const SizedBox(height: 10),
+            Icon(Icons.chevron_left, size: 20, color: cs.outline),
+            const SizedBox(height: 4),
+            Text(
+              '点击空白处折叠左栏',
+              style: TextStyle(fontSize: 11, color: cs.outline),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+}

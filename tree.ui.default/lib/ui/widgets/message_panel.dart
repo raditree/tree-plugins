@@ -24,6 +24,7 @@ import '../services/detail_selection.dart';
 import '../services/message_replay_guard.dart';
 import '../services/message_window.dart';
 import '../services/onboarding_requests.dart';
+import '../services/session_list_bridge.dart';
 import '../services/session_rename.dart';
 import '../services/subagent_transcript.dart';
 import '../services/team_scope_view.dart';
@@ -371,12 +372,12 @@ class _MessagePanelState extends State<MessagePanel> {
   /// 刚定位过的那一页（淘汰时额外留着：它可能离视口很远，但用户正看着它）。
   MessageRange? _locateKeep;
 
-  /// 展开中的折叠组的槽位区间（[MessageList.onExpandedRunChanged] 报上来的）。
+  /// 展开中的折叠组的槽位区间（[MessageList.onExpandedRunsChanged] 报上来的，至多两个）。
   ///
-  /// 淘汰时必须把它**整段钉住**：在组中间打洞（真消息 → 88px 占位槽）会把组切成
+  /// 淘汰时必须把它们**整段钉住**：在组中间打洞（真消息 → 88px 占位槽）会把组切成
   /// 几段——后一段的组首换了 id，展开态就丢了，整组塌回一行，视口跟着跳一大截
   /// （用户 2026-11-15：「展开的长工具组滚到一半突然往下跳」）。
-  MessageRange? _expandedRunKeep;
+  List<MessageRange> _expandedRunsKeep = const <MessageRange>[];
 
   @override
   void initState() {
@@ -850,6 +851,8 @@ class _MessagePanelState extends State<MessagePanel> {
     // 临时员工的**落盘复查记账**同样是会话粒度：整表作废后重新进视角要能再拉一次
     // （跨会话不保留是硬不变量，别的会话的复查结果不该接着用）。
     _replayedSubagentIds.clear();
+    // 展开组区间是**上一份窗口**的下标，换会话/agent 后不能用于淘汰钉住
+    _expandedRunsKeep = const <MessageRange>[];
     _windowKey = '';
   }
 
@@ -1304,7 +1307,7 @@ class _MessagePanelState extends State<MessagePanel> {
         _visibleFrom - _cacheMargin,
         _visibleTo + 1 + _cacheMargin,
       ),
-      keepAlso: <MessageRange>[?locate, ?_expandedRunKeep],
+      keepAlso: <MessageRange>[?locate, ..._expandedRunsKeep],
     );
     if (removed == 0) return;
     // 淘汰同样改了内容高度（远处的真消息换回 88px 占位槽）。补偿信号要按淘汰落在
@@ -2533,8 +2536,45 @@ class _MessagePanelState extends State<MessagePanel> {
     );
   }
 
+  /// 帧后发布会话快照的排期标记（见 [_scheduleSessionPublish]）。
+  bool _sessionPublishScheduled = false;
+
+  /// 把**当前会话状态**发布到 [SessionListBridge]（左栏会话列表的唯一数据源）。
+  ///
+  /// 为什么在 build 里排一次帧后回调，而不是在每个改 `_sessions` 的地方手写一遍：
+  /// 会话列表会被七八条路径改（切 agent、`_loadSessions`、新建、删除、WS 推来的
+  /// `session_created` / `session_renamed`、未知会话补条目…），漏一处左栏就停在旧
+  /// 列表上；而"build 之后就发布"天然覆盖全部路径。放帧后是因为发布会让左栏重建，
+  /// 在 build 期间通知 = "build 期间 setState"。内容没变时 bridge 自己不发通知，
+  /// 所以这里每帧排一次也没有额外开销。
+  void _scheduleSessionPublish() {
+    if (_sessionPublishScheduled) return;
+    _sessionPublishScheduled = true;
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      _sessionPublishScheduled = false;
+      if (!mounted) return;
+      final Agent? agent = widget.selectedAgent;
+      SessionListBridge.instance.publish(
+        owner: this,
+        agentId: agent?.id ?? '',
+        agentName: agent?.name ?? '',
+        sessions: _sessions,
+        currentSessionId: _currentSessionId,
+        locked: _modeLocked,
+        error: _sessionsError,
+        select: _handleSelectSession,
+        create: _handleCreateSession,
+        rename: _handleRenameSession,
+        remove: _handleDeleteSession,
+      );
+    });
+  }
+
   @override
   void dispose() {
+    // 中栏是会话状态的持有者：它没了，左栏的会话列表也就没有真源了
+    // （只交还自己那一份发布权，见 [SessionListBridge.release]）。
+    SessionListBridge.instance.release(this);
     TerminalToggleRequest.instance.removeListener(_onTerminalToggleRequested);
     WorkspacePickRequest.instance.removeListener(_onWorkspacePickRequested);
     LegacyFrameBus.remove(_handleIncomingMessage);
@@ -2548,6 +2588,8 @@ class _MessagePanelState extends State<MessagePanel> {
 
   @override
   Widget build(BuildContext context) {
+    // 左栏会话列表的数据源（见 [_scheduleSessionPublish]）
+    _scheduleSessionPublish();
     // 跑着的工具 / 思考还在长：帧后把右栏详情的同一 id 快照刷新一次。
     // 为什么放帧后：改这个 notifier 会让右栏与工具/思考行重建，在 build 期间
     // 通知就成了「build 期间 setState」。它只读窗口里已加载的消息，不改中栏状态。
@@ -2624,10 +2666,12 @@ class _MessagePanelState extends State<MessagePanel> {
                         contentShiftStamp: _contentShiftStamp,
                         // 滑到哪加载哪 + 淘汰离得远的槽位（限制缓存长度）
                         onWindowChanged: _onWindowChanged,
-                        // 展开中的折叠组整段钉住（见 [_expandedRunKeep]）：
+                        // 展开中的折叠组整段钉住（见 [_expandedRunsKeep]）：
                         // 只记字段、不 setState（回调在列表的布局之前发出）
-                        onExpandedRunChanged: (MessageRange? range) =>
-                            _expandedRunKeep = range,
+                        onExpandedRunsChanged: (List<MessageRange> ranges) =>
+                            _expandedRunsKeep = ranges,
+                        // agent 工作中：底部 5 张工具/思考卡片豁免折叠
+                        working: _workingAgents.contains(agent.id),
                         // 「回到底部」= 重载末尾一段（用户 2026-10-04）
                         onReloadTail: _reloadTail,
                         onAskAnswer: _handleAskAnswer,

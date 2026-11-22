@@ -83,12 +83,14 @@ Widget _app(
   String? scrollTo,
   int scrollRev = 0,
   int revision = 1,
+  bool working = false,
 }) {
   return MaterialApp(
     home: Scaffold(
       body: MessageList(
         slots: slots,
         revision: revision,
+        working: working,
         scrollToMessageId: scrollTo,
         scrollToRevision: scrollRev,
       ),
@@ -245,7 +247,7 @@ void main() {
       _tool(4, 'edit'),
       _text(5),
     ];
-    MessageRange? reported;
+    List<MessageRange> reported = const <MessageRange>[];
     int revision = 1;
     await tester.pumpWidget(
       MaterialApp(
@@ -253,17 +255,18 @@ void main() {
           body: MessageList(
             slots: slots,
             revision: revision,
-            onExpandedRunChanged: (MessageRange? range) => reported = range,
+            onExpandedRunsChanged: (List<MessageRange> ranges) =>
+                reported = ranges,
           ),
         ),
       ),
     );
     await tester.pumpAndSettle();
-    expect(reported, isNull, reason: '默认没有展开组');
+    expect(reported, isEmpty, reason: '默认没有展开组');
 
     await tester.tap(find.byKey(const ValueKey<String>('collapsed-run-m1')));
     await tester.pumpAndSettle();
-    expect(reported, const MessageRange(1, 5),
+    expect(reported, <MessageRange>[const MessageRange(1, 5)],
         reason: '展开后要把整组的槽位区间报给面板（面板据此在淘汰时钉住）');
 
     // 补页在组首之前接进一条工具（组首从 m1 换成 m0）：仍然是同一段展开组
@@ -275,7 +278,8 @@ void main() {
           body: MessageList(
             slots: slots,
             revision: revision,
-            onExpandedRunChanged: (MessageRange? range) => reported = range,
+            onExpandedRunsChanged: (List<MessageRange> ranges) =>
+                reported = ranges,
           ),
         ),
       ),
@@ -283,38 +287,80 @@ void main() {
     await tester.pumpAndSettle();
     expect(find.textContaining('点击收起'), findsOneWidget,
         reason: '组首换人不能把展开组判成折叠（否则内容瞬间塌回一行）');
-    expect(reported, const MessageRange(0, 5), reason: '区间要跟着往左长');
+    expect(reported, <MessageRange>[const MessageRange(0, 5)],
+        reason: '区间要跟着往左长');
 
     await tester.tap(find.byKey(const ValueKey<String>('collapsed-run-m0')));
     await tester.pumpAndSettle();
-    expect(reported, isNull, reason: '收起后要通知面板解除钉住');
+    expect(reported, isEmpty, reason: '收起后要通知面板解除钉住');
   });
 
-  testWidgets('提问是分隔标志；全局同时只展开一个组', (WidgetTester tester) async {
+  testWidgets('提问是分隔标志；全局至多展开两个组（超出收最早）', (
+    WidgetTester tester,
+  ) async {
     final List<ChatMessage?> slots = <ChatMessage?>[
       _tool(1, 'read'),
       ChatMessage(
-        id: 'ask',
+        id: 'ask1',
         role: 'agent',
         content: '问题？',
         timestamp: _base,
         kind: 'ask_user_question',
       ),
       _tool(3, 'write'),
+      ChatMessage(
+        id: 'ask2',
+        role: 'agent',
+        content: '再问？',
+        timestamp: _base,
+        kind: 'ask_user_question',
+      ),
+      _tool(5, 'grep'),
     ];
     await tester.pumpWidget(_app(slots));
     await tester.pumpAndSettle();
-    // 提问把两侧工具切成两个 run（各自「有就折叠」）
-    expect(find.byType(CollapsedRunRow), findsNWidgets(2));
+    // 提问把两侧工具切成三个 run（各自「有就折叠」）
+    expect(find.byType(CollapsedRunRow), findsNWidgets(3));
 
     await tester.tap(find.byKey(const ValueKey<String>('collapsed-run-m1')));
     await tester.pumpAndSettle();
-    expect(find.byType(ToolCallCard), findsNWidgets(1));
+    expect(find.textContaining('点击收起 ›'), findsOneWidget);
 
-    // 点开第二组：第一组自动收起（Q5）
+    // 点开第二组：两个同时展开（用户 2026-11-22：一个不够）
     await tester.tap(find.byKey(const ValueKey<String>('collapsed-run-m3')));
     await tester.pumpAndSettle();
-    expect(find.textContaining('点击收起 ›'), findsOneWidget);
-    expect(find.textContaining('点击展开 ›'), findsOneWidget);
+    expect(find.textContaining('点击收起 ›'), findsNWidgets(2));
+
+    // 点开第三组：上限两个 ⇒ 最早展开的 m1 自动收起
+    await tester.tap(find.byKey(const ValueKey<String>('collapsed-run-m5')));
+    await tester.pumpAndSettle();
+    expect(find.textContaining('点击收起 ›'), findsNWidgets(2));
+    expect(
+      find.byKey(const ValueKey<String>('collapsed-run-m1')),
+      findsOneWidget,
+      reason: 'm1 控制条还在，但文案已回到「点击展开」',
+    );
+    expect(find.textContaining('折叠 1 次工具调用'), findsOneWidget);
+  });
+
+  testWidgets('agent 工作期间底部 5 张工具/思考卡片豁免折叠', (
+    WidgetTester tester,
+  ) async {
+    final List<ChatMessage?> slots = <ChatMessage?>[
+      _text(0),
+      for (int i = 1; i <= 8; i++) _tool(i, 'read'),
+      _text(9),
+    ];
+    await tester.pumpWidget(_app(slots));
+    await tester.pumpAndSettle();
+    // 不工作时：8 张全部进折叠组
+    expect(find.byType(CollapsedRunRow), findsOneWidget);
+    expect(find.textContaining('折叠 8 次工具调用'), findsOneWidget);
+
+    // 工作中：底部 5 张摊开，剩 3 张折叠
+    await tester.pumpWidget(_app(slots, working: true, revision: 2));
+    await tester.pumpAndSettle();
+    expect(find.textContaining('折叠 3 次工具调用'), findsOneWidget);
+    expect(find.byType(ToolCallCard), findsNWidgets(5));
   });
 }

@@ -9,7 +9,7 @@ import 'package:tree_ui_default/ui/widgets/thinking_card.dart';
 ///
 /// thinking 单段可到 10 万+ 字（实测 102,871），而它不走气泡路径：
 /// 消息流里是一行 ThinkingCard、右栏是 ThinkingDetail。旧实现每来一截增量：
-/// - thinkingSummary 对全文 split + 两遍正则（摘要只显示前 80 字）；
+/// - thinkingSummary 对全文 split + 两遍正则（摘要只显示前 40 字）；
 /// - ThinkingDetail 的 MarkdownBody 拿全量文本做全文重解析 + 重排版。
 /// 现在：摘要只扫头部窗口；详情全量在场，但按 ~6000 字定居成缓存块，
 /// 只有尾块每帧重画。这里钉住窗口口径、定居不变量与「历史一个字不丢」。
@@ -24,7 +24,7 @@ void main() {
         .replaceAll(RegExp(r'[#*`>|-]'), '')
         .replaceAll(RegExp(r'\s+'), ' ')
         .trim();
-    return cleaned.length > 80 ? '${cleaned.substring(0, 80)}…' : cleaned;
+    return cleaned.length > 40 ? '${cleaned.substring(0, 40)}…' : cleaned;
   }
 
   group('thinkingSummary：只扫头部窗口', () {
@@ -39,14 +39,31 @@ void main() {
       }
     });
 
-    test('单行 10 万字巨型段：摘要 = 前 80 字 + …（与全文长度无关）', () {
+    test('单行 10 万字巨型段：摘要 = 前 40 字 + …（与全文长度无关）', () {
       final String s = thinkingSummary('A' * 100000);
-      expect(s, '${'A' * 80}…');
+      expect(s, '${'A' * 40}…');
     });
 
-    test('首行超窗口时只取窗口内的行：结果仍不超过 80 字 + …', () {
+    test('首行超窗口时只取窗口内的行：结果仍不超过 40 字 + …', () {
       final String s = thinkingSummary('${'B' * 600}\nC');
-      expect(s, '${'B' * 80}…');
+      expect(s, '${'B' * 40}…');
+    });
+
+    testWidgets('历史显示行（正文为空）用写入侧缓存的 preview', (
+      WidgetTester tester,
+    ) async {
+      final ChatMessage m = ChatMessage(
+        id: 'h1',
+        role: 'agent',
+        content: '',
+        timestamp: DateTime(2026, 11, 22),
+        kind: 'thinking',
+        preview: '缓存下来的首行',
+      );
+      await tester.pumpWidget(
+        MaterialApp(home: Scaffold(body: ThinkingCard(message: m))),
+      );
+      expect(find.text('缓存下来的首行'), findsOneWidget);
     });
   });
 

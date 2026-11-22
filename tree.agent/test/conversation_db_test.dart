@@ -2,6 +2,7 @@ import 'dart:convert';
 import 'dart:io';
 
 import 'package:path/path.dart' as p;
+import 'package:sembast/sembast.dart';
 import 'package:test/test.dart';
 import 'package:tree_agent_loop/src/conversation_store.dart';
 import 'package:tree_agent_loop/src/paths.dart';
@@ -188,9 +189,23 @@ void main() {
     test('各工具取关键参数；取不到退回结果摘要', () async {
       expect(
         ConversationDb.toolLinePreview(
+          msg('m', kind: 'tool', toolName: 'write', toolArguments: <String, dynamic>{'path': 'b.dart'}),
+        ),
+        'b.dart',
+        reason: 'read / write 的 schema 键是 path（不是 file_path）',
+      );
+      expect(
+        ConversationDb.toolLinePreview(
+          msg('m', kind: 'tool', toolName: 'read', toolArguments: <String, dynamic>{'path': 'lib/a.dart'}),
+        ),
+        'lib/a.dart',
+      );
+      expect(
+        ConversationDb.toolLinePreview(
           msg('m', kind: 'tool', toolName: 'write', toolArguments: <String, dynamic>{'file_path': 'b.dart'}),
         ),
         'b.dart',
+        reason: '老参数 / edit 那种 file_path 也要继续认',
       );
       expect(
         ConversationDb.toolLinePreview(
@@ -222,6 +237,77 @@ void main() {
         ),
         '多行 结果',
       );
+    });
+  });
+
+  group('思考摘要与旧行回填', () {
+    test('thinkingLinePreview：首行去 markdown、截断 40 字', () {
+      expect(
+        ConversationDb.thinkingLinePreview('  先看目录结构\n第二行不该出现  '),
+        '先看目录结构',
+      );
+      expect(
+        ConversationDb.thinkingLinePreview('## 标题\n正文'),
+        '标题',
+      );
+      final String long = 'x' * 100;
+      expect(ConversationDb.thinkingLinePreview(long).length, 40);
+    });
+
+    test('显示行缓存思考首行（切 agent 后卡片仍有内容）', () async {
+      final ConversationDb db = await openDb();
+      await db.appendMessage(
+        msg('th1', kind: 'thinking', content: '第一行完整内容\n第二行'),
+      );
+      final List<Map<String, dynamic>> rows = await db.displayRows();
+      expect(rows.single['content'], '', reason: 'thinking 正文仍属详细数据');
+      expect(rows.single['preview'], '第一行完整内容');
+      await db.close();
+    });
+
+    test('旧行 preview 为空：按详细数据回填并写回库', () async {
+      final ConversationDb db = await openDb();
+      await db.appendMessage(
+        msg(
+          't1',
+          kind: 'tool',
+          toolName: 'read',
+          toolArguments: <String, dynamic>{'path': 'lib/a.dart'},
+          toolResult: 'ok',
+        ),
+      );
+      await db.appendMessage(
+        msg('th1', kind: 'thinking', content: '  先看看目录结构\n后面'),
+      );
+      // 模拟旧版本写下的空 preview（键名取错 / thinking 未缓存）
+      final StoreRef<int, Map<String, Object?>> display =
+          StoreRef<int, Map<String, Object?>>('messages_display');
+      for (final int seq in <int>[1, 2]) {
+        final Map<String, Object?>? row = await display.record(seq).get(
+          db.database,
+        );
+        final Map<String, Object?> copy = Map<String, Object?>.from(row!);
+        copy['preview'] = '';
+        await display.record(seq).put(db.database, copy);
+      }
+
+      final Map<String, dynamic> page = await conversationPage(
+        db,
+        AgentDataPaths(temp.path),
+        'agt',
+        sessionId: 'ses',
+      );
+      final List<Map<String, dynamic>> messages =
+          (page['messages'] as List<dynamic>).cast<Map<String, dynamic>>();
+      expect(messages[0]['preview'], 'lib/a.dart');
+      expect(messages[1]['preview'], '先看看目录结构');
+
+      // 回填要写回库：下次补页不再重复查详细数据
+      final Map<String, Object?>? after = await display.record(1).get(
+        db.database,
+      );
+      expect(after!['preview'], 'lib/a.dart');
+      await db.close();
     });
   });
 

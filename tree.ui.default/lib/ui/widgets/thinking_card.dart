@@ -29,11 +29,14 @@ class _ThinkingCardState extends State<ThinkingCard> {
     final ColorScheme cs = Theme.of(context).colorScheme;
     final bool running = m.isStreaming;
     final String text = m.content.trim();
-    // 显示行（历史列表）不带思考正文（规格 §1.4：正文属详细数据，点开即查）：
+    // 显示行（历史列表）不带思考正文（规格 §1.4：正文属详细数据，点开即查），
+    // 但写入侧会缓存**首行摘要**到 `preview`（切 agent 后仍要看得见想了什么）；
     // 已封口的空正文行不能当成"还在写"，给一句中性提示。
-    final String summary = text.isEmpty
-        ? (running ? '正在分析问题…' : '点击查看详情')
-        : thinkingSummary(text);
+    final String summary = text.isNotEmpty
+        ? thinkingSummary(text)
+        : (m.preview.isNotEmpty
+              ? m.preview
+              : (running ? '正在分析问题…' : '点击查看详情'));
 
     return ListenableBuilder(
       listenable: DetailSelection.instance,
@@ -111,12 +114,15 @@ class _ThinkingCardState extends State<ThinkingCard> {
   }
 }
 
-/// 折叠成一行时的摘要：取第一段非空内容，去掉 markdown 标记与多余空白，截断 80 字。
+/// 折叠成一行时的摘要：取第一段非空内容，去掉 markdown 标记与多余空白，截断 40 字。
 ///
-/// **只扫头部窗口**（巨型 thinking 实测单段 10 万+ 字）：这一行只在 80 字内截断，
+/// 与写入侧缓存的 `preview` 同一口径（`conversation_db.thinkingLinePreview`）：
+/// 实时帧与切 agent 后重载的历史行显示出来是同一个样子。
+///
+/// **只扫头部窗口**（巨型 thinking 实测单段 10 万+ 字）：这一行只在 40 字内截断，
 /// 而 ThinkingCard 每个增量帧都会重建——旧实现对全文 split + 两遍正则，等于把
 /// O(全文) 的扫描钉死在每帧上（摘要永远看不到的那一段也扫）。窗口外的内容
-/// 不可能影响这 80 字：除非前 512 字全是空行（极端形态，窗口内取到什么都差不多）。
+/// 不可能影响这 40 字：除非前 512 字全是空行（极端形态，窗口内取到什么都差不多）。
 String thinkingSummary(String text) {
   const int window = 512;
   final String head = text.length > window ? text.substring(0, window) : text;
@@ -132,7 +138,10 @@ String thinkingSummary(String text) {
       .replaceAll(RegExp(r'[#*`>|-]'), '')
       .replaceAll(RegExp(r'\s+'), ' ')
       .trim();
-  return cleaned.length > 80 ? '${cleaned.substring(0, 80)}…' : cleaned;
+  const int maxChars = 40;
+  return cleaned.length > maxChars
+      ? '${cleaned.substring(0, maxChars)}…'
+      : cleaned;
 }
 
 /// 完整推理内容（右栏「详情」页用）：markdown 渲染 + 可选中。

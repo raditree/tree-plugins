@@ -19,6 +19,7 @@ import 'ui/app_radius.dart';
 import 'ui/app_theme.dart';
 import 'ui/font_service.dart';
 import 'ui/pages/main_page.dart';
+import 'ui/scroll_damping_service.dart';
 import 'ui/services/editor_settings.dart';
 import 'ui/theme_service.dart';
 import 'ui/text_scale_service.dart';
@@ -91,6 +92,8 @@ Future<void> main() async {
   await TextScaleService.instance.load();
   // 字体族 / 字重：同上（读了才画界面，免得先默认再跳一次）
   await FontService.instance.load();
+  // 滚动阻尼：消息列表滚轮系数（读了才画界面，免得首帧按默认值滚一下再跳）
+  await ScrollDampingService.instance.load();
 
   // HTTP 与 WS 同源（由 UiHost 注入的 URL 推导）
   ApiService.baseUrl = attachment.httpBaseUrl;

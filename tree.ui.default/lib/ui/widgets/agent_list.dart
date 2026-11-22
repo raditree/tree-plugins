@@ -26,6 +26,14 @@ class AgentList extends StatefulWidget {
   /// 左栏折叠回调（列表底部空位区域点击触发，Agent 较少时便于快速折叠）
   final VoidCallback? onCollapse;
 
+  /// 外部指定的当前选中 agent id（可选）。
+  ///
+  /// Agent 列表 2026-11-22 起变成**按需弹出的挤位列**：每次打开都可能是一次新的
+  /// 挂载，组件内部记的 [_AgentListState._selectedAgentId] 随之归零——不给外部值
+  /// 的话，弹出来永远"一个都没选中"，看不出当前正在跟谁对话。传了就以它为准
+  /// （内部点击仍照常即时高亮），不传时行为与以前逐字一致。
+  final String? selectedAgentId;
+
   const AgentList({
     super.key,
     required this.agents,
@@ -33,6 +41,7 @@ class AgentList extends StatefulWidget {
     this.onClearHistory,
     this.onDelete,
     this.onCollapse,
+    this.selectedAgentId,
   });
 
   @override
@@ -42,6 +51,10 @@ class AgentList extends StatefulWidget {
 class _AgentListState extends State<AgentList> {
   /// 当前选中的 Agent id
   String? _selectedAgentId;
+
+  /// 生效的选中 id：外部给了就以外部为准（见 [AgentList.selectedAgentId]）。
+  String? get _effectiveSelectedId =>
+      widget.selectedAgentId ?? _selectedAgentId;
 
   /// 处理列表项点击
   ///
@@ -194,7 +207,7 @@ class _AgentListState extends State<AgentList> {
                 onLongPress: () => _handleSecondaryAction(context, agent),
                 child: AgentListItem(
                   agent: agent,
-                  selected: agent.id == _selectedAgentId,
+                  selected: agent.id == _effectiveSelectedId,
                   onTap: () => _handleTap(agent),
                 ),
               );

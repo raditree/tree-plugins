@@ -12,6 +12,7 @@ import '../../io/tray_service.dart';
 import '../services/code_highlight.dart';
 import '../services/editor_settings.dart';
 import '../services/model_pool.dart';
+import '../scroll_damping_service.dart';
 import '../theme_service.dart';
 import '../widgets/core_log_card.dart';
 import '../widgets/plugin_settings_card.dart';
@@ -621,6 +622,7 @@ class _SettingsPageState extends State<SettingsPage> {
         () => _section('主题色', const _AccentColorCard()),
         () => _section('文字大小', _buildTextScaleCard()),
         () => _section('界面字体', _buildFontCard()),
+        () => _section('滚动阻尼', _buildScrollDampingCard()),
       ],
     ),
     _SettingsCategory(
@@ -2478,6 +2480,80 @@ class _SettingsPageState extends State<SettingsPage> {
                 Text(
                   '字号在上面的「文字大小」一节调整。',
                   style: hintStyle.copyWith(color: Theme.of(context).colorScheme.onSurfaceVariant),
+                ),
+              ],
+            ),
+          );
+        },
+      ),
+    );
+  }
+
+  /// 滚动阻尼卡片（用户 2026-11-22：「滚动给的阻尼不够，设置页增加滚动阻尼设置」）。
+  ///
+  /// 作用点只有消息列表的**滚轮/触控板**（[ScrollDampingService] 在
+  /// `_BottomAnchorScrollPosition.pointerScroll` 里乘系数）：滑条拖动与程序跳转
+  /// 不受影响，否则"拖到某条消息"会变成拖不动。系数在滚动事件发生时就地读取，
+  /// 这里拖动滑杆即时生效、不用重启。
+  Widget _buildScrollDampingCard() {
+    final ColorScheme cs = Theme.of(context).colorScheme;
+    return Card(
+      margin: EdgeInsets.zero,
+      child: ListenableBuilder(
+        listenable: ScrollDampingService.instance,
+        builder: (BuildContext context, Widget? child) {
+          final double factor = ScrollDampingService.instance.factor;
+          return Padding(
+            padding: const EdgeInsets.all(16),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: <Widget>[
+                const Text(
+                  '消息列表滚动阻尼',
+                  style: TextStyle(fontSize: 15, fontWeight: FontWeight.w500),
+                ),
+                const SizedBox(height: 4),
+                const Text(
+                  '数值越小，鼠标滚轮每一格走得越少、越好停在想停的位置；'
+                  '100% = 系统默认。只影响消息列表的滚轮/触控板滚动。',
+                  style: TextStyle(fontSize: 12, color: Color(0xFF94A3B8)),
+                ),
+                const SizedBox(height: 8),
+                Row(
+                  children: <Widget>[
+                    Icon(
+                      Icons.mouse_outlined,
+                      size: 14,
+                      color: cs.onSurfaceVariant,
+                    ),
+                    Expanded(
+                      child: Slider(
+                        key: const Key('scroll-damping-slider'),
+                        value: factor,
+                        min: ScrollDampingService.minFactor,
+                        max: ScrollDampingService.maxFactor,
+                        divisions: 12,
+                        label: '${(factor * 100).round()}%',
+                        onChanged: ScrollDampingService.instance.setFactor,
+                      ),
+                    ),
+                    const Icon(Icons.keyboard_arrow_down, size: 20),
+                    const SizedBox(width: 8),
+                    SizedBox(
+                      width: 44,
+                      child: Text(
+                        '${(factor * 100).round()}%',
+                        textAlign: TextAlign.right,
+                        style: TextStyle(
+                          fontSize: 13,
+                          color: cs.onSurfaceVariant,
+                          fontFeatures: const <FontFeature>[
+                            FontFeature.tabularFigures(),
+                          ],
+                        ),
+                      ),
+                    ),
+                  ],
                 ),
               ],
             ),

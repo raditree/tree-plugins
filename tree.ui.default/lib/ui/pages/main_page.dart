@@ -36,6 +36,7 @@ import '../widgets/production_line_workbench.dart';
 import '../widgets/production_task_detail_panel.dart';
 import '../widgets/question_panel.dart';
 import '../widgets/right_panel_host.dart';
+import '../widgets/session_list_panel.dart';
 import '../widgets/teammates_window_page.dart';
 import '../widgets/tool_runs_panel.dart';
 import '../widgets/todo_panel.dart';
@@ -105,8 +106,23 @@ class _MainPageState extends State<MainPage> with WidgetsBindingObserver {
   /// 两个拖拽分隔条的宽度（展开时每个 6px，收起时为 0）
   static const double _dividerWidth = 6;
 
-  /// 左侧活动栏当前选中的功能面板：0=Agent 列表，1=插件面板
+  /// 左侧活动栏当前选中的功能面板：0=会话列表，1=插件面板
   int _leftPanel = 0;
+
+  /// Agent 选择列是否展开（活动栏「Agent 列表」那颗键：按需弹出、选完收起）。
+  ///
+  /// 用户 2026-11-22：「大多数情况下，用户根本不用这个列表（用户更倾向于创建
+  /// 会话）……改成点击 agent 列表后在左侧弹，现在 agent 列表的位置放会话」。
+  /// 所以它不再是一个常驻面板：默认收着，会话列表占着原来那一格。
+  bool _agentListOpen = false;
+
+  /// Agent 选择列的期望宽度（窗口够宽时按它，不够时自己收窄，
+  /// 见 [_agentColumnWidthFor]）。
+  static const double _agentColumnPreferredWidth = 240;
+
+  /// Agent 选择列的下限：再窄 Agent 名称与两行预览就没法读了。
+  static const double _agentColumnMinWidth = 160;
+
 
   // 侧栏折叠/展开的动画时长与曲线（宽度平滑过渡 + 内容淡入淡出）
   static const Duration _sidebarAnimDuration = Duration(milliseconds: 60);
@@ -185,15 +201,47 @@ class _MainPageState extends State<MainPage> with WidgetsBindingObserver {
   /// 右栏也收着时，由左栏承接。
   bool get _leftAbsorbs => _centerCollapsed && _rightCollapsed && !_leftCollapsed;
 
-  /// 固定占用的横向宽度：活动栏 + 当前**可见**的分隔条。
+  /// 固定占用的横向宽度：活动栏 + Agent 选择列（展开时）+ 当前**可见**的分隔条。
   ///
   /// 收起的分隔条不占宽度（原有行为）；正在**承接**中栏空间的侧栏，它的分隔条
   /// 也不占宽度——那一侧的宽度此刻由窗口决定，不再是用户可拖的量（拖它不会有
   /// 任何位移，留着只会让人以为控件坏了）。
-  double get _chromeWidth =>
+  ///
+  /// [availableWidth] 只喂给 Agent 选择列：它是**挤位式**的（用户 2026-11-22
+  /// 定稿，「插在活动栏与会话列表之间，会话列表被往右挤」），窗口不够宽时它自己
+  /// 先收窄，绝不把中栏压破。
+  double _chromeWidthFor(double availableWidth) =>
       _activityBarWidth +
+      _agentColumnWidthFor(availableWidth) +
       ((_leftCollapsed || _leftAbsorbs) ? 0 : _dividerWidth) +
       ((_rightCollapsed || _rightAbsorbs) ? 0 : _dividerWidth);
+
+  /// Agent 选择列（挤位式）此刻该占多宽：0 = 收着。
+  ///
+  /// 宽度**只由"窗口还养不养得起它"决定**：活动栏 + Agent 列 + 会话栏下限 +
+  /// 中栏保底 + 右栏（按此刻的折叠态取下限或窄条）+ 两颗分隔条，剩下的全给它，
+  /// 最多 [_agentColumnPreferredWidth]；不够就一路收到 [_agentColumnMinWidth]
+  /// 为止（再窄列表就没法用了）。
+  ///
+  /// 这条兜底算过最窄的一档：窗口 1024（最小窗口）、右栏展开时
+  /// `48 + 160 + 200 + 240 + 360 + 12 = 1020 ≤ 1024`——**仍不溢出**。
+  /// 它是挤位列，宁可自己窄一点，也不能把中栏或侧栏挤破（那是黄条真故障）。
+  double _agentColumnWidthFor(double availableWidth) {
+    if (!_agentListOpen) return 0;
+    final double rightSlot =
+        _rightCollapsed ? _collapsedWidth : _rightMinWidth;
+    final double room = availableWidth -
+        _activityBarWidth -
+        _leftMinWidth -
+        rightSlot -
+        _centerMinWidth -
+        _dividerWidth * 2;
+    if (room <= _agentColumnMinWidth) return _agentColumnMinWidth;
+    return room < _agentColumnPreferredWidth
+        ? room
+        : _agentColumnPreferredWidth;
+  }
+
 
   /// 当前 build 时整页可用宽度（由 [_buildThreeColumnLayout] 的 LayoutBuilder 写入）。
   /// 拖拽侧栏分隔条时用它算上限；为 null 表示尚未完成首帧布局。
@@ -391,6 +439,8 @@ class _MainPageState extends State<MainPage> with WidgetsBindingObserver {
         _agents.add(agent);
         _selectedAgent = agent;
         _currentSessionId = 'session_default';
+        // 新建完就选中了它：Agent 选择列的任务结束，收起（选择器不必留着）
+        _agentListOpen = false;
       });
     } catch (e) {
       if (mounted) {
@@ -1074,9 +1124,19 @@ class _MainPageState extends State<MainPage> with WidgetsBindingObserver {
     final bool rightAbsorbs = _rightAbsorbs;
     return Row(
       children: [
-        // 左侧活动栏：切换左栏功能面板（Agent 列表 / 插件），常驻显示
+        // 左侧活动栏：切换左栏功能面板（会话 / Agent 列表 / 插件 / 下载 / 产线），常驻显示
         _buildActivityBar(),
-        // 左栏面板区（Agent 列表或插件；收起时只留窄条）
+        // Agent 选择列（挤位式）：插在活动栏与会话列表之间，会话列表被往右挤。
+        // 外层 SizedBox **常驻**（宽度 0/展开宽度之间切换）：按状态换控件类型会让
+        // 后面那几格的 element 整排重建，左栏会话列表的滚动位置就丢了。
+        SizedBox(
+          key: const ValueKey<String>('main-agent-column'),
+          width: _agentColumnWidthFor(availableWidth),
+          child: _agentColumnWidthFor(availableWidth) > 0
+              ? _buildAgentPanel()
+              : const SizedBox.shrink(),
+        ),
+        // 左栏面板区（会话列表或插件；收起时只留窄条）
         //
         // 外面这层 Flexible 是**常驻**的（只是 flex 在 0/1 之间变）：不能按状态
         // 换控件类型——SizedBox ↔ Flexible 一变，这棵子树会被整个重建，左栏的
@@ -1255,7 +1315,8 @@ class _MainPageState extends State<MainPage> with WidgetsBindingObserver {
   ) {
     final double leftSlot = _leftCollapsed ? _collapsedWidth : leftWidth;
     final double rightSlot = _rightCollapsed ? _collapsedWidth : rightWidth;
-    final double width = availableWidth - _chromeWidth - leftSlot - rightSlot;
+    final double width =
+        availableWidth - _chromeWidthFor(availableWidth) - leftSlot - rightSlot;
     // 下限就是 [_centerMinWidth]：中栏的内容（标题栏 + 输入框区）本身需要这么宽，
     // 按更窄的宽度布局会当场 RenderFlex overflow——而它反正被 40px 的窄条裁掉，
     // 用 360 布局与用 351 布局在屏幕上一模一样，只是后者会报错。
@@ -1335,13 +1396,13 @@ class _MainPageState extends State<MainPage> with WidgetsBindingObserver {
   /// "中栏仍要留下 [_centerMinWidth]" 这一条底线决定。
   double? _sideBudgetFor(double availableWidth) {
     final double budget =
-        availableWidth - _chromeWidth - _centerReserveWidth;
+        availableWidth - _chromeWidthFor(availableWidth) - _centerReserveWidth;
     return budget >= _minSideWidth ? budget : null;
   }
 
   /// 中栏实际可用宽度（供拖拽时反解单侧上限）。
   double _centerAvailableFor(double availableWidth) =>
-      availableWidth - _chromeWidth;
+      availableWidth - _chromeWidthFor(availableWidth);
 
   /// 在预算内确定左/右栏宽度：**等比缩减**，两侧都不破下限。
   ///
@@ -1591,10 +1652,14 @@ class _MainPageState extends State<MainPage> with WidgetsBindingObserver {
     );
   }
 
-  /// 构建左侧活动栏（VS Code 风格图标条：Agent 列表 / 插件 / 设置）
+  /// 构建左侧活动栏（VS Code 风格图标条：会话 / Agent 列表 / 插件 / 下载 / 产线 / 设置）
   ///
   /// 固定在整列最左侧且**不随面板折叠**：折叠只影响右侧的 [_leftWidth] 面板区。
-  /// 插件面板由右栏迁到此处后，Agent 列表仍在最上面（默认选中项）。
+  ///
+  /// 2026-11-22 起「Agent 列表」不再是一个常驻面板（用户：多数时候根本不用它，
+  /// 更倾向直接开会话）：第一颗键改成「会话」（左栏常驻面板），Agent 列表降为
+  /// 第二颗键——点它就在会话列表**左边**挤出一列（[_agentListOpen]），选完 agent
+  /// 自动收起。
   ///
   /// 设置入口固定在底部：它属于**全局**入口而非某个面板的功能，原先挂在
   /// Agent 面板标题栏上，切到插件面板后整个标题栏消失、设置也就找不到了。
@@ -1610,11 +1675,20 @@ class _MainPageState extends State<MainPage> with WidgetsBindingObserver {
         children: [
           const SizedBox(height: 8),
           ActivityBarItem(
+            icon: Icons.forum_outlined,
+            selectedIcon: Icons.forum,
+            tooltip: '会话列表',
+            selected: _isBuiltinPanelSelected(0),
+            onTap: () => _selectBuiltinPanel(0),
+          ),
+          const SizedBox(height: 4),
+          // Agent 列表是**挤位列**（不是左栏面板）：点一下弹出 / 再点收回
+          ActivityBarItem(
             icon: Icons.groups_outlined,
             selectedIcon: Icons.groups,
             tooltip: 'Agent 列表',
-            selected: _isBuiltinPanelSelected(0),
-            onTap: () => _selectBuiltinPanel(0),
+            selected: _agentListOpen,
+            onTap: () => _toggleAgentList(),
           ),
           const SizedBox(height: 4),
           ActivityBarItem(
@@ -1660,6 +1734,52 @@ class _MainPageState extends State<MainPage> with WidgetsBindingObserver {
   void _selectBuiltinPanel(int index) {
     setState(() {
       _leftPanel = index;
+      _leftCollapsed = false;
+    });
+  }
+
+  // ── Agent 选择列（挤位式） ─────────────────────────────────────────────
+
+  /// 弹出 / 收回 Agent 选择列（活动栏第二颗键）。
+  ///
+  /// 弹出时顺手展开左栏：Agent 列挤在"活动栏"与"会话列表"之间，会话列表若正收着
+  /// 就只剩一根窄条紧挨着它——看着像"点了没反应"。
+  void _toggleAgentList() {
+    setState(() {
+      _agentListOpen = !_agentListOpen;
+      if (_agentListOpen) _leftCollapsed = false;
+    });
+  }
+
+  /// 打开 Agent 选择列（会话面板里的「切换」与空态按钮走这里，幂等）
+  void _openAgentList() {
+    if (_agentListOpen && !_leftCollapsed) return;
+    setState(() {
+      _agentListOpen = true;
+      _leftCollapsed = false;
+    });
+  }
+
+  /// 收起 Agent 选择列（选完 agent、点标题栏箭头、点列表空白处）
+  void _closeAgentList() {
+    if (!_agentListOpen) return;
+    setState(() {
+      _agentListOpen = false;
+    });
+  }
+
+  /// 在 Agent 选择列里选中一个 agent。
+  ///
+  /// 三个动作一次做完（用户 2026-11-22 口径「选择后折叠该页」）：
+  /// ① 切到该 agent（会话回到它自己的默认会话，与既有语义一致）；
+  /// ② **收起 Agent 列**——它只是选择器，选完就该让位给会话列表；
+  /// ③ 把左栏切回会话面板并展开，让用户紧接着看到它的会话。
+  void _handleAgentSelected(Agent agent) {
+    setState(() {
+      _selectedAgent = agent;
+      _currentSessionId = 'session_default';
+      _agentListOpen = false;
+      _leftPanel = 0;
       _leftCollapsed = false;
     });
   }
@@ -1774,7 +1894,7 @@ class _MainPageState extends State<MainPage> with WidgetsBindingObserver {
   /// 构建左栏当前选中的功能面板
   ///
   /// 用 [IndexedStack] 而非条件渲染：两个面板都保持挂载，因此
-  /// - Agent 列表滚动位置、插件面板的最近快照都不丢；
+  /// - 会话列表的当前会话、插件面板的最近快照都不丢；
   /// - `PluginMonitorService` 的引用计数稳定为 1，**切换面板不会断开/重建它
   ///   自有的 WebSocket**（条件渲染会每次 start/stop 造成连接抖动）。
   Widget _buildLeftPanel() {
@@ -1783,7 +1903,16 @@ class _MainPageState extends State<MainPage> with WidgetsBindingObserver {
     return IndexedStack(
       index: stackIndex,
       children: <Widget>[
-        _buildAgentPanel(),
+        // 「会话」面板（2026-11-22 起占着原来 Agent 列表那一格）：会话的**真源**
+        // 在中栏，这里经 [SessionListBridge] 只读快照 + 转交操作。
+        SessionListPanel(
+          onCollapse: () {
+            setState(() {
+              _leftCollapsed = true;
+            });
+          },
+          onOpenAgentList: _openAgentList,
+        ),
         // 左栏由活动栏承担标题，避免与面板自带标题重复。
         // onCollapse：内容下方空白区域点击折叠左栏（与 Agent 列表一致）。
         PluginPanel(
@@ -2123,12 +2252,20 @@ class _MainPageState extends State<MainPage> with WidgetsBindingObserver {
   /// 团队；团队拓扑与成员进度仍看 teammates 窗口（只是不再是**唯一**入口）。
   List<Agent> get _railAgents => railAgentsOf(_agents);
 
-  /// 构建左栏 Agent 列表面板
+  /// 构建 Agent 选择列（挤位式，2026-11-22 起按需弹出）
   ///
-  /// 顶部标题栏（含创建按钮）+ Agent 列表，选中 agent 时更新中栏标题。
+  /// 它是"选择器"而不是"常驻面板"：活动栏第二颗键弹出、选中 agent / 点标题栏箭头 /
+  /// 点列表下方空白处收起。头部只留「创建 Agent」与「收起」两颗键（折叠左侧栏那
+  /// 一颗不再属于它——收起这一列 ≠ 收起左栏）。
   Widget _buildAgentPanel() {
     return Container(
-      color: Theme.of(context).scaffoldBackgroundColor,
+      key: const ValueKey<String>('main-agent-panel'),
+      decoration: BoxDecoration(
+        color: Theme.of(context).scaffoldBackgroundColor,
+        border: Border(
+          right: BorderSide(color: Theme.of(context).dividerColor, width: 1),
+        ),
+      ),
       child: Column(
         children: [
           // 标题栏（含创建 Agent 按钮）
@@ -2137,19 +2274,12 @@ class _MainPageState extends State<MainPage> with WidgetsBindingObserver {
           Expanded(
             child: AgentList(
               agents: _railAgents,
-              onAgentSelected: (Agent agent) {
-                setState(() {
-                  _selectedAgent = agent;
-                  _currentSessionId = 'session_default';
-                });
-              },
+              // 这列每次弹出都是一次新挂载：选中态由外部给，见 [AgentList.selectedAgentId]
+              selectedAgentId: _selectedAgent?.id,
+              onAgentSelected: _handleAgentSelected,
               onClearHistory: _handleClearHistory,
               onDelete: _handleDeleteAgent,
-              onCollapse: () {
-                setState(() {
-                  _leftCollapsed = true;
-                });
-              },
+              onCollapse: _closeAgentList,
             ),
           ),
         ],
@@ -2157,14 +2287,22 @@ class _MainPageState extends State<MainPage> with WidgetsBindingObserver {
     );
   }
 
-  /// 构建左栏标题栏（标题 + 创建/折叠按钮）
+  /// 构建 Agent 选择列的标题栏（标题 + 创建 / 收起按钮）
   ///
   /// 设置入口已移到活动栏底部（全局入口，切面板后不应消失）。
+  /// 这一列会被窗口宽度挤窄（最窄到一百多像素），所以三样东西都按"能缩"写：
+  /// 标题走省略号、两颗键用紧凑尺寸——否则窄窗口下当场 `RenderFlex overflow`。
   Widget _buildAgentHeader() {
     final cs = Theme.of(context).colorScheme;
+    final ButtonStyle compact = IconButton.styleFrom(
+      minimumSize: const Size(30, 30),
+      padding: EdgeInsets.zero,
+      tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+      visualDensity: VisualDensity.compact,
+    );
     return Container(
       height: 48,
-      padding: const EdgeInsets.only(left: 16, right: 4),
+      padding: const EdgeInsets.only(left: 12, right: 4),
       decoration: BoxDecoration(
         color: cs.surface,
         border: Border(
@@ -2176,25 +2314,27 @@ class _MainPageState extends State<MainPage> with WidgetsBindingObserver {
           const Expanded(
             child: Text(
               'Agent 列表',
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis,
               style: TextStyle(fontSize: 16, fontWeight: FontWeight.w600),
             ),
           ),
           // 创建 Agent
           IconButton(
+            key: const ValueKey<String>('agent-create'),
             tooltip: '创建 Agent',
+            style: compact,
             onPressed: _handleCreateAgent,
-            icon: const Icon(Icons.add_circle_outline),
+            icon: const Icon(Icons.add_circle_outline, size: 20),
             color: cs.primary,
           ),
-          // 折叠左侧栏
+          // 收起这一列（回到会话列表）
           IconButton(
-            tooltip: '折叠左侧栏',
-            icon: const Icon(Icons.chevron_left),
-            onPressed: () {
-              setState(() {
-                _leftCollapsed = true;
-              });
-            },
+            key: const ValueKey<String>('agent-column-close'),
+            tooltip: '收起 Agent 列表',
+            style: compact,
+            icon: const Icon(Icons.chevron_left, size: 20),
+            onPressed: _closeAgentList,
           ),
         ],
       ),
@@ -2211,7 +2351,7 @@ class _MainPageState extends State<MainPage> with WidgetsBindingObserver {
       case 3:
         return '产线';
       default:
-        return 'Agent 列表';
+        return '会话';
     }
   }
 

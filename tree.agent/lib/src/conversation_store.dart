@@ -39,10 +39,11 @@ Future<Map<String, dynamic>> conversationPage(
   int? from,
   String at = '',
 }) async {
+  final List<Map<String, dynamic>> rows = await db.displayRows(
+    sessionId: sessionId == 'all' ? null : sessionId,
+  );
   final List<Map<String, dynamic>> ordered = <Map<String, dynamic>>[
-    for (final Map<String, dynamic> row in await db.displayRows(
-      sessionId: sessionId == 'all' ? null : sessionId,
-    ))
+    for (final Map<String, dynamic> row in rows)
       displayRowToJson(row, agentId),
   ];
 
@@ -84,9 +85,13 @@ Future<Map<String, dynamic>> conversationPage(
   final FileQuestionStore questions = FileQuestionStore(
     TreePaths(paths.root),
   );
+  // 旧数据回填（read/write 预览键名取错、thinking 未缓存首行）：只碰**这一页**
+  // 里 `preview` 仍为空的行，算完写回库；新数据本来就有值，这里是零成本。
+  final List<Map<String, dynamic>> pageRows = rows.sublist(start, end);
+  await db.backfillPreviews(pageRows);
   final List<Map<String, dynamic>> page = <Map<String, dynamic>>[
-    for (final Map<String, dynamic> message in ordered.sublist(start, end))
-      _withQuestionOverlay(message, questions),
+    for (final Map<String, dynamic> row in pageRows)
+      _withQuestionOverlay(displayRowToJson(row, agentId), questions),
   ];
   // 字节预算：从**末尾**往前累加（末尾一页才是默认口径），超预算丢页首。
   int keepFrom = page.length;

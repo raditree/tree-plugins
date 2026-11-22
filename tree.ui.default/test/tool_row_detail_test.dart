@@ -636,7 +636,7 @@ void main() {
       expect(thinkingSummary('## 标题\n正文'), '标题');
       expect(thinkingSummary('**加粗** 与 `代码`'), '加粗 与 代码');
       final String long = List<String>.filled(100, '字').join();
-      expect(thinkingSummary(long).length, 81, reason: '80 字 + 省略号');
+      expect(thinkingSummary(long).length, 41, reason: '40 字 + 省略号');
     });
   });
 
