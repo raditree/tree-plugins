@@ -403,6 +403,13 @@ void main() {
       expect(exposed, isNot(contains(refused)));
       expect(exposed, isNot(contains('plugin.$refused')));
     }
+    // 说明书必须写明 restart 不含构建：它只按配置重拉**已装好的成品**。
+    // 漏掉这句的代价是 agent 改完源码直接 restart，以为换上了新代码（实际还是旧成品）。
+    final Map<String, Object> actionParam =
+        (SelfUpdaterTool.parameters['properties']! as Map<String, Object>)['action']!
+            as Map<String, Object>;
+    expect(SelfUpdaterTool.description, contains('不编译'));
+    expect(actionParam['description'], contains('不重新编译'));
   });
 }
 

@@ -39,7 +39,9 @@ abstract final class SelfUpdaterTool {
         'enum': <String>[...actions.keys],
         'description':
             '要做什么：list = 列出所有插件（id / 是否启用 / 阶段 / 第几世 / 活性）；'
-            'state = 看一个插件的运行态；restart = 热重启（默认尽量保留状态）；'
+            'state = 看一个插件的运行态；'
+            'restart = 热重启（默认尽量保留状态；只重启已装好的成品，不重新编译/打包，'
+            '改完源码要先构建产物并安装/更新）；'
             'suspend = 只请求转储挂起，不换进程',
       },
       'plugin_id': <String, Object>{
@@ -67,6 +69,8 @@ abstract final class SelfUpdaterTool {
   /// 工具描述（原样进模型工具表 ⇒ 这就是模型看到的说明书）。
   static const String description =
       '热重启一个插件进程（含重启我自己所在的插件），可保留可续跑状态。'
+      'restart 只按配置里的启动命令把已经装好的那件成品重新拉起来：不编译、不打包、不安装；'
+      '改完插件源码必须先构建产物并安装/更新，否则重启的还是旧成品（源码改动不会生效）。'
       '重启期间核心照常响应这个插件的站点请求（暂存后重放），会话不因此失败；'
       '失败一律以可读原因返回，不会把一个插件拖成整个框架。';
 
