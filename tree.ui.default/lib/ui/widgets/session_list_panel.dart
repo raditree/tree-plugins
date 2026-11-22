@@ -39,6 +39,37 @@ class _SessionListPanelState extends State<SessionListPanel> {
 
   SessionListBridge get _bridge => SessionListBridge.instance;
 
+  /// 锁定态下的统一回应：只说原因，不切会话（与标题栏 [SessionPicker] 同一句话）。
+  ///
+  /// 锁定 = 正在看某个临时员工的过程：那一段属于**当前会话**，切走这一屏就没有意义了。
+  /// 左栏会话列表与标题栏下拉是同一个动作的两个入口，口径不能一个拦一个不拦。
+  void _showLockedHint() {
+    ScaffoldMessenger.maybeOf(context)?.showSnackBar(
+      const SnackBar(
+        content: Text('正在看临时员工的过程：先切回主会话再换会话'),
+        duration: Duration(seconds: 3),
+      ),
+    );
+  }
+
+  /// 切换会话（锁定态只提示）
+  void _selectSession(ChatSession session) {
+    if (_bridge.locked) {
+      _showLockedHint();
+      return;
+    }
+    _bridge.selectSession(session);
+  }
+
+  /// 新建会话（锁定态只提示）
+  void _createSession() {
+    if (_bridge.locked) {
+      _showLockedHint();
+      return;
+    }
+    _bridge.createSession();
+  }
+
   /// 右键 / 长按某个会话：弹「重命名 / 删除」
   Future<void> _showItemMenu(ChatSession session) async {
     if (session.isDefault) return; // 默认会话不可重命名 / 删除
@@ -135,7 +166,7 @@ class _SessionListPanelState extends State<SessionListPanel> {
           IconButton(
             key: const ValueKey<String>('session-create'),
             tooltip: canCreate ? '新建会话' : '先选一个 Agent 再新建会话',
-            onPressed: canCreate ? _bridge.createSession : null,
+            onPressed: canCreate ? _createSession : null,
             icon: const Icon(Icons.add_circle_outline),
             color: cs.primary,
           ),
@@ -253,7 +284,7 @@ class _SessionListPanelState extends State<SessionListPanel> {
       padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 2),
       child: InkWell(
         key: ValueKey<String>('session-row-${session.sessionId}'),
-        onTap: () => _bridge.selectSession(session),
+        onTap: () => _selectSession(session),
         borderRadius: BorderRadius.circular(AppRadius.sm),
         child: Container(
           padding: const EdgeInsets.fromLTRB(10, 9, 10, 9),

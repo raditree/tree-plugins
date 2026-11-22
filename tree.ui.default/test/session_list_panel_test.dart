@@ -206,6 +206,30 @@ void main() {
     expect(opened, 1);
   });
 
+  testWidgets('锁定态（正在看临时员工的过程）：点会话 / 新建都只提示原因，不真的切',
+      (WidgetTester tester) async {
+    int created = 0;
+    final List<String> selected = <String>[];
+    publish(
+      sessions: <ChatSession>[session('s1'), session('s2', title: '第二轮')],
+      currentSessionId: 's1',
+      locked: true,
+      select: (ChatSession s) => selected.add(s.sessionId),
+      create: () async => created++,
+    );
+    await pumpPanel(tester);
+
+    await tester.tap(find.byKey(const ValueKey<String>('session-row-s2')));
+    await tester.pump();
+    expect(selected, isEmpty, reason: '锁定态不许切会话');
+    expect(find.text('正在看临时员工的过程：先切回主会话再换会话'), findsOneWidget,
+        reason: '只说不做：把原因讲清楚');
+
+    await tester.tap(find.byKey(const ValueKey<String>('session-create')));
+    await tester.pump();
+    expect(created, 0, reason: '锁定态也不该新建（新会话等于切走了）');
+  });
+
   group('SessionListBridge', () {
     test('内容没变不通知（中栏每帧都会发布一次）', () {
       int notified = 0;
