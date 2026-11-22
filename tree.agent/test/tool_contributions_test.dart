@@ -41,6 +41,52 @@ void main() {
     expect(tools.single.parameters, <String, dynamic>{'type': 'object'});
   });
 
+  test('核心 plugin.list 的工具声明按采集期并入：已贡献的不重复，未运行的跳过', () {
+    const ContributedTool fromStation = ContributedTool(
+      pluginId: 'mcp',
+      name: 'mcp',
+      description: '收集站那条',
+      parameters: <String, dynamic>{'type': 'object'},
+    );
+    final List<ContributedTool> merged = mergePluginListTools(
+      <ContributedTool>[fromStation],
+      <String, dynamic>{
+        'plugins': <Map<String, dynamic>>[
+          <String, dynamic>{
+            'plugin_id': 'mcp',
+            'running': true,
+            'tools': <Map<String, dynamic>>[
+              <String, dynamic>{'name': 'mcp', 'description': '核心那条（应被忽略）'},
+            ],
+          },
+          <String, dynamic>{
+            'plugin_id': 'self_updater',
+            'running': true,
+            'tools': <Map<String, dynamic>>[
+              <String, dynamic>{
+                'name': 'plugin_hot_restart',
+                'description': '热重启插件',
+                'parameters': <String, dynamic>{'type': 'object'},
+              },
+            ],
+          },
+          <String, dynamic>{
+            'plugin_id': 'stopped',
+            'running': false,
+            'tools': <Map<String, dynamic>>[
+              <String, dynamic>{'name': 'ghost'},
+            ],
+          },
+        ],
+      },
+    );
+    expect(merged.map((ContributedTool t) => t.coreName), <String>[
+      'plugin__mcp__mcp',
+      'plugin__self_updater__plugin_hot_restart',
+    ]);
+    expect(merged.first.description, '收集站那条', reason: '收集站那一份优先');
+  });
+
   test('贡献工具进入 specs，执行走 tool.call', () async {
     final List<Map<String, dynamic>> calls = <Map<String, dynamic>>[];
     final StationToolRunner runner = StationToolRunner(

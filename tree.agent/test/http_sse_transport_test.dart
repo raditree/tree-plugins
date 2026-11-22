@@ -3,6 +3,7 @@ import 'dart:convert';
 import 'dart:io';
 
 import 'package:test/test.dart';
+
 import 'ported_core.dart';
 
 /// 起一个**真实的** HTTP + SSE 假端点，验证传输层与 `dart:io` 的交互
@@ -42,11 +43,15 @@ void main() {
   HttpSseTransport transport({
     Duration idleTimeout = const Duration(seconds: 5),
     List<Duration> retryBackoff = const <Duration>[],
+    Duration connectTimeout = const Duration(seconds: 10),
+    Duration responseHeaderTimeout = const Duration(minutes: 15),
   }) => HttpSseTransport(
     baseUrl: 'http://127.0.0.1:$port/v1',
     apiKey: 'sk-test',
     idleTimeout: idleTimeout,
     retryBackoff: retryBackoff,
+    connectTimeout: connectTimeout,
+    responseHeaderTimeout: responseHeaderTimeout,
   );
 
   /// 走裸 socket 端点（可半路掐断）；默认**开着重试**，掐断几次由 [_rawRemaining] 控制。
@@ -112,9 +117,8 @@ void main() {
     // 域名写 opencode.ai（命中规则），连接用 connectionFactory 落到本地假端点：
     // 这样能真实验证"规则命中的 host 才发送请求头"。
     final HttpClient routed = HttpClient()
-      ..connectionFactory =
-          (Uri uri, String? proxyHost, int? proxyPort) =>
-              Socket.startConnect(InternetAddress.loopbackIPv4, port);
+      ..connectionFactory = (Uri uri, String? proxyHost, int? proxyPort) =>
+          Socket.startConnect(InternetAddress.loopbackIPv4, port);
     final HttpSseTransport t = HttpSseTransport(
       baseUrl: 'http://api.opencode.ai/v1',
       apiKey: 'sk-test',
@@ -206,35 +210,85 @@ void main() {
   });
 
   test('带工具的请求：首字节前静默超过窗口也不判死（长 prefill / 攒工具调用）', () async {
-    final List<LlmStreamEvent> events =
-        await transport(idleTimeout: const Duration(milliseconds: 100))
-            .stream(toolRequest('slow-start-tool'))
-            .toList();
+    final List<LlmStreamEvent> events = await transport(
+      idleTimeout: const Duration(milliseconds: 100),
+    ).stream(toolRequest('slow-start-tool')).toList();
     expect(
       events.whereType<LlmFailureEvent>(),
       isEmpty,
       reason: '端点先发响应头、再沉默一段是正常行为，不能判链路失活',
     );
     expect(
-      events
-          .whereType<LlmTextDelta>()
-          .map((LlmTextDelta e) => e.text)
-          .join(),
+      events.whereType<LlmTextDelta>().map((LlmTextDelta e) => e.text).join(),
       '沉默之后才动',
     );
   });
 
   test('带工具的请求：流中途静默超过窗口也不判死（工具调用参数不经流式）', () async {
-    final List<LlmStreamEvent> events =
-        await transport(idleTimeout: const Duration(milliseconds: 100))
-            .stream(toolRequest('stall-tool'))
-            .toList();
+    final List<LlmStreamEvent> events = await transport(
+      idleTimeout: const Duration(milliseconds: 100),
+    ).stream(toolRequest('stall-tool')).toList();
     expect(
       events.whereType<LlmFailureEvent>(),
       isEmpty,
       reason: '工具调用参数被端点攒完才发时，中途零字节不是链路死亡',
     );
     expect(events.whereType<LlmTextDelta>().single.text, '开始写');
+  });
+
+  test('慢 prefill：响应头晚于建连超时才到，也不判"端点无响应"', () async {
+    final List<LlmStreamEvent> events =
+        await transport(
+              connectTimeout: const Duration(milliseconds: 200),
+              responseHeaderTimeout: const Duration(seconds: 5),
+            )
+            .stream(
+              const LlmRequest(
+                model: 'slow-headers',
+                messages: <LlmMessage>[LlmMessage.user('hi')],
+              ),
+            )
+            .toList();
+    expect(
+      events.whereType<LlmFailureEvent>(),
+      isEmpty,
+      reason: '长 prefill 期间端点一个字节都不发，不能拿建连的 10s 去卡它',
+    );
+    expect(events.whereType<LlmTextDelta>().single.text, 'prefill 之后');
+  });
+
+  test('等响应头超过 responseHeaderTimeout：显式失败（可读、指出是响应头）', () async {
+    final List<LlmStreamEvent> events =
+        await transport(
+              responseHeaderTimeout: const Duration(milliseconds: 300),
+            )
+            .stream(
+              const LlmRequest(
+                model: 'very-slow-headers',
+                messages: <LlmMessage>[LlmMessage.user('hi')],
+              ),
+            )
+            .toList();
+    final LlmFailureEvent failure = events.single as LlmFailureEvent;
+    expect(failure.message, contains('模型端点无响应'));
+    expect(failure.message, contains('等待响应头超过'));
+  });
+
+  test('等响应头期间取消：立刻结束，不等满上限', () async {
+    bool cancelled = false;
+    Timer(const Duration(milliseconds: 100), () => cancelled = true);
+    final List<LlmStreamEvent> events =
+        await transport(responseHeaderTimeout: const Duration(seconds: 30))
+            .stream(
+              const LlmRequest(
+                model: 'slow-headers',
+                messages: <LlmMessage>[LlmMessage.user('hi')],
+              ),
+              isCancelled: () => cancelled,
+            )
+            .timeout(const Duration(seconds: 5))
+            .toList();
+    expect((events.single as LlmFailureEvent).cancelled, isTrue);
   });
 
   test('取消：返回值带 cancelled 标记，且流很快结束', () async {
@@ -298,10 +352,7 @@ void main() {
         reason: '重试成功就不该让上层看到失败',
       );
       expect(
-        events
-            .whereType<LlmTextDelta>()
-            .map((LlmTextDelta e) => e.text)
-            .join(),
+        events.whereType<LlmTextDelta>().map((LlmTextDelta e) => e.text).join(),
         '第二次就好了',
       );
       expect(_rawHits, 2, reason: '端点应收到两次请求');
@@ -321,7 +372,9 @@ void main() {
 
       final List<LlmStreamEvent> events = await t.stream(flakyRequest).toList();
 
-      final LlmFailureEvent failure = events.whereType<LlmFailureEvent>().single;
+      final LlmFailureEvent failure = events
+          .whereType<LlmFailureEvent>()
+          .single;
       expect(failure.message, contains('读取模型响应失败'));
       expect(failure.statusCode, isNull, reason: '没走到"端点给了答复"那一步');
       expect(_rawHits, 6, reason: '初次 + 5 次重试');
@@ -349,10 +402,7 @@ void main() {
           .toList();
 
       expect(events.whereType<LlmTextDelta>().single.text, '先给一段');
-      expect(
-        (events.last as LlmFailureEvent).message,
-        contains('读取模型响应失败'),
-      );
+      expect((events.last as LlmFailureEvent).message, contains('读取模型响应失败'));
       expect(
         events.whereType<LlmRetryNotice>(),
         isEmpty,
@@ -436,8 +486,9 @@ void main() {
         isEmpty,
         reason: '重放同一请求必然断在同一个 token，重试是白烧一整轮 GPU 生成',
       );
-      final LlmFailureEvent failure =
-          events.whereType<LlmFailureEvent>().single;
+      final LlmFailureEvent failure = events
+          .whereType<LlmFailureEvent>()
+          .single;
       expect(failure.statusCode, 500);
       expect(failure.retryable, isFalse);
       expect(failure.message, contains('Failed to parse tool call'));
@@ -457,9 +508,10 @@ void main() {
       addTearDown(t.close);
 
       final List<LlmStreamEvent> events = <LlmStreamEvent>[];
-      await for (final LlmStreamEvent event in t
-          .stream(flakyRequest, isCancelled: () => cancelled)
-          .timeout(const Duration(seconds: 10))) {
+      await for (final LlmStreamEvent event
+          in t
+              .stream(flakyRequest, isCancelled: () => cancelled)
+              .timeout(const Duration(seconds: 10))) {
         events.add(event);
         // 刚被告知"要重试了"就按 stop：退避等待必须立刻发现它，而不是睡满 30s
         if (event is LlmRetryNotice) cancelled = true;
@@ -527,6 +579,33 @@ Future<void> _handle(HttpRequest request) async {
         'column 1751: syntax error while parsing value - invalid string: '
         'missing closing quote; last read: \\"### 3.2 热重启的两个层次\\\\n\\""}}',
       );
+      await request.response.close();
+      return;
+    case 'slow-headers':
+      // 长 prefill：**响应头也要等 prefill 完才发**（600ms > 建连超时 200ms）
+      await Future<void>.delayed(const Duration(milliseconds: 600));
+      request.response.statusCode = 200;
+      request.response.headers.contentType = ContentType(
+        'text',
+        'event-stream',
+        charset: 'utf-8',
+      );
+      request.response.write(
+        'data: {"choices":[{"delta":{"content":"prefill 之后"}}]}\n\n',
+      );
+      request.response.write('data: [DONE]\n\n');
+      await request.response.close();
+      return;
+    case 'very-slow-headers':
+      // 比响应头上限还慢：应显式报"模型端点无响应（等待响应头超时）"
+      await Future<void>.delayed(const Duration(seconds: 2));
+      request.response.statusCode = 200;
+      request.response.headers.contentType = ContentType(
+        'text',
+        'event-stream',
+        charset: 'utf-8',
+      );
+      request.response.write('data: [DONE]\n\n');
       await request.response.close();
       return;
     case 'slow-start-tool':
@@ -681,9 +760,7 @@ Future<void> _handleRaw(Socket socket) async {
       'Content-Type: text/event-stream\r\n'
       'Connection: close\r\n\r\n',
     );
-    socket.write(
-      'data: {"choices":[{"delta":{"content":"第二次就好了"}}]}\n\n',
-    );
+    socket.write('data: {"choices":[{"delta":{"content":"第二次就好了"}}]}\n\n');
     socket.write('data: [DONE]\n\n');
     await socket.flush();
     await socket.close();

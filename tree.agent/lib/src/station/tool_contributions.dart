@@ -98,3 +98,50 @@ List<ContributedTool> parseContributedTools(Map<String, dynamic> response) {
   }
   return out;
 }
+
+/// 把核心 `plugin.list`（`include_tools: true`）带回来的工具声明并进贡献表。
+///
+/// 为什么需要这一路：scope 留空的插件（无 team 归属）不订本插件的收集站，
+/// 它们的工具只在核心的插件工具表里（`tools/list` 申报路径）。这里在**采集期**
+/// 按本次调用点的 team 把它们并入同一张表，「插件 / MCP」目录与模型工具表因此
+/// 都能看到；已经由收集站贡献的同名工具不重复（收集站那一份优先）。
+///
+/// 只收 `running == true` 的插件：停用 / 重启窗口里的条目在核心工具表里可能
+/// 还没销账，直接用会把一个调不通的工具摆到模型面前。
+List<ContributedTool> mergePluginListTools(
+  List<ContributedTool> contributed,
+  Map<String, dynamic> response,
+) {
+  final Object? rawPlugins = response['plugins'];
+  if (rawPlugins is! List) return contributed;
+  final List<ContributedTool> merged = <ContributedTool>[...contributed];
+  final Set<String> seen = <String>{
+    for (final ContributedTool tool in merged) tool.coreName,
+  };
+  for (final Object? rawPlugin in rawPlugins) {
+    if (rawPlugin is! Map) continue;
+    if (rawPlugin['running'] != true) continue;
+    final String pluginId = (rawPlugin['plugin_id'] ?? '').toString().trim();
+    if (pluginId.isEmpty) continue;
+    final Object? rawTools = rawPlugin['tools'];
+    if (rawTools is! List) continue;
+    for (final Object? raw in rawTools) {
+      if (raw is! Map) continue;
+      final String name = (raw['name'] ?? '').toString().trim();
+      if (name.isEmpty) continue;
+      final Object? parameters = raw['parameters'];
+      final ContributedTool tool = ContributedTool(
+        pluginId: pluginId,
+        name: name,
+        description: (raw['description'] ?? '').toString(),
+        parameters: parameters is Map
+            ? parameters.map(
+                (dynamic k, dynamic v) => MapEntry(k.toString(), v),
+              )
+            : <String, dynamic>{'type': 'object', 'properties': <String, dynamic>{}},
+      );
+      if (seen.add(tool.coreName)) merged.add(tool);
+    }
+  }
+  return merged;
+}

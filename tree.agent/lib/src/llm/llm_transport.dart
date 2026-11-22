@@ -53,8 +53,12 @@ abstract interface class LlmTransport {
 ///   [heartbeatInterval] 一个字节都没收到，才判定链路已死，并以**显式错误**
 ///   结束本次请求（既不静默挂死，也不静默丢弃）。错误事件
 ///   [LlmFailureEvent.livenessLost] 为真，上层据此重连或提示用户；
-/// - 唯一保留的短超时是 [connectTimeout]（建连 + 等响应头）：它只服务**可诊断**
-///   ——"端点根本没起"要立刻说得清，而不是让界面一直转圈；它不限制推理时长。
+/// - 唯一保留的**建连**短超时是 [connectTimeout]（TCP 连接）：它只服务**可诊断**
+///   ——"端点根本没起"要立刻说得清，而不是让界面一直转圈；
+/// - **等响应头单独给长上限** [responseHeaderTimeout]（默认 15 分钟）：端点常在
+///   prefill 期间一个字节都不发（0.8M 上下文的极端情况要 4–10 分钟），拿建连的
+///   10s 去卡它必然误杀。这个上限只兜"请求发出后端点彻底沉默"，**不是总时长
+///   上限**；等待期间用户按 stop 会立刻 abort（见 [_awaitResponseHeaders]）。
 ///
 /// **重试口径（默认最多 5 次，退避 5/10/20/40/80s）**：
 /// - **只在"这一次尝试一个事件都还没交给上层"时重试**：上层因此完全看不见重试，
@@ -85,6 +89,7 @@ class HttpSseTransport implements LlmTransport {
     required this.apiKey,
     HttpClient? client,
     this.connectTimeout = const Duration(seconds: 10),
+    this.responseHeaderTimeout = const Duration(minutes: 15),
     this.heartbeatInterval = const Duration(seconds: 10),
     this.missedHeartbeatLimit = 3,
     this.retryBackoff = kDefaultRetryBackoff,
@@ -100,11 +105,20 @@ class HttpSseTransport implements LlmTransport {
   /// API 密钥。
   final String apiKey;
 
-  /// 建连（含等响应头）超时。
+  /// 建连（TCP 连接）超时。
   ///
   /// 保留它纯粹是为了**可诊断**：连不上要立刻说"连不上"，而不是让用户对着一个
-  /// 转圈的界面等下去。它不限制推理时长（那由心跳判据管）。
+  /// 转圈的界面等下去。它不限制推理时长，也**不负责等响应头**（后者见
+  /// [responseHeaderTimeout]）。
   final Duration connectTimeout;
+
+  /// 从请求发完到端点回第一行（响应头）的上限，**含长 prefill**。
+  ///
+  /// 0.8M 上下文的极端情况 prefill 要 4–10 分钟，期间端点一个字节都不发；
+  /// 因此不能复用 [connectTimeout]（10s）去卡它——那会把正常的慢 prefill 误判成
+  /// "端点无响应"并白白重试 5 次。默认 15 分钟只兜"请求发出后端点彻底沉默"，
+  /// **不是总时长上限**；等待期间可取消（立刻 abort 已发出的请求）。
+  final Duration responseHeaderTimeout;
 
   /// 心跳间隔：活性检查的基准节拍。
   ///
@@ -252,7 +266,13 @@ class HttpSseTransport implements LlmTransport {
 
     final HttpClientResponse response;
     try {
-      response = await httpRequest.close().timeout(connectTimeout);
+      response = await _awaitResponseHeaders(
+        httpRequest,
+        isCancelled: isCancelled,
+      );
+    } on _AttemptCancelled {
+      yield const LlmFailureEvent('已取消', cancelled: true);
+      return;
     } catch (error) {
       yield LlmFailureEvent('模型端点无响应（$uri）：${_brief(error)}');
       return;
@@ -345,6 +365,50 @@ class HttpSseTransport implements LlmTransport {
     }
   }
 
+  /// 等待响应头（**含长 prefill**）：上限 [responseHeaderTimeout]，每 250ms 看一次取消。
+  ///
+  /// 为什么不用一句 `.timeout()`：等待窗口是分钟级的，若中途不看 [isCancelled]，
+  /// 用户按 stop 最多要等十几分钟才生效——"可取消"就成了假的。取消 / 超时都
+  /// **显式 abort** 请求，不把已发出的这一跳留在端点上继续烧 GPU。
+  Future<HttpClientResponse> _awaitResponseHeaders(
+    HttpClientRequest request, {
+    required bool Function()? isCancelled,
+  }) async {
+    final Completer<HttpClientResponse> result =
+        Completer<HttpClientResponse>();
+    request.close().then(
+      (HttpClientResponse response) {
+        if (!result.isCompleted) result.complete(response);
+      },
+      onError: (Object error, StackTrace stack) {
+        if (!result.isCompleted) result.completeError(error, stack);
+      },
+    );
+    const Duration tick = Duration(milliseconds: 250);
+    final Stopwatch elapsed = Stopwatch()..start();
+    while (!result.isCompleted) {
+      if (isCancelled?.call() ?? false) {
+        request.abort();
+        // abort 后 close() 还会以错误收尾；这个 future 已经没人等了，
+        // 先挂监听把它吃掉，避免 "Unhandled exception" 冒到 zone。
+        result.future.ignore();
+        throw const _AttemptCancelled();
+      }
+      final Duration remain = responseHeaderTimeout - elapsed.elapsed;
+      if (remain <= Duration.zero) {
+        request.abort();
+        result.future.ignore();
+        throw TimeoutException(
+          '等待响应头超过 ${_formatDuration(responseHeaderTimeout)}'
+          '（长 prefill 也可能被这个上限截断）',
+          responseHeaderTimeout,
+        );
+      }
+      await Future<void>.delayed(remain < tick ? remain : tick);
+    }
+    return result.future;
+  }
+
   @override
   Future<void> close() async {
     if (_closed) return;
@@ -428,6 +492,11 @@ class HttpSseTransport implements LlmTransport {
     final String text = value.toString().replaceAll(RegExp(r'\s+'), ' ').trim();
     return text.length <= limit ? text : '${text.substring(0, limit)}…';
   }
+}
+
+/// 等响应头期间被取消：内部信号，既不是端点错误也不该触发重试。
+class _AttemptCancelled implements Exception {
+  const _AttemptCancelled();
 }
 
 /// 心跳计数（活性观测）：每 [interval] 检查一次，这一拍里收到过字节就清零，
