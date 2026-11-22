@@ -162,78 +162,6 @@ void main() {
     expect(_textOf(result), contains('"generation":2'));
   });
 
-  test('挂起/恢复：suspend 固定带 release_lock=true；resume 映射到 plugin.resume 并追读状态', () async {
-    await core.request(PluginMethods.hello, <String, dynamic>{
-      'plugin_id': SelfUpdaterIdentity.pluginId,
-    });
-    core.outgoing.clear();
-
-    final Map<String, dynamic> suspended = await core.request(
-      PluginMethods.toolsCall,
-      <String, dynamic>{
-        'name': SelfUpdaterTool.name,
-        'arguments': <String, dynamic>{
-          'action': 'suspend',
-          'plugin_id': 'words',
-          'wait_ready': false,
-        },
-      },
-    );
-    expect(suspended['isError'], isFalse, reason: '$suspended');
-    final List<Map<String, dynamic>> suspendCommands =
-        core.outgoingWhere(PluginMethods.stationCommand);
-    expect(suspendCommands.map(_commandOf), <String>[
-      PluginCommands.suspend,
-    ]);
-    final Map<String, dynamic> suspendArgs =
-        (suspendCommands.single['params']
-                as Map<String, dynamic>)['arguments']
-            as Map<String, dynamic>;
-    expect(
-      suspendArgs['release_lock'],
-      isTrue,
-      reason: '工具侧 suspend 必须顺带释放文件锁，否则紧接着的覆盖必然失败',
-    );
-
-    core.outgoing.clear();
-    final Map<String, dynamic> resumed = await core.request(
-      PluginMethods.toolsCall,
-      <String, dynamic>{
-        'name': SelfUpdaterTool.name,
-        'arguments': <String, dynamic>{
-          'action': 'resume',
-          'plugin_id': 'words',
-        },
-      },
-    );
-    expect(resumed['isError'], isFalse, reason: '$resumed');
-    expect(
-      core.outgoingWhere(PluginMethods.stationCommand).map(_commandOf),
-      <String>[PluginCommands.resume, PluginCommands.state],
-      reason: 'wait_ready 缺省 true ⇒ resume 后再读一次新一世的读数',
-    );
-  });
-
-  test('挂起自己 ⇒ 可读拒绝且一条命令都不下（进程退出后没有入口再 resume）', () async {
-    await core.request(PluginMethods.hello, <String, dynamic>{
-      'plugin_id': SelfUpdaterIdentity.pluginId,
-    });
-    core.outgoing.clear();
-    final Map<String, dynamic> result = await core.request(
-      PluginMethods.toolsCall,
-      <String, dynamic>{
-        'name': SelfUpdaterTool.name,
-        'arguments': <String, dynamic>{
-          'action': 'suspend',
-          'plugin_id': SelfUpdaterIdentity.pluginId,
-        },
-      },
-    );
-    expect(result['isError'], isTrue);
-    expect(_textOf(result), contains('不能挂起我自己'));
-    expect(core.outgoingWhere(PluginMethods.stationCommand), isEmpty);
-  });
-
   test('wait_ready=false ⇒ 只下那一条命令（不多打一次读数）', () async {
     final Map<String, dynamic> result = await core.request(
       PluginMethods.toolsCall,
@@ -461,7 +389,6 @@ void main() {
       PluginCommands.state,
       PluginCommands.restart,
       PluginCommands.suspend,
-      PluginCommands.resume,
     });
     expect(SelfUpdaterIdentity.pluginId, 'self_updater');
     expect(SelfUpdaterTool.name, 'plugin_hot_restart');

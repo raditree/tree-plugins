@@ -20,19 +20,19 @@
 1. **申报工具**：同一个工具走两条申报路 —— `tools/list`（无归属时）与收集站
    `plugin.tool.define`（有 team 归属时），两条路**共用同一份参数表常量**
    （[lib/src/tool_surface.dart](lib/src/tool_surface.dart)）。
-2. **转发动作**：`action ∈ list / state / restart / suspend / resume` ⇒ `plugin.list /
-   plugin.state / plugin.restart / plugin.suspend / plugin.resume`。参数里的 `scope`
-   （核心给的本次调用四元组）**原样**带回 `station/command` 顶层 —— 自己编一个 `team_id`
-   就是越权。工具侧的 `suspend` 固定带 `release_lock: true`（挂起并释放文件锁），
-   覆盖成品后再 `resume` 拉起；这是"exe 被运行中进程锁住"时唯一的两段式换文件路径。
+2. **转发动作**：`action ∈ list / state / restart / suspend` ⇒ `plugin.list / plugin.state /
+   plugin.restart / plugin.suspend`。参数里的 `scope`（核心给的本次调用四元组）**原样**带回
+   `station/command` 顶层 —— 自己编一个 `team_id` 就是越权。
 3. **续跑自己这一世**：`hello` 完成后先 `plugin.stateFetch` 问一句"有没有我的快照"；
    收到 `suspend` 时**先 `plugin.stateDump`、等回包、再 ack**（顺序反了核心就只能碰运气，
    而它既不等待时长也不因沉默杀你）。
 
 **它不做**：不把 `plugin.stateDump` / `plugin.stateFetch` 做成 `action`（D9：模型没有资格
 代插件的生命周期发言）；不编译、不打包、不安装插件源码（`restart` 只按配置把**已装好的成品**
-重新拉起来，改完源码必须先构建并更新/安装，否则重启的还是旧成品）；不允许挂起自己
-（进程退出后没有入口再发 `resume`）；不在 `stdout` 写日志。
+重新拉起来）。改完源码要用
+`dart run tool/build_plugins.dart --only <id> --install-dir <安装目录>/plugins` 换成品
+（构建工具会把运行中的 exe 改名腾位再落新文件，`.py` 入口同样适用），再 `restart`；
+不重启核心（不提供这条命令，也不该有）；不在 `stdout` 写日志。
 
 ## 内容
 
@@ -46,8 +46,8 @@
 
 ## 不变量（assertions）
 
-1. **一个 tool，`action` 选动作**：五个同族 tool 会把模型工具表撑出五行，而它们本来就是
-   同一个动作的五种问法。`action` 的枚举**由映射表推导** —— 手写的固定表漏一项，
+1. **一个 tool，`action` 选动作**：四个同族 tool 会把模型工具表撑出四行，而它们本来就是
+   同一个动作的四种问法。`action` 的枚举**由映射表推导** —— 手写的固定表漏一项，
    表现是"模型按说明书填了合法值却被拒"，这种错只在运行时才看得见。
 2. **快照两条不是能力**：`refusedActions` 与 `actions` 必须**不相交**；需要 `stateDump` /
    `stateFetch` 的时刻只有两个（`suspend` 处理里、`hello` 完成后），都由本插件自己下。

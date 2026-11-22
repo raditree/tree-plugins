@@ -46,7 +46,6 @@ abstract final class PluginCommands {
   static const String list = 'plugin.list';
   static const String restart = 'plugin.restart';
   static const String suspend = 'plugin.suspend';
-  static const String resume = 'plugin.resume';
   static const String state = 'plugin.state';
   static const String stateDump = 'plugin.stateDump';
   static const String stateFetch = 'plugin.stateFetch';
