@@ -163,6 +163,25 @@ class _MessagePanelState extends State<MessagePanel> {
   /// 运行状态快照的退避重试定时器（[dispose] 时取消，见 [_syncRunningState]）。
   Timer? _runningStateRetry;
 
+  /// **工作中兜底的运行态轮询**（[dispose] 时取消，见 [_pollRunningState]）。
+  ///
+  /// 为什么还要这一条：`plugin_state` 与 `station_resync` 都可能因为核心侧归属
+  /// 判定 / 订阅时机而收不到；只要界面自认还有 agent 在跑，就按固定节拍要一次
+  /// `/api/agents/state` 的真值，避免任何事件通道都失效时永久卡在「工作中」。
+  Timer? _workingPoll;
+
+  /// 兜底轮询间隔：比一次热重启窗口长，又不会让人盯着假「工作中」太久。
+  static const Duration _workingPollInterval = Duration(seconds: 12);
+
+  /// 末尾页重对齐是否在途（多个触发点同时到达时只跑一份请求）。
+  bool _tailReconciling = false;
+
+  /// 兜底轮询是否在途（请求慢于节拍时不叠加下一拍）。
+  bool _pollingRunning = false;
+
+  /// 生命周期广播里 UI 只关心这个插件（`tree.agent` 承载 agent 事件站）。
+  static const String _agentPluginId = 'tree.agent';
+
   /// 消息列表滚动模式标志：历史整批重载时置 true（MessageList 无动画直达
   /// 底部、迭代校正确保超长会话真正落底）；流式追加/增量更新时置 false
   /// （平滑滚动跟随）。
@@ -306,6 +325,16 @@ class _MessagePanelState extends State<MessagePanel> {
   /// 与 [_workingAgents] 分开：临时员工有独立的视角、也能被用户单独停止/追问
   /// （用户 2026-10-04），它的"工作中"不该混进任何真 agent 的状态里。
   final Set<String> _workingSubagents = <String>{};
+
+  /// 等待发送槽（用户 2026-11-21）：目标在生成时用户按了发送的消息先躺在这里。
+  ///
+  /// 条目**不带任何落库副作用**（没上传附件、没发请求），所以可以原样取消或
+  /// 「取出修改」；等到 agent_status 报空闲（可插入时机）才由 [_drainPendingSends]
+  /// 发出去。跨 agent / 会话 / 临时员工视角通用：每条自带收件目标。
+  final List<PendingSend> _pendingSends = <PendingSend>[];
+
+  /// 正在发等待槽里的消息（防重入：发送是异步的，期间新的状态帧不该再取一条）。
+  bool _drainingPendingSends = false;
 
   /// 一次拉多少条历史（**长会话只加载末尾一段**：用户 2026-10-04「会话太长时导入不能
   /// 直接划到底部；懒加载，长会话仅加载末尾一段」）。它就是窗口的页大小（= [kMessageWindowRadius]，见那里的口径）。
@@ -559,6 +588,9 @@ class _MessagePanelState extends State<MessagePanel> {
       _loadHistory(sessionId: _predictedSessionId(widget.selectedAgent));
       // 切换顶部 agent：加载其独立的运行模式设置（仅供显示，不注册）
       _loadModeSettings();
+      // 切回来时目标可能早就空闲了（等待期间不会有新的状态帧）：补一次机会。
+      // 用事件而非同步调用：didUpdateWidget 处在构建期，这里不许直接 setState。
+      unawaited(Future<void>(_drainPendingSends));
     } else if (oldWidget.refreshTrigger != widget.refreshTrigger) {
       // 历史被整表重拉：旧消息对象随即作废，详情跟着清
       DetailSelection.instance.clear();
@@ -1410,10 +1442,21 @@ class _MessagePanelState extends State<MessagePanel> {
     // 整表重载；否则断线期间/溢出期间的增量永远补不回来（表现为缺字或重复段落）。
     if (type == 'station_resync') {
       if (widget.selectedAgent == null) return;
-      debugPrint('[消息] 站点 ${data['state']} ⇒ 重拉快照对齐');
-      unawaited(_loadHistory());
-      // 增量断过 ⇒ 运行态也断过：快照里一并把停止键/工作中标识拉回真值。
-      unawaited(_syncRunningState());
+      // 增量断过 ⇒ 运行态与工具卡片都可能断过：两者一起按真值重对齐。
+      unawaited(_realign('事件站 ${data['state']}'));
+      return;
+    }
+
+    // 插件生命周期广播（`plugin.state` → `plugin_state`）：tree.agent 重启时，
+    // 重启窗口里发出的 `tool_end` / `agent_status` 可能一条都没到 UI（旧一世已经
+    // 没了、新一世的事件站订阅还没接上）⇒ 用「进入了某阶段」这个信号自愈一次。
+    if (type == 'plugin_state') {
+      final String pluginId = (data['plugin_id'] ?? '').toString();
+      final String lifecycle = (data['lifecycle'] ?? '').toString();
+      if (pluginId == _agentPluginId &&
+          (lifecycle == 'restarting' || lifecycle == 'ready')) {
+        unawaited(_realign('tree.agent $lifecycle'));
+      }
       return;
     }
 
@@ -1659,6 +1702,8 @@ class _MessagePanelState extends State<MessagePanel> {
             _workingSubagents.remove(subagentId);
           }
         });
+        // 它空闲了 ⇒ 等待槽里发给它的消息到了可插入时机
+        unawaited(_drainPendingSends());
         return;
       }
       // 主 agent **自己**的帧：`own_running`（新核心给）是权威；旧核心没有这个键，
@@ -1681,6 +1726,10 @@ class _MessagePanelState extends State<MessagePanel> {
         }
       });
       if (wasCompacting && status != 'compacting') _refreshCallUsagesHistory();
+      // 有 agent 在跑 ⇒ 起兜底轮询；空闲时这一句会把轮询收掉。
+      _ensureWorkingPoll();
+      // 主 agent 自己空闲了 ⇒ 等待槽里发给它的消息到了可插入时机
+      unawaited(_drainPendingSends());
     } else if (type == 'ask_user_question') {
       _handleAskUserQuestion(data);
     } else if (type == 'ask_user_question_resolved') {
@@ -2079,28 +2128,95 @@ class _MessagePanelState extends State<MessagePanel> {
 
   /// 处理发送
   ///
+  /// **可插入时机**：目标此刻空闲就直接发；还在生成就先收进等待发送槽
+  /// （用户 2026-11-21：「用户发送的消息不立即发，做等待发送槽（等待可插入时机
+  /// 再插入，还给了用于撤销修改的余地）」）。槽里的条目等 agent_status 报空闲
+  /// 时由 [_drainPendingSends] 按到达顺序真正发出去。
+  ///
+  /// 返回 `true` = 已受理（直接发出，或已进等待槽）⇒ 输入框清空。
+  Future<bool> _handleSend(String text, List<String> filePaths) async {
+    final Agent? agent = widget.selectedAgent;
+    if (agent == null) return false;
+    final String sessionId = _currentSessionId;
+    final String viewId = _effectiveViewId;
+    // 生成中不插话：先存着，等这一轮跑完再发（附件也还没上传，取出修改能原样拿回）
+    if (_viewTargetIsWorking(agent.id)) {
+      _enqueuePendingSend(
+        agent: agent,
+        sessionId: sessionId,
+        viewId: viewId,
+        text: text,
+        filePaths: filePaths,
+      );
+      return true;
+    }
+    return _sendNow(
+      agentId: agent.id,
+      workspaceId: agent.workspaceId,
+      sessionId: sessionId,
+      viewId: viewId,
+      text: text,
+      filePaths: filePaths,
+    );
+  }
+
+  /// 把一条消息收进等待发送槽（**不**落库、**不**上传附件）。
+  void _enqueuePendingSend({
+    required Agent agent,
+    required String sessionId,
+    required String viewId,
+    required String text,
+    required List<String> filePaths,
+  }) {
+    final PendingSend pending = PendingSend(
+      id: 'pending_${DateTime.now().microsecondsSinceEpoch}_'
+          '${_pendingSends.length}',
+      text: text,
+      filePaths: List<String>.from(filePaths),
+      agentId: agent.id,
+      sessionId: sessionId,
+      viewSubagentId: viewId,
+      workspaceId: agent.workspaceId,
+    );
+    if (!mounted) return;
+    setState(() {
+      _pendingSends.add(pending);
+    });
+  }
+
+  /// 真正把一条消息发出去（原 [_handleSend] 的实现）。
+  ///
+  /// 参数是**收件目标**而非"当前 agent"：等待槽里的消息可能在用户切走之后才
+  /// 到期（例如它跑完了），发出去的口径必须与排队时一致，不能取当前面板状态。
+  ///
   /// 附件先上传到该 agent 的**工作空间**（`.input/{yyyymmdd}/`），拿到工作空间
   /// 相对路径后再把消息发出去：核心据此在提示词里告诉模型"用户上传了什么、在哪"，
   /// 模型才能用文件工具读到它（只传本机路径等于什么都没发——本机路径既不是模型的
   /// 工作空间口径，SSH 模式下也根本读不到）。
   ///
   /// 返回值 = 是否已发出：`false` 时输入框保留文本与附件（上传失败不该让用户重写），
-  /// 由 [MessageInput] 决定不清空草稿。
-  Future<bool> _handleSend(String text, List<String> filePaths) async {
-    final Agent? agent = widget.selectedAgent;
-    if (agent == null) return false;
+  /// 由 [MessageInput] 决定不清空草稿；等待槽则由调用方把条目放回去。
+  Future<bool> _sendNow({
+    required String agentId,
+    required String workspaceId,
+    required String sessionId,
+    required String viewId,
+    required String text,
+    required List<String> filePaths,
+  }) async {
     // 发送前懒激活目标 team 的执行器配置（幂等）：未加载的从核心重新读取，
     // 已启用的走注册/写入流程。fire-and-forget + 超时兜底，绝不阻塞消息发送。
-    _ensureExecutorsReady(agent.id);
+    _ensureExecutorsReady(agentId);
+    final bool isCurrent = _isCurrentSendTarget(agentId, sessionId, viewId);
 
     List<Map<String, dynamic>> attachments = const <Map<String, dynamic>>[];
     if (filePaths.isNotEmpty) {
       try {
         attachments = await AttachmentUploadService.uploadAll(
           // workspace_id 为空时退回 agent id：核心的 agentFor 两者都认
-          agent.workspaceId.isEmpty ? agent.id : agent.workspaceId,
+          workspaceId.isEmpty ? agentId : workspaceId,
           filePaths,
-          teamId: agent.id,
+          teamId: agentId,
           onFile: (int index, int total, String name) {
             if (total > 1) _showSnackBar('正在上传附件 $index/$total：$name');
           },
@@ -2115,62 +2231,141 @@ class _MessagePanelState extends State<MessagePanel> {
     // 看临时员工视角时，这条消息发给**它**（用户 2026-10-04：向其发消息）：
     // - 收件人用它的 id（核心侧走 `sendToSubagent`：落 `role=user` + 它的标记）；
     // - 本地那条乐观气泡**也要打它的标记**，否则会出现在主消息流里而不是它的过程里。
-    final String viewId = _effectiveViewId;
     final bool toSubagent = viewId.isNotEmpty;
-    final List<ChatMessage> transcript = toSubagent
-        ? _viewTranscript()
-        : const <ChatMessage>[];
-    final ChatMessage userMessage = ChatMessage(
-      id: 'user_${DateTime.now().millisecondsSinceEpoch}',
-      role: 'user',
-      content: text,
-      timestamp: DateTime.now(),
-      attachments: attachments.isEmpty
-          ? null
-          : attachments.map(_attachmentOf).toList(),
-      subagentId: toSubagent ? viewId : '',
-      subagentName: toSubagent ? subagentName(transcript) : '',
-      subagentParentId: toSubagent && transcript.isNotEmpty
-          ? transcript.first.subagentParentId
-          : '',
-      subagentLevel: toSubagent ? subagentLevel(transcript) : 0,
-    );
-
-    setState(() {
-      _window.appendTail(userMessage);
-      _scrollRevision++;
-      _bottomJump = false;
-      // 发送首条消息后锁定运行模式（后端会话自此绑定该模式的工具执行位置）
-      _modeLocked = true;
-    });
+    if (isCurrent) {
+      final List<ChatMessage> transcript = toSubagent
+          ? _viewTranscript()
+          : const <ChatMessage>[];
+      final ChatMessage userMessage = ChatMessage(
+        id: 'user_${DateTime.now().millisecondsSinceEpoch}',
+        role: 'user',
+        content: text,
+        timestamp: DateTime.now(),
+        attachments: attachments.isEmpty
+            ? null
+            : attachments.map(_attachmentOf).toList(),
+        subagentId: toSubagent ? viewId : '',
+        subagentName: toSubagent ? subagentName(transcript) : '',
+        subagentParentId: toSubagent && transcript.isNotEmpty
+            ? transcript.first.subagentParentId
+            : '',
+        subagentLevel: toSubagent ? subagentLevel(transcript) : 0,
+      );
+      setState(() {
+        _window.appendTail(userMessage);
+        _scrollRevision++;
+        _bottomJump = false;
+        // 发送首条消息后锁定运行模式（后端会话自此绑定该模式的工具执行位置）
+        _modeLocked = true;
+      });
+    }
 
     // A5 起核心只认委派端点（tree.agent 的 POST /api/agents/{id}/messages）；
     // 仍走 WS `user_message` 会被核心回一条 error 帧
     // （「该上行帧已随核心领域面移除」），表现就是「气泡发出去了、什么都没发生」。
     try {
       final Map<String, dynamic> ack = await ApiService.sendAgentMessage(
-        toSubagent ? viewId : agent.id,
+        toSubagent ? viewId : agentId,
         text,
-        sessionId: _currentSessionId,
+        sessionId: sessionId,
         attachments: attachments,
       );
       // 新建会话：回包会带真正的 session_id（与本地默认的 session_default 不同）。
       // 不切过去的话，历史与后续帧都还按旧会话过滤，看起来像"消息没落库"。
+      // 只在**仍停在这个目标**时切：等待槽里的消息可能在用户切走之后才发出去。
       final String ackSession = (ack['session_id'] as String? ?? '').trim();
-      if (ackSession.isNotEmpty && ackSession != _currentSessionId) {
+      if (isCurrent &&
+          ackSession.isNotEmpty &&
+          ackSession != _currentSessionId) {
         _pendingSessionId = ackSession;
         unawaited(_loadSessions());
       }
     } catch (error) {
       _showSnackBar('消息发送失败：${_errorText(error)}');
       // 乐观气泡没有落库：整表作废后重拉，回到落盘的真实历史
-      if (mounted) {
+      if (isCurrent && mounted) {
         setState(_clearWindow);
         unawaited(_loadHistory());
       }
       return false;
     }
     return true;
+  }
+
+  /// 这条消息的收件目标是否就是当前面板正在看的目标。
+  ///
+  /// 只有当前目标才上屏乐观气泡、锁运行模式、切换新建会话——等待槽里的消息
+  /// 可能在用户切走之后才发。
+  bool _isCurrentSendTarget(String agentId, String sessionId, String viewId) =>
+      agentId == (widget.selectedAgent?.id ?? '') &&
+      sessionId == _currentSessionId &&
+      viewId == _effectiveViewId;
+
+  /// 当前视角下要画进等待槽的条目（同一个消息输入框只展示当前目标的）。
+  List<PendingSend> _pendingSendsForCurrentTarget(String agentId) {
+    return <PendingSend>[
+      for (final PendingSend pending in _pendingSends)
+        if (pending.agentId == agentId &&
+            pending.sessionId == _currentSessionId &&
+            pending.viewSubagentId == _effectiveViewId)
+          pending,
+    ];
+  }
+
+  /// 目标是否还在生成（主视角看 agent 自己，临时员工视角看它自己）。
+  bool _pendingTargetWorking(PendingSend pending) =>
+      pending.viewSubagentId.isNotEmpty
+      ? _workingSubagents.contains(pending.viewSubagentId)
+      : _workingAgents.contains(pending.agentId);
+
+  /// 下一条可以发的等待消息：跳过还在生成的目标，但**同一目标只按到达顺序发**
+  /// （前一条没发出去之前不许越过它发后一条）。
+  PendingSend? _nextSendablePending() {
+    final Set<String> blocked = <String>{};
+    for (final PendingSend pending in _pendingSends) {
+      if (blocked.contains(pending.targetKey)) continue;
+      if (_pendingTargetWorking(pending)) {
+        blocked.add(pending.targetKey);
+        continue;
+      }
+      return pending;
+    }
+    return null;
+  }
+
+  /// 可插入时机到了：把等待槽里最早的一条真正发出去（每次只发一条）。
+  ///
+  /// 每次只发一条：发出去之后目标马上会进入生成，下一条要等它下一次空闲——
+  /// 这正好保住"一条一轮"的对话节奏。失败则放回等待槽开头，等下一次时机重试。
+  Future<void> _drainPendingSends() async {
+    if (_drainingPendingSends || !mounted) return;
+    final PendingSend? next = _nextSendablePending();
+    if (next == null) return;
+    _drainingPendingSends = true;
+    setState(() {
+      _pendingSends.remove(next);
+    });
+    bool sent = false;
+    try {
+      sent = await _sendNow(
+        agentId: next.agentId,
+        workspaceId: next.workspaceId,
+        sessionId: next.sessionId,
+        viewId: next.viewSubagentId,
+        text: next.text,
+        filePaths: next.filePaths,
+      );
+    } catch (_) {
+      // 意外异常按"没发出去"处理：条目放回等待槽，等下一个时机重试
+      sent = false;
+    } finally {
+      _drainingPendingSends = false;
+    }
+    if (!sent && mounted) {
+      setState(() {
+        _pendingSends.insert(0, next);
+      });
+    }
   }
 
   /// 附件元数据（核心/上传服务口径）→ 前端展示模型。
@@ -2345,6 +2540,8 @@ class _MessagePanelState extends State<MessagePanel> {
     LegacyFrameBus.remove(_handleIncomingMessage);
     _runningStateRetry?.cancel();
     _runningStateRetry = null;
+    _workingPoll?.cancel();
+    _workingPoll = null;
     _webSocket.disconnect();
     super.dispose();
   }
@@ -2476,10 +2673,27 @@ class _MessagePanelState extends State<MessagePanel> {
                     workingIds: _workingSubagents,
                   ),
                   // 生成中且没输入内容时，右下角那个位置变成**停止键**（用户 2026-10-04；
-                  // 开始打字就换回发送键——发送本身就会中止在途那一轮）。
-                  // 看临时员工视角时看的是**它自己**的状态：停止/发消息都只作用在它身上。
+                  // 开始打字就换回发送键）。看临时员工视角时看的是**它自己**的状态：
+                  // 停止/发消息都只作用在它身上。
                   busy: _viewTargetIsWorking(agent.id),
                   onStop: _handleStop,
+                  // 等待发送槽（用户 2026-11-21）：生成中按发送先躺在这里，
+                  // 等这一轮跑完再插入；可随时取出修改或取消。
+                  pendingSends: _pendingSendsForCurrentTarget(agent.id),
+                  onCancelPending: (PendingSend pending) {
+                    setState(() {
+                      _pendingSends.removeWhere(
+                        (PendingSend p) => p.id == pending.id,
+                      );
+                    });
+                  },
+                  onEditPending: (PendingSend pending) {
+                    setState(() {
+                      _pendingSends.removeWhere(
+                        (PendingSend p) => p.id == pending.id,
+                      );
+                    });
+                  },
                 ),
             ],
           ),
@@ -3068,6 +3282,8 @@ class _MessagePanelState extends State<MessagePanel> {
     if (subagentId.isNotEmpty) {
       unawaited(_replaySubagentTranscript(subagentId));
     }
+    // 换到的视角可能早就空闲了（它跑完时你正在看别处）：补一次可插入时机
+    unawaited(_drainPendingSends());
   }
 
   /// 本次会话里已经复查过的临时员工 id（按到达顺序，幂等判据）。
@@ -3109,7 +3325,8 @@ class _MessagePanelState extends State<MessagePanel> {
   /// UI 热应用重启、断线重连、站点队列溢出丢帧之后，这一帧就再也补不回来——
   /// 表现正是「在生成，但右下角还是发送键」。`GET /api/agents/state` 与
   /// tree.agent 的 `agent.state.list` 是同一份实现（晚订阅者的权威读法），
-  /// 面板在初始化 / 连接建立 / 站点重对齐三处各对齐一次即可自愈。
+  /// 面板在初始化 / 连接建立 / 站点重对齐 / 插件生命周期广播 / 兜底轮询
+  /// 各对齐一次即可自愈。
   ///
   /// 失败**保持现状**（不能让一次网络抖动把已确认的 working 抹掉）。
   ///
@@ -3172,6 +3389,116 @@ class _MessagePanelState extends State<MessagePanel> {
         ..clear()
         ..addAll(compacting);
     });
+    // 快照说有东西在跑 ⇒ 起兜底轮询（都空闲则收掉，不留空转定时器）。
+    _ensureWorkingPoll();
+    // 快照是"晚订阅者的权威读法"：对齐后同样可能刚好是可插入时机
+    unawaited(_drainPendingSends());
+  }
+
+  /// 按 [_workingAgents] 起停兜底轮询：空闲时不跑任何定时器。
+  ///
+  /// 为什么按「有工作中」才跑：空转请求没有意义；而只要界面还认为有人在跑，
+  /// 就必须有一个不依赖任何事件通道的真值来源（见 [_pollRunningState]）。
+  void _ensureWorkingPoll() {
+    if (!mounted) return;
+    if (_workingAgents.isEmpty) {
+      _workingPoll?.cancel();
+      _workingPoll = null;
+      return;
+    }
+    if (_workingPoll != null) return;
+    _workingPoll = Timer.periodic(_workingPollInterval, (_) {
+      unawaited(_pollRunningState());
+    });
+  }
+
+  /// 兜底一拍：拉运行态真值；工作集合变化时顺手把末尾页对齐一次。
+  ///
+  /// 为什么「变了」才拉末尾页：热重启丢了 `tool_end` 的典型形状就是本地一直
+  /// working、快照却报全部 idle；两者不一致 = 缺口真的发生过，此时才需要从
+  /// 落库历史把工具卡恢复成结束态（正常生成中每次轮询都重拉一整页太浪费）。
+  Future<void> _pollRunningState() async {
+    if (!mounted || _pollingRunning) return;
+    _pollingRunning = true;
+    try {
+      final Set<String> before = Set<String>.of(_workingAgents);
+      await _syncRunningState(attempts: 1);
+      if (!mounted) return;
+      _ensureWorkingPoll();
+      final bool changed = before.length != _workingAgents.length ||
+          !before.containsAll(_workingAgents);
+      if (changed) await _reconcileTail();
+    } finally {
+      _pollingRunning = false;
+    }
+  }
+
+  /// 运行态 + 末尾页的**一次重对齐**（热重启 / 事件站缺口后的自愈入口）。
+  ///
+  /// 为什么要连末尾页一起拉：`tool_end` 丢在重启窗口里时，本地那张工具卡永远
+  /// 停在「执行中」；落库历史里它早已是结束态，只有把末尾页重新落进窗口才能
+  /// 把它收掉。两步都只读真值，不改用户的编辑态 / 滚动位置。
+  Future<void> _realign(String reason) async {
+    if (!mounted || widget.selectedAgent == null) return;
+    debugPrint('[消息] $reason ⇒ 重对齐运行状态与末尾页');
+    await _syncRunningState();
+    if (!mounted) return;
+    await _reconcileTail();
+  }
+
+  /// 重新拉一次**当前会话的末尾页**，原地合并进窗口（不整表作废、不贴底）。
+  ///
+  /// 与 [_loadHistory] 的区别只在落地方式：那份是首屏 / 换会话，走
+  /// [_applyTailPage]（`resetTail` + 直达底部）——用在这里会打断用户滚动。
+  /// 这里复用补页那一套（[_window.place] + 同一套高度补偿信号）：只把**同一批
+  /// id 的对象换成落库版本**，所以「没有 tool_end 的工具卡」会恢复成结束态，
+  /// 而视口不动、也不闪空态。
+  ///
+  /// 去重仍由 [_replayGuard] 负责：落库页的 id 一律封口，迟到重播的
+  /// `msg_start` / `tool_start` 不会再长出第二张卡。
+  Future<void> _reconcileTail() async {
+    final Agent? agent = widget.selectedAgent;
+    if (agent == null || _historyLoading) return;
+    if (_tailReconciling) return; // 多个触发点同时到达时只跑一份请求
+    final String sid = _currentSessionId;
+    final int epoch = _windowEpoch;
+    _tailReconciling = true;
+    try {
+      final HistoryPage page = await ApiService.getConversationDisplayRows(
+        agent.id,
+        sessionId: sid,
+      );
+      if (!mounted) return;
+      // 拉取期间换了 agent / 会话 / 窗口被作废 ⇒ 这一份已经属于别人，丢掉
+      if (epoch != _windowEpoch) return;
+      if (agent.id != (widget.selectedAgent?.id ?? '')) return;
+      if (sid != _currentSessionId) return;
+      final List<ChatMessage> tail = page.messages
+          .map(ChatMessage.fromJson)
+          .toList(growable: false);
+      if (tail.isEmpty) return;
+      setState(() {
+        _window.ensureTotal(page.total);
+        _window.place(offset: page.offset, messages: tail);
+        // 与补页同一套补偿口径：这一页落在视口上方 / 视口里各发对应信号，
+        // 让列表按实测锚点补回滚动位置（不主动滚到底）。
+        if (_visibleFrom >= 0 && page.offset + tail.length <= _visibleFrom) {
+          _padAboveStamp++;
+        } else {
+          _contentShiftStamp++;
+        }
+        // 落库历史是终稿：封口，避免重播的 start/chunk 再长出重复卡片。
+        _replayGuard.sealAll(tail.map((ChatMessage m) => m.id));
+        _bottomJump = false;
+        _scrollRevision++;
+      });
+      SubagentTranscript.instance.sync(_window.loadedList);
+    } catch (e) {
+      // 读不到就保持现状（下一次触发或兜底轮询会再试，不清空、不报错态）
+      debugPrint('[消息] 末尾页重对齐失败（保持现状）：$e');
+    } finally {
+      _tailReconciling = false;
+    }
   }
 
   /// 临时员工视角的正文区：一行身份条 + 它的完整过程（**同一个窗口**里换掉消息列表）。
@@ -3323,6 +3650,8 @@ class _MessagePanelState extends State<MessagePanel> {
     _syncKnownSessions();
     widget.onSessionChanged?.call(_currentSessionId);
     _loadHistory();
+    // 切到的会话可能早就空闲了：补一次可插入时机（等待槽按会话各自排队）
+    unawaited(_drainPendingSends());
   }
 
   /// 新建会话：创建后自动选中并切换

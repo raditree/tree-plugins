@@ -26,6 +26,7 @@ import 'dart:io';
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:tree_ui_default/io/api_service.dart';
+import 'package:tree_ui_default/io/legacy_frame_bus.dart';
 import 'package:tree_ui_default/io/websocket_service.dart';
 import 'package:tree_ui_default/ui/models/agent.dart';
 import 'package:tree_ui_default/ui/models/message.dart';
@@ -181,6 +182,17 @@ void main() {
     }
   }
 
+  /// 反复飞 I/O 直到 [done] 成立（真 socket 的完成轮次不可预知，靠轮询而不是赌轮数）。
+  Future<void> until(
+    WidgetTester tester,
+    bool Function() done, {
+    int maxRounds = 40,
+  }) async {
+    for (int i = 0; i < maxRounds && !done(); i++) {
+      await flyIO(tester, rounds: 1);
+    }
+  }
+
   /// 收尾：把面板里 5s 超时兜底之类的定时器烧掉，再摘掉组件（不留 pending timer）
   Future<void> closePanel(WidgetTester tester) async {
     await tester.pump(const Duration(seconds: 6));
@@ -292,6 +304,65 @@ void main() {
         reason: '补页落在视口里/视口下方的那一帧没有 contentShiftStamp 变化 ⇒ '
             '用户正在读的那一段会被整段推走（A3）：$log');
 
+    await closePanel(tester);
+  });
+
+  // 热重启自愈：重启发生在生成轮次中间时，`tool_end` 可能一条都没到 UI
+  // （旧一世已退出、新一世的事件站订阅还没接上）。`plugin.state` → `plugin_state`
+  // 帧就是「新一世已就绪」的信号：运行态与末尾页都要按落库真值重对齐一次。
+  testWidgets('plugin_state（tree.agent ready）⇒ 运行态对齐 + 末尾页原地换成本地落库版本',
+      (WidgetTester tester) async {
+    core.total = 300;
+    await pumpPanel(tester, rounds: 8);
+    final int queriesBefore = core.queries.length;
+    final ChatMessage? before = listOf(tester).slots[core.total - 1];
+    expect(before, isNotNull, reason: '测试前提：末尾那一条已加载');
+
+    LegacyFrameBus.emit(<String, dynamic>{
+      'type': 'plugin_state',
+      'plugin_id': 'tree.agent',
+      'lifecycle': 'ready',
+      'previous': 'restarting',
+      'generation': 2,
+    });
+    await until(tester, () => core.queries.length > queriesBefore);
+    expect(core.queries.length, greaterThan(queriesBefore),
+        reason: 'ready ⇒ 末尾页要重拉一次（丢失的 tool_end 只能从落库历史恢复）');
+    await until(
+      tester,
+      () => !identical(listOf(tester).slots[core.total - 1], before),
+    );
+    final ChatMessage? after = listOf(tester).slots[core.total - 1];
+    expect(after, isNotNull);
+    expect(identical(before, after), isFalse,
+        reason: '同一 id 要被落库版本顶掉（工具卡从「执行中」恢复成结束态）');
+    expect(listOf(tester).slots.length, greaterThanOrEqualTo(core.total),
+        reason: '原地合并：不许整表作废、也不许多出重复卡片');
+    await closePanel(tester);
+  });
+
+  // 兜底：任何事件通道都失效时，只要界面还自认有人在跑，就按固定节拍要真值。
+  testWidgets('兜底轮询：本地 working 与快照全 idle 不一致 ⇒ 对齐并重拉末尾页',
+      (WidgetTester tester) async {
+    core.total = 200;
+    await pumpPanel(tester, rounds: 8);
+    final int queriesBefore = core.queries.length;
+    // 生成中：随后 `tool_end` / `agent_status(idle)` 全丢（重启窗口里的典型形状）
+    LegacyFrameBus.emit(<String, dynamic>{
+      'type': 'agent_status',
+      'data': <String, dynamic>{
+        'agent_id': 'a1',
+        'status': 'working',
+        'own_running': true,
+      },
+    });
+    await tester.pump();
+    // 12s 兜底节拍：快照说全部空闲 ⇒ 工作集合变化 ⇒ 末尾页重对齐
+    await tester.pump(const Duration(seconds: 12));
+    await until(tester, () => core.queries.length > queriesBefore);
+
+    expect(core.queries.length, greaterThan(queriesBefore),
+        reason: '本地 working 与快照 idle 不一致 = 缺口发生过 ⇒ 要重拉末尾页');
     await closePanel(tester);
   });
 

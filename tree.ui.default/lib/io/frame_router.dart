@@ -16,6 +16,10 @@ import 'station_client.dart';
 /// [WebSocketService.emitFrame]，进入与 WS 下行完全相同的分发路径。渲染字段
 /// 一个都不改，避免"迁移顺手改了 UI"。
 ///
+/// **例外**：插件生命周期广播的 topic 只有两段（`plugin.state`），不符合三段约定，
+/// [StationTopic.parse] 会判非法丢弃。它单独映射成 `plugin_state` 帧（见
+/// [pluginStateTopic]）——不放宽三段语义，只认这一条固定 topic。
+///
 /// 刻意**不**处理的历史包袱：
 /// - 不做快照补拉（`lagged` 只记日志；水位与跳号由 [StationClient] 负责）；
 /// - 不按 team / agent 过滤（UI 端本就按当前会话渲染）。
@@ -38,6 +42,16 @@ class FrameRouter {
 
   /// 已转投的帧数（诊断 / 测试用）。
   int routed = 0;
+
+  /// 插件生命周期广播的固定 topic（**两段**，见类注释）。
+  ///
+  /// 为什么不能直接放宽 [StationTopic.parse]：三段 topic 的 `kind` 会被当作帧名
+  /// 使用，放宽后 `plugin.state` 会被误读成「plugin_id=plugin、session_id=state」，
+  /// 生命周期通知就混进了某个会话的渲染路径。
+  static const String pluginStateTopic = 'plugin.state';
+
+  /// [pluginStateTopic] 交给 UI 的帧名（与领域帧区分：消费方只做「重对齐」）。
+  static const String pluginStateFrame = 'plugin_state';
 
   /// 开始监听站点投递；重复调用无副作用。
   void start() {
@@ -75,6 +89,22 @@ class FrameRouter {
     }
     final String? topic = delivery.topic;
     if (topic == null || topic.isEmpty) return;
+    // 生命周期广播（两段 topic）走单独一条：payload 原样进帧，只补 `type`。
+    // 帧名固定用 [pluginStateFrame]，消费方据此判断「哪个插件到了哪个阶段」。
+    if (topic.trim() == pluginStateTopic) {
+      final Object? rawState = delivery.payload;
+      if (rawState is! Map) {
+        debugPrint('[FrameRouter] $topic 的 payload 不是对象，已跳过');
+        return;
+      }
+      final Map<String, dynamic> stateFrame = rawState.map(
+        (dynamic key, dynamic value) => MapEntry(key.toString(), value),
+      );
+      stateFrame['type'] = pluginStateFrame;
+      routed += 1;
+      _dispatch(stateFrame);
+      return;
+    }
     final StationTopicParts? parts = StationTopic.parse(topic);
     if (parts == null) {
       debugPrint('[FrameRouter] topic 形状非法，已跳过：$topic');

@@ -79,6 +79,52 @@ void main() {
     expect(frames[1]['type'], 'agent_done');
   });
 
+  test('plugin.state（两段 topic）映射成 plugin_state，payload 原样保留', () {
+    final List<Map<String, dynamic>> frames = <Map<String, dynamic>>[];
+    final FrameRouter router = FrameRouter(
+      deliveries: const Stream<StationDelivery>.empty(),
+      dispatch: frames.add,
+    );
+
+    router.handleDelivery(
+      StationDelivery(
+        stationId: StationClient.pluginStateStation,
+        point: StationClient.pluginStateStation,
+        topic: FrameRouter.pluginStateTopic,
+        payload: <String, dynamic>{
+          'point': StationClient.pluginStateStation,
+          'plugin_id': 'tree.agent',
+          'lifecycle': 'ready',
+          'previous': 'restarting',
+          'generation': 2,
+        },
+      ),
+    );
+
+    expect(frames, hasLength(1));
+    expect(frames.single['type'], 'plugin_state');
+    expect(frames.single['plugin_id'], 'tree.agent');
+    expect(frames.single['lifecycle'], 'ready');
+    expect(frames.single['previous'], 'restarting');
+    expect(frames.single['generation'], 2);
+    expect(router.routed, 1, reason: '它是真实投递，计入转投数');
+  });
+
+  test('两段 topic 不放宽：非 plugin.state 的短 topic 仍按非法跳过', () {
+    final List<Map<String, dynamic>> frames = <Map<String, dynamic>>[];
+    final FrameRouter router = FrameRouter(
+      deliveries: const Stream<StationDelivery>.empty(),
+      dispatch: frames.add,
+    );
+
+    router.handleDelivery(
+      delivery(topic: 'plugin.other', payload: <String, dynamic>{}),
+    );
+
+    expect(frames, isEmpty, reason: '只认固定的 plugin.state，三段语义不被放宽');
+    expect(router.routed, 0);
+  });
+
   test('closed 不转投；reset / lagged 只对领域事件站转成 station_resync', () {
     final List<Map<String, dynamic>> frames = <Map<String, dynamic>>[];
     final FrameRouter router = FrameRouter(
