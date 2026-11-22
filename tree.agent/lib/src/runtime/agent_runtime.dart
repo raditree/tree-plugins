@@ -504,12 +504,41 @@ class AgentRuntime {
     });
   }
 
+  /// 当前进程里**活着的**运行时（热重启转储用；`close()` 会把自己从表中摘掉）。
+  static List<AgentRuntime> get activeRuntimes =>
+      _byRoot.values.toList(growable: false);
+
   /// 测试用：关掉全部缓存运行时。
   static Future<void> debugCloseAll() async {
     for (final AgentRuntime runtime in _byRoot.values.toList()) {
       await runtime.close();
     }
     _byRoot.clear();
+  }
+
+  /// 本数据根的**可续跑状态**（热重启转储；纯 JSON，跨进程边界）。
+  ///
+  /// 只转储"下一世真的用得上的东西"：数据根 + 会话服务的调度/台账视角。
+  /// 正在跑的 LLM 流与工具调用不可序列化，续跑时按 interrupted 收尾
+  /// （见 [ConversationService.resumeFromSnapshot]）。
+  Map<String, dynamic> suspendSnapshot() => <String, dynamic>{
+    'root': paths.root,
+    'conversation': conversation.suspendSnapshot(),
+  };
+
+  /// 从上一世快照续跑（台账收尾 + `pending` 重新入队）。
+  ///
+  /// 不认识 / 缺字段的快照按空对象处理：续跑失败一律降级为冷启动，
+  /// **不能**因为快照形状漂移让插件起不来（不变量：续跑不是启动前置）。
+  Future<InboxResumeReport> resumeSnapshot(Map<String, dynamic> snapshot) {
+    final Object? raw = snapshot['conversation'];
+    final Map<String, dynamic> conversationState = raw is Map
+        ? <String, dynamic>{
+            for (final MapEntry<dynamic, dynamic> entry in raw.entries)
+              entry.key.toString(): entry.value,
+          }
+        : <String, dynamic>{};
+    return conversation.resumeFromSnapshot(conversationState);
   }
 
   /// 解析会话（与 `ConversationService._resolveSession` 同口径）。
@@ -1863,18 +1892,39 @@ class AgentRuntime {
     // agent 不存在时拿不到可证明的归属，收集必被核心拒绝；保持空表即可。
     if (subagentStore.agent(agentId) == null) return;
     final String before = _contributedToolsSignature();
+    final Map<String, dynamic> scope = _stationScopeFor(agentId, '');
+    List<ContributedTool>? collected;
     try {
       final Map<String, dynamic> response = await trigger(
         toolCollectStationId(pluginId),
         <String, dynamic>{'action': 'list'},
         <String, dynamic>{'purpose': 'agent.tools'},
-        _stationScopeFor(agentId, ''),
+        scope,
       );
-      contributedTools
-        ..clear()
-        ..addAll(parseContributedTools(response));
+      collected = parseContributedTools(response);
     } catch (_) {
       // 收集失败不阻断发送：工具表退回内置五项。
+    }
+    if (collected != null) {
+      // scope 留空的插件（self_updater 等）不订本插件的收集站，工具只登记在核心的
+      // 插件工具表里（`tools/list` 旧路径）。采集期按**本次调用点的 team** 把它们
+      // 并进同一张表，否则「插件 / MCP」目录里永远看不到它们。
+      List<ContributedTool> merged = collected;
+      try {
+        merged = mergePluginListTools(
+          merged,
+          await _stationCommand(
+            'plugin.list',
+            const <String, dynamic>{'include_tools': true},
+            scope,
+          ),
+        );
+      } catch (_) {
+        // 执行站不可用 / 老核心不认 include_tools：保持收集站那一份。
+      }
+      contributedTools
+        ..clear()
+        ..addAll(merged);
     }
     if (_contributedToolsSignature() != before) {
       llmEngine?.invalidateAllToolSnapshots();

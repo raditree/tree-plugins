@@ -1,3 +1,4 @@
+import 'dart:convert';
 import 'dart:io';
 
 import 'package:test/test.dart';
@@ -9,6 +10,7 @@ import 'package:tree_agent_loop/src/llm/vision_files.dart';
 import 'package:tree_agent_loop/src/memory/memory_db.dart';
 import 'package:tree_agent_loop/src/memory/memory_pipeline.dart';
 import 'package:tree_agent_loop/src/memory/memory_pipeline_types.dart';
+import 'package:tree_agent_loop/src/message/inbox_ledger.dart';
 import 'package:tree_agent_loop/src/paths.dart';
 import 'package:tree_agent_loop/src/runtime/agent_runtime.dart';
 import 'package:tree_agent_loop/src/store/file_store.dart';
@@ -208,6 +210,60 @@ void main() {
         .map((ToolCatalogEntry entry) => entry.name)
         .toList();
     expect(names, contains('plugin__extra-tools__hello_tool'));
+  });
+
+  test('工具贡献收集：tools/list（无 team 归属）的工具在采集期按调用点 team 并入目录', () async {
+    final AgentRuntime runtime = AgentRuntime(
+      paths: paths,
+      engine: ScriptedAgent(chunkDelay: Duration.zero),
+    );
+    AgentRuntime.stationTrigger =
+        (
+          String stationId,
+          Object? payload,
+          Map<String, dynamic> meta,
+          Map<String, dynamic> scope, {
+          String? topic,
+        }) async => <String, dynamic>{
+          'ok': true,
+          'result': <String, dynamic>{'items': <Map<String, dynamic>>[]},
+        };
+    Map<String, dynamic>? seenScope;
+    AgentRuntime.stationClient =
+        (
+          String command,
+          Map<String, dynamic> arguments,
+          Map<String, dynamic> scope,
+        ) async {
+          expect(command, 'plugin.list');
+          expect(arguments['include_tools'], isTrue);
+          seenScope = scope;
+          return <String, dynamic>{
+            'ok': true,
+            'plugins': <Map<String, dynamic>>[
+              <String, dynamic>{
+                'plugin_id': 'self_updater',
+                'running': true,
+                'tools': <Map<String, dynamic>>[
+                  <String, dynamic>{
+                    'name': 'plugin_hot_restart',
+                    'description': '热重启插件',
+                    'parameters': <String, dynamic>{'type': 'object'},
+                  },
+                ],
+              },
+            ],
+          };
+        };
+    await runtime.refreshContributedTools(agentId: 'agt');
+    expect(seenScope, isNotNull);
+    expect(seenScope!['team_id'], 'agt', reason: '采集期按调用点 team 归属');
+    final List<String> names = runtime.stationToolRunner
+        .catalogFor(agentId: 'agt')
+        .map((ToolCatalogEntry entry) => entry.name)
+        .toList();
+    expect(names, contains('plugin__self_updater__plugin_hot_restart'));
+    await runtime.close();
   });
 
   /// 压缩中转点的公共夹具：取 agent / 会话，并在用例结束时收尾。
@@ -537,5 +593,52 @@ void main() {
     expect(member['cascade'], isFalse);
     expect(member['cascade_ids'], <String>['m1']);
     expect(runtime.cancel('ghost'), isNull);
+  });
+
+  // ── 热重启：转储 / 续跑（2026-11-21）──────────────────────────────
+
+  test('热重启转储：快照带数据根与 agent 清单，且是纯 JSON', () async {
+    final AgentRuntime runtime = AgentRuntime(paths: paths);
+    final Map<String, dynamic> snapshot = runtime.suspendSnapshot();
+    expect(snapshot['root'], paths.root);
+    final Map<String, dynamic> conv =
+        snapshot['conversation'] as Map<String, dynamic>;
+    expect(conv['agent_ids'], contains('agt'));
+    expect(conv['counts'], isA<Map<String, dynamic>>());
+    // 跨进程边界必须能编码（对象引用 / 闭包会在这里直接失败）。
+    expect(jsonEncode(snapshot), isNotEmpty);
+    await runtime.close();
+  });
+
+  test('热重启续跑：上一世 inflight 按失败收尾（不重放半截轮次）', () async {
+    const String sid = CoreSession.defaultSessionId;
+    final FileTreeStore store = FileTreeStore(TreePaths(temp.path));
+    store.ensureDefaultSession('agt');
+    await store.flush();
+    await store.close();
+    final MessageInbox inbox = MessageInbox(
+      path: paths.inboxFile('agt', sid),
+    );
+    await inbox.appendPending(<String, dynamic>{
+      'message_id': 'msg_prev_running',
+      'type': 'common_message',
+      'subtype': 'task',
+      'source': <String, dynamic>{
+        'team_id': 'inner',
+        'agent_id': 'user',
+        'session_id': 'main',
+      },
+      'target': <String, dynamic>{'agent_id': 'agt', 'session_id': sid},
+      'content': '上一世在跑',
+    });
+    await inbox.markInflight('msg_prev_running');
+
+    final AgentRuntime runtime = AgentRuntime(paths: paths);
+    final Map<String, dynamic> snapshot = runtime.suspendSnapshot();
+    final dynamic report = await runtime.resumeSnapshot(snapshot);
+    expect(report.interrupted, 1);
+    final List<InboxEntry> entries = await inbox.readAll();
+    expect(entries.single.status, InboxStatus.failed);
+    await runtime.close();
   });
 }

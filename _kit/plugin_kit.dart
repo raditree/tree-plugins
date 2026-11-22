@@ -654,7 +654,7 @@ class PluginKitServer {
           channel.reply(id, result);
           return;
         case M.suspend:
-          await _handleSuspend(id);
+          await _handleSuspend(id, reason: asString(params['reason']));
           return;
         default:
           final Future<Map<String, dynamic>?> Function(
@@ -682,8 +682,18 @@ class PluginKitServer {
   /// `suspend`：先递快照、**再**回 ack，然后自己退出。
   ///
   /// 顺序是刻意的：核心因此不需要"等时长"就能确定快照已入池（两阶段关闭，D3）。
-  Future<void> _handleSuspend(Object id) async {
+  ///
+  /// 三处日志是刻意加的（2026-11-21 复盘）：旧实现里"没实现 dumpState"和"实现了但
+  /// 这一世没东西可转储"在插件日志上完全静默，现场只能靠核心侧那句
+  /// "ack 了挂起但没有把快照递进来"反推。现在插件自己先说是哪一种。
+  Future<void> _handleSuspend(Object id, {String reason = ''}) async {
+    channel.log(
+      '收到 suspend${reason.isEmpty ? '' : '（reason=$reason）'}：开始收尾并转储',
+    );
     final Map<String, dynamic>? payload = dumpState?.call();
+    if (payload == null) {
+      channel.log('本世没有可续跑状态（dumpState 未实现或返回 null）⇒ 只 ack 不转储');
+    }
     if (payload != null) {
       try {
         final Map<String, dynamic> result = await channel.command(
@@ -707,8 +717,12 @@ class PluginKitServer {
       }
     }
     channel.reply(id, <String, dynamic>{'ok': true, 'dumped': payload != null});
+    channel.log('已 ack 挂起，开始收尾（刷盘 / 关句柄）');
     await _stopNow();
-    if (exitOnSuspend) exit(0);
+    if (exitOnSuspend) {
+      channel.log('挂起收尾完成，本进程退出');
+      exit(0);
+    }
   }
 
   Future<void> _fetchResume() async {

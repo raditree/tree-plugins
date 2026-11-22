@@ -124,6 +124,38 @@ class _PendingInput {
   final CoreMessageRef ref;
 }
 
+/// 热重启续跑的结果（可读数字，进日志与测试断言）。
+///
+/// 为什么分开计数：三类恢复的语义完全不同——中断轮次只能收尾（重放会重复工具副作用）、
+/// pending task 必须重跑、pending tip 只需记账。混成一个"恢复了 N 条"排障时分不清。
+class InboxResumeReport {
+  const InboxResumeReport({
+    this.interrupted = 0,
+    this.requeued = 0,
+    this.settledTips = 0,
+    this.skipped = 0,
+  });
+
+  /// 上一世在途、续跑时按 `failed` 收尾的条数（不可续）。
+  final int interrupted;
+
+  /// 台账里 `pending` 的 task 重新入队的条数（从未开始，可安全重跑）。
+  final int requeued;
+
+  /// 台账里 `pending` 的 tip 直接收尾的条数（只补上下文，不跑生成）。
+  final int settledTips;
+
+  /// 解析失败 / 归属不符 / 已在内存队列里而跳过的条数。
+  final int skipped;
+
+  bool get changed => interrupted + requeued + settledTips > 0;
+
+  @override
+  String toString() =>
+      '中断 $interrupted 条（已收尾）、重新入队 $requeued 条、'
+      'tip 收尾 $settledTips 条、跳过 $skipped 条';
+}
+
 /// 本轮正在生成的一条消息（与前端消息一一对应：先立 start，再追加 chunk）。
 class _PendingMessage {
   _PendingMessage({required this.id, required this.kind});
@@ -306,6 +338,12 @@ class ConversationService {
   final Map<String, List<_PendingInput>> _pendingInputs =
       <String, List<_PendingInput>>{};
 
+  /// 每个在途会话**当前正在跑**的台账消息 id（runKey → message_id）。
+  ///
+  /// 只给热重启转储用：LLM 流与工具调用无法跨进程续，续跑时只能按 interrupted
+  /// 收尾——没有这个映射就分不清"在跑的是哪条消息"，只剩一个空键。
+  final Map<String, String> _runningMessageIds = <String, String>{};
+
   /// 已提示过的"压缩失败 / 模型没配 max_seqlen"（同一件事只打扰用户一次）。
   final Set<String> _notified = <String>{};
 
@@ -334,6 +372,239 @@ class ConversationService {
   int queueDepth(String agentId, String sessionId) {
     final String key = _runKey(agentId, sessionId);
     return (_directJobs[key]?.length ?? 0) + (_queueJobs[key]?.length ?? 0);
+  }
+
+  // ── 热重启：转储 / 续跑（2026-11-21）──────────────────────────────────
+
+  /// 本世**真实可续跑**的调度状态（纯 JSON，可跨进程）。
+  ///
+  /// 只放「跨进程有意义」的东西：agent 清单、在途/排队/待注入的 message_id。
+  /// **不放正在跑的 LLM 流与工具调用**——它们随进程一起断，续跑时只能按中断收尾
+  /// （见 [resumeFromSnapshot]）；把半截内容塞进快照只会让下一世拿着脏上下文。
+  ///
+  /// 真正的零丢失底座仍是磁盘上的 `inbox.jsonl`：这里给的 id 用来与台账互相印证。
+  Map<String, dynamic> suspendSnapshot() {
+    final List<Map<String, dynamic>> running = <Map<String, dynamic>>[];
+    for (final MapEntry<String, _RunToken> entry in _running.entries) {
+      final _RunToken token = entry.value;
+      running.add(<String, dynamic>{
+        'agent_id': token.agentId,
+        'session_id': token.sessionId,
+        'message_id': _runningMessageIds[entry.key] ?? '',
+        if (token.ownerAgentId.isNotEmpty) 'owner_agent_id': token.ownerAgentId,
+      });
+    }
+    final List<Map<String, dynamic>> queued = <Map<String, dynamic>>[];
+    void collectQueues(Map<String, List<_MessageJob>> queues) {
+      for (final List<_MessageJob> jobs in queues.values) {
+        for (final _MessageJob job in jobs) {
+          queued.add(<String, dynamic>{
+            'agent_id': job.envelope.targetAgentId,
+            'session_id': job.sessionId,
+            'message_id': job.envelope.messageId,
+            'inject_mode': job.envelope.injectMode.wire,
+          });
+        }
+      }
+    }
+
+    collectQueues(_directJobs);
+    collectQueues(_queueJobs);
+    final List<Map<String, dynamic>> pendingInputs = <Map<String, dynamic>>[];
+    for (final MapEntry<String, List<_PendingInput>> entry
+        in _pendingInputs.entries) {
+      final List<String> parts = entry.key.split('|');
+      for (final _PendingInput item in entry.value) {
+        pendingInputs.add(<String, dynamic>{
+          'agent_id': parts.isNotEmpty ? parts.first : '',
+          'session_id': parts.length > 1 ? parts[1] : '',
+          'message_id': item.messageId,
+        });
+      }
+    }
+    return <String, dynamic>{
+      'agent_ids': <String>[for (final CoreAgent a in store.agents()) a.id],
+      'running': running,
+      'queued': queued,
+      'pending_inputs': pendingInputs,
+      'counts': <String, dynamic>{
+        'running': running.length,
+        'queued': queued.length,
+        'pending_inputs': pendingInputs.length,
+      },
+    };
+  }
+
+  /// 从上一世快照续跑：按台账把未完成的消息**收尾或重新入队**。
+  ///
+  /// 三类处理的语义（与 [InboxResumeReport] 一一对应）：
+  /// - `inflight`：上一世正在跑（LLM 流/工具调用已断）⇒ 标 `failed` + 一条可见提示
+  ///   + 强制播一条 idle。**绝不重放**：重跑会重复已经发生的工具副作用；
+  /// - `pending` 的 task：入过队但从未开始 ⇒ 原样重新入队。历史里已有这条消息
+  ///   （入站时落库），所以只重跑生成、不再落库；
+  /// - `pending` 的 tip：只补上下文 ⇒ 标 `done`，下一轮生成自然从历史读到。
+  ///
+  /// 只看台账、不看快照里的内存队列：磁盘是唯一真值，快照里的 id 只用于诊断。
+  Future<InboxResumeReport> resumeFromSnapshot(
+    Map<String, dynamic> snapshot,
+  ) async {
+    final AgentInstanceRegistry? registry = agentInstances;
+    if (registry == null) return const InboxResumeReport();
+    final Set<String> wanted = <String>{
+      for (final Object? id
+          in (snapshot['agent_ids'] as List<dynamic>? ?? const <dynamic>[]))
+        if (id is String && id.isNotEmpty) id,
+    };
+    // 转储那一刻**确实在跑**的消息。不能只信台账的最终状态：挂起后本进程还会
+    // 走一遍取消收尾，`_drainMessages` 可能把这条从 inflight 改成 done——那不代表
+    // 这一轮跑完了，只代表进程退出前把它"收"掉了。以快照为准才不会漏报中断。
+    final Set<String> runningAtDump = <String>{
+      for (final Object? item
+          in (snapshot['running'] as List<dynamic>? ?? const <dynamic>[]))
+        if (item is Map && '${item['message_id'] ?? ''}'.isNotEmpty)
+          '${item['message_id']}',
+    };
+    final Set<String> notifiedInterrupted = <String>{};
+    int interrupted = 0;
+    int requeued = 0;
+    int settledTips = 0;
+    int skipped = 0;
+    for (final CoreAgent agent in store.agents()) {
+      if (wanted.isNotEmpty && !wanted.contains(agent.id)) continue;
+      if (subagents?.isSubagent(agent.id) ?? false) continue;
+      final List<CoreSession> sessions;
+      try {
+        sessions = store.sessions(agent.id);
+      } catch (error) {
+        log?.call('续跑跳过 agent ${agent.id}（会话列表读不出）：$error');
+        skipped += 1;
+        continue;
+      }
+      for (final CoreSession session in sessions) {
+        final MessageInbox inbox = registry
+            .instanceOf(agent.id)
+            .inbox(session.sessionId);
+        List<InboxEntry> entries;
+        try {
+          entries = await inbox.readAll();
+        } catch (error) {
+          log?.call(
+            '续跑读取台账失败（${agent.id}/${session.sessionId}）：$error',
+          );
+          skipped += 1;
+          continue;
+        }
+        for (final InboxEntry entry in entries) {
+          final bool wasRunning = runningAtDump.contains(entry.messageId);
+          final bool interruptedEntry =
+              entry.status == InboxStatus.inflight ||
+              (wasRunning &&
+                  entry.status != InboxStatus.failed &&
+                  entry.status != InboxStatus.cancelled);
+          if (interruptedEntry) {
+            if (notifiedInterrupted.add(entry.messageId)) {
+              await _markInboxFailed(
+                inbox,
+                entry.messageId,
+                '热重启中断：上一世在途轮次无法跨进程续跑',
+              );
+              _sendNotice(
+                agent,
+                session,
+                '上一轮生成因插件热重启被中断，无法续跑；请重新发送。',
+                llmHidden: true,
+              );
+              _broadcastIdleNow(agent.id, session.sessionId);
+              interrupted += 1;
+            }
+            continue;
+          }
+          if (entry.status != InboxStatus.pending) continue;
+          final MessageEnvelope envelope;
+          try {
+            envelope = MessageEnvelope.parse(entry.envelope);
+          } catch (error) {
+            await _markInboxFailed(inbox, entry.messageId, '台账信封无法解析：$error');
+            skipped += 1;
+            continue;
+          }
+          if (envelope.isTip) {
+            await _markInboxDone(inbox, entry.messageId);
+            settledTips += 1;
+            continue;
+          }
+          if (envelope.targetAgentId != agent.id ||
+              _isMessageKnown(entry.messageId)) {
+            // 归属不符 / 已在内存队列里（理论上只会在非冷启动的重复续跑里出现）：
+            // 不重复入队，保持 pending 等下一轮排空也不安全，直接按失败收尾。
+            await _markInboxFailed(inbox, entry.messageId, '续跑跳过：归属不符或已在队列中');
+            skipped += 1;
+            continue;
+          }
+          _enqueueResumed(agent, session, envelope);
+          requeued += 1;
+        }
+      }
+    }
+    final InboxResumeReport report = InboxResumeReport(
+      interrupted: interrupted,
+      requeued: requeued,
+      settledTips: settledTips,
+      skipped: skipped,
+    );
+    log?.call('热重启续跑：$report');
+    return report;
+  }
+
+  /// 该消息是否已经在内存里的任一条队列 / 在途映射中（防重复续跑）。
+  bool _isMessageKnown(String messageId) {
+    if (messageId.isEmpty) return true;
+    if (_runningMessageIds.containsValue(messageId)) return true;
+    for (final Map<String, List<_MessageJob>> queues in <
+      Map<String, List<_MessageJob>>
+    >[_directJobs, _queueJobs]) {
+      for (final List<_MessageJob> jobs in queues.values) {
+        for (final _MessageJob job in jobs) {
+          if (job.envelope.messageId == messageId) return true;
+        }
+      }
+    }
+    return false;
+  }
+
+  /// 把台账里 `pending` 的 task 原样重新入队（历史已落库，不再走 [acceptMessage]）。
+  void _enqueueResumed(
+    CoreAgent agent,
+    CoreSession session,
+    MessageEnvelope envelope,
+  ) {
+    final String key = _runKey(agent.id, session.sessionId);
+    final _MessageJob job = _MessageJob(
+      envelope: envelope,
+      sessionId: session.sessionId,
+      sequence: ++_jobSequence,
+      epoch: _epoch[agent.id] ?? 0,
+      run: () => _runReply(agent, session, envelope.content),
+    );
+    (envelope.injectMode == InjectMode.direct ? _directJobs : _queueJobs)
+        .putIfAbsent(key, () => <_MessageJob>[])
+        .add(job);
+    unawaited(_ensurePump(agent.id, session.sessionId));
+  }
+
+  /// 续跑收尾时**强制**播一条 idle：上一世的 working 是别人的内存态，
+  /// 这一世没有状态跃迁可依赖（新实例默认 idle，`_markAgentState` 不会广播）。
+  void _broadcastIdleNow(String agentId, String sessionId) {
+    hub.broadcast(<String, dynamic>{
+      'type': WsOutboundType.agentStatus,
+      'data': <String, dynamic>{
+        'agent_id': agentId,
+        'session_id': sessionId,
+        'status': 'idle',
+        'own_running': false,
+        'subagent_running': false,
+      },
+    });
   }
 
   /// 处理 `user_message`。
@@ -821,6 +1092,7 @@ class ConversationService {
       token.hardCancelled = true; // 关服 = 真取消：在途提问不能挂着
     }
     _running.clear();
+    _runningMessageIds.clear();
     _chains.clear();
     _notified.clear();
     // 临时员工只活在会话里：内存索引随进程收起（落盘名册仍在会话数据里，
@@ -1977,6 +2249,8 @@ class ConversationService {
           log?.call('收件箱台账（inflight）写入失败：$error');
         }
       }
+      // 热重启转储要能说出"在跑的是哪条台账消息"（见 suspendSnapshot）。
+      _runningMessageIds[key] = job.envelope.messageId;
       bool failed = false;
       try {
         await job.run();
@@ -1984,6 +2258,8 @@ class ConversationService {
         failed = true;
         await _markInboxFailed(inbox, job.envelope.messageId, '$error');
         _sendError('会话任务异常：$error');
+      } finally {
+        _runningMessageIds.remove(key);
       }
       if (!failed) {
         if ((_epoch[agentId] ?? 0) != job.epoch) {

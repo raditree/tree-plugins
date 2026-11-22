@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:convert';
 import 'dart:io';
 
 import 'package:test/test.dart';
@@ -488,6 +489,135 @@ void main() {
             .where((CoreMessage m) => m.sourceMessageId == 'msg_same')
             .length,
         1,
+      );
+    });
+
+    // ── 热重启：转储 / 续跑（2026-11-21）──────────────────────────────
+
+    test('热重启转储：在途进 running、排队进 queued，快照可 JSON 化', () async {
+      engine.gate = Completer<void>();
+      final Future<Map<String, dynamic>> running = service.acceptMessage(
+        task(id: 'msg_run_snap', content: '在跑', createdAt: 300),
+      );
+      await waitUntil(() => engine.prompts.length == 1, '首轮启动');
+      final Future<Map<String, dynamic>> queued = service.acceptMessage(
+        task(
+          id: 'msg_queue_snap',
+          content: '排队',
+          inject: 'queue',
+          createdAt: 301,
+        ),
+      );
+      await waitInboxCount(2);
+
+      final Map<String, dynamic> snapshot = service.suspendSnapshot();
+      // 跨进程边界必须是纯 JSON：编码失败会在这里直接炸掉。
+      expect(jsonEncode(snapshot), isNotEmpty);
+      final Map<String, dynamic> counts =
+          snapshot['counts'] as Map<String, dynamic>;
+      expect(counts['running'], 1);
+      expect(counts['queued'], 1);
+      final Map<String, dynamic> runningEntry =
+          (snapshot['running'] as List<dynamic>).single as Map<String, dynamic>;
+      expect(runningEntry['agent_id'], agent.id);
+      expect(runningEntry['session_id'], sessionId);
+      expect(runningEntry['message_id'], 'msg_run_snap');
+      final Map<String, dynamic> queuedEntry =
+          (snapshot['queued'] as List<dynamic>).single as Map<String, dynamic>;
+      expect(queuedEntry['message_id'], 'msg_queue_snap');
+
+      engine.gate!.complete();
+      engine.gate = null;
+      await Future.wait(<Future<Map<String, dynamic>>>[running, queued]);
+    });
+
+    test('热重启续跑：快照说在跑、台账已被退出收尾成 done，仍按中断处理', () async {
+      store.ensureDefaultSession(agent.id);
+      const String id = 'msg_prev_done_race';
+      await inbox().appendPending(task(id: id, content: '上一世在跑'));
+      await inbox().markInflight(id);
+      // 挂起后的取消收尾可能把台账"收"成 done——那不代表这一轮跑完了。
+      await inbox().markDone(id);
+      final InboxResumeReport report = await service.resumeFromSnapshot(
+        <String, dynamic>{
+          'agent_ids': <String>[agent.id],
+          'running': <Map<String, dynamic>>[
+            <String, dynamic>{
+              'agent_id': agent.id,
+              'session_id': sessionId,
+              'message_id': id,
+            },
+          ],
+        },
+      );
+      expect(report.interrupted, 1, reason: '以转储那一刻的在途清单为准');
+      final Map<String, InboxStatus> statuses = <String, InboxStatus>{
+        for (final InboxEntry entry in await inbox().readAll())
+          entry.messageId: entry.status,
+      };
+      expect(statuses[id], InboxStatus.failed);
+    });
+
+    test('热重启续跑：在途标 failed 收尾、pending task 重放、pending tip 结算', () async {
+      store.ensureDefaultSession(agent.id);
+      const String runningId = 'msg_prev_running';
+      const String pendingId = 'msg_prev_pending';
+      const String tipId = 'msg_prev_tip';
+      await inbox().appendPending(task(id: runningId, content: '上一世在跑'));
+      await inbox().markInflight(runningId);
+      await inbox().appendPending(task(id: pendingId, content: '上一世排队'));
+      await inbox().appendPending(<String, dynamic>{
+        'message_id': tipId,
+        'type': 'system_message',
+        'subtype': 'tip',
+        'source': <String, dynamic>{
+          'team_id': 'inner',
+          'agent_id': 'system',
+          'session_id': 'main',
+        },
+        'target': <String, dynamic>{
+          'agent_id': agent.id,
+          'session_id': sessionId,
+        },
+        'content': '上一世提示',
+      });
+
+      final InboxResumeReport report = await service.resumeFromSnapshot(
+        service.suspendSnapshot(),
+      );
+      expect(report.interrupted, 1);
+      expect(report.requeued, 1);
+      expect(report.settledTips, 1);
+
+      // pending task 从未开始 ⇒ 可以安全重跑（历史里没有也能跑，因为直接入队）。
+      await waitUntil(
+        () => engine.prompts.contains('上一世排队'),
+        '续跑重放 pending task',
+      );
+      final Map<String, InboxStatus> statuses = <String, InboxStatus>{
+        for (final InboxEntry entry in await inbox().readAll())
+          entry.messageId: entry.status,
+      };
+      expect(statuses[runningId], InboxStatus.failed, reason: '在途轮次不可续，必须收尾');
+      expect(statuses[pendingId], InboxStatus.done);
+      expect(statuses[tipId], InboxStatus.done);
+
+      // 中断必须**看得见**：一条会话内提示 + 一条强制 idle（否则界面永久停在工作中）。
+      expect(
+        hub.frames.where(
+          (Map<String, dynamic> f) =>
+              f['type'] == WsOutboundType.message &&
+              '${f['content']}'.contains('热重启'),
+        ),
+        isNotEmpty,
+      );
+      expect(
+        hub.frames.where(
+          (Map<String, dynamic> f) =>
+              f['type'] == WsOutboundType.agentStatus &&
+              (f['data'] as Map)['own_running'] == false,
+        ),
+        isNotEmpty,
       );
     });
   });

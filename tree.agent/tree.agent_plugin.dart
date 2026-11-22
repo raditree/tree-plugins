@@ -28,6 +28,17 @@ const String kDisplayName = 'Tree Agent 循环';
 /// 自检跑的是假核心（不处理 station/command），必须关掉执行站入口。
 bool _enableStationClient = true;
 
+/// 本进程的**世数**（1 = 冷启动；每次热重启续跑 +1）。
+///
+/// 它随快照跨进程走，是"续跑真的发生了"的可数证据（`suspendable` 示例同口径）。
+int _era = 1;
+
+/// `hello` 带 `resume_dump_id` 时暂存上一世快照；真正应用推迟到 [_onReady]。
+///
+/// 为什么不在 `onResume` 里直接跑：`onResume` 发生在事件广播站注册**之前**，
+/// 中断收尾要播 `agent_status` / 提示消息，太早会把帧发进虚空。
+Map<String, dynamic>? _pendingResume;
+
 /// 建一个服务实例。自检与生产**共用**这个形状，只有退出策略不同。
 PluginKitServer buildServer({bool exitOnShutdown = true}) => PluginKitServer(
   channel: PluginChannel.stdio(kPluginId),
@@ -36,7 +47,83 @@ PluginKitServer buildServer({bool exitOnShutdown = true}) => PluginKitServer(
   onReady: _onReady,
   onRequest: handleRequest,
   exitOnShutdown: exitOnShutdown,
+  // 热重启三件套（20261015-hot-restart）：转储 → 退出 → 新一世取回。
+  // 不实现这三条就是"声明了可挂起却没有状态"——在途轮次会无声消失。
+  dumpState: _dumpState,
+  onResume: _onResume,
+  onStop: _stopRuntimes,
 );
+
+/// 本世要交给下一世的真实状态：世数 + 每个数据根的调度/台账视角。
+///
+/// 单个数据根转储失败只丢它自己（下一世按冷启动继续），**不让整个快照变成错误**：
+/// 转储抛异常会被核心当成"不可挂起"，那会把其余本来能续的数据根一起拖成冷启动。
+Map<String, dynamic>? _dumpState() {
+  final List<Map<String, dynamic>> runtimes = <Map<String, dynamic>>[];
+  for (final AgentRuntime runtime in AgentRuntime.activeRuntimes) {
+    try {
+      runtimes.add(runtime.suspendSnapshot());
+    } catch (error) {
+      stderr.writeln('[tree.agent] 转储数据根 ${runtime.paths.root} 失败：$error');
+    }
+  }
+  return <String, dynamic>{
+    'plugin_id': kPluginId,
+    'version': kTreeAgentVersion,
+    'era': _era,
+    'dumped_at': DateTime.now().millisecondsSinceEpoch,
+    'runtimes': runtimes,
+  };
+}
+
+/// 只记下快照、把世数推进一格；真正应用在 [_onReady]（事件站就绪之后）。
+void _onResume(PluginKitServer server, Map<String, dynamic> snapshot) {
+  final int previous = (snapshot['era'] as num?)?.toInt() ?? _era - 1;
+  _era = previous + 1;
+  _pendingResume = snapshot;
+  server.channel.log('收到上一世快照（第 $previous 世）⇒ 就绪后按第 $_era 世续跑');
+}
+
+/// 应用上一世快照：逐个数据根恢复台账（中断轮次收尾、pending 重放）。
+///
+/// 单个数据根失败**不阻断**其余数据根，也不阻断插件启动：续跑是增强，不是前置。
+Future<void> _applyResume(PluginKitServer server) async {
+  final Map<String, dynamic>? snapshot = _pendingResume;
+  _pendingResume = null;
+  if (snapshot == null) return;
+  final List<dynamic> raw =
+      snapshot['runtimes'] as List<dynamic>? ?? const <dynamic>[];
+  int restored = 0;
+  for (final dynamic item in raw) {
+    if (item is! Map) continue;
+    final Map<String, dynamic> entry = <String, dynamic>{
+      for (final MapEntry<dynamic, dynamic> e in item.entries)
+        e.key.toString(): e.value,
+    };
+    final String root = asString(entry['root']);
+    if (root.isEmpty) continue;
+    try {
+      final AgentRuntime runtime = AgentRuntime.forDataDir(root);
+      final InboxResumeReport report = await runtime.resumeSnapshot(entry);
+      restored += 1;
+      server.channel.log('续跑数据根 $root：$report');
+    } catch (error) {
+      server.channel.log('续跑数据根 $root 失败（按冷启动继续）：$error');
+    }
+  }
+  server.channel.log('续跑完成：第 $_era 世，恢复 $restored/${raw.length} 个数据根');
+}
+
+/// 关停 / 挂起前的收尾：先把台账与存储落盘，再让进程退出。
+Future<void> _stopRuntimes() async {
+  for (final AgentRuntime runtime in AgentRuntime.activeRuntimes) {
+    try {
+      await runtime.close();
+    } catch (error) {
+      stderr.writeln('[tree.agent] 关停数据根 ${runtime.paths.root} 失败：$error');
+    }
+  }
+}
 
 Future<void> _onReady(PluginKitServer server) async {
   // 执行站入口：hello 之后插件才能主动向核心下 station/command。
@@ -191,6 +278,9 @@ Future<void> _onReady(PluginKitServer server) async {
       server.channel.log('事件广播站注册失败（前端将收不到流式帧）：$error');
     }
   }
+  // 事件站就绪之后才应用上一世快照：中断轮次的收尾帧（agent_status / 提示）
+  // 必须真的能送到订阅者，而不是在注册前发进虚空。
+  await _applyResume(server);
   // **两路日志都主动写一条**：A1 的验收就是"插件自己的日志能从日志 API 查到"。
   // stderr 进 [stderr] 行，log 通知进 [notify:info] 行（见片 F 的 PluginLogSink）。
   server.channel.log(
