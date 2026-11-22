@@ -14,7 +14,7 @@ import '../ui/models/file_listing.dart';
 import '../ui/models/file_node.dart';
 import '../ui/models/git_status.dart';
 import '../ui/models/session.dart';
-import '../ui/services/message_window.dart' show kInitialDisplayRows;
+import '../ui/services/message_feed.dart' show kInitialDisplayRows;
 import 'service_availability.dart';
 
 /// 流式下载被调用方取消（M8d 下载列表的「取消」按钮）。
@@ -139,8 +139,8 @@ class HistoryPage {
 
   /// 这一页第一条的**全局下标**（0 = 最旧那条）。
   ///
-  /// 窗口（[MessageWindow]）靠它把这一页放进槽位表；滑块的"全局长度"口径也来自
-  /// 同一套下标（用户 2026-10-04：「右侧滑块位置按全局长度算」）。
+  /// 反向窗口（`MessageFeed`）靠它做向上补页的连续性校验；滑块的"全局长度"口径
+  /// 也来自同一套下标（用户 2026-10-04：「右侧滑块位置按全局长度算」）。
   final int offset;
 }
 
@@ -661,10 +661,10 @@ class ApiService {
   /// 拉一份会话的**显示行**末尾段（首屏只热 [kInitialDisplayRows] 条，规格 §3.1.4）。
   ///
   /// 列表端点现在回的就是轻量显示行（preview + 小字段，无 tool_arguments /
-  /// tool_result / usage / attachments 重负载）。**首屏不拉整份会话**：槽位表里
+  /// tool_result / usage / attachments 重负载）。**首屏不拉整份会话**：反向列表里
   /// 全是真的消息时，列表跳到末尾要从下标 0 顺序布局到落点（见
   /// [kInitialDisplayRows] 的说明，现场 7,578 条会话打开即 AppHang），更早的行
-  /// 留给窗口机制（gapsFor 补拉）。
+  /// 留给向上分页（`before=` 单链）。
   static Future<HistoryPage> getConversationDisplayRows(
     String agentId, {
     String sessionId = 'session_default',

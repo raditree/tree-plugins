@@ -4,6 +4,8 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:tree_ui_default/ui/models/message.dart';
 import 'package:tree_ui_default/ui/widgets/message_list.dart';
 
+import 'support/message_feed_test_utils.dart';
+
 /// 流式平滑揭示（_MessageBubble 的 Ticker 时钟）行为测试
 ///
 /// 用户 2026-10-15 报告：生成方一慢，界面更新帧率就跟着掉——旧实现「来一帧画
@@ -164,7 +166,7 @@ class _RevealHarnessState extends State<_RevealHarness> {
     return MaterialApp(
       home: Scaffold(
         body: MessageList(
-          slots: <ChatMessage?>[widget.message],
+          feed: feedOf(<ChatMessage?>[widget.message]),
           revision: _revision,
         ),
       ),

@@ -7,6 +7,8 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:tree_ui_default/ui/models/message.dart';
 import 'package:tree_ui_default/ui/widgets/message_list.dart';
 
+import 'support/message_feed_test_utils.dart';
+
 /// 消息文本选择与复制能力测试
 ///
 /// 验证改造后：
@@ -114,7 +116,7 @@ void main() {
 
   Widget listOf(List<ChatMessage> msgs) => MaterialApp(
         home: Scaffold(
-          body: MessageList(slots: msgs, revision: 0),
+          body: MessageList(feed: feedOf(msgs), revision: 0),
         ),
       );
 

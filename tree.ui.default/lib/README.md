@@ -389,70 +389,51 @@
     历史恢复用量也跳过带标记的消息；这个数字只在它自己的视图里显示（「它的上下文：1200 / 64000 tokens（不并进主 agent
     的统计）」）——临时员工是**另一个 LLM 上下文**，混进来会把主 agent 的读数带偏。
 
-19. **中栏消息流是"按全局下标寻址的窗口"**（[ui/services/message_window.dart](ui/services/message_window.dart)、
-    [ui/widgets/message_list.dart](ui/widgets/message_list.dart)、[ui/widgets/message_scrollbar.dart](ui/widgets/message_scrollbar.dart)，
-    **用户断言 2026-10-04**：「右侧滑块位置按全局长度算，滑到哪加载哪，限制缓存长度，仅缓存窗口附近的消息」
-    「回到底部按钮直接重载入历史」）：
-    ① 整份会话流是一张**槽位表**（下标 0 = 最旧那条），元素为 `null` 表示这一段还没取回来——列表里画成**等高占位槽**
-    （[MessageWindow](ui/services/message_window.dart) 只做放置 / 去重 / 淘汰，纯 Dart 可单测）；表长**只随新消息增长**
-    （加载、淘汰都不改变它）= 滑块不乱跳的根基；
-    ② 列表把**视口坐标**（[MessageWindowCoordinate](ui/services/message_window.dart)：本帧构建到的下标区间 + 全局条数）
-    **每帧**刷给面板与滑块——刷新由**滚动通知**与 itemBuilder 两侧驱动，因为**滚动不重建父组件**（早先只在
-    `build` 里注册一次帧后回调 ⇒ 滚动期间一次都不上报，拇指死在原地；用户 2026-10-03「页面上滚，拇指不动」）；
-    权威区间取自渲染树里 SliverList **这一趟真的布局过**的子项（`childScrollOffset != null`，
-    被 `AutomaticKeepAlive` 留在树里的屏外子项不算），itemBuilder 收集的区间只作兜底；
-    面板按 `GET /api/conversations/{id}?from=<下标>&limit=N` 只补那一段
-    （核心回 `offset` = 这一页第一条的全局下标，见 [server/README.md](../packages/tree_core/lib/src/server/README.md) 不变量 14）——
-    **缺口在视口顶切开**（`splitGapAtViewportTop`：先补"视口及以下"，再补"整段在视口上方"那份）：
-    横跨视口的缺口若整段补下来，视口上方由占位变实会长高、把用户正在读的一段整体推下去；
-    补页 + 淘汰**同一时刻只跑一趟**（反复触发只覆盖"最新坐标"，一趟内的请求串行），视口附近已加载好时
-    第一道 `gapsFor` 就是空 ⇒ 滚动零网络、零 `setState`；**窗口半径 = 51 条**（`kMessageWindowRadius`：
-    页大小 / 视口外多留 / 末尾常驻**三个口径同一个数**，见 [ui/services/message_window.dart](ui/services/message_window.dart)）
-    ——离视口超过 51 条、又不在末尾 51 条内的槽位放回占位（"仅缓存坐标附近的历史，其余均丢弃"），
-    **正在流式 / 正在跑工具的消息永不被淘汰**；**补页量必须 ≤ 保留半径**，否则"刚补回来的一页立刻被淘汰、
-    滑一点又要重补"，同一段内容被网络与布局各空转两遍（用户 2026-10-04：「现在中间页懒加载 +-200 条消息，
-    有点卡，改 +-50 条」——取 **51** 是刻意的怪数：50 在这个仓库里到处都是，51 才能被一次 `grep` 认出来）；
-    补页失败只留着占位槽，下次滑动再试；**只有"服务端说这一段没有"（空页）才记一笔不再空转**（防死循环）——
-    拿到消息却一条都没落位是**下标漂移**（见 ⑦），拉黑会让那个占位槽**永久**卡在两段已加载消息之间
-    （用户 2026-10-11 报的「中栏空行」，切走再切回才好），这种情形退回"重载末尾一段"自愈、**一趟补页最多一次**；
-    ③ 右侧滑块**按全局下标算几何**（第一条的下标 / 全局条数，长度 = 看得见的条数 / 全局条数、有抓得住的下限），
-    拖它 = 跳到该下标并补那一段（原生 `Scrollbar` 跟随"已构建内容的估算范围"，窗口化列表里必然乱跳，故自绘）；
-    **必须显式关掉原生那条**（`ScrollConfiguration(behavior: ScrollConfiguration.of(context).copyWith(scrollbars: false))`，
-    [ui/widgets/message_list.dart](ui/widgets/message_list.dart)）——桌面 ScrollBehavior 会给每个竖向 Scrollable
-    自动包一条原生 `Scrollbar`，不关就与自绘那条叠在同一条 14px 窄带里：一条稳、一条跳（用户 2026-10-03
-    「主对话框的滑块乱跳」就是它；只关滚动条，物理/越界指示/拖拽设备保留，其它面板依赖原生滑块故不做全局改造）；
-    拖拽另有两处硬口径：**按位置反解下标必须是绘制几何的严格逆**（`messageScrollbarIndexAt`；两边各算一套会差
-    `total/(total-visible)` 倍）、**拖拽期间几何输入与拇指位置都钉住**（指针为准、松手再对齐真实坐标）——
-    少了任一条，拇指都会被自己报出去的下标甩到指针前面（长会话约 1%，`total=100` 的短会话可达 33%）；
-    **拇指直接监听坐标**（`ValueListenableBuilder`）：滚动只重绘拇指、不重建列表（"鼠标滚动丝滑"）；
-    落点按**坐标**算（`pixelOffsetForIndex`：以视口第一条为锚点、占位区 88px/条）而不是"下标 × 占位高度"
-    （已加载消息的真实高度各不相同，从 0 开始算会把误差一路累积），松手/点击后再用实测落点
-    **反馈校正 ≤3 次**（`MessageSeekCorrection`，两点割线反推这一带的真实步长；用户一动就放弃，绝不与用户抢）——
-    没有这一步，拇指停在指针那儿、内容却停在别处，松手后拇指只好"回落"
-    （用户 2026-10-03：「松开后拇指回落到底部或顶部，但中间页面不会随其回落」）；
-    滑块能指到的最靠后下标是 `total - 看得见的条数`（"最后一条正好落在视口底" = 贴底），拖到最底下时列表**直达底部**；
-    ④ **「回到底部」= 重载末尾一段**（`resetTail`：窗口换成"末尾页 + 比它新的实时尾巴"）＋直达底部——不再在几千条
-    估算高度里做一次滚动动画（那正是"划不到底"的来源）；实时追加落在末尾，末尾那段常驻所以流式不受影响；
-    ⑤ 定位一条早已被淘汰的消息用 `at=<id>`（取含它的那一段），并把那一页额外钉住不被淘汰（`evict(keepAlso:)`）；
-    ⑥ 面板**上方**补页时按高度差补偿滚动位置（[padAboveStamp] → 布局阶段 `correctPixels`，视口钉在同一段内容上）；
-    ⑦ **页的 `offset` 是权威基准，放置要"两遍搬座"**（[MessageWindow.place](ui/services/message_window.dart)，
-    2026-10-11，用户报告「中栏有空行、切走再切回才好」的修法）：实时帧 `appendTail` 会落在一串尾部占位槽
-    **之后**（本地下标与核心全局下标错位），因此放置**不许**再用"本地已加载的 id"反推基准（那个下标本身
-    就是漂移的），一律以核心回的 `offset` 为准（核心对 `from=<下标>` 回的就是该下标：`start = from.clamp(0, total)`）；
-    一页里"已经在表里但落点不对"的消息必须**先摘旧落点、再按权威下标放置**（两遍）——单遍会把它们整页跳过
-    （返回 0）⇒ 面板拉黑 ⇒ 空行。**目标槽被"非本页"消息占着时仍旧宁可留空**（不覆盖、不丢消息）；
-    `place` 的返回值语义因此是"**落到权威下标上的条数**"（幂等重放同一页也 > 0）；
-    **补偿量必须取"实测高度差"，不得取"滚动范围差"**——这是用户 2026-10-03「触发一次懒加载后抖动非常厉害」
-    那条的根因与修法：懒构建列表未到底时 `maxScrollExtent` 是 `estimateMaxScrollOffset` 的**外推值**
-    （末尾已布局偏移 + 已建子项平均高 × 剩余条数），误差 **∝ 剩余条数**；真机几千条、视口在中段时单帧可差上千像素
-    （实测：补 3 格占位槽 ⇒ 视口偏移 **+6932px**，补 12 格 ⇒ **+87873px**），而 `shiftAbove` 只在补页帧置位
-    ⇒ 噪声恰好只在懒加载那一帧被施加。做法：补页**之前**记下"视口顶那条真消息的**底边**"
-    （= 下一条子项的顶边；取渲染树的 `layoutOffset`——实测逐条累加值，与外推无关；布局期**不读** `.size`，
-    会触发 `size accessed beyond the scope of layout` 断言），布局后取同一探针的差做 `correctPixels`；
-    锚点用**底边**而非顶边，因为紧贴视口顶的那一格**自身往往就是**"占位槽 → 真消息"的那一格，
-    只补它上方长出的部分会把它自己长出的高度推给下面正在读的内容；估算差只作**兜底**，且以"视口高 × 2"**限幅**
-    （宁可不补，也不错补上千像素）。
-    跟随模式下依旧"粘底"（贴住就一直跟着长高走，用户一上滚立刻停手）。
+19. **中栏消息流是"反向 ListView + 向上分页"的连续窗口**（用户 2026-11-22 拍板路线 2：反向列表 +
+    向上分页 + 锚点保持；[ui/services/message_feed.dart](ui/services/message_feed.dart)、
+    [ui/widgets/message_list.dart](ui/widgets/message_list.dart)、
+    [ui/widgets/message_scrollbar.dart](ui/widgets/message_scrollbar.dart)）：
+    ① 列表 `reverse: true` —— **局部下标 0 = 最新一条**，向旧递增；已渲染内容恒为一段**连续**的全局
+    下标区间（不打洞、不画占位槽），全局下标**存在每一行上**（`FeedRow.globalIndex`）：滑块的"位置 /
+    长度"、定位、裁剪全读它，不再由"槽位下标 × 占位高度"估算；
+    ② 更旧的页接在**末尾**（`before=<窗口最旧一条的 id>` 单链，`appendOlder`）：追加后已布局子项的
+    `scrollOffset` 一个像素都不变 ⇒ **零补偿**（旧模型的 `padAboveStamp` / 布局期 `correctPixels` /
+    实测高度差那一层全部退役）；页与本地接不上（下标漂移）⇒ 退成"整窗重载末尾一段"自愈，绝不硬拼
+    两段接不上的内容；补页失败只留哨兵，下次滑动再试；
+    ③ **首屏 200 条**（`kInitialDisplayRows`：几千条的会话从 0 顺序布局会直接 AppHang，现场 7,578 条
+    打开即挂死）；一页 **51 条**（`kMessageWindowRadius`：页大小 / 视口外多留 / 末尾常驻**三个口径
+    同一个数**；用户 2026-10-04「中间页懒加载 +-200 条有点卡，改 +-50 条」——51 这个怪数是刻意的，
+    50 在仓库里到处都是，51 才能被一次 `grep` 认出来）；
+    ④ **只裁旧侧**（`trimOlder` + 面板 `_trimFeed`）：`keepGlobal = 视口最旧可见 - 51`，**展开中的
+    折叠组整段钉住**（取组的 `from`，裁进去会把展开态切掉、整组塌回一行）；裁掉的都在视口上方 ⇒
+    零位移、不重排可见行；窗口上限 `kMessageFeedMaxRows` = 2000 是容量口径，实际每次按"视口 + 51"裁；
+    ⑤ **阅读模式冻结 + 缓冲**（D1）：列表 `pixels > 0`（用户离开尾部）时，实时新消息进尾巴缓冲不下发
+    渲染；流式增量对"视口下方"的行也**不立刻长高**（反向布局里它们一变高就把上方内容整体推走）——
+    积压到那一段进入视口或回到尾部时一次性合并；「回到底部」按钮带**"N 条新消息"角标**（`bufferedCount`）；
+    ⑥ 右侧滑块**按全局下标算几何**：列表每帧上报
+    [MessageWindowCoordinate](ui/services/message_feed.dart)（`first` = 最旧可见、`last` = 最新可见，
+    **升序**上报；`rendered` = 真正画在屏幕上的行数，折叠组整段只画一行却占几十个下标）；长度 = 可见
+    条数 / 全局条数、有抓得住的下限；坐标由**滚动通知**与布局两侧驱动，因为**滚动不重建父组件**
+    （用户 2026-10-03「页面上滚，拇指不动」）；拇指直接监听坐标（`ValueListenableBuilder`）——滚动只
+    重绘拇指、不重建列表；
+    拖它 = 跳到该全局下标：窗口内直接滚，窗口外用 `from=<下标>` 取目标页、重锚后按 id 定位（`at=<id>`
+    口径）；**按位置反解下标必须是绘制几何的严格逆**
+    （[messageScrollbarIndexAt](ui/widgets/message_scrollbar.dart)）、**拖拽期间几何输入与拇指位置都
+    钉住**（指针为准、松手再对齐真实坐标）——少了任一条，拇指都会被自己报出去的下标甩到指针前面；
+    落点用实测反馈校正 ≤3 次（[MessageSeekCorrection](ui/services/message_feed.dart)，用户一动就放弃，
+    绝不与用户抢）；滑块能指到的最靠后下标是 `total - 看得见的条数`；**必须显式关掉原生那条**
+    （`ScrollConfiguration(...copyWith(scrollbars: false))`，
+    [ui/widgets/message_list.dart](ui/widgets/message_list.dart)）——桌面 ScrollBehavior 会给每个竖向
+    Scrollable 自动包一条原生 `Scrollbar`，不关就与自绘那条叠在同一条窄带里：一条稳、一条跳
+    （用户 2026-10-03「主对话框的滑块乱跳」）；
+    ⑦ **折叠组展开 / 收起是单点锚点**（D3，用户 2026-11-22 拍板"被点行顶边固定"）：点击那一刻记下
+    "被点行更旧侧那一行"的 `childScrollOffset` 作基准，布局期按实测增量把 `pixels` 挪同样多 ⇒ 被点行
+    顶边纹丝不动、上方内容零位移。**全局只有这一处补偿**——向上补页、跟随、流式增长在反向列表里
+    天然不位移；
+    ⑧ **「回到底部」**：有缓冲 ⇒ 合并缓冲 + 跳最新端；窗口不在尾部（被裁过 / 被 `at=` 重锚过）⇒
+    重载末尾一段（`resetTail`，落点确定）；`total` 只随新消息与服务端 `total` 增长，裁剪与补页都不改
+    滑块分母（滑块不乱跳的根基）；
+    ⑨ 跟随模式仍是"粘底"：贴住就一直跟着长高走，用户一上滚立刻停手。
 
 20. **「用量」与「核心日志」两块读数都直接读本机文件，路径只能来自握手**（
     [ui/services/usage_log_files.dart](ui/services/usage_log_files.dart)、
@@ -786,8 +767,8 @@ flutter test                 # 仓库根的 test/：组件 + 假核心 HTTP/WS �
 `test/main_page_center_collapse_test.dart`（中栏折叠：让位给侧栏、State 与滚动位置不丢、三栏都收着也不溢出；
 窗口缩窄跨越阈值右栏自动折叠 / 恢复够宽自动展开、用户自己收的不被自动打开）、
 `test/welcome_mark_test.dart`（空态字标：TREE 大写宽字距 w800、主色渐变、HUD 三段线、接进真实中栏空态、加载中不出现）、
-`test/message_list_scroll_test.dart`、`test/message_window_coordinate_test.dart`
-（窗口坐标 / 落点 / 反馈校正 / 缺口切分四条纯函数）、`test/message_scrollbar_test.dart`、`test/tray_service_test.dart`（关闭决策与设置默认值）、
+`test/message_list_scroll_test.dart`、`test/message_feed_coordinate_test.dart`
+（反向窗口坐标 / 落点 / 反馈校正 / 滑块几何四条纯函数）、`test/message_scrollbar_test.dart`、`test/tray_service_test.dart`（关闭决策与设置默认值）、
 `test/close_to_tray_dialog_test.dart`（首次关闭说明框的返回值）、`test/single_instance_test.dart`（锁键/端口纯函数、
 第二个实例被识别并唤起窗口、外人占端口不拦人）、`test/agent_delete_flow_test.dart`（删除闸门的 UI 接线：结构化 409、
 级联重试、只删 TOP 才回落插件作用域）、`test/message_input_test.dart`（输入框：多文件粘贴、草稿按 team+session、
@@ -831,8 +812,8 @@ dispose 发 `terminal_close`、布局变化发 `terminal_resize`、**输入法�
 中英文一个字都打不出来、**左键拖拽选中 + Ctrl+C 复制（有选区时不再发 0x03）**、Ctrl+Shift+C / Ctrl+Insert 复制、
 没选中时 Ctrl+C 仍发 0x03、Ctrl+V / Shift+Insert 粘贴（`\n` → `\r`）、**开了 `?2004` 就包 `ESC[200~…ESC[201~`**、
 右键菜单（没选中时"复制"置灰）、单击清选区、**光标那一格报给平台**（IME 候选窗定位））、
-`test/message_window_test.dart`（消息窗口：按 `offset` 放页并按 id 去重对齐、实时追加落末尾且同 id 原位替换、
-`gapsFor` 只报没加载的连续段、淘汰只留视口附近与末尾且正在流式 / 正在跑工具的不淘汰、`resetTail` 重载末尾一段）、
+`test/message_feed_test.dart`（反向窗口：按 `offset` 落地且最新在前、`before=` 追加在末尾且不改已布局位置、
+连续性校验失败返回 false、阅读期冻结与 `bufferedCount` 缓冲、流式增量积压合并、只裁旧侧、`resetTail` 重载末尾一段）、
 `test/message_scrollbar_test.dart`（右侧滑块几何与交互：位置按**全局下标**算、长度 = 可见条数 / 全局条数并有下限、
 装得下整屏就不画、拖它按落点换算成全局下标回调出去、**反解与绘制严格互逆**（抓拇指顶端/底端反解回来还是那一条）、
 反解单调不减、**拖拽时拇指跟着指针走**（面板把回填下标当真值也一样，旧口径会按 `total/(total-visible)` 领跑）、

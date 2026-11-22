@@ -1,23 +1,16 @@
-// 中栏面板的「补页 / 淘汰」帧级约束（A2 + A3 的**面板侧**证据）。
+// 中栏面板在**反向窗口模型**（路线 2，用户 2026-11-22）下的帧级约束：
 //
-// ① **A2：补页与淘汰不背靠背同帧**
-//    两者都会改内容高度（补页让视口上方/视口里长高；淘汰把远处的真消息换回
-//    88px 占位槽）。挤在同一帧里，列表侧只能看到"净变化"，一次补偿里混进两种信号，
-//    而且淘汰可能把补偿锚点那一格换走（实测退化成估算）。⇒ 淘汰推到补页之后的下一帧。
-//    面板侧只钉「必须发出的信号」；帧级收益（淘汰独占一帧）由列表侧 N7 钉住。
-//    （本文件里不做帧级观察：`_window.slots` 是原地改的，测试读到的永远是"当前内容"
-//     而不是"某一帧构建时的内容"，帧归属会读成一样的。）
-//
-// ② **A3：补页落在视口里/视口下方时也要发补偿信号**
-//    面板故意先补横跨视口顶的 `[first, gap.to)`：紧贴视口顶的那一格往往**自身就是**
-//    被换掉的那一格 ⇒ 它下面已经加载的内容会被整段推走。⇒ 发 `contentShiftStamp`，
-//    列表侧用实测锚点补回来（列表侧断言在 test/message_list_jitter_test.dart N5/N7）。
+// ① 首屏只拉末尾 [kInitialDisplayRows] 条显示行；更早段由**末尾哨兵**触发
+//    `before=` 单链补拉（滑到哪加载哪）；
+// ② 向上补页只追加在窗口末尾 ⇒ 视口像素与可见锚点零位移（不再有
+//    padAboveStamp / contentShiftStamp 那套补偿）；
+// ③ 页与本地窗口接不上（下标漂移）⇒ 整窗重载末尾一段自愈；空页 ⇒ 记一笔不再空转；
+// ④ 热重启 / 兜底轮询要让运行态与末尾页按落库真值重对齐。
 //
 // 面板是静态 ApiService 直连核心的：这里起一个**假核心**（本机 HttpServer，含 WS 升级），
 // 摘掉 flutter_test 的 HttpOverrides 让请求真发出去（与 test/file_editor_test.dart 同一套路）。
 // 真 socket ⇒ 要用 `tester.runAsync` 让 I/O 真的跑起来，再 `pump` 看帧。
-// 历史响应还带一道**闸门**（`closeGate`/`openGate`），这样"补页落地哪一帧"是测试说了算，
-// 帧级断言不靠运气。
+// 历史响应还带一道**闸门**（`closeGate`/`openGate`），这样"补页落地哪一帧"是测试说了算。
 
 import 'dart:async';
 import 'dart:convert';
@@ -30,8 +23,7 @@ import 'package:tree_ui_default/io/legacy_frame_bus.dart';
 import 'package:tree_ui_default/io/websocket_service.dart';
 import 'package:tree_ui_default/ui/models/agent.dart';
 import 'package:tree_ui_default/ui/models/message.dart';
-import 'package:tree_ui_default/ui/services/message_window.dart'
-    show kInitialDisplayRows;
+import 'package:tree_ui_default/ui/services/message_feed.dart';
 import 'package:tree_ui_default/ui/widgets/message_list.dart';
 import 'package:tree_ui_default/ui/widgets/message_panel.dart';
 
@@ -45,7 +37,6 @@ class _FakeCore {
   int total = 3000;
 
   /// 一页多少条（= 面板的 `_historyPageSize`）
-  /// 假核心的一页大小 = 面板的窗口半径（51）：请求带的 limit 优先，这里只做兜底/上限。
   int pageSize = 51;
 
   /// 收到的历史请求查询串（按到达顺序）
@@ -57,7 +48,7 @@ class _FakeCore {
 
   /// 某一页的 id 列表覆盖（`(start, count) → ids`；null / 返回 null = 按 index 生成）。
   ///
-  /// 用途：造「页内 id 都已在窗口里」的**下标漂移**（返回窗口已有的 id 列表），
+  /// 用途：造「页与本地窗口接不上」（返回比 count 少一条的 id 列表），
   /// 或「服务端说这一段没有」（返回空列表）。
   List<String>? Function(int start, int count)? idsFor;
 
@@ -125,10 +116,22 @@ class _FakeCore {
       await _throughGate();
       final int limit = int.tryParse(q['limit'] ?? '') ?? pageSize;
       final int? from = int.tryParse(q['from'] ?? '');
-      final int start = (from ?? (total - limit)).clamp(0, total);
+      final String? before = q['before'];
+      final String? at = q['at'];
+      int start;
+      if (before != null && before.startsWith('m')) {
+        // 向上补页（`before=` 单链）：比它更早的一页，offset + count == before 的下标
+        final int index = int.tryParse(before.substring(1)) ?? total;
+        start = (index - limit).clamp(0, total);
+      } else if (from != null) {
+        start = from.clamp(0, total);
+      } else if (at != null && at.startsWith('m')) {
+        final int index = int.tryParse(at.substring(1)) ?? 0;
+        start = (index - limit ~/ 2).clamp(0, total);
+      } else {
+        start = (total - limit).clamp(0, total);
+      }
       final int count = limit.clamp(0, total - start);
-      // 「下标漂移」用例要的旋钮：让某一页回**任意** id（默认按 index 生成 `m<index>`）。
-      // 传空列表 = "服务端说这一段没有"；传窗口里已有的 id = 页内 id 与本地落点错位。
       final List<String> ids = idsFor?.call(start, count) ??
           <String>[for (int i = 0; i < count; i++) 'm${start + i}'];
       payload = <String, dynamic>{
@@ -203,14 +206,7 @@ void main() {
   MessageList listOf(WidgetTester tester) =>
       tester.widget<MessageList>(find.byType(MessageList));
 
-  /// 这一帧槽位表里已加载的下标集合（补页会 +，淘汰会 -）
-  Set<int> loadedOf(WidgetTester tester) {
-    final List<ChatMessage?> slots = listOf(tester).slots;
-    return <int>{
-      for (int i = 0; i < slots.length; i++)
-        if (slots[i] != null) i,
-    };
-  }
+  MessageFeed feedOfPanel(WidgetTester tester) => listOf(tester).feed;
 
   ScrollPosition positionOf(WidgetTester tester) {
     final Finder list = find
@@ -231,91 +227,89 @@ void main() {
       MaterialApp(home: Scaffold(body: MessagePanel(selectedAgent: agent()))),
     );
     // 会话列表 + 首屏显示行 = 两趟真 I/O，多飞几轮再断言
-    // （面板的补页可能连发几页，轮次给足）
     await flyIO(tester, rounds: rounds);
   }
 
-  testWidgets('前置事实：首屏只拉末尾一段显示行（limit=200），更早段交给窗口补拉',
+  List<String> beforeQueries() => <String>[
+        for (final String q in core.queries)
+          if (q.contains('before=')) q,
+      ];
+
+  testWidgets('首屏只拉末尾一段显示行（limit=200），更早段由末尾哨兵用 before= 补拉',
       (WidgetTester tester) async {
     // 规格 §3.1.4（现场 AppHang 后的口径）：首屏**只热末尾一段**轻量显示行，
-    // 不把整份会话装进槽位表——真消息铺满槽位时，列表贴底/跳转要从下标 0
-    // 顺序布局几千条，主线程会被占死。更早段滑到哪补哪，离得远淘汰回 88px 占位。
+    // 不把整份会话装进窗口——真消息铺满时列表要从下标 0 顺序布局几千条。
     await pumpPanel(tester);
-    final Set<int> loaded = loadedOf(tester);
-    expect(loaded.length, lessThanOrEqualTo(kInitialDisplayRows),
-        reason: '首屏最多只热末尾一段（$kInitialDisplayRows），实际 ${loaded.length} 条');
-    expect(loaded.length, greaterThan(0), reason: '末尾一段要落地（否则首屏是空的）');
-    expect(loaded.contains(core.total - 1), isTrue, reason: '末尾那一条在窗口里');
+    final MessageFeed feed = feedOfPanel(tester);
+    expect(feed.rows.length, lessThanOrEqualTo(kInitialDisplayRows),
+        reason: '首屏最多只热末尾一段（$kInitialDisplayRows）');
+    expect(feed.rows.length, greaterThan(0), reason: '末尾一段要落地');
+    expect(feed.newestIndex, core.total - 1, reason: '末尾那一条在窗口里');
     expect(core.queries.first, contains('limit=$kInitialDisplayRows'),
         reason: '首屏请求形状：只拉末尾常量级一段');
-    expect(core.queries.first, isNot(contains('from=')),
-        reason: '首屏问的是"末尾一段"（不带 from）');
-    final int queriesAfterLoad = core.queries.length;
-    // 滑到中段：那一段本来就是占位槽 ⇒ 按缺口补页（from=），不会把整份会话一次装进来
+    expect(core.queries.first, isNot(contains('from=')));
+    expect(core.queries.first, isNot(contains('before=')));
+
+    final int rowsBefore = feed.rows.length;
     final ScrollPosition pos = positionOf(tester);
-    pos.jumpTo(pos.maxScrollExtent * 0.5);
+    pos.jumpTo(pos.maxScrollExtent); // 滑到已加载窗口的最旧端 ⇒ 哨兵进视口
     await tester.pump();
     await flyIO(tester, rounds: 4);
-    expect(core.queries.length, greaterThan(queriesAfterLoad),
-        reason: '更早段是占位槽 ⇒ 滑过去要按缺口补页');
-    expect(loadedOf(tester).length, lessThan(core.total),
-        reason: '长会话不许整段常驻（离视口远的槽位要淘汰回占位）');
+
+    expect(beforeQueries(), isNotEmpty,
+        reason: '更早段由末尾哨兵的 before= 单链补拉');
+    expect(feed.rows.length, greaterThan(rowsBefore));
+    expect(feed.rows.length, lessThan(core.total),
+        reason: '一次只补一页，不许把整份会话装进来');
     core.closeGate();
     await closePanel(tester);
   });
 
-  testWidgets('A3：补页落在视口里/视口下方时，面板要发补偿信号',
-      (WidgetTester tester) async {
-    // 首屏只热末尾一段（规格 §3.1.4）：造一条远长于它的会话
+  testWidgets('向上补页：视口像素与最旧一条的屏幕位置零位移', (WidgetTester tester) async {
     core.total = 12000;
     await pumpPanel(tester, rounds: 24);
-    core.closeGate();
+    final MessageFeed feed = feedOfPanel(tester);
     final ScrollPosition pos = positionOf(tester);
 
-    // 视口搬到首屏段之前的**更早段**（首屏只装了末尾 [kInitialDisplayRows] 条，
-    // 更早的是占位槽）：缺口从视口顶开始 ⇒ 补页**落在视口里**。
-    pos.jumpTo(0);
-    await tester.pump();
-    await flyIO(tester, rounds: 2);
+    pos.jumpTo(pos.maxScrollExtent);
+    await tester.pumpAndSettle();
+    final int anchorIndex = feed.oldestIndex;
+    final double pixelsBefore = pos.pixels;
+    final double dyBefore = tester
+        .getTopLeft(find.text('第 $anchorIndex 条').first)
+        .dy;
+
+    core.closeGate();
+    await flyIO(tester, rounds: 2); // 请求悬着
     core.openGate();
+    await until(tester, () => feed.oldestIndex < anchorIndex);
+    await tester.pumpAndSettle();
 
-    // 逐帧看：**补页那一帧**（有新槽位进来）里 contentShiftStamp 有没有动。
-    // 只认"同一帧里既补了页、又发了这个信号"——这样把它和"淘汰帧自带的那次信号"区分开。
-    bool anyAdded = false;
-    bool fillWithSignal = false;
-    final List<String> log = <String>[];
-    Set<int> prev = loadedOf(tester);
-    for (int frame = 0; frame < 8; frame++) {
-      final int shiftAtStart = listOf(tester).contentShiftStamp;
-      await flyIO(tester, rounds: 1);
-      final Set<int> now = loadedOf(tester);
-      final int added = now.difference(prev).length;
-      final MessageList w = listOf(tester);
-      log.add('f$frame +$added loaded=${now.length} '
-          'pad=${w.padAboveStamp} shift=${w.contentShiftStamp}');
-      if (added > 0) anyAdded = true;
-      if (added > 0 && w.contentShiftStamp != shiftAtStart) fillWithSignal = true;
-      prev = now;
-    }
-    // ignore: avoid_print
-    print('PANEL A3 逐帧: ${log.join(' | ')}');
-    expect(anyAdded, isTrue, reason: '测试前提：这一趟确实补了页：$log');
-    expect(fillWithSignal, isTrue,
-        reason: '补页落在视口里/视口下方的那一帧没有 contentShiftStamp 变化 ⇒ '
-            '用户正在读的那一段会被整段推走（A3）：$log');
+    expect(pos.pixels, closeTo(pixelsBefore, 0.5),
+        reason: '旧页只追加在窗口末尾：不需要也不允许补偿滚动位置');
+    final double dyAfter = tester
+        .getTopLeft(find.text('第 $anchorIndex 条').first)
+        .dy;
+    expect((dyAfter - dyBefore).abs(), lessThan(1.0),
+        reason: '锚点被推走了：before=$dyBefore after=$dyAfter');
 
+    core.closeGate();
     await closePanel(tester);
   });
 
   // 热重启自愈：重启发生在生成轮次中间时，`tool_end` 可能一条都没到 UI
   // （旧一世已退出、新一世的事件站订阅还没接上）。`plugin.state` → `plugin_state`
   // 帧就是「新一世已就绪」的信号：运行态与末尾页都要按落库真值重对齐一次。
-  testWidgets('plugin_state（tree.agent ready）⇒ 运行态对齐 + 末尾页原地换成本地落库版本',
+  testWidgets('plugin_state（tree.agent ready）⇒ 末尾页原地换成本地落库版本',
       (WidgetTester tester) async {
     core.total = 300;
     await pumpPanel(tester, rounds: 8);
     final int queriesBefore = core.queries.length;
-    final ChatMessage? before = listOf(tester).slots[core.total - 1];
+    final MessageFeed feed = feedOfPanel(tester);
+    // 真 socket 的完成轮次不可预知（并行跑全量时 8 轮可能还没落地）：等末尾段到位再取前提
+    await until(tester, () => feed.newestIndex == core.total - 1);
+    final int newest = feed.newestIndex;
+    final ChatMessage? before = feed.byId('m$newest');
     expect(before, isNotNull, reason: '测试前提：末尾那一条已加载');
 
     LegacyFrameBus.emit(<String, dynamic>{
@@ -330,14 +324,15 @@ void main() {
         reason: 'ready ⇒ 末尾页要重拉一次（丢失的 tool_end 只能从落库历史恢复）');
     await until(
       tester,
-      () => !identical(listOf(tester).slots[core.total - 1], before),
+      () => !identical(feed.byId('m$newest'), before),
     );
-    final ChatMessage? after = listOf(tester).slots[core.total - 1];
+    final ChatMessage? after = feed.byId('m$newest');
     expect(after, isNotNull);
     expect(identical(before, after), isFalse,
         reason: '同一 id 要被落库版本顶掉（工具卡从「执行中」恢复成结束态）');
-    expect(listOf(tester).slots.length, greaterThanOrEqualTo(core.total),
-        reason: '原地合并：不许整表作废、也不许多出重复卡片');
+    expect(feed.rows.length, lessThanOrEqualTo(kInitialDisplayRows),
+        reason: '原地合并：不许整窗膨胀、也不许多出重复卡片');
+    expect(feed.newestIndex, core.total - 1);
     await closePanel(tester);
   });
 
@@ -366,65 +361,45 @@ void main() {
     await closePanel(tester);
   });
 
-  // 用户 2026-10-11 报的「中栏空行」：两段已加载消息之间夹着一条 88px 占位槽，切走再切回才好。
-  // 面板侧的那一环是 `_fillWindow` 对 `place` 返回值 `0` 的处置 —— 必须**分两种成因**：
-  //   · 页内 id 都已在窗口里（下标漂移）⇒ 不许整页跳过、**不许拉黑**（否则那个占位槽永久卡住）；
-  //   · 服务端说这一段没有（空页）⇒ 记一笔别再空转（防死循环），这条老口径不能被削掉。
-  testWidgets('下标漂移：页内 id 都已在窗口里时，要搬到权威下标且**不**拉黑（缺口真被填上）',
+  testWidgets('补页与本地窗口接不上（下标漂移）⇒ 整窗重载末尾一段自愈',
       (WidgetTester tester) async {
-    // 首屏只热末尾一段，更早段都是"可问"的占位槽
     core.total = 12000;
     await pumpPanel(tester, rounds: 24);
-    // 首屏段 = 最近 [kInitialDisplayRows] 条显示行（起点 tailStart），更早段全是占位
+    final MessageFeed feed = feedOfPanel(tester);
     final int tailStart = core.total - kInitialDisplayRows;
-    final List<String> tailIds = <String>[
-      for (int i = tailStart; i < core.total; i++) 'm$i',
-    ];
-    // 所有"更早段缺口页"都回**已经在窗口里**的那批 id（缓存段的头部几条）——
-    // 这就是漂移：页内 id 与"缺口那一段"对不上，老实现会一条都不放（`place`
-    // 返回 0 ⇒ 拉黑 ⇒ 永远留空）。
-    core.idsFor = (int start, int count) =>
-        start < tailStart ? tailIds.take(count).toList() : null;
+    expect(feed.newestIndex, core.total - 1);
+    expect(feed.oldestIndex, greaterThanOrEqualTo(tailStart),
+        reason: '首屏窗口落在末尾一段内（随后按"视口外多留一页"裁过旧侧）');
+
+    // 所有"更早段"（一页 51 条那种）都少回一条 ⇒ offset + 条数 != 本地最旧下标
+    // ⇒ appendOlder 失败（首屏那种 200 条的请求不受影响）
+    core.idsFor = (int start, int count) => count < kInitialDisplayRows
+        ? <String>[for (int i = 0; i < count - 1; i++) 'm${start + i}']
+        : null;
     core.closeGate();
     final ScrollPosition pos = positionOf(tester);
-    pos.jumpTo(0); // 视口搬进未缓存的更早段 ⇒ 缺口出现
+    pos.jumpTo(pos.maxScrollExtent);
     await tester.pump();
     await flyIO(tester, rounds: 2);
     core.openGate();
 
-    /// 缺口请求的 `from=`（升序）。
-    List<int> gapFroms() => <int>[
-      for (final String q in core.queries)
-        if (q.contains('from='))
-          int.tryParse(q.split('from=').last.split('&').first) ?? -1,
-    ].where((int f) => f >= 0).toList();
+    /// 首屏那种"末尾一段"请求（limit=200、不带 before/from）出现了几次。
+    int tailQueries() => core.queries
+        .where((String q) =>
+            q.contains('limit=$kInitialDisplayRows') &&
+            !q.contains('before=') &&
+            !q.contains('from='))
+        .length;
 
-    // **逐帧**看：补页那一帧里，"被请求过的那一段"必须真的有槽位被填上。
-    // 不逐帧看会误判 —— 更靠后的帧里，离视口超过半径的槽位会被**淘汰**回占位（那是正常语义）。
-    final Set<String> tailIdSet = tailIds.toSet();
-    bool filledRequested = false;
-    int moved = 0;
-    for (int frame = 0; frame < 12; frame++) {
-      await flyIO(tester, rounds: 1);
-      final List<ChatMessage?> now = listOf(tester).slots;
-      for (final int from in gapFroms().toSet()) {
-        if (from < now.length && now[from] != null) filledRequested = true;
-      }
-      for (int i = 0; i < now.length; i++) {
-        final String? id = now[i]?.id;
-        if (id != null && tailIdSet.contains(id) && i < tailStart) moved++;
-      }
-    }
-    final List<int> asked = gapFroms();
-    // ignore: avoid_print
-    print('PANEL 漂移: 缺口请求 ${asked.toSet().toList()}（共 ${asked.length} 次）'
-        ' 被搬到权威下标的帧次=$moved 缺口被填上=$filledRequested');
-    expect(asked, isNotEmpty, reason: '测试前提：这一趟确实问过缺口');
-    expect(moved, greaterThan(0),
-        reason: '漂移的 id 必须落到权威下标上（老实现整页跳过 ⇒ 一条都不动）');
-    expect(filledRequested, isTrue,
-        reason: '被请求过的那一段必须真的被填上 —— 老实现里 place 返回 0 ⇒ 起点被拉黑 ⇒ '
-            '永远留空（用户看到的空行）');
+    final int tailBefore = tailQueries();
+    await until(tester, () => tailQueries() > tailBefore);
+    expect(tailQueries(), greaterThan(tailBefore),
+        reason: '接不上 ⇒ 退到确定路径：整窗重载末尾一段');
+    await until(tester, () => feed.newestIndex == core.total - 1);
+    // 重载之后：窗口回到末尾一页（随后按"视口外多留一页"裁掉旧侧）
+    expect(feed.newestIndex, core.total - 1);
+    expect(feed.rows.length, lessThanOrEqualTo(kInitialDisplayRows));
+    expect(feed.oldestIndex, greaterThanOrEqualTo(tailStart));
 
     core.idsFor = null;
     core.closeGate();
@@ -433,39 +408,34 @@ void main() {
 
   testWidgets('空页（服务端说这里没有）⇒ 记一笔不再空转（防死循环这条不许被削掉）',
       (WidgetTester tester) async {
-    // 首屏只热末尾一段 ⇒ 更早段都是"可问"的占位槽
     core.total = 12000;
     await pumpPanel(tester, rounds: 24);
+    final MessageFeed feed = feedOfPanel(tester);
     core.idsFor = (int start, int count) => <String>[]; // 所有补页都回"这一段没有"
     core.closeGate();
     final ScrollPosition pos = positionOf(tester);
-    pos.jumpTo(0); // 视口搬进未缓存的更早段 ⇒ 会问 from=
+    pos.jumpTo(pos.maxScrollExtent);
     await tester.pump();
     await flyIO(tester, rounds: 2);
     core.openGate();
     await flyIO(tester, rounds: 8);
 
-    List<int> gapFroms() => <int>[
-      for (final String q in core.queries)
-        if (q.contains('from='))
-          int.tryParse(q.split('from=').last.split('&').first) ?? -1,
-    ].where((int f) => f >= 0).toList();
+    final List<String> asked = beforeQueries();
+    expect(asked, isNotEmpty, reason: '测试前提：确实问过更早的一页');
+    expect(feed.exhausted, isTrue, reason: '空页 = 更旧的方向到头');
 
-    final List<int> before = gapFroms();
-    expect(before, isNotEmpty, reason: '测试前提：确实问过缺口');
-
-    // 视口**不动**，只多跑几帧：被拉黑的那几个起点不该再被问第二次
-    // （不动的视口是刻意的：不引入"移动导致缺口切分点变化"这个干扰项）。
+    // 视口**不动**，只多跑几帧：同一个 before 不该再被问第二次
     await flyIO(tester, rounds: 16);
-    final List<int> after = gapFroms();
-    final List<int> repeated = <int>[
-      for (final int f in before.toSet())
-        if (after.where((int x) => x == f).length > 1) f,
+    final Map<String, int> counts = <String, int>{};
+    for (final String q in beforeQueries()) {
+      counts[q] = (counts[q] ?? 0) + 1;
+    }
+    final List<String> repeated = <String>[
+      for (final MapEntry<String, int> e in counts.entries)
+        if (e.value > 1) e.key,
     ];
-    // ignore: avoid_print
-    print('PANEL 空页: 第一趟=$before 全部=${after.length} 次 被重复问=$repeated');
     expect(repeated, isEmpty,
-        reason: '空页的那几个起点必须记一笔不再空转（否则每帧都在问同一个必然为空的缺口）');
+        reason: '空页之后 must stop：$repeated（否则每帧都在问同一个必然为空的页）');
 
     core.idsFor = null;
     core.closeGate();

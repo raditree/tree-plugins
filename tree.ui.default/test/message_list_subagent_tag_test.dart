@@ -4,6 +4,8 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:tree_ui_default/ui/models/message.dart';
 import 'package:tree_ui_default/ui/widgets/message_list.dart';
 
+import 'support/message_feed_test_utils.dart';
+
 /// 临时员工（subagent）消息在中栏一行式消息流里的**标记**（用户 2026-10-04 之后的前端口径）：
 ///
 /// 核心把临时员工的话与工具调用都写进**会话主人**的消息流（`agent_id` 仍是主人，
@@ -36,7 +38,7 @@ void main() {
         body: SizedBox(
           width: 500,
           height: 700,
-          child: MessageList(slots: messages),
+          child: MessageList(feed: feedOf(messages)),
         ),
       ),
     ));

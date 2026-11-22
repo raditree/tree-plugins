@@ -24,6 +24,7 @@ import 'package:tree_ui_default/io/api_service.dart';
 import 'package:tree_ui_default/io/websocket_service.dart';
 import 'package:tree_ui_default/ui/models/agent.dart';
 import 'package:tree_ui_default/ui/models/message.dart';
+import 'package:tree_ui_default/ui/services/message_feed.dart';
 import 'package:tree_ui_default/ui/widgets/message_list.dart';
 import 'package:tree_ui_default/ui/widgets/message_panel.dart';
 
@@ -176,13 +177,9 @@ void main() {
   MessageList listOf(WidgetTester tester) =>
       tester.widget<MessageList>(find.byType(MessageList));
 
-  /// 按 id 在当前窗口的槽位表里找消息（找不到 = null）。
-  ChatMessage? slotById(WidgetTester tester, String id) {
-    for (final ChatMessage? m in listOf(tester).slots) {
-      if (m?.id == id) return m;
-    }
-    return null;
-  }
+  /// 按 id 在当前反向窗口里找消息（找不到 = null）。
+  ChatMessage? slotById(WidgetTester tester, String id) =>
+      listOf(tester).feed.byId(id);
 
   Map<String, dynamic> envelope(String type, Map<String, dynamic> rest) =>
       <String, dynamic>{
@@ -235,9 +232,9 @@ void main() {
     expect(back2, isNotNull, reason: '运行中的工具卡在重切回来后消失');
     expect(back2!.toolRunning, isTrue);
     // 接回的位置：在末尾页（total=3000）之后——在途段就是最新的一截
-    final List<ChatMessage?> slots = listOf(tester).slots;
-    expect(slots.indexWhere((ChatMessage? m) => m?.id == 'live1'),
-        greaterThan(slots.indexWhere((ChatMessage? m) => m?.id == 'm2999')));
+    final MessageFeed feed = listOf(tester).feed;
+    expect(feed.indexOfId('live1'), lessThan(feed.indexOfId('m2999')),
+        reason: '反向窗口里下标越小越新：在途段应排在本轮末尾页之后');
 
     // ⑤ 收尾帧打进**窗口里的原对象**：封口 / 结果回填都落在界面上那条
     core.send(envelope('msg_end', <String, dynamic>{'id': 'live1'}));

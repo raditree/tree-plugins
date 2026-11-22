@@ -1,12 +1,11 @@
 import 'package:flutter_test/flutter_test.dart';
 
-import 'package:tree_ui_default/ui/services/message_window.dart';
+import 'package:tree_ui_default/ui/services/message_feed.dart';
 
-/// 中栏窗口坐标（用户 2026-10-03：「计算当前窗口在整个历史中的坐标，右侧拇指位置按坐标计算」）：
-/// - [MessageWindowCoordinate]：视口在整份历史里的坐标（滑块几何 + 补页/淘汰的唯一口径）；
-/// - [pixelOffsetForIndex]：坐标 → 滚动像素（以视口第一条为锚点，占位区 88px/条）；
-/// - [MessageSeekCorrection]：拖拽落点的反馈校正（占位区精确、已加载区靠观测收误差）；
-/// - [splitGapAtViewportTop]：缺口横跨视口顶时切开（否则上方长高会把视口推走）。
+/// 反向窗口的**坐标与落点校正**（滑块几何 / 拖拽落点共用的纯逻辑）。
+///
+/// 旧模型里的 `pixelOffsetForIndex` 与 `splitGapAtViewportTop` 已随槽位表删除：
+/// 新模型不再估算"占位区像素"，也不存在需要按视口顶切开的缺口。
 void main() {
   group('MessageWindowCoordinate', () {
     test('未知坐标：视口条数为 0，不指任何下标', () {
@@ -29,6 +28,17 @@ void main() {
       expect(c.containsIndex(89), isFalse);
     });
 
+    test('rendered 优先于下标跨度（折叠组整段只画一行）', () {
+      const MessageWindowCoordinate c = MessageWindowCoordinate(
+        first: 0,
+        last: 99,
+        total: 1000,
+        rendered: 12,
+      );
+      expect(c.visible, 12);
+      expect(c.lastSeekable, 988);
+    });
+
     test('总条数比视口还小时：lastSeekable 夹在表内', () {
       const MessageWindowCoordinate c = MessageWindowCoordinate(
         first: 0,
@@ -38,11 +48,12 @@ void main() {
       expect(c.lastSeekable, 0);
     });
 
-    test('相等性按三个字段（去重上报靠它）', () {
+    test('相等性按四个字段（滚动方向不参与，去重上报靠它）', () {
       const MessageWindowCoordinate a = MessageWindowCoordinate(
         first: 1,
         last: 5,
         total: 10,
+        scrollDirection: 1,
       );
       expect(
         a,
@@ -52,55 +63,15 @@ void main() {
         a == const MessageWindowCoordinate(first: 1, last: 6, total: 10),
         isFalse,
       );
-    });
-  });
-
-  group('pixelOffsetForIndex（坐标 → 像素）', () {
-    const MessageWindowCoordinate at = MessageWindowCoordinate(
-      first: 100,
-      last: 110,
-      total: 1000,
-    );
-
-    test('以视口第一条为锚点：往更早的下标走 = 减去步长', () {
       expect(
-        pixelOffsetForIndex(
-          index: 100,
-          at: at,
-          anchorPixels: 8800,
-          step: 88,
-        ),
-        8800,
-      );
-      expect(
-        pixelOffsetForIndex(
-          index: 50,
-          at: at,
-          anchorPixels: 8800,
-          step: 88,
-        ),
-        8800 - 50 * 88,
-      );
-      expect(
-        pixelOffsetForIndex(
-          index: 120,
-          at: at,
-          anchorPixels: 8800,
-          step: 88,
-        ),
-        8800 + 20 * 88,
-      );
-    });
-
-    test('坐标未知时退回朴素的 下标 × 步长', () {
-      expect(
-        pixelOffsetForIndex(
-          index: 300,
-          at: MessageWindowCoordinate.unknown,
-          anchorPixels: 12345,
-          step: 88,
-        ),
-        300 * 88,
+        a ==
+            const MessageWindowCoordinate(
+              first: 1,
+              last: 5,
+              total: 10,
+              rendered: 4,
+            ),
+        isFalse,
       );
     });
   });
@@ -125,7 +96,7 @@ void main() {
 
     test('步长估错时：用两点反推真实步长（已加载区 ≈ 真实高度）', () {
       final MessageSeekCorrection c = MessageSeekCorrection(target: 500, step: 88);
-      // 第一次：按 88/条 估，跳过去只落到 470（真实步长 150/条）
+      // 第一次：按 88/条 估，跳过去只落到 400（真实步长更大）
       final double? first = c.observe(landed: 400, pixels: 35200);
       expect(first, 35200 + 100 * 88);
       // 观测到"请求 44000 却落在 470" ⇒ 反推真实步长 (44000-35200)/(470-400) = 125.7
@@ -155,40 +126,6 @@ void main() {
       expect(c.observe(landed: 300, pixels: 44000), isNull, reason: '第三次不再跳');
       expect(c.attempts, 2);
       expect(c.finished, isTrue);
-    });
-  });
-
-  group('splitGapAtViewportTop（缺口按视口顶切开）', () {
-    test('缺口横跨视口顶：先补视口及以下，再补视口上方', () {
-      expect(
-        splitGapAtViewportTop(const MessageRange(300, 721), 500),
-        <MessageRange>[
-          const MessageRange(500, 721),
-          const MessageRange(300, 500),
-        ],
-      );
-    });
-
-    test('整段在视口上方 / 下方 / 与视口顶重合：不切', () {
-      expect(
-        splitGapAtViewportTop(const MessageRange(100, 500), 500),
-        <MessageRange>[const MessageRange(100, 500)],
-      );
-      expect(
-        splitGapAtViewportTop(const MessageRange(600, 900), 500),
-        <MessageRange>[const MessageRange(600, 900)],
-      );
-      expect(
-        splitGapAtViewportTop(const MessageRange(500, 900), 500),
-        <MessageRange>[const MessageRange(500, 900)],
-      );
-    });
-
-    test('空缺口：丢掉（不产出空请求）', () {
-      expect(
-        splitGapAtViewportTop(const MessageRange(5, 5), 3),
-        isEmpty,
-      );
     });
   });
 }

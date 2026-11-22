@@ -5,8 +5,8 @@ import 'package:flutter/material.dart';
 import '../app_radius.dart';
 import '../models/agent.dart';
 import '../models/message.dart';
+import '../services/message_feed.dart';
 import '../services/model_pool.dart';
-import '../services/message_window.dart' show kInitialDisplayRows;
 import '../services/teammates_view.dart';
 import '../../io/api_service.dart';
 import '../../io/legacy_frame_bus.dart';
@@ -488,7 +488,7 @@ class TeammateDetailPage extends StatefulWidget {
 
 class _TeammateDetailPageState extends State<TeammateDetailPage> {
   final WebSocketService _webSocket = WebSocketService();
-  final List<ChatMessage> _liveMessages = <ChatMessage>[];
+  final MessageFeed _feed = MessageFeed();
   int _scrollRevision = 0;
   bool _wsConnected = false;
   String? _selectedTab = 'progress';
@@ -659,10 +659,13 @@ class _TeammateDetailPageState extends State<TeammateDetailPage> {
             );
       if (!mounted) return;
       setState(() {
-        _liveMessages.clear();
-        for (final Map<String, dynamic> item in page.messages) {
-          _liveMessages.add(ChatMessage.fromJson(item));
-        }
+        _feed.resetTail(
+          offset: page.offset,
+          total: page.total,
+          messages: page.messages
+              .map(ChatMessage.fromJson)
+              .toList(growable: false),
+        );
         // 定位导航：历史加载后直接触发 MessageList 定位滚动（而非滚底，
         // 避免「先滚底再跳位」的闪烁）；否则按原逻辑滚动到底部
         if (target != null && target.isNotEmpty) {
@@ -710,23 +713,21 @@ class _TeammateDetailPageState extends State<TeammateDetailPage> {
       );
       if (message.id.isEmpty) return;
       setState(() {
-        _liveMessages.add(message);
+        _feed.appendTail(message);
         _scrollRevision++;
       });
     } else if (type == 'msg_chunk') {
-      final int idx =
-          _liveMessages.indexWhere((ChatMessage m) => m.id == data['id']);
-      if (idx >= 0) {
+      final String id = (data['id'] as String?) ?? '';
+      if (_feed.containsId(id)) {
         setState(() {
-          _liveMessages[idx].content += (data['chunk'] as String?) ?? '';
+          _feed.appendChunk(id, (data['chunk'] as String?) ?? '');
         });
       }
     } else if (type == 'msg_end') {
-      final int idx =
-          _liveMessages.indexWhere((ChatMessage m) => m.id == data['id']);
-      if (idx >= 0) {
+      final ChatMessage? target = _feed.byId((data['id'] as String?) ?? '');
+      if (target != null) {
         setState(() {
-          _liveMessages[idx].isStreaming = false;
+          target.isStreaming = false;
           _scrollRevision++;
         });
       }
@@ -736,7 +737,7 @@ class _TeammateDetailPageState extends State<TeammateDetailPage> {
       final Map<String, dynamic>? args =
           (data['arguments'] as Map<String, dynamic>?)?.cast<String, dynamic>();
       setState(() {
-        _liveMessages.add(ChatMessage(
+        _feed.appendTail(ChatMessage(
           id: id,
           role: 'agent',
           content: '',
@@ -752,12 +753,11 @@ class _TeammateDetailPageState extends State<TeammateDetailPage> {
         _scrollRevision++;
       });
     } else if (type == 'tool_end') {
-      final int idx =
-          _liveMessages.indexWhere((ChatMessage m) => m.id == data['id']);
-      if (idx >= 0) {
+      final ChatMessage? target = _feed.byId((data['id'] as String?) ?? '');
+      if (target != null) {
         setState(() {
-          _liveMessages[idx].toolRunning = false;
-          _liveMessages[idx].toolResult = (data['result'] as String?) ?? '';
+          target.toolRunning = false;
+          target.toolResult = (data['result'] as String?) ?? '';
         });
       }
     } else if (type == 'agent_status') {
@@ -979,9 +979,8 @@ class _TeammateDetailPageState extends State<TeammateDetailPage> {
         return MessageList(
           // 现代卡片顶部身份条：成员名（空则退回 TREE）
           assistantName: (_member['name'] as String? ?? '').trim(),
-          // 成员窗口是"实时流"（末尾一段 + 增量），不接窗口化补页：
-          // 历史只在末尾一段（或定位目标那一段）内展示
-          slots: _liveMessages,
+          // 成员窗口是"实时流"（末尾一段 + 增量），不接向上分页
+          feed: _feed,
           revision: _scrollRevision,
           scrollToMessageId: _scrollToMessageId,
           scrollToRevision: _scrollToRevision,
@@ -1382,7 +1381,7 @@ class _TeammateDetailPageState extends State<TeammateDetailPage> {
     if (text.isEmpty) return;
     // 本地追加一条"我 -> 成员"的记录
     setState(() {
-      _liveMessages.add(ChatMessage(
+      _feed.appendTail(ChatMessage(
         id: 'user_${DateTime.now().millisecondsSinceEpoch}',
         role: 'user',
         content: text,

@@ -6,6 +6,8 @@ import 'package:tree_ui_default/ui/theme_service.dart';
 import 'package:tree_ui_default/ui/widgets/message_list.dart';
 import 'package:tree_ui_default/ui/widgets/welcome_mark.dart';
 
+import 'support/message_feed_test_utils.dart';
+
 /// 中栏空态标识（**用户 2026-10-04 定稿「C7」**）的回归测试。
 ///
 /// 口径：主题色的**纯样式**字标——TREE 大写宽字距 w800 + 主色渐变 + HUD 三段线 +
@@ -94,8 +96,8 @@ void main() {
 
   testWidgets('⑥ 接进真实中栏空态：空表 + 加载完 ⇒ 显示的就是它',
       (WidgetTester tester) async {
-    await tester.pumpWidget(const MaterialApp(
-      home: Scaffold(body: MessageList(slots: <ChatMessage?>[])),
+    await tester.pumpWidget(MaterialApp(
+      home: Scaffold(body: MessageList(feed: feedOf(const <ChatMessage?>[]))),
     ));
     await tester.pump();
 
@@ -105,9 +107,9 @@ void main() {
   });
 
   testWidgets('⑦ 加载中不显示它（渲染骨架，不闪空态）', (WidgetTester tester) async {
-    await tester.pumpWidget(const MaterialApp(
+    await tester.pumpWidget(MaterialApp(
       home: Scaffold(
-        body: MessageList(slots: <ChatMessage?>[], loading: true),
+        body: MessageList(feed: feedOf(const <ChatMessage?>[]), loading: true),
       ),
     ));
     await tester.pump();

@@ -1,0 +1,488 @@
+/// 中栏消息流的**反向窗口模型**（路线 2，用户 2026-11-22 拍板）。
+///
+/// 与旧的「全局槽位表」的区别（旧模型见 `docs/scroll-model-rewrite-recon.md` §1）：
+///
+/// - 列表是 `reverse: true`，**局部下标 0 = 最新一条**；`rows[i]` 向旧递增；
+/// - 已渲染内容恒为一段**连续**的全局下标区间（不打洞、不画占位槽）；
+/// - 更旧的页只追加在 `rows` 末尾 ⇒ 已布局子项的 `scrollOffset` 不变，**零补偿**；
+/// - 全局下标**存在每一行上**（[FeedRow.globalIndex]），滑块的"位置/长度"、定位、
+///   裁剪都读它，不再由"槽位下标 × 占位高度"估算；
+/// - 阅读模式（列表 `pixels > 0`）下尾巴被**冻结**：新消息、视口下方的增量先进
+///   缓冲，回到尾部时一次性合并——否则它们会把正在读的那一段顶走。
+///
+/// 这个类只是**模型**：不做 IO、不碰 Widget；单测直接钉在它上面
+/// （见 `test/message_feed_test.dart`）。
+library;
+
+import 'dart:math' as math;
+
+import 'package:flutter/foundation.dart';
+
+import '../models/message.dart';
+
+/// 一段连续的下标区间：`[from, to)`（左闭右开，与 `sublist` 同口径）。
+@immutable
+class MessageRange {
+  const MessageRange(this.from, this.to);
+
+  final int from;
+  final int to;
+
+  bool get isEmpty => to <= from;
+  int get length => to <= from ? 0 : to - from;
+  bool contains(int index) => index >= from && index < to;
+
+  @override
+  bool operator ==(Object other) =>
+      other is MessageRange && other.from == from && other.to == to;
+
+  @override
+  int get hashCode => Object.hash(from, to);
+
+  @override
+  String toString() => '[$from, $to)';
+}
+
+/// 视口（当前窗口）在**整份历史**里的坐标（全局下标）。
+///
+/// 它是右侧滑块几何的唯一输入：列表每帧把"真正显示在视口里的首/末全局下标"
+/// 算成它，拇指监听它（滚动时只重绘拇指，不重建列表）。
+@immutable
+class MessageWindowCoordinate {
+  const MessageWindowCoordinate({
+    required this.first,
+    required this.last,
+    required this.total,
+    this.scrollDirection = 0,
+    this.rendered,
+  });
+
+  /// 视口内第一条的全局下标（-1 = 还没量出来）。
+  final int first;
+
+  /// 视口内最后一条的全局下标。
+  final int last;
+
+  /// 整份会话的条数（= [MessageFeed.total]）。
+  final int total;
+
+  /// 本帧滚动方向（-1 上 / +1 下 / 0 没动）。
+  ///
+  /// 不参与 [==]（它只是随包带来的提示，不该单独触发一次坐标广播）。
+  final int scrollDirection;
+
+  /// 真正**画在屏幕上**的条数（null = 没量 / 按 [first]..[last] 的跨度算）。
+  ///
+  /// 折叠组整段只画一行，却占几十个下标：滑块长度必须按这个数算。
+  final int? rendered;
+
+  /// 还没量出来（首帧之前）。
+  static const MessageWindowCoordinate unknown = MessageWindowCoordinate(
+    first: -1,
+    last: -1,
+    total: 0,
+  );
+
+  bool get known => first >= 0 && last >= first;
+
+  int get visible {
+    if (!known) return 0;
+    final int? drawn = rendered;
+    if (drawn != null && drawn > 0) return drawn;
+    return last - first + 1;
+  }
+
+  /// 滑块能指到的**最靠后全局下标**：`total - 看得见的条数`。
+  int get lastSeekable {
+    if (total <= 0) return 0;
+    final int v = visible <= 0 ? 1 : visible;
+    return (total - v).clamp(0, total - 1);
+  }
+
+  bool containsIndex(int index) => known && index >= first && index <= last;
+
+  @override
+  bool operator ==(Object other) =>
+      other is MessageWindowCoordinate &&
+      other.first == first &&
+      other.last == last &&
+      other.total == total &&
+      other.rendered == rendered;
+
+  @override
+  int get hashCode => Object.hash(first, last, total, rendered);
+
+  @override
+  String toString() => 'MessageWindowCoordinate([$first,$last] of $total)';
+}
+
+/// 拖拽/点击落点的**反馈校正器**（纯逻辑，单测直接钉）。
+///
+/// `pixels ↔ 全局下标` 只是估算（已加载行高度各异、未构建行按平均高）：
+/// 每次观测到 `(实际下标, 实际像素)` 就用它反推这一带的真实步长（割线法），
+/// 下一次跳得更准；最多 [maxAttempts] 次、落在 [tolerance] 条之内就收手。
+///
+/// **不和用户抢**：调用方在用户一有新的滚动/拖拽/按键时就把它丢掉。
+class MessageSeekCorrection {
+  MessageSeekCorrection({
+    required this.target,
+    required double step,
+    this.maxAttempts = 3,
+    this.tolerance = 3,
+  }) : _step = step > 0 ? step : 1;
+
+  final int target;
+  final int maxAttempts;
+  final int tolerance;
+
+  double _step;
+  int _attempts = 0;
+  bool _finished = false;
+  int? _lastLanded;
+  double? _lastPixels;
+
+  bool get finished => _finished;
+  int get attempts => _attempts;
+  double get step => _step;
+
+  /// 观测一次落点：返回**下一次该跳到的像素**；null = 到位 / 放弃 / 没有新信息。
+  double? observe({required int landed, required double pixels}) {
+    if (_finished) return null;
+    if ((landed - target).abs() <= tolerance) {
+      _finished = true;
+      return null;
+    }
+    final int? prevLanded = _lastLanded;
+    final double? prevPixels = _lastPixels;
+    // 落点与上次一模一样 = 跳不动了（贴到边界 / 目标在那一段外）：收手，别空转。
+    if (prevLanded == landed &&
+        prevPixels != null &&
+        (prevPixels - pixels).abs() < 0.5) {
+      _finished = true;
+      return null;
+    }
+    if (prevLanded != null && prevPixels != null && landed != prevLanded) {
+      final double observed = (pixels - prevPixels) / (landed - prevLanded);
+      if (observed.isFinite && observed.abs() > 1) _step = observed.abs();
+    }
+    _lastLanded = landed;
+    _lastPixels = pixels;
+    if (_attempts >= maxAttempts) {
+      _finished = true;
+      return null;
+    }
+    _attempts++;
+    return pixels + (target - landed) * _step;
+  }
+}
+
+/// 一页补多少条：**页大小 = 视口外多留 = 末尾常驻**，三个口径同一个数。
+///
+/// 用户 2026-10-04：「现在中间页懒加载 +-200 条消息，有点卡，改 +-50 条」。
+/// 取 **51** 是刻意的怪数：50 在这个仓库里到处都是（行数、超时、上限），
+/// 51 才能让"窗口半径"在任何一次 `grep` 里一眼认出来。
+const int kMessageWindowRadius = 51;
+
+/// **首屏一次拉多少条显示行**（更早段由向上分页补拉）。
+///
+/// 为什么不是"整份会话一次拉满"：窗口化列表要跳到末尾时必须从下标 0 顺序布局
+/// 到落点，几千条真消息 = 每条都要建 Markdown/工具卡 → 主线程被占住几十秒，
+/// Windows 直接判 AppHang 关掉进程（现场：7,578 条会话打开即挂死）。
+const int kInitialDisplayRows = 200;
+
+/// 已渲染窗口的行数上限（超出后裁掉离视口远的旧侧；新侧只在必要时"落后裁剪"）。
+///
+/// 与 F3 显示缓存上限同源：显示行本身不含工具详细数据，2000 条是轻量的；
+/// 反向列表不会"从 0 顺序布局全表"，所以内存不是主风险。
+const int kMessageFeedMaxRows = 2000;
+
+/// 反向窗口里的一行：消息 + 它在**整份历史**里的全局下标。
+class FeedRow {
+  FeedRow({required this.message, required this.globalIndex});
+
+  /// 消息对象（原地可变的流式正文 / 工具状态都写在它上面）。
+  ChatMessage message;
+
+  /// 全局下标（0 = 最旧那条；越大越新）。
+  final int globalIndex;
+}
+
+/// 见文件头：最新在前的连续窗口 + 尾巴缓冲。
+class MessageFeed {
+  final List<FeedRow> _rows = <FeedRow>[];
+  final List<FeedRow> _buffered = <FeedRow>[];
+  final Map<String, FeedRow> _byId = <String, FeedRow>{};
+  final Map<String, String> _pendingChunks = <String, String>{};
+
+  int _serverTotal = 0;
+
+  /// 视口里第一条的**局部**下标（-1 = 还没量出来）。冻结判据用它。
+  int _visibleFirstLocal = -1;
+
+  /// 当前是否跟随（贴底）。由列表在滚动通知里维护。
+  bool following = true;
+
+  /// 更旧的方向已经到底（全局下标 0 已加载 / 服务端说没有了）。
+  bool exhausted = false;
+
+  /// 整窗重置的次数（列表据此把视口跳回底部）。
+  int resetStamp = 0;
+
+  /// 请求"回到底部"的次数（合并缓冲 / 重载末尾后递增）。
+  int jumpStamp = 0;
+
+  /// 已渲染行（**最新在前**）。
+  List<FeedRow> get rows => _rows;
+
+  /// 窗口里有没有任何内容（含缓冲）。
+  bool get isEmpty => _rows.isEmpty && _buffered.isEmpty;
+  bool get isNotEmpty => !isEmpty;
+
+  /// 整份会话的条数（滑块分母）：服务端 total 与本地在途/缓冲取大。
+  int get total => math.max(_serverTotal, _baseGlobal + _buffered.length);
+
+  /// 窗口里最旧一条的全局下标。
+  int get oldestIndex => _rows.isEmpty ? 0 : _rows.last.globalIndex;
+
+  /// 窗口里最新一条的全局下标（-1 = 空）。
+  int get newestIndex => _rows.isEmpty ? -1 : _rows.first.globalIndex;
+
+  /// 能不能再向上补页。
+  bool get hasOlder => _rows.isNotEmpty && !exhausted && oldestIndex > 0;
+
+  /// 窗口是否**贴住会话最新端**（没有更新的消息留在窗口外）。
+  bool get atTail =>
+      _buffered.isEmpty && _rows.isNotEmpty && newestIndex >= total - 1;
+
+  /// 尾巴缓冲里积压的新消息条数（阅读模式下角标用）。
+  int get bufferedCount => _buffered.length;
+
+  /// 已渲染 + 缓冲的全部消息（**最旧在前**，旧 `loadedList` 口径）。
+  List<ChatMessage> get loadedList => <ChatMessage>[
+        for (int i = _rows.length - 1; i >= 0; i--) _rows[i].message,
+        for (int i = _buffered.length - 1; i >= 0; i--) _buffered[i].message,
+      ];
+
+  /// 插到最新端（局部下标 0）并登记 id。
+  void _insertNewest(FeedRow row) {
+    _rows.insert(0, row);
+    if (row.message.id.isNotEmpty) _byId[row.message.id] = row;
+  }
+
+  /// 窗口最新端之后的下一个全局下标（缓冲按它顺延）。
+  int get _baseGlobal => _rows.isEmpty ? 0 : _rows.first.globalIndex + 1;
+
+  int get _nextGlobal =>
+      math.max(_serverTotal, _baseGlobal) + _buffered.length;
+
+  FeedRow? rowAt(int localIndex) =>
+      localIndex >= 0 && localIndex < _rows.length ? _rows[localIndex] : null;
+
+  ChatMessage? at(int localIndex) => rowAt(localIndex)?.message;
+
+  int globalOfLocal(int localIndex) =>
+      _rows[localIndex].globalIndex;
+
+  /// 全局下标 → 局部下标（-1 = 不在窗口里）。
+  int localOfGlobal(int globalIndex) {
+    if (_rows.isEmpty) return -1;
+    final int local = _rows.first.globalIndex - globalIndex;
+    return local >= 0 && local < _rows.length ? local : -1;
+  }
+
+  int indexOfId(String id) {
+    if (id.isEmpty) return -1;
+    final FeedRow? row = _byId[id];
+    if (row == null) return -1;
+    return _rows.indexOf(row);
+  }
+
+  ChatMessage? byId(String id) => _byId[id]?.message;
+
+  bool containsId(String id) => id.isNotEmpty && _byId.containsKey(id);
+
+  /// 整窗清空（换 agent / 换会话 / 清空重拉）。
+  void clear() {
+    _rows.clear();
+    _buffered.clear();
+    _byId.clear();
+    _pendingChunks.clear();
+    _serverTotal = 0;
+    _visibleFirstLocal = -1;
+    following = true;
+    exhausted = false;
+    resetStamp++;
+  }
+
+  /// 末尾页落地：窗口换成这一页（首屏 / 回到底部 / 重载末尾共用）。
+  void resetTail({
+    required int offset,
+    required int total,
+    required List<ChatMessage> messages,
+  }) {
+    clear();
+    _serverTotal = total;
+    for (int i = 0; i < messages.length; i++) {
+      _insertNewest(FeedRow(
+        message: messages[i],
+        globalIndex: offset + i,
+      ));
+    }
+    exhausted = messages.isEmpty || offset <= 0;
+    following = true;
+    jumpStamp++;
+  }
+
+  /// 定位重锚：窗口换成含目标的那一页（不贴底，交给列表按 id 定位）。
+  void resetAround({
+    required int offset,
+    required int total,
+    required List<ChatMessage> messages,
+  }) {
+    clear();
+    _serverTotal = total;
+    for (int i = 0; i < messages.length; i++) {
+      _insertNewest(FeedRow(
+        message: messages[i],
+        globalIndex: offset + i,
+      ));
+    }
+    exhausted = messages.isEmpty || offset <= 0;
+    following = false;
+  }
+
+  /// 末尾追加一条新消息（实时帧）。
+  ///
+  /// 跟随：直接插到最前；阅读：进缓冲（否则会把用户正在读的那一段顶走）。
+  void appendTail(ChatMessage message) {
+    final FeedRow row = FeedRow(message: message, globalIndex: _nextGlobal);
+    if (!following) {
+      _buffered.insert(0, row);
+      if (message.id.isNotEmpty) _byId[message.id] = row;
+      return;
+    }
+    _insertNewest(row);
+  }
+
+  /// 向上补页：成功与否由连续性校验决定（失败 = 调用方整窗重载自愈）。
+  ///
+  /// [offset] 是这一页第一条的全局下标，[messages] 按**最旧在前**。
+  bool appendOlder({
+    required int offset,
+    required int total,
+    required List<ChatMessage> messages,
+  }) {
+    _serverTotal = math.max(_serverTotal, total);
+    if (messages.isEmpty) {
+      exhausted = true;
+      return true;
+    }
+    if (_rows.isEmpty) return false;
+    if (offset + messages.length != oldestIndex) return false;
+    for (int i = messages.length - 1; i >= 0; i--) {
+      final FeedRow row = FeedRow(
+        message: messages[i],
+        globalIndex: offset + i,
+      );
+      _rows.add(row);
+      if (row.message.id.isNotEmpty) _byId[row.message.id] = row;
+    }
+    if (oldestIndex <= 0) exhausted = true;
+    return true;
+  }
+
+  /// 用落库版本替换窗口里同 id 的对象（工具卡恢复结束态 / 流式段收尾）。
+  ///
+  /// 不在窗口里的 id 忽略（更早的段早已被裁剪，用户下次滑到会重新拉）。
+  void replacePersisted({
+    required int total,
+    required List<ChatMessage> messages,
+  }) {
+    _serverTotal = math.max(_serverTotal, total);
+    for (final ChatMessage message in messages) {
+      final FeedRow? row = _byId[message.id];
+      if (row == null) continue;
+      row.message = message;
+    }
+  }
+
+  /// 流式增量：返回 true = 这段正文归本窗口（写进对象或进缓冲）。
+  ///
+  /// **阅读模式冻结**：局部下标比首个可见行更小（= 在视口下方）的那些行不立刻
+  /// 长高——它们一变高就会把上方的内容整体推走（反向布局里 `s_i` 变大）。
+  /// 增量记到 [_pendingChunks]，等那一段进入视口或回到尾部时再合并。
+  bool appendChunk(String id, String chunk) {
+    final FeedRow? row = _byId[id];
+    if (row == null) return false;
+    final int local = _rows.indexOf(row);
+    if (local < 0) {
+      // 尾巴缓冲里的新消息：直接写对象（没有渲染，不会位移）
+      row.message.content += chunk;
+      return true;
+    }
+    if (!following && _visibleFirstLocal >= 0 && local < _visibleFirstLocal) {
+      _pendingChunks[id] = (_pendingChunks[id] ?? '') + chunk;
+      return true;
+    }
+    row.message.content += chunk;
+    return true;
+  }
+
+  /// 列表每帧把"视口里第一条的局部下标"报过来（冻结判据）。
+  void setVisibleFirstLocal(int localIndex) {
+    if (localIndex == _visibleFirstLocal) return;
+    _visibleFirstLocal = localIndex;
+    if (localIndex >= 0) _applyPendingFrom(localIndex);
+  }
+
+  /// 把 [firstLocal] 及**更旧**（下标更大）那一段的积压增量合并进正文。
+  ///
+  /// 那一段要么在视口里、要么在视口上方：长高只影响更旧的方向，不会推走用户
+  /// 正在读的内容。
+  void _applyPendingFrom(int firstLocal) {
+    if (_pendingChunks.isEmpty) return;
+    for (int i = firstLocal; i < _rows.length; i++) {
+      final String id = _rows[i].message.id;
+      final String? pending = _pendingChunks.remove(id);
+      if (pending != null && pending.isNotEmpty) {
+        _rows[i].message.content += pending;
+      }
+    }
+  }
+
+  /// 回到尾部：合并缓冲（返回合并了几条；>0 时列表要跳回底部）。
+  int mergeBuffered() {
+    _pendingChunks.clear();
+    final int merged = _buffered.length;
+    if (merged > 0) {
+      _rows.insertAll(0, _buffered);
+      _buffered.clear();
+    }
+    following = true;
+    if (merged > 0) jumpStamp++;
+    return merged;
+  }
+
+  /// 旧侧裁剪：只删窗口**最旧**的一段（在视口上方 ⇒ 零补偿）。
+  ///
+  /// [keepRows] = 至少保留多少行（含视口与末尾）。
+  int trimOlder(int keepRows) {
+    final int keep = math.max(1, keepRows);
+    int removed = 0;
+    while (_rows.length > keep) {
+      final FeedRow row = _rows.removeLast();
+      if (idOf(row) != null) _byId.remove(row.message.id);
+      removed++;
+    }
+    return removed;
+  }
+
+  /// 行是否有 id（空 id 的消息不进索引）。
+  static String? idOf(FeedRow row) =>
+      row.message.id.isEmpty ? null : row.message.id;
+
+  @override
+  String toString() =>
+      'MessageFeed(rows: ${_rows.length}, buffered: ${_buffered.length}, '
+      'window: [$oldestIndex,$newestIndex], total: $total)';
+}

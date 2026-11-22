@@ -4,6 +4,8 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:tree_ui_default/ui/models/message.dart';
 import 'package:tree_ui_default/ui/widgets/message_list.dart';
 
+import 'support/message_feed_test_utils.dart';
+
 /// 提问卡片的多问题口径（用户 2026-10-04）：
 /// - **多问**：一张卡片问 N 题，逐题作答（选项点选或自由输入），底部「提交全部回答」
 ///   **一次性**回传（未作答的题传空串 ⇒ 核心算「未作答」）；
@@ -37,7 +39,7 @@ void main() {
             width: 520,
             height: 760,
             child: MessageList(
-              slots: <ChatMessage?>[message],
+              feed: feedOf(<ChatMessage?>[message]),
               onAskAnswer: (String id, List<String> answers) {
                 submitted.add(answers);
               },

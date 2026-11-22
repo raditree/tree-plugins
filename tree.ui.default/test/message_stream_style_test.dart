@@ -7,6 +7,8 @@ import 'package:tree_ui_default/ui/models/message.dart';
 import 'package:tree_ui_default/ui/widgets/message_list.dart';
 import 'package:tree_ui_default/ui/widgets/thinking_card.dart';
 
+import 'support/message_feed_test_utils.dart';
+
 /// 消息流的排版口径（[lib/README.md](../lib/README.md) 不变量 11）：
 /// 模型消息是**现代卡片**（1px 中性描边 + 大圆角 + 顶部身份条：品牌标 / agent 名 / 时间），
 /// 用户消息是**中性气泡**（中性底 + 1px 中性边框，不再用主色满色底）；
@@ -32,7 +34,7 @@ Future<void> pumpList(
 }) async {
   await tester.pumpWidget(MaterialApp(
     home: Scaffold(
-      body: MessageList(slots: messages, assistantName: assistantName),
+      body: MessageList(feed: feedOf(messages), assistantName: assistantName),
     ),
   ));
   await tester.pump();

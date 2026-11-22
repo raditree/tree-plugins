@@ -9,6 +9,8 @@ import 'package:tree_ui_default/ui/models/message.dart';
 import 'package:tree_ui_default/ui/widgets/markdown_view.dart';
 import 'package:tree_ui_default/ui/widgets/message_list.dart';
 
+import 'support/message_feed_test_utils.dart';
+
 /// 消息气泡的现代外观口径（用户 2026-11-21 的截图「这个看上去好老啊」）：
 /// 复制键浮在正文右上角、把第一行字压掉，选区又是一整块不透明的高饱和青。
 ///
@@ -48,7 +50,7 @@ void main() {
 
   Widget listOf(List<ChatMessage> messages) => MaterialApp(
         theme: AppTheme.light(accent),
-        home: Scaffold(body: MessageList(slots: messages, revision: 0)),
+        home: Scaffold(body: MessageList(feed: feedOf(messages), revision: 0)),
       );
 
   ChatMessage agentMsg(String content, {bool streaming = false}) => ChatMessage(

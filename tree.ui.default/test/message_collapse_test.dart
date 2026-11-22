@@ -3,16 +3,19 @@ import 'package:flutter/rendering.dart';
 import 'package:flutter_test/flutter_test.dart';
 
 import 'package:tree_ui_default/ui/models/message.dart';
-import 'package:tree_ui_default/ui/services/message_window.dart';
+import 'package:tree_ui_default/ui/services/message_feed.dart';
 import 'package:tree_ui_default/ui/widgets/collapsed_run_row.dart';
 import 'package:tree_ui_default/ui/widgets/message_list.dart';
 import 'package:tree_ui_default/ui/widgets/thinking_card.dart';
 import 'package:tree_ui_default/ui/widgets/tool_call_card.dart';
 
+import 'support/message_feed_test_utils.dart';
+
 /// F4 折叠组（规格 §3.2/§6 Q4「有就折叠」口径）。
 ///
-/// TC-COLLAPSE-01（三轮点名）：100 条混杂消息滚到第 50 条处——展开后/收起后，
-/// **折叠行上方的内容像素 top 两次采样零位移**。
+/// TC-COLLAPSE-01（用户 2026-11-22 修订为 D3）：100 条混杂消息滚到第 50 条处——
+/// 展开后/收起后，**被点行（控制条）的顶边固定**；组上方（更旧）的内容整体一致位移，
+/// 不许出现零散抖动；收起后所有行回到原位。
 final DateTime _base = DateTime(2026, 11, 1, 10);
 
 ChatMessage _text(int i, {bool user = false}) => ChatMessage(
@@ -45,6 +48,7 @@ ChatMessage _thinking(int i) => ChatMessage(
 ///
 /// 与 message_list.dart 的 `_builtTopsFromRenderTree` 同一口径
 /// （`SliverMultiBoxAdaptorParentData.layoutOffset` 实测值，不读 `.size`）。
+/// **反向列表**里局部下标 0 = 最新；下标越大，`layoutOffset` 越大、屏幕上越靠上。
 Map<int, double> _builtTops(WidgetTester tester) {
   final RenderObject root = tester.renderObject(find.byType(ListView).first);
   RenderSliverList? found;
@@ -68,7 +72,9 @@ Map<int, double> _builtTops(WidgetTester tester) {
   while (item != null) {
     final double? top = list.childScrollOffset(item);
     final ParentData? data = item.parentData;
+    // 零高度行（折叠组里没展开的成员）不算"已渲染内容"，不能参与位移断言
     if (top != null &&
+        item.size.height > 0.5 &&
         data is SliverMultiBoxAdaptorParentData &&
         data.index != null) {
       out[data.index!] = top;
@@ -88,7 +94,7 @@ Widget _app(
   return MaterialApp(
     home: Scaffold(
       body: MessageList(
-        slots: slots,
+        feed: feedOf(slots),
         revision: revision,
         working: working,
         scrollToMessageId: scrollTo,
@@ -98,27 +104,29 @@ Widget _app(
   );
 }
 
-/// 断言：`above` 之下（内容坐标更小）的所有行，前后两次采样 top 逐行零位移。
-void _expectNoShiftAbove(
+/// 断言：一组行在两次采样之间的位移**完全一致**（没有零散抖动）。
+void _expectUniformShift(
   Map<int, double> before,
   Map<int, double> after,
-  double aboveTop,
+  Iterable<int> indices,
+  String what,
 ) {
-  before.forEach((int index, double top) {
-    if (top >= aboveTop - 0.5) return;
+  final List<double> deltas = <double>[];
+  for (final int index in indices) {
+    final double? top = before[index];
     final double? later = after[index];
-    if (later == null) return;
-    expect(
-      (later - top).abs(),
-      lessThan(0.01),
-      reason: '第 $index 行（折叠行上方）展开/收起后 top 位移 '
-          '${later - top}',
-    );
-  });
+    if (top == null || later == null) continue;
+    deltas.add(later - top);
+  }
+  expect(deltas, isNotEmpty, reason: '$what：没有可比较的已渲染行');
+  for (final double d in deltas) {
+    expect((d - deltas.first).abs(), lessThan(0.01),
+        reason: '$what 的位移不一致（$deltas）：这就是用户看到的"抖/跳"');
+  }
 }
 
 void main() {
-  testWidgets('TC-COLLAPSE-01：展开/收起后折叠行上方内容零位移', (
+  testWidgets('TC-COLLAPSE-01（D3）：展开/收起后被点行顶边固定、上方整段一致位移', (
     WidgetTester tester,
   ) async {
     // 100 条混杂：文本/思考/工具交错；49-57 是目标 run（1 段思考 + 8 次工具调用）
@@ -162,7 +170,7 @@ void main() {
     await tester.pumpAndSettle();
 
     final Finder collapseRow = find.byKey(
-      const ValueKey<String>('collapsed-run-m49'),
+      const ValueKey<String>('collapsed-run-m57'),
     );
     expect(collapseRow, findsOneWidget);
     expect(
@@ -170,28 +178,45 @@ void main() {
       findsOneWidget,
     );
 
+    // 反向列表：全量 100 条时 local = 99 - global。组 m49..m57 的**最新端** m57
+    // 落在 local 42（控制条挂在那里），最旧端 m49 在 local 50。
     final Map<int, double> tops0 = _builtTops(tester);
-    final double collapseTop = tops0[49]!;
+    final double collapseTop = tops0[42]!;
 
     // ① 展开
     await tester.tap(collapseRow);
     await tester.pumpAndSettle();
     final Map<int, double> tops1 = _builtTops(tester);
-    _expectNoShiftAbove(tops0, tops1, collapseTop);
-    expect((tops1[49]! - collapseTop).abs(), lessThan(0.01));
-    // 展开态：组内行摊开（组员可能超出视口，按渲染树 top 判定而非计数），
-    // 文案换成「点击收起」。
-    expect(tops1.containsKey(50) && tops1.containsKey(57), isTrue);
-    expect(tops1[50]!, greaterThan(tops1[49]!));
-    expect(tops1[57]! - tops1[50]!, greaterThan(100));
+    // D3（用户 2026-11-22）：被点行顶边固定
+    expect((tops1[42]! - collapseTop).abs(), lessThan(0.01),
+        reason: '被点行顶边必须钉住（用户 2026-11-22 D3）');
+    // 反向列表里组员在控制条**上方**（更旧）：展开 = 向上摊开
+    expect(tops1.containsKey(43) && tops1.containsKey(50), isTrue);
+    expect((tops1[43]! - tops1[50]!).abs(), greaterThan(100),
+        reason: '组员从零高度变成摊开：最旧端比最新端高出整组内容');
+    // 更旧的那一段（组尾之后）整体上移**同一个量**；更旧的零散行不许各跳各的
+    _expectUniformShift(
+      tops0,
+      tops1,
+      tops0.keys.where((int i) => i > 50),
+      '组上方',
+    );
+    final double aboveShift = tops1[tops0.keys.firstWhere((int i) => i > 50)]! -
+        tops0[tops0.keys.firstWhere((int i) => i > 50)]!;
+    expect(aboveShift, greaterThan(10),
+        reason: 'layoutOffset 口径：向上展开 ⇒ 组上方整段一致增大（位移应一致且非零）');
     expect(find.textContaining('点击收起 ›'), findsOneWidget);
 
-    // ② 收起
+    // ② 收起：所有行回到展开前的位置（同一段内容零漂移）
     await tester.tap(collapseRow);
     await tester.pumpAndSettle();
     final Map<int, double> tops2 = _builtTops(tester);
-    _expectNoShiftAbove(tops0, tops2, collapseTop);
-    expect((tops2[49]! - collapseTop).abs(), lessThan(0.01));
+    for (final int index in tops0.keys) {
+      final double? later = tops2[index];
+      if (later == null) continue;
+      expect((later - tops0[index]!).abs(), lessThan(0.01),
+          reason: '收起后第 $index 行没回到原位（累计漂移）');
+    }
     expect(find.textContaining('折叠 8 次工具调用'), findsOneWidget);
   });
 
@@ -228,7 +253,7 @@ void main() {
     await tester.pumpAndSettle();
     expect(find.textContaining('折叠 2 段思考，点击展开 ›'), findsOneWidget);
 
-    await tester.tap(find.byKey(const ValueKey<String>('collapsed-run-m1')));
+    await tester.tap(find.byKey(const ValueKey<String>('collapsed-run-m2')));
     await tester.pumpAndSettle();
     expect(find.byType(ThinkingCard), findsNWidgets(2));
   });
@@ -253,7 +278,7 @@ void main() {
       MaterialApp(
         home: Scaffold(
           body: MessageList(
-            slots: slots,
+            feed: feedOf(slots),
             revision: revision,
             onExpandedRunsChanged: (List<MessageRange> ranges) =>
                 reported = ranges,
@@ -264,7 +289,7 @@ void main() {
     await tester.pumpAndSettle();
     expect(reported, isEmpty, reason: '默认没有展开组');
 
-    await tester.tap(find.byKey(const ValueKey<String>('collapsed-run-m1')));
+    await tester.tap(find.byKey(const ValueKey<String>('collapsed-run-m4')));
     await tester.pumpAndSettle();
     expect(reported, <MessageRange>[const MessageRange(1, 5)],
         reason: '展开后要把整组的槽位区间报给面板（面板据此在淘汰时钉住）');
@@ -276,7 +301,7 @@ void main() {
       MaterialApp(
         home: Scaffold(
           body: MessageList(
-            slots: slots,
+            feed: feedOf(slots),
             revision: revision,
             onExpandedRunsChanged: (List<MessageRange> ranges) =>
                 reported = ranges,
@@ -290,7 +315,7 @@ void main() {
     expect(reported, <MessageRange>[const MessageRange(0, 5)],
         reason: '区间要跟着往左长');
 
-    await tester.tap(find.byKey(const ValueKey<String>('collapsed-run-m0')));
+    await tester.tap(find.byKey(const ValueKey<String>('collapsed-run-m4')));
     await tester.pumpAndSettle();
     expect(reported, isEmpty, reason: '收起后要通知面板解除钉住');
   });

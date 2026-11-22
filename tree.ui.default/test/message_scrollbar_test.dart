@@ -5,8 +5,10 @@ import 'package:flutter_test/flutter_test.dart';
 
 import 'package:tree_ui_default/ui/models/message.dart';
 import 'package:tree_ui_default/ui/widgets/message_list.dart';
-import 'package:tree_ui_default/ui/services/message_window.dart';
+import 'package:tree_ui_default/ui/services/message_feed.dart';
 import 'package:tree_ui_default/ui/widgets/message_scrollbar.dart';
+
+import 'support/message_feed_test_utils.dart';
 
 /// 右侧那条滑块的**几何与交互**（用户 2026-10-04：「右侧滑块位置按全局长度算，
 /// 滑到哪加载哪」）。
@@ -275,7 +277,7 @@ void main() {
           body: SizedBox(
             width: 800,
             height: 600,
-            child: MessageList(slots: slots, revision: 0),
+            child: MessageList(feed: feedOf(slots), revision: 0),
           ),
         ),
       ));

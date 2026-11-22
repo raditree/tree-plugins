@@ -27,7 +27,7 @@ import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 
 import '../app_radius.dart';
-import '../services/message_window.dart';
+import '../services/message_feed.dart';
 
 /// 滑块几何（纯函数，单测直接钉它）。
 @immutable

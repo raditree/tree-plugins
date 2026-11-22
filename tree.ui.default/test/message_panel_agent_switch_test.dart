@@ -31,7 +31,7 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:tree_ui_default/io/api_service.dart';
 import 'package:tree_ui_default/io/websocket_service.dart';
 import 'package:tree_ui_default/ui/models/agent.dart';
-import 'package:tree_ui_default/ui/models/message.dart';
+import 'package:tree_ui_default/ui/services/message_feed.dart';
 import 'package:tree_ui_default/ui/widgets/message_list.dart';
 import 'package:tree_ui_default/ui/widgets/message_panel.dart';
 import 'package:tree_ui_default/ui/widgets/welcome_mark.dart';
@@ -249,10 +249,9 @@ void main() {
       find.byType(WelcomeMark).evaluate().isNotEmpty;
 
   Set<int> loadedOf(WidgetTester tester) {
-    final List<ChatMessage?> slots = listOf(tester).slots;
+    final MessageFeed feed = listOf(tester).feed;
     return <int>{
-      for (int i = 0; i < slots.length; i++)
-        if (slots[i] != null) i,
+      for (final FeedRow row in feed.rows) row.globalIndex,
     };
   }
 
@@ -299,7 +298,8 @@ void main() {
     final ({int first, int last})? range = laidOutRange(tester);
     return 'f$frame loaded=${loaded.length} '
         'win=[${loaded.isEmpty ? '-' : '${loaded.reduce((a, b) => a < b ? a : b)}..${loaded.reduce((a, b) => a > b ? a : b)}'}] '
-        'slots=${listOf(tester).slots.length} '
+        'rows=${listOf(tester).feed.rows.length} '
+        'total=${listOf(tester).feed.total} '
         'pixels=${pos == null ? '-' : pos.pixels.toStringAsFixed(1)} '
         'max=${pos == null ? '-' : pos.maxScrollExtent.toStringAsFixed(1)} '
         'laidOut=${range == null ? '-' : '${range.first}..${range.last}'} '
@@ -377,22 +377,24 @@ void main() {
             '${frames.join('\n')}');
     expect(loaded.contains(core.total - 1), isTrue,
         reason: '第一个含内容的帧里没有末尾那一条：\n${frames.join('\n')}');
-    // ② 这一帧就已经在底部（不是"先在顶部再跳"）
+    // ② 这一帧就已经在底部（反向列表：pixels == 0 = 最新端）
     expect(pos, isNotNull, reason: '有内容却没有列表：\n${frames.join('\n')}');
-    expect((pos!.pixels - pos.maxScrollExtent).abs(), lessThan(1.0),
-        reason: '第一个含内容的帧不在底部（pixels=${pos.pixels} '
+    expect(pos!.pixels.abs(), lessThan(1.0),
+        reason: '第一个含内容的帧不在最新端（pixels=${pos.pixels} '
             'max=${pos.maxScrollExtent}）：\n${frames.join('\n')}');
     final ({int first, int last})? range = laidOutRange(tester);
-    expect(range?.last, core.total - 1,
-        reason: '转眼看到的不是末尾那一条：\n${frames.join('\n')}');
+    expect(listOf(tester).feed.rows.first.globalIndex, core.total - 1,
+        reason: '窗口第一条不是末尾那一条：\n${frames.join('\n')}');
+    expect(range?.first, 0,
+        reason: '反向列表里第一个子项就是最新一条（local 0）：\n${frames.join('\n')}');
 
     // ③ 之后也不许再"整批换一次内容"（那会是一次可见的位移）
     for (int frame = 0; frame < 4; frame++) {
       frames.add(await step(tester, firstContent! + 1 + frame));
       final ScrollPosition? p = positionOf(tester);
       expect(p, isNotNull);
-      expect((p!.pixels - p.maxScrollExtent).abs(), lessThan(1.0),
-          reason: '内容到位后的后续帧离开了底部：\n${frames.join('\n')}');
+      expect(p!.pixels.abs(), lessThan(1.0),
+          reason: '内容到位后的后续帧离开了最新端：\n${frames.join('\n')}');
     }
     await closePanel(tester);
   });

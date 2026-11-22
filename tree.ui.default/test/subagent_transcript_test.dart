@@ -193,12 +193,12 @@ void main() {
     expect(
       panel.contains('visible: (ChatMessage m) => !m.isSubagentMessage,'),
       isTrue,
-      reason: '中栏只渲染主 agent 的消息（按槽位表过滤，临时员工的槽位零高度）',
+      reason: '中栏只渲染主 agent 的消息（按 visible 过滤，临时员工零高度）',
     );
     expect(
-      panel.contains('slots: _window.slots,'),
+      panel.contains('feed: _feed,'),
       isTrue,
-      reason: '中栏渲染的是**窗口的槽位表**（滑到哪加载哪、限制缓存长度）',
+      reason: '中栏渲染的是**反向窗口**（最新在前、连续一段，滑到哪加载哪）',
     );
   });
 

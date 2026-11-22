@@ -6,6 +6,8 @@ import 'package:tree_ui_default/ui/pages/main_page.dart';
 import 'package:tree_ui_default/ui/widgets/message_list.dart';
 import 'package:tree_ui_default/ui/widgets/message_panel.dart';
 
+import 'support/message_feed_test_utils.dart';
+
 /// 三栏布局的侧栏宽度回归测试。
 ///
 /// 背景：左右栏原先各有一个**写死的像素上限**（左 400 / 右 500），拖拽被卡住，
@@ -219,7 +221,7 @@ void main() {
           width: narrow,
           height: 600,
           child: MessageList(
-            slots: <ChatMessage>[
+            feed: feedOf(<ChatMessage?>[
               ChatMessage(
                 id: 'm1',
                 role: 'user',
@@ -227,7 +229,7 @@ void main() {
                     '而不是被固定比例压到右边空出一大片。',
                 timestamp: DateTime(2026, 1, 1, 12),
               ),
-            ],
+            ]),
           ),
         ),
       ),

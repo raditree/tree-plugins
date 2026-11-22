@@ -21,8 +21,8 @@ import '../../io/websocket_service.dart';
 import '../../io/workspace_refresh_service.dart';
 import '../services/conversation_view.dart';
 import '../services/detail_selection.dart';
+import '../services/message_feed.dart';
 import '../services/message_replay_guard.dart';
-import '../services/message_window.dart';
 import '../services/onboarding_requests.dart';
 import '../services/session_list_bridge.dart';
 import '../services/session_rename.dart';
@@ -113,11 +113,18 @@ class MessagePanel extends StatefulWidget {
 }
 
 class _MessagePanelState extends State<MessagePanel> {
-  /// 消息列表
-  /// 消息窗口：整份会话流按**全局下标**寻址，只有视口附近与末尾一段是热的
-  /// （用户 2026-10-04：「滑到哪加载哪，限制缓存长度，仅缓存窗口附近的消息」）。
-  /// 三个口径（页大小 / 视口外多留 / 末尾常驻）都取 [kMessageWindowRadius]。
-  final MessageWindow _window = MessageWindow();
+  /// 消息流（反向窗口，路线 2）：**最新在前**的连续一段 + 尾巴缓冲。
+  ///
+  /// 用户 2026-10-04：「滑到哪加载哪，限制缓存长度，仅缓存窗口附近的消息」——
+  /// 新模型用"更旧一页用 `before` 续在末尾"承接，长度由 [kMessageFeedMaxRows] 约束；
+  /// 视口附近的首/末**全局下标**由列表帧后回报（见 [_onWindowChanged]）。
+  final MessageFeed _feed = MessageFeed();
+
+  /// 更旧的一页正在路上（末尾哨兵的"加载中"与防重入）。
+  bool _loadingOlder = false;
+
+  /// 最近一次视口的**最旧**可见全局下标（-1 = 还没量出来；旧侧裁剪的基准）。
+  int _visibleOldest = -1;
 
   /// 断线补发帧的「重播去重」闸（M9 §1.1 / Wave 3-H 待办 3）。
   ///
@@ -341,42 +348,9 @@ class _MessagePanelState extends State<MessagePanel> {
   /// 直接划到底部；懒加载，长会话仅加载末尾一段」）。它就是窗口的页大小（= [kMessageWindowRadius]，见那里的口径）。
   static const int _historyPageSize = kMessageWindowRadius;
 
-  /// 已加载的槽位离视口多远就淘汰（"仅缓存坐标附近的历史，其余均丢弃"：用户 2026-10-03）。
-  ///
-  /// 为什么从 400 → 200 → **51**：口径就是"只留窗口附近"，而且**已加载条目越少，
-  /// "像素 ↔ 全局下标"的估算越准**（占位槽恒定 88px，已加载消息的真实高度才是误差来源）。
-  /// 用户 2026-10-04：「现在中间页懒加载 +-200 条消息，有点卡，改 +-50 条」——
-  /// 取 51 是刻意的怪数（50 到处都是），好让"窗口半径"被一次 grep 认出来；
-  /// 它与 [_historyPageSize] / `MessageWindow.tailKeep` 必须是同一个数 [kMessageWindowRadius]
-  /// （补页量 > 保留半径会让"刚补回的一页立刻被淘汰、滑一点又重补"）。
-  static const int _cacheMargin = kMessageWindowRadius;
-
-  /// 正在补的下标段（防同一段被并发拉两次）。
-  final Set<String> _loadingGaps = <String>{};
-
-  /// 补过但没补出东西来的段起点（服务端说"这里没有"）：不再反复要，免得空转。
-  final Set<int> _barrenGaps = <int>{};
-
-  /// 最近一次窗口回调报上来的视口区间（补页 / 淘汰的基准；-1 = 还没量出来）。
-  int _visibleFrom = -1;
-  int _visibleTo = -1;
-
-  /// 视口**上方**补过页的次数：列表据此在布局阶段补一次滚动位置。
-  int _padAboveStamp = 0;
-
-  /// **本帧内容高度在"视口里/视口下方"变了**的标记（递增）：
-  /// 补页落在视口里（横跨视口顶的那一份）或淘汰掉远处槽位时递增，
-  /// 传给 [MessageList.contentShiftStamp] 让列表补一次滚动位置（A3/A2）。
-  int _contentShiftStamp = 0;
-
-  /// 刚定位过的那一页（淘汰时额外留着：它可能离视口很远，但用户正看着它）。
-  MessageRange? _locateKeep;
-
-  /// 展开中的折叠组的槽位区间（[MessageList.onExpandedRunsChanged] 报上来的，至多两个）。
-  ///
-  /// 淘汰时必须把它们**整段钉住**：在组中间打洞（真消息 → 88px 占位槽）会把组切成
-  /// 几段——后一段的组首换了 id，展开态就丢了，整组塌回一行，视口跟着跳一大截
-  /// （用户 2026-11-15：「展开的长工具组滚到一半突然往下跳」）。
+  /// 展开中的折叠组的**全局**区间（[MessageList.onExpandedRunsChanged] 报上来的，
+  /// 至多两个）。裁剪旧侧时必须整段钉住——否则组边界被切断，展开态丢失、整组塌回
+  /// 一行，视口跟着跳（用户 2026-11-15「展开的长工具组滚到一半突然往下跳」）。
   List<MessageRange> _expandedRunsKeep = const <MessageRange>[];
 
   @override
@@ -609,7 +583,7 @@ class _MessagePanelState extends State<MessagePanel> {
           targetSession.isNotEmpty &&
           targetSession != _currentSessionId) {
         _switchToRequestedSession();
-      } else if (_window.isEmpty) {
+      } else if (_feed.isEmpty) {
         _loadHistory();
       } else {
         _consumePendingScroll();
@@ -827,7 +801,7 @@ class _MessagePanelState extends State<MessagePanel> {
   /// 那边还没落库，重切回来时历史页里没有，不摘就整段消失（用户 2026-10-11 报告）。
   void _clearWindow() {
     _captureInFlight();
-    _window.clear();
+    _feed.clear();
     // 窗口作废 ⇒ 代次递增：在途响应（末尾页 / 补页 / 定位页）回来一律作废。
     // 只比 session_id 挡不住（各 agent 的默认会话 id 都是 session_default）。
     _windowEpoch++;
@@ -838,11 +812,8 @@ class _MessagePanelState extends State<MessagePanel> {
     // 上一份内容的失败原因不跟到新会话里（新一代重新判定）
     _historyError = '';
     _replayGuard.clear();
-    _barrenGaps.clear();
-    _loadingGaps.clear();
-    _pendingWindow = null;
-    _visibleFrom = -1;
-    _visibleTo = -1;
+    _loadingOlder = false;
+    _visibleOldest = -1;
     // 逐调用用量列表是**会话粒度**的：换了会话 / 换了 agent 就不是同一份账了，
     // 连同"读过账本没有"的记账一起清（历史由下一次 _loadHistory 重新读）。
     _callUsages.clear();
@@ -864,7 +835,7 @@ class _MessagePanelState extends State<MessagePanel> {
     final String key = _windowKey.isNotEmpty
         ? _windowKey
         : '${widget.selectedAgent?.id ?? ''}::$_currentSessionId';
-    final List<ChatMessage> live = _window.loadedList
+    final List<ChatMessage> live = _feed.loadedList
         .where(
           (ChatMessage m) =>
               m.id.isNotEmpty && (m.isStreaming || m.toolRunning),
@@ -896,15 +867,15 @@ class _MessagePanelState extends State<MessagePanel> {
   /// 末尾页落地后：把仍然在途的缓冲消息接回窗口末尾（整键作废，不重复接）。
   ///
   /// 只接"还在写"的（isStreaming / toolRunning）；切换期间已收尾的那些核心已落库，
-  /// 会随历史页一起回来（同 id 由 [MessageWindow.appendTail] 的原位替换兜底）。
+  /// 会随历史页一起回来（同 id 由 [MessageFeed.appendTail] 的去重口径兜底）。
   /// 若历史页里已经有同 id（封口落库赶在末尾页快照之前），同样以历史页为准。
   void _restoreInFlight(String key) {
     final List<ChatMessage>? pending = _inFlightByConversation.remove(key);
     if (pending == null || pending.isEmpty) return;
     for (final ChatMessage m in pending) {
       if (!m.isStreaming && !m.toolRunning) continue;
-      if (_window.containsId(m.id)) continue;
-      _window.appendTail(m);
+      if (_feed.containsId(m.id)) continue;
+      _feed.appendTail(m);
     }
   }
 
@@ -985,7 +956,7 @@ class _MessagePanelState extends State<MessagePanel> {
         _tailInFlight!.epoch == epoch) {
       return;
     }
-    if (_tailApplied == key && _window.isNotEmpty) return;
+    if (_tailApplied == key && _feed.isNotEmpty) return;
     _tailInFlight = (key: key, epoch: epoch);
     try {
       final HistoryPage page = await ApiService.getConversationDisplayRows(
@@ -1063,8 +1034,8 @@ class _MessagePanelState extends State<MessagePanel> {
 
   /// 把一份**末尾页**装进窗口（首屏 / 重载末尾一段共用）。
   ///
-  /// 窗口里只留这一页 + 比它新的实时尾巴（见 [MessageWindow.resetTail]）：于是
-  /// "回到最新"是确定性的——落点必然是最新消息，不靠估算高度。
+  /// 窗口里只留这一页（[MessageFeed.resetTail]）：于是"回到最新"是确定性的——
+  /// 反向列表的 `pixels = 0` 就是最新端，不靠任何高度估算。
   void _applyTailPage(
     HistoryPage page,
     List<ChatMessage> tail, {
@@ -1072,18 +1043,17 @@ class _MessagePanelState extends State<MessagePanel> {
     required Agent agent,
   }) {
     setState(() {
-      _window.resetTail(offset: page.offset, messages: tail);
-      _window.ensureTotal(page.total);
+      _feed.resetTail(
+        offset: page.offset,
+        total: page.total,
+        messages: tail,
+      );
       // 这份末尾页现在就在窗口里：记账，供"并发预取 + 会话列表随后选中同一会话"时
       // 免掉第二次拉取（见 [_loadHistory]）；窗口归属一并记下（_captureInFlight 用）
       _tailApplied = '${agent.id}::$sessionId';
       _windowKey = '${agent.id}::$sessionId';
-      _loadingGaps.clear();
-      _barrenGaps.clear();
-      _locateKeep = null;
-      _pendingWindow = null;
-      _visibleFrom = -1;
-      _visibleTo = -1;
+      _loadingOlder = false;
+      _visibleOldest = -1;
       // 这批是**已关闭的段**（核心"段关闭即落库"）：全部封口——重播的
       // msg_start / msg_chunk 不许再长出第二条气泡。**累加**封口而不是替换：
       // 窗口只热视口附近，被淘汰的那些 id 也要认得出来（见 _hasMessage）。
@@ -1096,7 +1066,7 @@ class _MessagePanelState extends State<MessagePanel> {
       // 从历史中恢复 token 用量：取最后一条带 usage 的 agent 消息。
       // **只认主 agent 自己的消息**：临时员工的 usage 是它自己的上下文，
       // 混进来就把主 agent 的上下文长度统计带偏（用户 2026-10-04）。
-      for (final ChatMessage m in _window.loadedList.reversed) {
+      for (final ChatMessage m in _feed.loadedList.reversed) {
         if (m.isSubagentMessage) continue;
         final Map<String, dynamic>? usage = m.usage;
         if (usage != null && usage.isNotEmpty) {
@@ -1105,7 +1075,7 @@ class _MessagePanelState extends State<MessagePanel> {
         }
       }
       // 临时员工的"过程分栏"跟着补全（合并语义：被淘汰的老过程也留着）
-      SubagentTranscript.instance.sync(_window.loadedList);
+      SubagentTranscript.instance.sync(_feed.loadedList);
     });
   }
 
@@ -1141,198 +1111,148 @@ class _MessagePanelState extends State<MessagePanel> {
     }
   }
 
-  /// 列表把**视口坐标**报过来（每帧都可能报，见 `MessageList.onWindowChanged`）。
+  /// 列表把**视口坐标**报过来（每帧都可能报；全局下标）。
   ///
-  /// 这里只记下"最新坐标"，真正干活的是 [_pumpWindowWork]：**同一时刻只跑一趟**，
-  /// 滚动中反复触发只会不断覆盖待办。滚动丝滑靠两条：
-  /// ① 视口附近已经加载好时，补页在 `MessageWindow.gapsFor` 那一步就是空
-  ///    （零网络、零 setState）；
-  /// ② 一趟里的请求是**串行**的（`await`），不会堆出一串并发请求。
-  void _onWindowChanged(int first, int last) {
+  /// 新模型里这里**不补缺口**：更旧的页由末尾哨兵触发（[_loadOlder]），坐标只用于
+  /// 旧侧裁剪（[_scheduleTrim]）与排障。滚动中反复触发是廉价的（只记字段）。
+  void _onWindowChanged(int first, int last, int rendered) {
     if (first < 0 || last < first) return;
-    // 首屏/切换期间窗口还没就位：这份坐标要么是上一个 agent 的残留、要么是空槽位表
-    // 算出来的——一律不作数（否则会为"预测的会话"发一串没必要的补页请求，
-    // 还会把补回来的零碎几格先摆上屏：用户 2026-10-03 症状 2/3）。
+    // 首屏/切换期间窗口还没就位：这份坐标是上一份内容的残留，一律不作数
     if (_historyLoading) return;
-    _visibleFrom = first;
-    _visibleTo = last;
-    _pendingWindow = (first: first, last: last);
-    unawaited(_pumpWindowWork());
+    _visibleOldest = first;
+    _scheduleTrim();
   }
 
-  /// 最新一次报上来的视口坐标（null = 没有待办）。
-  ({int first, int last})? _pendingWindow;
-
-  /// 有没有一趟正在跑。
-  bool _windowWorkRunning = false;
-
-  /// 一趟 = 按坐标补缺口 + 淘汰离得远的槽位；跑完再看有没有更新的坐标。
+  /// 更旧的一页（`before=` 单链，用户 2026-11-22 路线 2）。
   ///
-  /// **淘汰不与补页背靠背同帧**（A2）：两者都会改内容高度（补页让视口上方/视口里
-  /// 长高，淘汰把远处的真消息换回 88px 占位槽），挤在同一帧里列表侧只能看到
-  /// "净变化"，一次补偿里混进两种信号；而且淘汰可能把补偿锚点那一格换走，
-  /// 让实测退化成估算。所以淘汰推到**补页之后的下一帧**（见 [_scheduleEvictAfterFrame]）。
-  Future<void> _pumpWindowWork() async {
-    if (_windowWorkRunning) return;
-    _windowWorkRunning = true;
+  /// 只有在**末尾哨兵进入视口**时才会被调用（列表侧触发），因此天然是"滑到哪
+  /// 加载哪"，不需要任何"缺口"计算。连续性校验失败 ⇒ 退到 [_reloadTail] 自愈。
+  Future<void> _loadOlder() async {
+    final Agent? agent = widget.selectedAgent;
+    if (agent == null || _historyLoading || _loadingOlder) return;
+    if (!_feed.hasOlder) return;
+    final String sessionId = _currentSessionId;
+    final int epoch = _windowEpoch;
+    final String beforeId = _feed.rows.last.message.id;
+    if (beforeId.isEmpty) return;
+    _loadingOlder = true;
+    if (mounted) setState(() {});
     try {
-      while (mounted) {
-        final ({int first, int last})? work = _pendingWindow;
-        if (work == null) return;
-        _pendingWindow = null;
-        _visibleFrom = work.first;
-        _visibleTo = work.last;
-        await _fillWindow(work.first, work.last);
-        if (!mounted) return;
-        _scheduleEvictAfterFrame();
+      final HistoryPage page = await ApiService.getConversationHistoryPage(
+        agent.id,
+        sessionId: sessionId,
+        beforeId: beforeId,
+        limit: _historyPageSize,
+      );
+      if (!mounted || epoch != _windowEpoch) return;
+      if (agent.id != (widget.selectedAgent?.id ?? '')) return;
+      if (sessionId != _currentSessionId) return;
+      final List<ChatMessage> messages =
+          page.messages.map(ChatMessage.fromJson).toList(growable: false);
+      final bool ok = _feed.appendOlder(
+        offset: page.offset,
+        total: page.total,
+        messages: messages,
+      );
+      if (!ok) {
+        // 页与本地窗口接不上（下标漂移）：整窗重载末尾一段（确定性路径）
+        unawaited(_reloadTail());
+        return;
       }
+      _replayGuard.sealAll(messages.map((ChatMessage m) => m.id));
+      setState(() {
+        _bottomJump = false;
+        _scrollRevision++;
+      });
+      SubagentTranscript.instance.sync(_feed.loadedList);
+    } catch (_) {
+      // 补页失败：占位没有、哨兵还在，用户再滑一下会重试
     } finally {
-      _windowWorkRunning = false;
+      _loadingOlder = false;
+      if (mounted) setState(() {});
     }
   }
 
-  /// 这一个补页趟次是否已经把"淘汰"排到下一帧（同帧去重）。
-  bool _evictScheduled = false;
-
-  /// 把"淘汰"排到**补页之后的下一帧**（A2）。
+  /// 滑块拖到**窗口外**的全局下标：用 `from=` 取目标那一页，重锚后再按 id 定位。
   ///
-  /// 为什么必须是**下一帧**：补页的 `setState` 会排一帧，postFrame 回调在那帧末执行 ⇒
-  /// 淘汰的 `setState` 触发的是**再下一帧**，于是"这一帧只有补页"成为可断言的形状。
-  /// 另外还要 `scheduleFrame()`：补页没放置任何东西时不会有帧，回调就永远不执行
-  /// （淘汰会被无限推迟 ⇒ 缓存越攒越长）。
-  void _scheduleEvictAfterFrame() {
-    if (_evictScheduled) return;
-    _evictScheduled = true;
-    WidgetsBinding.instance.addPostFrameCallback((_) {
-      _evictScheduled = false;
-      if (!mounted) return;
-      _evictFarSlots();
-    });
-    WidgetsBinding.instance.scheduleFrame();
-  }
-
-  /// 把视口附近（[MessageWindow.gapsFor] 按 margin 外扩）缺的段补回来。
-  ///
-  /// **缺口在视口顶切开**（[splitGapAtViewportTop]）：横跨视口的缺口先补"视口及以下"
-  /// （不改变视口上方高度 ⇒ 正在看的内容不动），再补"整段在视口上方"那份
-  /// （走既有的 `padAboveStamp` 高度补偿）。否则视口上方由占位变实会长高，把用户
-  /// 正在读的那一段整体推下去（用户 2026-10-03：「中间页的懒加载好像没做好」）。
-  Future<void> _fillWindow(int first, int last) async {
+  /// 定位是"一次性跳转"：窗口换成目标页（目标是最旧端 ⇒ 落在视口顶部），
+  /// 不贴底；回到最新由「回到底部」重载末尾一段。
+  Future<void> _seekOutside(int global) async {
     final Agent? agent = widget.selectedAgent;
     if (agent == null) return;
     final String sessionId = _currentSessionId;
-    // 代次快照：窗口一旦被整表作废（切 agent / 切会话），在途的补页响应一律丢弃
     final int epoch = _windowEpoch;
-    // 一趟补页里最多触发**一次**自愈（多个 gap 同时对齐失败时，连发整窗重载会让列表回底/闪）
-    bool reloadRequested = false;
-    for (final MessageRange gap in _window.gapsFor(first, last)) {
-      for (final MessageRange request in splitGapAtViewportTop(gap, first)) {
-        if (epoch != _windowEpoch) return;
-        if (sessionId != _currentSessionId) return;
-        if (_barrenGaps.contains(request.from)) continue;
-        final String key = '${request.from}-${request.to}';
-        if (!_loadingGaps.add(key)) continue;
-        try {
-          final HistoryPage page = await ApiService.getConversationHistoryPage(
-            agent.id,
-            sessionId: sessionId,
-            from: request.from,
-            limit: _window.pageSizeFor(request),
-          );
-          if (!mounted || epoch != _windowEpoch) return;
-          if (agent.id != (widget.selectedAgent?.id ?? '')) return;
-          if (sessionId != _currentSessionId) return;
-          final List<ChatMessage> messages = page.messages
-              .map(ChatMessage.fromJson)
-              .toList(growable: false);
-          int placed = 0;
-          setState(() {
-            _window.ensureTotal(page.total);
-            placed = _window.place(
-              offset: page.offset,
-              messages: messages,
-            );
-            // 视口**上方**补的页：占位槽换成真消息会改变上面的高度，让列表补一次
-            if (page.offset + messages.length <= first) {
-              _padAboveStamp++;
-            } else {
-              // 这一份**落在视口里**（面板故意先补横跨视口顶的 `[first, gap.to)`）：
-              // 紧贴视口顶的那一格往往**自身就是**被换掉的那一格 ⇒ 它下面
-              // 已经加载的内容会被整段推走。发 contentShiftStamp 让列表按实测
-              // 锚点补回来（A3；列表侧口径见 MessageList.contentShiftStamp）。
-              _contentShiftStamp++;
-            }
-            _replayGuard.sealAll(messages.map((ChatMessage m) => m.id));
-            // `placed == 0` 的**两种成因必须分开**（2026-10-11 修用户报的「中栏空行」）：
-            //  - `messages` 为空 = 服务端说这一段没有 ⇒ 记一笔别再空转（防死循环）；
-            //  - `messages` 非空却一条都没落位 = **下标漂移**（页内 id 与本地落点不一致）。
-            //    拉黑会让那个 null 占位槽**永久**卡在两段已加载消息之间（用户截到的空行；
-            //    切走再切回才好，因为整表作废会清掉拉黑名单）⇒ 这里不拉黑。
-            if (placed == 0 && messages.isEmpty) _barrenGaps.add(request.from);
-            // 补页不是"整批重载"：别把 bottomJump 留在 true（否则用户正在读历史时
-            // 一次补页会把他拽回底部）
-            _bottomJump = false;
-            _scrollRevision++;
-          });
-          SubagentTranscript.instance.sync(_window.loadedList);
-          // 漂移 ⇒ 退回"重载末尾一段"这条**确定性**路径自愈（整表按权威下标重来）。
-          // 一趟最多一次：见上面 `reloadRequested`。
-          if (placed == 0 && messages.isNotEmpty && !reloadRequested) {
-            reloadRequested = true;
-            unawaited(_reloadTail());
-          }
-        } catch (e) {
-          // 补页失败：占位槽留着，用户再滑一下会重试（不当成"这里没有"）
-        } finally {
-          _loadingGaps.remove(key);
+    try {
+      final HistoryPage page = await ApiService.getConversationHistoryPage(
+        agent.id,
+        sessionId: sessionId,
+        from: global,
+        limit: _historyPageSize,
+      );
+      if (!mounted || epoch != _windowEpoch) return;
+      if (sessionId != _currentSessionId) return;
+      final List<ChatMessage> messages =
+          page.messages.map(ChatMessage.fromJson).toList(growable: false);
+      if (messages.isEmpty) return;
+      final int local = global - page.offset;
+      final String targetId =
+          local >= 0 && local < messages.length ? messages[local].id : '';
+      setState(() {
+        _feed.resetAround(
+          offset: page.offset,
+          total: page.total,
+          messages: messages,
+        );
+        _replayGuard.sealAll(messages.map((ChatMessage m) => m.id));
+        _bottomJump = false;
+        _scrollRevision++;
+        if (targetId.isNotEmpty) {
+          _scrollToMessageId = targetId;
+          _scrollToRevision++;
         }
-      }
+      });
+      SubagentTranscript.instance.sync(_feed.loadedList);
+    } catch (_) {
+      // 拉不到就停在原地（下一次拖动再试）
     }
   }
 
-  /// 淘汰离视口太远的槽位（**限制缓存长度，仅缓存窗口附近的消息**）。
+  /// "裁剪"是否已排到帧后（同帧去重）。
+  bool _trimScheduled = false;
+
+  /// 把旧侧裁剪排到帧后：它只删**视口上方**的行，不改变任何可见行的位置。
+  void _scheduleTrim() {
+    if (_trimScheduled) return;
+    _trimScheduled = true;
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      _trimScheduled = false;
+      if (!mounted) return;
+      _trimFeed();
+    });
+  }
+
+  /// 限制缓存长度（"仅缓存窗口附近的消息"）。
   ///
-  /// 末尾一段与"正在流式 / 正在跑工具"的消息由 [MessageWindow.evict] 自己保；
-  /// [_locateKeep]（刚定位过的那一页）也留着——它可能离视口很远，但用户正看着它。
-  ///
-  /// **长会话必须真的淘汰**：首屏只热末尾一段（[kInitialDisplayRows]），滑旧内容
-  /// 会一段段补进槽位表；若把这些真消息一直留着，列表任何一次"跳到远处"（首帧贴底 /
-  /// 拖滑块）都要从下标 0 顺序布局整片真消息 ⇒ 主线程被占死（现场 AppHang）。
-  /// 淘汰回 88px 占位槽后，同一条路径只过轻量格子。
-  void _evictFarSlots() {
-    if (_visibleFrom < 0) return;
-    final MessageRange? locate = _locateKeep;
-    final int removed = _window.evict(
-      keep: MessageRange(
-        _visibleFrom - _cacheMargin,
-        _visibleTo + 1 + _cacheMargin,
-      ),
-      keepAlso: <MessageRange>[?locate, ..._expandedRunsKeep],
-    );
+  /// 只裁**更旧**的一端（视口上方 → 零位移）；视口外多留 [kMessageWindowRadius] 行。
+  /// 展开中的折叠组整段钉住：裁进组内会切掉组边界，展开态丢失、整组塌回一行。
+  void _trimFeed() {
+    if (_visibleOldest < 0) return;
+    final int newest = _feed.newestIndex;
+    if (newest < 0) return;
+    // 视口最旧一条之外再多留一页；展开中的组整段钉住（取组的**最旧**端，不能被裁）
+    int keepGlobal = _visibleOldest - kMessageWindowRadius;
+    for (final MessageRange run in _expandedRunsKeep) {
+      if (run.from < keepGlobal) keepGlobal = run.from;
+    }
+    if (keepGlobal < 0) keepGlobal = 0;
+    if (keepGlobal > newest) keepGlobal = newest;
+    final int keepRows = newest - keepGlobal + 1;
+    final int removed = _feed.trimOlder(keepRows);
     if (removed == 0) return;
-    // 淘汰同样改了内容高度（远处的真消息换回 88px 占位槽）。补偿信号要按淘汰落在
-    // 视口哪一侧分：
-    //  · **全在视口上方**（长会话上滚时的常态）⇒ 发 `padAboveStamp`：视口里/下方
-    //    一条都没动，列表可以走"上补页"那套兜底锚点（长正文把视口占满、下一条不在
-    //    这一趟布局里时也量得到）。老口径一律发 `contentShiftStamp`，常规锚点量不到
-    //    就整帧不补 ⇒ pixels 停在原位而 maxScrollExtent 已经缩了 ⇒ 被框架夹到底
-    //    （实测 2488px 的收缩直接把人弹到底部）。
-    //  · **全在视口下方** ⇒ 视口上方的高度没变，不需要补偿；只刷新坐标。
-    final bool anyAbove = _window.lastEvicted.any((int i) => i < _visibleFrom);
     setState(() {
-      _bottomJump = false;
-      if (anyAbove) {
-        _padAboveStamp++;
-      } else {
-        // 全在视口下方：**照旧发** contentShiftStamp。这一侧的高度变化不影响视口
-        // （实测补偿量就是 0），但去掉这个信号后，下面那一段的高度变短会让列表的
-        // 估算范围缩回去，pixels 被框架夹到新范围上（实测 40px 步进里出现 531px 的
-        // 弹跳，信号只剩 revision）。信号留着，补偿量由锚点实测为 0。
-        _contentShiftStamp++;
-      }
       _scrollRevision++;
     });
-    SubagentTranscript.instance.sync(_window.loadedList);
+    SubagentTranscript.instance.sync(_feed.loadedList);
   }
 
   /// 定位到某条消息：它不在窗口里（早被淘汰 / 还没加载过）就先把它那一页拉回来
@@ -1342,7 +1262,7 @@ class _MessagePanelState extends State<MessagePanel> {
     if (agent == null) return;
     final String sessionId = _currentSessionId;
     final int epoch = _windowEpoch;
-    if (!_window.containsId(id)) {
+    if (!_feed.containsId(id)) {
       try {
         final HistoryPage page = await ApiService.getConversationHistoryPage(
           agent.id,
@@ -1356,20 +1276,18 @@ class _MessagePanelState extends State<MessagePanel> {
             .map(ChatMessage.fromJson)
             .toList(growable: false);
         setState(() {
-          _window.ensureTotal(page.total);
-          // 定位是"一次性跳转"：窗口直接换成目标那一段（+ 末尾实时尾巴），
-          // 免得刚放进去就被淘汰、目标又没了
-          _window.resetTail(offset: page.offset, messages: messages);
-          _locateKeep = MessageRange(
-            page.offset,
-            page.offset + messages.length,
+          // 定位是"一次性跳转"：窗口直接换成含目标的那一段（`at=` 以目标居中），
+          // 不贴底——列表随后按 id 定位到那一行。
+          _feed.resetAround(
+            offset: page.offset,
+            total: page.total,
+            messages: messages,
           );
           _replayGuard.sealAll(messages.map((ChatMessage m) => m.id));
-          // 定位不是"回到底部"：窗口换了，但别贴底
           _bottomJump = false;
           _scrollRevision++;
         });
-        SubagentTranscript.instance.sync(_window.loadedList);
+        SubagentTranscript.instance.sync(_feed.loadedList);
       } catch (e) {
         return;
       }
@@ -1511,7 +1429,7 @@ class _MessagePanelState extends State<MessagePanel> {
         return;
       }
       setState(() {
-        _window.appendTail(message);
+        _feed.appendTail(message);
         _scrollRevision++;
         // 流式新增：平滑滚动跟随（历史整批重载才走直达底部）
         _bottomJump = false;
@@ -1523,11 +1441,11 @@ class _MessagePanelState extends State<MessagePanel> {
       final ChatMessage? detached = _detachedById(id);
       if (detached == null && !_isForCurrentSession(data)) return;
       final String chunk = (data['chunk'] as String?) ?? '';
-      final int idx = _indexOfMessage(id);
+      final bool inFeed = _feed.containsId(id);
       // 单调序号（M9 去重判据）：新核心给每条 msg_chunk 带同一 id 内严格递增的
       // seq（缺字段 = 老核心 ⇒ null = 未知，退回 id 级判据），见 WsStreamSeq。
       final int? seq = WsStreamSeq.of(data);
-      final bool exists = idx >= 0 || detached != null;
+      final bool exists = inFeed || detached != null;
       // 重播去重：已封口的 id（历史终稿 / 已 msg_end）不再追加；序号不大于已消费
       // 水位的增量 = 已经渲染过的同一片段被重播（断线补发重播的主要形态）；
       // 既不在列表也不在缓冲的孤立增量同样丢弃（既有行为）。
@@ -1543,11 +1461,10 @@ class _MessagePanelState extends State<MessagePanel> {
         return;
       }
       setState(() {
-        if (idx >= 0) {
-          _window.at(idx)!.content += chunk;
-        } else {
-          detached!.content += chunk;
-        }
+        // 窗口里的行交给 [MessageFeed.appendChunk]：阅读模式且这一行在视口下方时
+        // 它会先把增量记进缓冲（冻结尾巴），避免把用户正在读的那一段顶走。
+        if (_feed.appendChunk(id, chunk)) return;
+        detached?.content += chunk;
       });
       // 判据与记账成对：**放行的这一帧**就是"已消费到的高水位"。放在真正写入
       // 之后，保证水位只描述"正文里确实有的内容"。
@@ -1558,7 +1475,6 @@ class _MessagePanelState extends State<MessagePanel> {
       // 接回，正文以核心落库的历史页为准）。
       final ChatMessage? detached = _detachedById(id);
       if (detached == null && !_isForCurrentSession(data)) return;
-      final int idx = _indexOfMessage(id);
       // 段关闭即封口：核心保证 msg_end 之前已 flush 全部增量（帧序有保证），
       // 此后该 id 的正文即终稿 ⇒ 再来 msg_chunk 一律是重播。
       _replayGuard.seal(id);
@@ -1577,7 +1493,7 @@ class _MessagePanelState extends State<MessagePanel> {
         }
         _replayGuard.markConsumed(id: id, seq: sealSeq);
       }
-      final ChatMessage? target = idx >= 0 ? _window.at(idx) : detached;
+      final ChatMessage? target = _feed.byId(id) ?? detached;
       if (target != null) {
         final Map<String, dynamic>? usage =
             (data['usage'] as Map<String, dynamic>?)?.cast<String, dynamic>();
@@ -1598,10 +1514,10 @@ class _MessagePanelState extends State<MessagePanel> {
       final String id = (data['id'] as String?) ?? '';
       final Map<String, dynamic>? usage =
           (data['usage'] as Map<String, dynamic>?)?.cast<String, dynamic>();
-      final int idx = _indexOfMessage(id);
-      if (idx >= 0) {
+      final ChatMessage? row = _feed.byId(id);
+      if (row != null) {
         setState(() {
-          _window.at(idx)!.usage = usage;
+          row.usage = usage;
           if (usage != null) {
             _recordUsage(data, usage);
             // 逐调用列表：每次调用留一行（缓存的文字消息也照收）
@@ -1650,7 +1566,7 @@ class _MessagePanelState extends State<MessagePanel> {
         subagentLevel: (data['subagent_level'] as num?)?.toInt() ?? 0,
       );
       setState(() {
-        _window.appendTail(toolMsg);
+        _feed.appendTail(toolMsg);
         _scrollRevision++;
         _bottomJump = false;
       });
@@ -1665,8 +1581,7 @@ class _MessagePanelState extends State<MessagePanel> {
       // 随历史页回来，这里只是保证对象状态正确、不再挂着"运行中"）。
       final ChatMessage? detached = _detachedById(id);
       if (detached == null && !_isForCurrentSession(data)) return;
-      final int idx = _indexOfMessage(id);
-      final ChatMessage? target = idx >= 0 ? _window.at(idx) : detached;
+      final ChatMessage? target = _feed.byId(id) ?? detached;
       if (target != null) {
         setState(() {
           target.toolRunning = false;
@@ -1740,10 +1655,9 @@ class _MessagePanelState extends State<MessagePanel> {
       final Map<dynamic, dynamic>? payload = data['data'] as Map?;
       final String qid = (payload?['id'] as String?) ?? '';
       if (qid.isNotEmpty) {
-        final int idx = _indexOfMessage(qid);
-        if (idx >= 0) {
+        final ChatMessage? message = _feed.byId(qid);
+        if (message != null) {
           setState(() {
-            final ChatMessage message = _window.at(idx)!;
             message.answered = true;
             if (!(payload?['cancelled'] == true)) {
               final List<String>? answers = (payload?['answers'] as List?)
@@ -1771,7 +1685,7 @@ class _MessagePanelState extends State<MessagePanel> {
         return;
       }
       setState(() {
-        _window.appendTail(message);
+        _feed.appendTail(message);
         _scrollRevision++;
         _bottomJump = false;
       });
@@ -1787,11 +1701,11 @@ class _MessagePanelState extends State<MessagePanel> {
     // 每处理完一帧就把"临时员工的过程"重算一次：它们的消息不进主消息流，而是按
     // subagent_id 收在 [SubagentTranscript] 里，正在看某个临时员工详情的界面据此实时跟进
     // （消息对象是共享引用，流式增量原地改内容，所以这里重算索引就够）。
-    SubagentTranscript.instance.sync(_window.loadedList);
+    SubagentTranscript.instance.sync(_feed.loadedList);
   }
 
   /// 消息在列表中的下标（-1 = 不存在；空 id 一律视为不存在）。
-  int _indexOfMessage(String id) => id.isEmpty ? -1 : _window.indexOfId(id);
+  int _indexOfMessage(String id) => id.isEmpty ? -1 : _feed.indexOfId(id);
 
   /// 本端是不是**已经有**这条消息，或者**认得**它（历史里出现过、但槽位早被淘汰，
   /// 或被摘在在途缓冲里）。
@@ -2039,7 +1953,7 @@ class _MessagePanelState extends State<MessagePanel> {
             .toList() ??
         const <AskQuestionItem>[];
     setState(() {
-      _window.appendTail(
+      _feed.appendTail(
         ChatMessage(
           id: qid,
           role: 'agent',
@@ -2070,7 +1984,7 @@ class _MessagePanelState extends State<MessagePanel> {
   /// 可重答并提示原因，绝不先置位再补发——否则答案没回传，界面却显示已答。
   Future<void> _handleAskAnswer(String messageId, List<String> answers) async {
     _asking = false;
-    if (_window.indexOfId(messageId) < 0) return;
+    if (_feed.indexOfId(messageId) < 0) return;
     // 作答会驱动 agent 继续（resume 后可能立刻发起工具调用）：若前端曾重启/
     // 断连导致执行器注册丢失，先补注册（幂等）再发送答案，避免续轮工具调用
     // 撞上"前端执行器未启用"。本地/SSH 一并处理，fire-and-forget 不阻塞作答。
@@ -2090,10 +2004,9 @@ class _MessagePanelState extends State<MessagePanel> {
           (reply['answers'] as List?)?.map((dynamic e) => e.toString()).toList() ??
           answers;
       if (!mounted) return;
-      final int idx = _window.indexOfId(messageId);
-      if (idx >= 0) {
+      final ChatMessage? message = _feed.byId(messageId);
+      if (message != null) {
         setState(() {
-          final ChatMessage message = _window.at(idx)!;
           message.answered = true;
           message.answers = List<String>.of(stored);
         });
@@ -2255,7 +2168,7 @@ class _MessagePanelState extends State<MessagePanel> {
         subagentLevel: toSubagent ? subagentLevel(transcript) : 0,
       );
       setState(() {
-        _window.appendTail(userMessage);
+        _feed.appendTail(userMessage);
         _scrollRevision++;
         _bottomJump = false;
         // 发送首条消息后锁定运行模式（后端会话自此绑定该模式的工具执行位置）
@@ -2594,7 +2507,7 @@ class _MessagePanelState extends State<MessagePanel> {
     // 为什么放帧后：改这个 notifier 会让右栏与工具/思考行重建，在 build 期间
     // 通知就成了「build 期间 setState」。它只读窗口里已加载的消息，不改中栏状态。
     WidgetsBinding.instance.addPostFrameCallback((_) {
-      if (mounted) DetailSelection.instance.refresh(_window.loadedList);
+      if (mounted) DetailSelection.instance.refresh(_feed.loadedList);
     });
     final Agent? agent = widget.selectedAgent;
     // Ctrl+J：输入框那块整体换成集成终端（再按一次回来）。
@@ -2645,26 +2558,26 @@ class _MessagePanelState extends State<MessagePanel> {
                       // 历史页失败：显示原因 + 重试（不许退回欢迎空态——那是"真的没消息"的语义）。
                       if (_historyError.isNotEmpty) return _buildHistoryError();
                       return MessageList(
+                        // **反向窗口**（最新在前、连续一段）：列表按全局下标画滑块、
+                        // 向上补页由末尾哨兵触发（`before=` 单链）。
+                        feed: _feed,
                         // 现代卡片顶部身份条：当前 agent 的显示名（空则退回 TREE）
                         assistantName: agent.name,
                         // **加载中**（切 agent / 首载 / 切会话）：窗口本来就是空的，
                         // 但这不是"没有消息"——列表据此渲染静态骨架而不是欢迎空态
                         // （用户 2026-10-03 症状 1）。
                         loading: _historyLoading,
-                        // **槽位表**：全局下标 → 消息（null = 还没加载）。面板原地放置/
-                        // 淘汰，列表据此画占位槽、按全局下标画右侧滑块。
-                        slots: _window.slots,
-                        // 临时员工的消息**不进主消息流**（用户 2026-10-04）：零高度槽位，
-                        // 既不占版面、也不打断下标连续性；它们按 subagent_id 收在
-                        // SubagentTranscript 里，在"那次 subagent 工具调用的详情页"看。
+                        // 临时员工的消息**不进主消息流**（用户 2026-10-04）：零高度行，
+                        // 它们按 subagent_id 收在 SubagentTranscript 里，在"那次
+                        // subagent 工具调用的详情页"看。
                         visible: (ChatMessage m) => !m.isSubagentMessage,
                         revision: _scrollRevision,
-                        // 视口附近补过页：列表在布局阶段补一次滚动位置
-                        padAboveStamp: _padAboveStamp,
-                        // 本帧内容高度在"视口里/视口下方"变了（补页横跨视口顶 / 淘汰）：
-                        // 同样要补偿一次（A3）
-                        contentShiftStamp: _contentShiftStamp,
-                        // 滑到哪加载哪 + 淘汰离得远的槽位（限制缓存长度）
+                        // 滑到哪加载哪（哨兵进视口 ⇒ 下一发 before= 页）
+                        onNeedOlder: _loadOlder,
+                        loadingOlder: _loadingOlder,
+                        // 滑块拖到窗口外 ⇒ `from=` 重锚一页再按 id 定位
+                        onSeekOutsideWindow: _seekOutside,
+                        // 视口坐标（全局下标）→ 旧侧裁剪；不补缺口
                         onWindowChanged: _onWindowChanged,
                         // 展开中的折叠组整段钉住（见 [_expandedRunsKeep]）：
                         // 只记字段、不 setState（回调在列表的布局之前发出）
@@ -3494,9 +3407,8 @@ class _MessagePanelState extends State<MessagePanel> {
   ///
   /// 与 [_loadHistory] 的区别只在落地方式：那份是首屏 / 换会话，走
   /// [_applyTailPage]（`resetTail` + 直达底部）——用在这里会打断用户滚动。
-  /// 这里复用补页那一套（[_window.place] + 同一套高度补偿信号）：只把**同一批
-  /// id 的对象换成落库版本**，所以「没有 tool_end 的工具卡」会恢复成结束态，
-  /// 而视口不动、也不闪空态。
+  /// 这里用 [MessageFeed.replacePersisted]：只把**同一批 id 的对象换成落库版本**，
+  /// 所以「没有 tool_end 的工具卡」会恢复成结束态，而视口不动、也不闪空态。
   ///
   /// 去重仍由 [_replayGuard] 负责：落库页的 id 一律封口，迟到重播的
   /// `msg_start` / `tool_start` 不会再长出第二张卡。
@@ -3522,21 +3434,15 @@ class _MessagePanelState extends State<MessagePanel> {
           .toList(growable: false);
       if (tail.isEmpty) return;
       setState(() {
-        _window.ensureTotal(page.total);
-        _window.place(offset: page.offset, messages: tail);
-        // 与补页同一套补偿口径：这一页落在视口上方 / 视口里各发对应信号，
-        // 让列表按实测锚点补回滚动位置（不主动滚到底）。
-        if (_visibleFrom >= 0 && page.offset + tail.length <= _visibleFrom) {
-          _padAboveStamp++;
-        } else {
-          _contentShiftStamp++;
-        }
+        // 只把**同 id 的对象换成落库版本**（工具卡恢复结束态），不重排窗口、
+        // 不贴底——反向列表里已渲染行的位置也因此不变。
+        _feed.replacePersisted(total: page.total, messages: tail);
         // 落库历史是终稿：封口，避免重播的 start/chunk 再长出重复卡片。
         _replayGuard.sealAll(tail.map((ChatMessage m) => m.id));
         _bottomJump = false;
         _scrollRevision++;
       });
-      SubagentTranscript.instance.sync(_window.loadedList);
+      SubagentTranscript.instance.sync(_feed.loadedList);
     } catch (e) {
       // 读不到就保持现状（下一次触发或兜底轮询会再试，不清空、不报错态）
       debugPrint('[消息] 末尾页重对齐失败（保持现状）：$e');

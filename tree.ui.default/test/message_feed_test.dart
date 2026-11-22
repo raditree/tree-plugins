@@ -1,0 +1,295 @@
+import 'package:flutter_test/flutter_test.dart';
+
+import 'package:tree_ui_default/ui/models/message.dart';
+import 'package:tree_ui_default/ui/services/message_feed.dart';
+
+import 'support/message_feed_test_utils.dart';
+
+/// 反向窗口模型（[MessageFeed]）的行为（路线 2，用户 2026-11-22 拍板）。
+///
+/// 钉住四件事：
+/// - **最新在前、连续一段**：局部下标 0 = 最新；全局下标存在每一行上；
+/// - **向上补页零补偿**：更旧的页只追加在末尾，已渲染行不动；
+/// - **阅读期尾巴冻结**：不在尾部时新消息进缓冲、视口下方的增量进 pending；
+/// - **只裁旧侧**：限制缓存长度不改变视口那一侧。
+void main() {
+  ChatMessage msg(String id, {String? content}) => ChatMessage(
+        id: id,
+        role: 'agent',
+        content: content ?? '正文 $id',
+        timestamp: DateTime(2026, 1, 1),
+      );
+
+  group('末尾页（resetTail）', () {
+    test('最新在前：局部 0 = 最新，全局下标逐行递减', () {
+      final MessageFeed feed = feedOf(
+        pageOf(160, 40),
+        offset: 160,
+        total: 200,
+      );
+      expect(feed.rows.length, 40);
+      expect(feed.newestIndex, 199);
+      expect(feed.oldestIndex, 160);
+      expect(feed.rows.first.message.id, 'm199');
+      expect(feed.rows.last.message.id, 'm160');
+      expect(feed.total, 200);
+      expect(feed.atTail, isTrue);
+      expect(feed.hasOlder, isTrue);
+      expect(feed.exhausted, isFalse);
+    });
+
+    test('已加载到全局 0：exhausted，不再有更旧的页', () {
+      final MessageFeed feed = feedOf(pageOf(0, 40), total: 40);
+      expect(feed.exhausted, isTrue);
+      expect(feed.hasOlder, isFalse);
+      expect(feed.atTail, isTrue);
+    });
+
+    test('loadedList 是最旧在前（旧窗口口径，同步 SubagentTranscript 用）', () {
+      final MessageFeed feed = feedOf(pageOf(0, 3), total: 3);
+      expect(
+        feed.loadedList.map((ChatMessage m) => m.id).toList(),
+        <String>['m0', 'm1', 'm2'],
+      );
+    });
+
+    test('resetTail 递增 jumpStamp：列表据此跳回最新端', () {
+      final MessageFeed feed = MessageFeed();
+      final int before = feed.jumpStamp;
+      feed.resetTail(offset: 0, total: 2, messages: pageOf(0, 2));
+      expect(feed.jumpStamp, before + 1);
+    });
+  });
+
+  group('实时追加（appendTail）', () {
+    test('跟随：直接插到最前，全局下标顺延', () {
+      final MessageFeed feed = feedOf(pageOf(0, 3), total: 3);
+      feed.appendTail(msg('m3'));
+      expect(feed.newestIndex, 3);
+      expect(feed.rows.first.message.id, 'm3');
+      expect(feed.total, 4);
+      expect(feed.atTail, isTrue);
+      expect(feed.indexOfId('m3'), 0);
+    });
+
+    test('阅读：新消息进缓冲，窗口最新端与 total 分开', () {
+      final MessageFeed feed = feedOf(pageOf(0, 3), total: 3);
+      feed.following = false;
+      feed.appendTail(msg('m3'));
+      expect(feed.newestIndex, 2, reason: '窗口里的最新一条没变');
+      expect(feed.bufferedCount, 1);
+      expect(feed.total, 4, reason: '滑块分母要跟着涨');
+      expect(feed.atTail, isFalse);
+      expect(feed.byId('m3'), isNotNull, reason: '缓冲里的新消息也要能按 id 找到');
+    });
+
+    test('mergeBuffered：一次合并回来、贴回尾部并请求跳底', () {
+      final MessageFeed feed = feedOf(pageOf(0, 3), total: 3);
+      feed.following = false;
+      feed.appendTail(msg('m3'));
+      feed.appendTail(msg('m4'));
+      final int stamp = feed.jumpStamp;
+      expect(feed.mergeBuffered(), 2);
+      expect(feed.bufferedCount, 0);
+      expect(feed.newestIndex, 4);
+      expect(feed.atTail, isTrue);
+      expect(feed.following, isTrue);
+      expect(feed.jumpStamp, stamp + 1);
+    });
+  });
+
+  group('向上补页（appendOlder）', () {
+    test('连续：追加在末尾，窗口最新端与已渲染行都不动', () {
+      final MessageFeed feed = feedOf(
+        pageOf(160, 40),
+        offset: 160,
+        total: 200,
+      );
+      final FeedRow newestBefore = feed.rows.first;
+      final bool ok = feed.appendOlder(
+        offset: 109,
+        total: 200,
+        messages: pageOf(109, 51),
+      );
+      expect(ok, isTrue);
+      expect(feed.rows.length, 91);
+      expect(feed.oldestIndex, 109);
+      expect(identical(feed.rows.first, newestBefore), isTrue,
+          reason: '已有行不能被重建：反向列表靠它零补偿');
+      expect(feed.rows.last.message.id, 'm109');
+      expect(feed.hasOlder, isTrue);
+    });
+
+    test('接不上（下标漂移）：返回 false 且一行都不改（调用方整窗重载自愈）', () {
+      final MessageFeed feed = feedOf(
+        pageOf(160, 40),
+        offset: 160,
+        total: 200,
+      );
+      final int rowsBefore = feed.rows.length;
+      final bool ok = feed.appendOlder(
+        offset: 120,
+        total: 200,
+        messages: pageOf(120, 51),
+      );
+      expect(ok, isFalse);
+      expect(feed.rows.length, rowsBefore);
+      expect(feed.oldestIndex, 160);
+    });
+
+    test('空页 = 更旧的方向到头（不再问）', () {
+      final MessageFeed feed = feedOf(
+        pageOf(160, 40),
+        offset: 160,
+        total: 200,
+      );
+      expect(
+        feed.appendOlder(offset: 109, total: 200, messages: <ChatMessage>[]),
+        isTrue,
+      );
+      expect(feed.exhausted, isTrue);
+      expect(feed.hasOlder, isFalse);
+    });
+
+    test('补到全局 0：exhausted', () {
+      final MessageFeed feed = feedOf(pageOf(10, 30), offset: 10, total: 40);
+      expect(
+        feed.appendOlder(offset: 0, total: 40, messages: pageOf(0, 10)),
+        isTrue,
+      );
+      expect(feed.oldestIndex, 0);
+      expect(feed.exhausted, isTrue);
+    });
+  });
+
+  group('阅读期冻结（appendChunk / setVisibleFirstLocal）', () {
+    test('跟随：增量直接写进正文', () {
+      final MessageFeed feed = feedOf(<ChatMessage?>[msg('a', content: '')]);
+      expect(feed.appendChunk('a', '你'), isTrue);
+      expect(feed.byId('a')!.content, '你');
+    });
+
+    test('阅读：视口下方（local < firstVisible）的增量先进 pending，进视口才合并', () {
+      final MessageFeed feed = feedOf(
+        <ChatMessage?>[
+          msg('m0', content: ''),
+          msg('m1', content: ''),
+          msg('m2', content: ''),
+          msg('m3', content: ''),
+          msg('m4', content: ''),
+        ],
+      );
+      feed.following = false;
+      feed.setVisibleFirstLocal(2); // 视口 [2..]
+      // 局部 0/1 在视口下方：冻结
+      expect(feed.appendChunk('m4', 'A'), isTrue);
+      expect(feed.appendChunk('m3', 'B'), isTrue);
+      expect(feed.byId('m4')!.content, '');
+      expect(feed.byId('m3')!.content, '');
+      // 局部 4 在视口上方：可以立刻长高（只影响更旧方向）
+      expect(feed.appendChunk('m0', 'C'), isTrue);
+      expect(feed.byId('m0')!.content, 'C');
+
+      // 视口滚到包含局部 1 ⇒ 那一带的 pending 合并进正文
+      feed.setVisibleFirstLocal(1);
+      expect(feed.byId('m4')!.content, '');
+      expect(feed.byId('m3')!.content, 'B');
+    });
+
+    test('回到底部时 pending 清空、缓冲合并（同帧不画中间态）', () {
+      final MessageFeed feed = feedOf(<ChatMessage?>[msg('a', content: '')]);
+      feed.following = false;
+      feed.setVisibleFirstLocal(1);
+      feed.appendChunk('a', 'x');
+      expect(feed.byId('a')!.content, '');
+      feed.mergeBuffered();
+      expect(feed.byId('a')!.content, '');
+      feed.appendChunk('a', 'y');
+      expect(feed.byId('a')!.content, 'y', reason: '回到尾部后不再冻结');
+    });
+  });
+
+  group('落库替换（replacePersisted）', () {
+    test('同 id 换成落库版本；窗口外与未知 id 忽略', () {
+      final MessageFeed feed = feedOf(
+        <ChatMessage?>[msg('a'), msg('b')],
+        total: 2,
+      );
+      final FeedRow row = feed.rows.first;
+      final ChatMessage persisted = msg('b', content: '落库版');
+      feed.replacePersisted(
+        total: 2,
+        messages: <ChatMessage>[persisted, msg('ghost')],
+      );
+      expect(identical(row.message, persisted), isTrue);
+      expect(feed.byId('ghost'), isNull);
+      expect(feed.rows.length, 2);
+    });
+
+    test('核心 total 更大时跟着涨（滑块分母）', () {
+      final MessageFeed feed = feedOf(pageOf(0, 2), total: 2);
+      feed.replacePersisted(total: 5, messages: <ChatMessage>[]);
+      expect(feed.total, 5);
+    });
+  });
+
+  group('旧侧裁剪（trimOlder）', () {
+    test('只删最旧的一端，最新端与 total 不变', () {
+      final MessageFeed feed = feedOf(pageOf(0, 100), total: 100);
+      final int totalBefore = feed.total;
+      final int removed = feed.trimOlder(10);
+      expect(removed, 90);
+      expect(feed.rows.length, 10);
+      expect(feed.oldestIndex, 90);
+      expect(feed.newestIndex, 99);
+      expect(feed.total, totalBefore);
+      expect(feed.indexOfId('m0'), -1);
+      expect(feed.byId('m0'), isNull);
+    });
+
+    test('至少保留一行（keepRows 下限）', () {
+      final MessageFeed feed = feedOf(pageOf(0, 3), total: 3);
+      expect(feed.trimOlder(0), 2);
+      expect(feed.rows.length, 1);
+    });
+  });
+
+  group('定位重锚（resetAround）', () {
+    test('窗口换成含目标的一页：不贴底、不递增 jumpStamp', () {
+      final MessageFeed feed = MessageFeed();
+      final int stamp = feed.jumpStamp;
+      feed.resetAround(offset: 50, total: 300, messages: pageOf(50, 51));
+      expect(feed.newestIndex, 100);
+      expect(feed.oldestIndex, 50);
+      expect(feed.atTail, isFalse);
+      expect(feed.following, isFalse);
+      expect(feed.jumpStamp, stamp, reason: '定位重锚不能被列表拽回最新端');
+    });
+  });
+
+  group('下标换算', () {
+    test('local <-> global：窗口外的全局下标返回 -1', () {
+      final MessageFeed feed = feedOf(pageOf(100, 30), offset: 100, total: 300);
+      expect(feed.localOfGlobal(129), 0);
+      expect(feed.localOfGlobal(100), 29);
+      expect(feed.localOfGlobal(99), -1);
+      expect(feed.localOfGlobal(130), -1);
+      expect(feed.globalOfLocal(0), 129);
+      expect(feed.globalOfLocal(29), 100);
+    });
+
+    test('空 id 不进索引（流式占位消息没有 id）', () {
+      final MessageFeed feed = feedOf(<ChatMessage?>[
+        ChatMessage(
+          id: '',
+          role: 'agent',
+          content: '无 id',
+          timestamp: DateTime(2026, 1, 1),
+        ),
+      ]);
+      expect(feed.containsId(''), isFalse);
+      expect(feed.byId(''), isNull);
+      expect(feed.indexOfId(''), -1);
+    });
+  });
+}
