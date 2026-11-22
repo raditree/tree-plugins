@@ -28,6 +28,24 @@ class DownloadCancelledException implements Exception {
   String toString() => '已取消';
 }
 
+/// 非 200 回包（除已单独建模的 409 分支）。
+///
+/// 为什么要保留状态码：启动期 UI 常比领域插件先就绪，`GET /api/agents` 会先撞上
+/// 「路由还没申报」的 **404**（核心查表顺序：已实现 → 委派 → 501 → 404）。调用方
+/// 要能只对这类「还没就绪」重试，而把 503（归属插件停用 / 崩溃）当终态直接报错。
+class ApiHttpException implements Exception {
+  const ApiHttpException(this.statusCode, this.message);
+
+  final int statusCode;
+  final String message;
+
+  /// 启动期竞态：委派路由还没申报 / 归属插件还在拉起。
+  bool get isNotReadyYet => statusCode == 404;
+
+  @override
+  String toString() => message;
+}
+
 /// `DELETE /api/agents/{id}` 被核心闸门拒绝（409）时抛出。
 ///
 /// 核心有两道闸门（见 `CoreServer._deleteAgent`）：
@@ -2810,19 +2828,19 @@ class ApiService {
     if (response.statusCode == 401) {
       // 桌面分支没有账号体系：401 只可能是本地 token 不对（例如应用连上了
       // 上一轮遗留的核心实例）。**不清 token、不跳登录页**，只报错。
-      throw Exception('核心进程拒绝了本次请求（本地 token 无效）');
+      throw const ApiHttpException(401, '核心进程拒绝了本次请求（本地 token 无效）');
     }
     if (response.statusCode == 501) {
-      throw Exception('功能开发中');
+      throw const ApiHttpException(501, '功能开发中');
     }
     if (response.statusCode == 503) {
       // G-7：领域插件不可用是**服务级**状态，不止"这一次请求失败"。
       final String detail = _errorFromBody(response);
       ServiceAvailability.reportUnavailable(detail);
-      throw Exception('服务不可用：$detail');
+      throw ApiHttpException(503, '服务不可用：$detail');
     }
     if (response.statusCode != 200) {
-      throw Exception(_errorFromBody(response));
+      throw ApiHttpException(response.statusCode, _errorFromBody(response));
     }
     // 领域端点成功 ⇒ 之前那条 503 提示自动撤掉（平台面端点不参与，见类注释）。
     ServiceAvailability.reportAvailable(path);

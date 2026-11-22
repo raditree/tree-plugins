@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:flutter/material.dart';
 
 import '../../io/api_service.dart';
@@ -53,6 +55,10 @@ class _ProductionLinePanelState extends State<ProductionLinePanel> {
   bool _loading = true;
   String _error = '';
   List<Map<String, dynamic>> _lines = <Map<String, dynamic>>[];
+
+  /// 启动期退避重试的待触发计时器（dispose 时取消）。
+  Timer? _retryTimer;
+
   final Set<String> _actionBusy = <String>{};
 
   String get _teamId => widget.teamId.trim();
@@ -60,7 +66,13 @@ class _ProductionLinePanelState extends State<ProductionLinePanel> {
   @override
   void initState() {
     super.initState();
-    _load();
+    _load(waitForReady: true);
+  }
+
+  @override
+  void dispose() {
+    _retryTimer?.cancel();
+    super.dispose();
   }
 
   @override
@@ -69,14 +81,25 @@ class _ProductionLinePanelState extends State<ProductionLinePanel> {
     if (oldWidget.teamId != widget.teamId) {
       _lines = <Map<String, dynamic>>[];
       _loading = true;
-      _load();
+      _load(waitForReady: true);
       return;
     }
-    if (!oldWidget.visible && widget.visible) _load();
+    if (!oldWidget.visible && widget.visible) _load(waitForReady: true);
     if (oldWidget.refreshToken != widget.refreshToken) _load();
   }
 
-  Future<void> _load() async {
+  /// 拉产线清单。
+  ///
+  /// [waitForReady]：启动期 UI 可能比 tree.production.line 的委派路由申报更早，
+  /// 此时 `GET /api/production/lines` 会得到 **404（未知接口）**——这不是真错误，
+  /// 按退避重试到路由进归属表为止；503（归属插件停用 / 崩溃）是终态，照旧立刻报错。
+  Future<void> _load({bool waitForReady = false}) {
+    _retryTimer?.cancel();
+    _retryTimer = null;
+    return _attemptLoad(0, waitForReady ? 30 : 0);
+  }
+
+  Future<void> _attemptLoad(int attempt, int retries) async {
     if (mounted) {
       setState(() {
         _loading = _lines.isEmpty;
@@ -100,10 +123,25 @@ class _ProductionLinePanelState extends State<ProductionLinePanel> {
       }
     } catch (error) {
       if (!mounted) return;
-      setState(() {
-        _loading = false;
-        _error = productionReadable(error, '产线列表加载失败');
-      });
+      final bool retryable =
+          error is ApiHttpException && error.isNotReadyYet;
+      if (!retryable || attempt >= retries) {
+        setState(() {
+          _loading = false;
+          _error = productionReadable(error, '产线列表加载失败');
+        });
+        return;
+      }
+      // 200ms → 400ms → … → 1500ms 封顶；全部插件冷启动实测 17s 量级。
+      final int delayMs = 200 * (attempt + 1);
+      _retryTimer?.cancel();
+      _retryTimer = Timer(
+        Duration(milliseconds: delayMs > 1500 ? 1500 : delayMs),
+        () {
+          _retryTimer = null;
+          if (mounted) unawaited(_attemptLoad(attempt + 1, retries));
+        },
+      );
     }
   }
 

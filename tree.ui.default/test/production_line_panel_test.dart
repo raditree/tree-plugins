@@ -696,6 +696,27 @@ void main() {
     expect(find.textContaining('未安装 tree.production.line 插件'), findsNothing);
   });
 
+  testWidgets('启动期 404：自动退避重试，路由就绪后不必手点重试', (WidgetTester tester) async {
+    // 启动期 UI 常比 tree.production.line 的路由申报更早：核心此时对
+    // `/api/production/lines` 回 404（未知接口）。这不是终态，应自动重试。
+    core.failStatus = 404;
+    core.failDetail = '未知接口：/api/production/lines';
+    await tester.pumpWidget(harness());
+    await flyIO(tester);
+
+    expect(
+      find.byKey(const Key('production-line-retry')),
+      findsNothing,
+      reason: '404 是启动期竞态，不该立刻显示终态错误',
+    );
+
+    core.failStatus = 0;
+    // 推进假时钟触发 200ms 退避计时器，再给真实 HTTP 往返时间。
+    await tester.pump(const Duration(milliseconds: 300));
+    await flyIO(tester, rounds: 20);
+    expect(find.text('标准开发流'), findsOneWidget);
+  });
+
   testWidgets('配置页：四张角色卡各带白名单工具 + 专家开关入 roles（D6）', (
     WidgetTester tester,
   ) async {

@@ -611,15 +611,19 @@ class _MainPageState extends State<MainPage> with WidgetsBindingObserver {
 
   /// 从后端加载已持久化的 agent 列表
   ///
-  /// **启动期竞态**：UI 插件连上核心往往比领域插件就绪早一步（`GET /api/agents` 的
-  /// 归属是 tree.agent，它经收集站申报路由要晚将近 1 秒）。第一次请求撞上"路由还
-  /// 没有"就会停在空列表——用户看到的是「重启后 agent 全没了」，数据其实好好躺在
-  /// `agents/` 里。所以失败时按退避重试几次，成功即停；请求成功但确实是空列表是
-  /// 正常结果（新装环境没有 agent），不重试。
+  /// **启动期竞态**：UI 插件连上核心往往比领域插件就绪早得多（`GET /api/agents` 的
+  /// 归属是 tree.agent，而它的委派路由要等全部插件冷启动完、收集站跑完才进归属表；
+  /// 实测 15 个插件时这要 10s 以上）。第一次请求撞上"路由还没有"就会停在空列表——
+  /// 用户看到的是「重启后 agent 全没了」，数据其实好好躺在 `agents/` 里。所以失败时
+  /// 按退避重试，成功即停；请求成功但确实是空列表是正常结果（新装环境没有 agent），
+  /// 不重试。
+  ///
+  /// 重试预算按**实测启动时长**给（15 个插件约 17s，路由收集再晚几秒）：30 次、
+  /// 200ms 起步、封顶 1.5s ≈ 40s。以前只给 5 次（≈3s），在慢机上必然放弃。
   ///
   /// 重试用 [Timer] 而不是 `Future.delayed`：页面销毁时前者能在 [dispose] 里取消，
   /// 后者会在组件树拆掉之后仍挂着，测试里直接报 "A Timer is still pending"。
-  void _loadAgents({int retries = 5}) {
+  void _loadAgents({int retries = 30}) {
     unawaited(_attemptLoadAgents(0, retries));
   }
 
@@ -638,10 +642,11 @@ class _MainPageState extends State<MainPage> with WidgetsBindingObserver {
             .showSnackBar(SnackBar(content: Text('加载 Agent 列表失败: $e')));
         return;
       }
-      // 200ms → 400ms → … 退避；插件就绪通常在 1~2 秒内。
+      // 200ms → 400ms → … → 1500ms 封顶；插件冷启动耗时与插件数成正比。
+      final int delayMs = 200 * (attempt + 1);
       _agentsRetryTimer?.cancel();
       _agentsRetryTimer = Timer(
-        Duration(milliseconds: 200 * (attempt + 1)),
+        Duration(milliseconds: delayMs > 1500 ? 1500 : delayMs),
         () {
           _agentsRetryTimer = null;
           if (mounted) _attemptLoadAgents(attempt + 1, retries);
