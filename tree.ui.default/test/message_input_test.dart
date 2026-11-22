@@ -65,11 +65,22 @@ void main() {
     });
   }
 
-  Future<void> pumpInput(WidgetTester tester, {String? cacheKey}) async {
+  Future<void> pumpInput(
+    WidgetTester tester, {
+    String? cacheKey,
+    bool busy = false,
+    List<PendingSend> pendingSends = const <PendingSend>[],
+    void Function(PendingSend pending)? onCancelPending,
+    void Function(PendingSend pending)? onEditPending,
+  }) async {
     await tester.pumpWidget(MaterialApp(
       home: Scaffold(
         body: MessageInput(
           cacheKey: cacheKey,
+          busy: busy,
+          pendingSends: pendingSends,
+          onCancelPending: onCancelPending,
+          onEditPending: onEditPending,
           onSend: (String text, List<String> files) async {
             sentTexts.add(text);
             sentFiles.add(files);
@@ -414,6 +425,73 @@ void main() {
       await pumpInput(tester, cacheKey: 'teamA::s2');
       await pumpInput(tester, cacheKey: 'teamA::s1');
       expect(find.byType(AttachmentTile), findsNothing);
+    });
+  });
+
+  group('等待发送槽', () {
+    PendingSend pending({
+      String text = '生成中要说的话',
+      List<String> files = const <String>[],
+    }) => PendingSend(
+      id: 'p1',
+      text: text,
+      filePaths: files,
+      agentId: 'a1',
+      sessionId: 's1',
+      viewSubagentId: '',
+      workspaceId: 'w1',
+    );
+
+    testWidgets('显示「等待发送 · 预览」与粗略 token，点 × 取消', (WidgetTester tester) async {
+      final List<PendingSend> cancelled = <PendingSend>[];
+      await pumpInput(
+        tester,
+        busy: true,
+        pendingSends: <PendingSend>[pending()],
+        onCancelPending: cancelled.add,
+      );
+
+      expect(find.text('等待发送 · 生成中要说的话'), findsOneWidget);
+      // 「生成中要说的话」= 7 个汉字 ⇒ 估算 ~7
+      expect(find.textContaining('~7'), findsOneWidget);
+
+      await tester.tap(find.byTooltip('取消发送'));
+      await tester.pumpAndSettle();
+      expect(cancelled.single.id, 'p1');
+      expect(sentTexts, isEmpty, reason: '取消只移出等待槽，不该触发发送');
+    });
+
+    testWidgets('「取出修改」把正文与附件接回输入框（已有草稿不被覆盖）',
+        (WidgetTester tester) async {
+      final List<PendingSend> edited = <PendingSend>[];
+      await pumpInput(
+        tester,
+        busy: true,
+        pendingSends: <PendingSend>[
+          pending(files: <String>[r'C:\tmp\queued.bin']),
+        ],
+        onEditPending: edited.add,
+      );
+      await tester.enterText(find.byType(TextField), '先写一半');
+
+      await tester.tap(find.byTooltip('取出修改'));
+      await tester.pumpAndSettle();
+
+      expect(edited.single.id, 'p1');
+      expect(
+        fieldText(tester),
+        '先写一半\n生成中要说的话',
+        reason: '已有草稿要保留，等待中的正文接在后面',
+      );
+      expect(find.text('queued.bin'), findsOneWidget,
+          reason: '等待中的附件也要一起拿回输入框');
+      expect(sentTexts, isEmpty, reason: '取出修改不等于发送');
+    });
+
+    test('PENDING：token 估算中日韩按 1、其余按 4 字符 1', () {
+      expect(pending(text: '一二三').estimatedTokens, 3);
+      expect(pending(text: 'abcd').estimatedTokens, 1);
+      expect(pending(text: '一二ab').estimatedTokens, 3);
     });
   });
 }

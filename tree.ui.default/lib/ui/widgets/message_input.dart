@@ -24,6 +24,78 @@ class MessageDraft {
   final List<String> filePaths;
 }
 
+/// 一条**等待发送**的消息（用户 2026-11-21：「用户发送的消息不立即发，做等待
+/// 发送槽（等待可插入时机再插入，还给了用于撤销修改的余地）」）。
+///
+/// 生成中的 agent 不能立刻收新消息（会打断在途那一轮）：面板先把消息存在这里，
+/// 等它跑完（可插入时机）再真正发出去。存的是**本机附件路径**（还没有上传）——
+/// 「取出修改」因此可以把附件原样送回输入框。
+///
+/// 归属（agent / 会话 / 视角）由面板决定何时可发；输入框只负责画出来。
+class PendingSend {
+  const PendingSend({
+    required this.id,
+    required this.text,
+    required this.filePaths,
+    required this.agentId,
+    required this.sessionId,
+    required this.viewSubagentId,
+    required this.workspaceId,
+  });
+
+  /// 等待槽内的唯一 id（面板移除 / 去重用）。
+  final String id;
+
+  final String text;
+  final List<String> filePaths;
+
+  /// 收件 agent；[viewSubagentId] 非空时真正的收件人是那个临时员工。
+  final String agentId;
+
+  final String sessionId;
+
+  /// 排队时正在看的临时员工视角（空 = 主会话）。
+  final String viewSubagentId;
+
+  /// 附件上传要用的工作空间（空 = 退回 agentId，与发送路径同一口径）。
+  final String workspaceId;
+
+  /// 同一收件目标（agent + 会话 + 视角）：排队只按这个键保证先后顺序。
+  String get targetKey => '$agentId|$sessionId|$viewSubagentId';
+
+  /// 单行预览（正文首行 + 附件数量）。
+  String get preview {
+    final String firstLine = text
+        .split(RegExp(r'[\r\n]+'))
+        .map((String line) => line.trim())
+        .firstWhere((String line) => line.isNotEmpty, orElse: () => '');
+    final String label = firstLine.isEmpty ? '（仅附件）' : firstLine;
+    final String suffix =
+        filePaths.isEmpty ? '' : '（${filePaths.length} 个附件）';
+    return '$label$suffix';
+  }
+
+  /// 粗略 token 估算（与界面上的「~300」同一口径：中日韩字按 1、其余按 4 字符 1）。
+  ///
+  /// 只用于提示"这条大概多长"，不参与计费或上下文判断。
+  int get estimatedTokens {
+    int cjk = 0;
+    int other = 0;
+    for (final int rune in text.runes) {
+      final bool wide =
+          (rune >= 0x2E80 && rune <= 0x9FFF) ||
+          (rune >= 0xF900 && rune <= 0xFAFF) ||
+          (rune >= 0xFF00 && rune <= 0xFFEF);
+      if (wide) {
+        cjk++;
+      } else {
+        other++;
+      }
+    }
+    return cjk + (other / 4).ceil();
+  }
+}
+
 /// 输入框草稿缓存（M9 Q6）：键 = team + session（见 [MessageInput.cacheKey]）。
 ///
 /// 为什么只放内存、不落盘：草稿是"切过去看一眼再切回来"的临时状态，重启后为空
@@ -67,6 +139,8 @@ class MessageDraftCache {
 /// - Enter 发送，Shift+Enter 换行，Esc 收起展开态
 /// - 输入为空且无附件时发送键置灰不可点
 /// - 发送后清空输入框与附件列表，并作废该 team+session 的草稿缓存
+/// - **生成中按发送不立刻发**：那条消息收进 [pendingSends]「等待发送槽」，等
+///   agent 跑完这一轮再插入；槽里的条目可以「取出修改」或直接取消
 /// - Ctrl+V 依次尝试：剪贴板文件列表（可多个）→ 剪贴板位图 → 文件路径文本 → 文本
 /// - 附件以**可预览**的形态展示（见 [AttachmentTile]）：图片给缩略图、其它给图标+名称+大小，
 ///   点开是本机文件的预览对话框（发送前附件还没上传，读的就是本机路径）
@@ -107,12 +181,25 @@ class MessageInput extends StatefulWidget {
 
   /// 这个 agent 此刻是否在生成。为真且输入框**还是空的**时，右下角那个位置给
   /// **停止键**（用户 2026-10-04：「停止键占原本的发送键；一旦输入了文字就换回发送键」
-  /// ——发送本身就意味着"中止这一轮并另起一轮"，所以两种状态共用一个位置最顺手，
-  /// 成员面板也因此能顺手暂停 teammates）。
+  /// ——两种状态共用一个位置最顺手，成员面板也因此能顺手暂停 teammates）。
+  ///
+  /// 生成中按发送**不会**中止在途那一轮：消息先进等待发送槽（见 [pendingSends]）。
   final bool busy;
 
   /// 点停止键时回调（null = 不显示停止键，照旧只显示发送键）。
   final VoidCallback? onStop;
+
+  /// 当前收件目标下**等待发送**的消息（面板持有并决定何时真正发出去）。
+  ///
+  /// 只画、不发：条目出现在这里时，消息还留在本机（附件也没有上传）。
+  final List<PendingSend> pendingSends;
+
+  /// 取消某条等待发送的消息（null = 不显示取消键）。
+  final void Function(PendingSend pending)? onCancelPending;
+
+  /// 把某条等待发送的消息「取出修改」：面板把它移出等待槽，输入框同时把正文与
+  /// 附件接回来（null = 不显示修改键）。
+  final void Function(PendingSend pending)? onEditPending;
 
   const MessageInput({
     super.key,
@@ -124,6 +211,9 @@ class MessageInput extends StatefulWidget {
     this.lockedHint = '',
     this.busy = false,
     this.onStop,
+    this.pendingSends = const <PendingSend>[],
+    this.onCancelPending,
+    this.onEditPending,
   });
 
   @override
@@ -540,6 +630,11 @@ class _MessageInputState extends State<MessageInput> {
               crossAxisAlignment: CrossAxisAlignment.stretch,
               mainAxisSize: MainAxisSize.min,
               children: <Widget>[
+                if (widget.pendingSends.isNotEmpty)
+                  Padding(
+                    padding: const EdgeInsets.fromLTRB(12, 12, 12, 0),
+                    child: _buildPendingStrip(cs),
+                  ),
                 if (_filePaths.isNotEmpty)
                   Padding(
                     padding: const EdgeInsets.fromLTRB(12, 12, 12, 0),
@@ -684,9 +779,8 @@ class _MessageInputState extends State<MessageInput> {
 
   /// 右下角那个圆键：**生成中且输入为空 → 停止**，否则 → 发送。
   ///
-  /// "输入为空"才有停止键是刻意的：用户一旦开始打字，他要做的就是"说一句新的"，
-  /// 而发送本身就会中止在途那一轮（[MessagePanelState._handleSend] → 核心的
-  /// 插话语义）并另起一轮——没必要让他先点停止再点发送。
+  /// "输入为空"才有停止键是刻意的：用户一旦开始打字，他要做的就是"说一句新的"——
+  /// 那句话会先进等待发送槽（不打断在途那一轮），所以这里换回发送键更顺手。
   Widget _buildPrimaryAction(ColorScheme cs) {
     final bool canStop =
         widget.busy &&
@@ -695,7 +789,12 @@ class _MessageInputState extends State<MessageInput> {
         _controller.text.trim().isEmpty &&
         _filePaths.isEmpty &&
         !_sending;
-    return canStop ? StopButton(onPressed: widget.onStop) : _buildSendButton(cs);
+    return canStop
+        ? StopButton(
+            onPressed: widget.onStop,
+            tooltip: '停止这一轮生成（生成中要发的消息会先进等待发送槽）',
+          )
+        : _buildSendButton(cs);
   }
 
   /// 圆形发送键：可发送时实心主色，不可发送时置灰
@@ -732,6 +831,124 @@ class _MessageInputState extends State<MessageInput> {
         ),
       ),
     );
+  }
+
+  /// 等待发送槽：一条一行，显示"等待发送 · 正文预览 · ~token"，可取出修改或取消。
+  ///
+  /// 为什么画在附件条上面：它比附件更"临时"——附件是正在写的草稿的一部分，
+  /// 而等待槽里的消息已经按过发送键，只是还没到可插入的时机。
+  Widget _buildPendingStrip(ColorScheme cs) {
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: <Widget>[
+        for (final PendingSend pending in widget.pendingSends)
+          _buildPendingRow(cs, pending),
+      ],
+    );
+  }
+
+  Widget _buildPendingRow(ColorScheme cs, PendingSend pending) {
+    final bool canEdit = widget.onEditPending != null;
+    final bool canCancel = widget.onCancelPending != null;
+    final int tokens = pending.estimatedTokens;
+    return Container(
+      margin: const EdgeInsets.only(bottom: 6),
+      padding: const EdgeInsets.fromLTRB(10, 3, 4, 3),
+      decoration: BoxDecoration(
+        color: cs.surfaceContainerHighest.withValues(alpha: 0.55),
+        borderRadius: BorderRadius.circular(AppRadius.sm),
+      ),
+      child: Row(
+        children: <Widget>[
+          Icon(Icons.schedule, size: 14, color: cs.onSurfaceVariant),
+          const SizedBox(width: 6),
+          Expanded(
+            child: GestureDetector(
+              behavior: HitTestBehavior.opaque,
+              onTap: canEdit ? () => _restorePending(pending) : null,
+              child: Text(
+                '等待发送 · ${pending.preview}',
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                style: TextStyle(fontSize: 12.5, color: cs.onSurfaceVariant),
+              ),
+            ),
+          ),
+          if (tokens > 0) ...<Widget>[
+            const SizedBox(width: 8),
+            Text(
+              '~$tokens',
+              style: TextStyle(
+                fontSize: 11.5,
+                color: cs.onSurfaceVariant.withValues(alpha: 0.8),
+              ),
+            ),
+          ],
+          if (canEdit)
+            _buildPendingAction(
+              cs,
+              icon: Icons.edit_outlined,
+              tooltip: '取出修改',
+              onTap: () => _restorePending(pending),
+            ),
+          if (canCancel)
+            _buildPendingAction(
+              cs,
+              icon: Icons.close,
+              tooltip: '取消发送',
+              onTap: () => widget.onCancelPending!.call(pending),
+            ),
+        ],
+      ),
+    );
+  }
+
+  Widget _buildPendingAction(
+    ColorScheme cs, {
+    required IconData icon,
+    required String tooltip,
+    required VoidCallback onTap,
+  }) {
+    return Tooltip(
+      message: tooltip,
+      child: InkWell(
+        borderRadius: BorderRadius.circular(AppRadius.xs),
+        onTap: onTap,
+        child: Padding(
+          padding: const EdgeInsets.all(4),
+          child: Icon(icon, size: 15, color: cs.onSurfaceVariant),
+        ),
+      ),
+    );
+  }
+
+  /// 「取出修改」：面板把这条移出等待槽，输入框自己把正文与附件接回来。
+  ///
+  /// 已有草稿**不清掉**：接在末尾（换行分隔），附件去重追加——宁可多一段文本，
+  /// 也不把一个正在写的草稿悄悄覆盖掉。
+  void _restorePending(PendingSend pending) {
+    final void Function(PendingSend pending)? onEdit = widget.onEditPending;
+    if (onEdit == null) return;
+    onEdit(pending);
+    final String current = _controller.text;
+    final String restored = current.trim().isEmpty
+        ? pending.text
+        : '$current\n${pending.text}';
+    if (restored != current) {
+      _controller.value = TextEditingValue(
+        text: restored,
+        selection: TextSelection.collapsed(offset: restored.length),
+      );
+    }
+    if (pending.filePaths.isNotEmpty) {
+      setState(() {
+        for (final String path in pending.filePaths) {
+          if (!_filePaths.contains(path)) _filePaths.add(path);
+        }
+      });
+      _saveDraft();
+    }
+    _fieldFocus.requestFocus();
   }
 
   /// 拖拽经过时的提示条

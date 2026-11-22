@@ -101,6 +101,9 @@ class AppTheme {
         surfaceContainerHighest: lightOverlay,
         onSurfaceVariant: lightTextMuted,
         outline: lightOutline,
+        // 不传时 getter 回退到已废弃的 onBackground（默认纯黑/纯白）：
+        // 全库 20+ 处 0.5~1px 描边/分割线用 outlineVariant，会画成刺眼黑线/白线。
+        outlineVariant: lightBorder,
       ),
       // 输入框常态中性描边（聚焦时转主题色）
       inputDecorationTheme: InputDecorationTheme(
@@ -206,6 +209,9 @@ class AppTheme {
         surfaceContainerHighest: neutralOverlay,
         onSurfaceVariant: neutralTextMuted,
         outline: neutralOutline,
+        // 同上：不传会回退到 onBackground（默认 Colors.white），
+        // agent 配置页 tab 栏右侧那条纯白分隔线就是这么来的。
+        outlineVariant: neutralBorder,
       ),
       inputDecorationTheme: InputDecorationTheme(
         enabledBorder: OutlineInputBorder(

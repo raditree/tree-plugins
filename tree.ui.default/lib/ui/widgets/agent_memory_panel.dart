@@ -993,7 +993,9 @@ class _AgentMemoryPanelState extends State<AgentMemoryPanel> {
       padding: const EdgeInsets.only(top: 4),
       child: ExpansionTile(
         tilePadding: EdgeInsets.zero,
-        childrenPadding: const EdgeInsets.only(bottom: 6),
+        // 顶部留 8：输入框浮动 label 有半个字高画在框顶之上，ExpansionTile
+        // 会在 body 顶边裁掉它（只露出下半截字），留白后 label 完整可见。
+        childrenPadding: const EdgeInsets.only(top: 8, bottom: 6),
         shape: const Border(),
         collapsedShape: const Border(),
         title: Text(
@@ -1013,7 +1015,10 @@ class _AgentMemoryPanelState extends State<AgentMemoryPanel> {
                 decoration: InputDecoration(
                   labelText: field.label,
                   isDense: true,
-                  border: const OutlineInputBorder(),
+                  // 显式圆角：OutlineInputBorder() 默认 4，比 APP 控件档 8 小一档
+                  border: OutlineInputBorder(
+                    borderRadius: BorderRadius.circular(AppRadius.sm),
+                  ),
                   helperText: field.asInt ? '整数' : '0~1 的小数',
                   helperStyle: TextStyle(fontSize: 10, color: cs.outline),
                 ),

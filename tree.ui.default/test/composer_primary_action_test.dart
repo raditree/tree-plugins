@@ -5,8 +5,10 @@ import 'package:tree_ui_default/ui/widgets/message_input.dart';
 import 'package:tree_ui_default/ui/widgets/stop_button.dart';
 
 /// 右下角那个键的**两态切换**（用户 2026-10-04）：
-/// 「停止键占原本的发送键；一旦输入了文字就换回发送键——发送本身就意味着中止并
-/// 另起一轮」。所以：**该 agent 在生成 + 输入为空** → 停止；开始打字 → 发送。
+/// 「停止键占原本的发送键；一旦输入了文字就换回发送键」。所以：
+/// **该 agent 在生成 + 输入为空** → 停止；开始打字 → 发送。
+/// 生成中按发送不会立刻发出去（面板把它收进等待发送槽，见
+/// `message_panel_pending_send_test.dart`），这里只钉住键本身的切换。
 void main() {
   late int stops;
   late List<String> sent;
@@ -47,7 +49,7 @@ void main() {
     expect(sent, isEmpty, reason: '点的是停止，不该发消息');
   });
 
-  testWidgets('一开始打字就换回发送键（发送 = 中止并另起一轮）', (WidgetTester tester) async {
+  testWidgets('一开始打字就换回发送键', (WidgetTester tester) async {
     await pump(tester, busy: true);
     await tester.enterText(find.byType(TextField), '换个方向做');
     await tester.pumpAndSettle();
