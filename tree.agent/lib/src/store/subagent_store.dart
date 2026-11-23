@@ -226,6 +226,23 @@ class SubagentStore implements TreeStore {
     coveredMessageCount: coveredMessageCount,
   );
 
+  @override
+  bool setPendingHandover(
+    String agentId,
+    String sessionId, {
+    required String summary,
+    required String toolId,
+  }) => inner.setPendingHandover(
+    agentId,
+    sessionId,
+    summary: summary,
+    toolId: toolId,
+  );
+
+  @override
+  bool clearPendingHandover(String agentId, String sessionId) =>
+      inner.clearPendingHandover(agentId, sessionId);
+
   // ── 消息 ─────────────────────────────────────────────────────────────
 
   @override

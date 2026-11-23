@@ -165,6 +165,20 @@ abstract interface class TreeStore {
     required int coveredMessageCount,
   });
 
+  /// 登记一条**待生效的上下文交接**（`handover` 工具写入）。
+  ///
+  /// 只写会话元数据，不动消息与水位线；会话层在下一轮 LLM 调用前消费。
+  /// 摘要为空 / 会话不存在返回 false。
+  bool setPendingHandover(
+    String agentId,
+    String sessionId, {
+    required String summary,
+    required String toolId,
+  });
+
+  /// 清空待生效的上下文交接（幂等；没有也返回 true）。
+  bool clearPendingHandover(String agentId, String sessionId);
+
   // ── 消息 ─────────────────────────────────────────────────────────────
 
   /// 该 agent **自己**的对话消息（按写入顺序）。

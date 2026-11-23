@@ -8,7 +8,7 @@ void main() {
   group('MemoryConfig 默认值（D7~D11）', () {
     test('默认即方案拍板值', () {
       const MemoryConfig c = MemoryConfig();
-      expect(c.weights.sum, closeTo(1.0, 0.001));
+      expect(c.weights.sum, closeTo(0.75, 0.001)); // D12：三项相对权重
       expect(c.weights.importance, 0.35);
       expect(c.l0Threshold, 0.6);
       expect(c.archiveThreshold, 0.15);
@@ -29,10 +29,16 @@ void main() {
       expect(const MemoryConfig().validate(), isNull);
     });
 
-    test('权重和不为 1 / 归档阈值 >= L0 / 来源数 < 2 都被拒', () {
+    test('权重和为 0 / 归档阈值 >= L0 / 来源数 < 2 都被拒', () {
       expect(
-        MemoryConfig(weights: const ScoreWeights(importance: 0.5)).validate(),
-        contains('权重之和必须等于 1.0'),
+        MemoryConfig(
+          weights: const ScoreWeights(
+            importance: 0,
+            confidence: 0,
+            relevance: 0,
+          ),
+        ).validate(),
+        contains('权重之和必须大于 0'),
       );
       expect(
         MemoryConfig(archiveThreshold: 0.7).validate(),

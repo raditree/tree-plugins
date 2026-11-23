@@ -13,6 +13,9 @@ const Set<String> kSubagentBlockedTools = <String>{
   'subagent',
   'team',
   'message',
+  // 上下文交接属于“会话主人”的能力：临时员工的历史只是父会话的一段，
+  // 让它推父会话水位线会互相污染。
+  'handover',
 };
 
 /// **必须显式勾选**才出现的工具（P5）。
@@ -65,6 +68,7 @@ String toolGroupOf(String toolName) {
     case 'ask_user_question':
     case 'spec':
     case 'tool_runs':
+    case 'handover':
       return kToolGroupWorkflow;
     case 'memory':
       return kToolGroupMemory;

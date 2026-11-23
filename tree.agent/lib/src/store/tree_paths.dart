@@ -190,6 +190,15 @@ class TreePaths {
   String usageFile(String agentId, String sessionId) =>
       p.join(sessionDir(agentId, sessionId), 'usage.jsonl');
 
+  /// 某会话的**系统提示词快照留档**（`data/<agent_id>/<session_id>/prompts.jsonl`）。
+  ///
+  /// 一行一个快照版本（初次钉住 / 压缩后重建 / handover 重建），字段表见
+  /// `PromptSnapshot.toJson()`。为什么要单独一份：`session.json` 只保留**最新**
+  /// 的 `system_prompt_pinned`，每次重建都会覆盖；回溯"当时到底注入了什么"需要
+  /// 版本历史。与 `usage.jsonl` 同一容错口径：追加写、坏行跳过、删会话随目录带走。
+  String promptSnapshotsFile(String agentId, String sessionId) =>
+      p.join(sessionDir(agentId, sessionId), 'prompts.jsonl');
+
   /// **临时员工（subagent）名册**：`data/<agentId>/<sessionId>/subagents.json`。
   ///
   /// 为什么与会话数据同目录（而不是某种全局名册）：临时员工**只活在它被召来的

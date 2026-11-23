@@ -12,6 +12,7 @@ void main() {
     double tokenScale = defaultTokenScale,
     ToolResultGate? gate,
     Future<List<LlmMessage>?> Function({required bool force})? compact,
+    Future<List<LlmMessage>?> Function()? replace,
     ToolImageResolver? imagesFor,
   }) => LlmSession(
     transport: transport,
@@ -22,6 +23,7 @@ void main() {
     tokenScale: tokenScale,
     resultGate: gate,
     compactContext: compact,
+    replaceContext: replace,
     imagesFor: imagesFor,
   );
 
@@ -640,6 +642,44 @@ void main() {
         isTrue,
         reason: '在途的工具结果不能因为重建上下文而丢',
       );
+      expect(
+        events.whereType<AgentText>().map((AgentText e) => e.delta).join(),
+        'done',
+      );
+    });
+
+    test('replaceContext：整体替换时清空在途工具轨迹（handover 语义）', () async {
+      final FakeTransport transport = FakeTransport(<List<LlmStreamEvent>>[
+        toolCallScript(name: 'noop', arguments: '{}'),
+        textScript('done'),
+      ]);
+      int calls = 0;
+      final List<AgentEvent> events = await collect(
+        session(
+          transport,
+          tools: FakeToolRunner(
+            specs: const <ToolSpec>[ToolSpec(name: 'noop', description: 'n')],
+          ),
+          replace: () async {
+            calls++;
+            // 第一轮正常；第二轮（工具批之后）整体替换。
+            if (calls < 2) return null;
+            return <LlmMessage>[const LlmMessage.system('交接后的上下文')];
+          },
+        ).run(
+          messages: <LlmMessage>[const LlmMessage.user('x')],
+          agentId: 'a',
+          sessionId: 's',
+          isCancelled: () => false,
+        ),
+      );
+      final List<LlmMessage> second = transport.requests[1].messages;
+      expect(
+        second,
+        hasLength(1),
+        reason: 'handover 后旧轨迹（含 tool_calls / tool 结果）必须整体消失',
+      );
+      expect(second.single.content, '交接后的上下文');
       expect(
         events.whereType<AgentText>().map((AgentText e) => e.delta).join(),
         'done',

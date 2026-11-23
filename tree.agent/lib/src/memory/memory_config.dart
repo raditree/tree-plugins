@@ -21,26 +21,24 @@ String levelName(MemoryLevel level) => level.name;
 /// 记忆条目的结构化类型（强制字段，缺失 = 条目损坏）。
 enum MemoryType { fact, preference, decision, procedure, entity, summary }
 
-/// score 四维权重（D7）。默认 `0.35 / 0.20 / 0.25 / 0.20`，和为 1.0。
+/// score 基础权重（D12）：只参与「静态分」的相对权重，时间衰减是全局乘数，
+/// 不再作为第四维。三项无需和为 1，[MemoryRecord.score] 会按和归一。
 class ScoreWeights {
   const ScoreWeights({
     this.importance = 0.35,
     this.confidence = 0.20,
-    this.time = 0.25,
     this.relevance = 0.20,
   });
 
   final double importance;
   final double confidence;
-  final double time;
   final double relevance;
 
-  double get sum => importance + confidence + time + relevance;
+  double get sum => importance + confidence + relevance;
 
   Map<String, dynamic> toJson() => <String, dynamic>{
         'importance': importance,
         'confidence': confidence,
-        'time': time,
         'relevance': relevance,
       };
 
@@ -56,7 +54,6 @@ class ScoreWeights {
     return ScoreWeights(
       importance: pick('importance', 0.35),
       confidence: pick('confidence', 0.20),
-      time: pick('time', 0.25),
       relevance: pick('relevance', 0.20),
     );
   }
@@ -237,8 +234,13 @@ class MemoryConfig {
 
   /// **写时严格校验**：返回 null = 合法，否则是可读的中文错误（UI 400 用）。
   String? validate() {
-    if ((weights.sum - 1.0).abs() > 0.001) {
-      return 'score 四个权重之和必须等于 1.0（当前 ${weights.sum.toStringAsFixed(3)}）';
+    if (weights.sum <= 0) {
+      return 'score 基础权重之和必须大于 0（当前 ${weights.sum.toStringAsFixed(3)}）';
+    }
+    if (weights.importance < 0 ||
+        weights.confidence < 0 ||
+        weights.relevance < 0) {
+      return 'score 基础权重不能为负';
     }
     if (l0Threshold < 0 || l0Threshold > 1) return 'L0 注入阈值必须在 [0,1]';
     if (archiveThreshold < 0 || archiveThreshold > 1) {

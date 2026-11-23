@@ -71,7 +71,7 @@ void main() {
       expect(archive.first.version, 1);
     });
 
-    test('归档后 active 消失、archive 可读、可恢复', () async {
+    test('归档后 active 消失、archive 可读、恢复回原层级', () async {
       await db.put(_record());
       expect(await db.archive('m1', reason: '测试'), isTrue);
       expect(await db.get('m1'), isNotNull); // get 含 archive
@@ -79,6 +79,33 @@ void main() {
       final List<MemoryRecord> archive = await db.readArchive();
       expect(archive.length, 1);
       expect(archive.first.status, MemoryStatus.archived);
+      expect(archive.first.level, MemoryLevel.l4);
+      expect(archive.first.originalLevel, MemoryLevel.l2); // D15
+      final MemoryRecord? restored = await db.restoreById('m1');
+      expect(restored, isNotNull);
+      expect(restored!.level, MemoryLevel.l2);
+      expect(restored.originalLevel, isNull);
+    });
+
+    test('L1 归档后恢复仍是 L1（D15）', () async {
+      await db.put(MemoryRecord(
+        id: 'l1',
+        level: MemoryLevel.l1,
+        type: MemoryType.fact,
+        tag: const <String>['test'],
+        version: 1,
+        title: '长期',
+        content: '内容',
+        importance: 0.8,
+        confidence: 0.7,
+        source: <MemorySource>[MemorySource(sessionId: 's1', score: 0.7)],
+        createdAt: 1000,
+        updatedAt: 1000,
+      ));
+      expect(await db.archive('l1'), isTrue);
+      final MemoryRecord? restored = await db.restoreById('l1');
+      expect(restored, isNotNull);
+      expect(restored!.level, MemoryLevel.l1);
     });
 
     test('空 id 写入抛错（不留静默失败）', () async {

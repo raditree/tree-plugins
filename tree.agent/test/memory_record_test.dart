@@ -33,37 +33,48 @@ MemoryRecord _record({
     );
 
 void main() {
-  group('score 惰性计算（D7）', () {
-    test('四维加权正确、可注入时钟', () {
+  group('score 惰性计算（D12：静态分 × 全局衰减）', () {
+    test('静态分按权重归一，再乘衰减', () {
       final MemoryRecord r = _record();
       final double s = r.score(
         const MemoryConfig(),
         clock: () => 0,
       );
-      // ageDays=0 ⇒ decay=1；0.35*0.8 + 0.20*0.7 + 0.25*1 + 0.20*0.6
-      expect(s, closeTo(0.28 + 0.14 + 0.25 + 0.12, 0.0001));
+      // ageDays=0 ⇒ decay=1；
+      // base = (0.35*0.8 + 0.20*0.7 + 0.20*0.6) / (0.35+0.20+0.20) = 0.72
+      expect(s, closeTo(0.72, 0.0001));
     });
 
-    test('L2 随时间衰减，L0 frozen 不衰减', () {
+    test('L2 随时间整体衰减，L0 frozen 不衰减', () {
       const int day = 86400000;
       final MemoryRecord l2 = _record(createdAt: 0);
       final MemoryRecord l0 = _record(level: MemoryLevel.l0, createdAt: 0);
       final double l2Now = l2.score(const MemoryConfig(), clock: () => 0);
       final double l2Later = l2.score(const MemoryConfig(), clock: () => 30 * day);
       expect(l2Later, lessThan(l2Now));
-      // 半衰期 30 天：30 天后衰减项 ≈ 0.5 ⇒ 时间维贡献从 0.25 降到 0.125
-      expect(l2Later, closeTo(0.28 + 0.14 + 0.125 + 0.12, 0.001));
+      // 半衰期 30 天：30 天后衰减乘数 = 0.5 ⇒ 0.72 * 0.5
+      expect(l2Later, closeTo(0.36, 0.001));
       expect(
         l0.score(const MemoryConfig(), clock: () => 0),
         closeTo(l0.score(const MemoryConfig(), clock: () => 365 * day), 0.0001),
       );
     });
 
-    test('lastDecayAt 作为衰减锚点（压缩/重置后重置时钟）', () {
+    test('lastDecayAt 作为衰减锚点（活跃即续命）', () {
       const int day = 86400000;
       final MemoryRecord r = _record(createdAt: 0, lastDecayAt: 30 * day);
       final double s = r.score(const MemoryConfig(), clock: () => 30 * day);
-      expect(s, closeTo(0.28 + 0.14 + 0.25 + 0.12, 0.0001));
+      expect(s, closeTo(0.72, 0.0001));
+    });
+
+    test('衰减最终能把条目压到归档阈值以下', () {
+      const int day = 86400000;
+      final MemoryRecord r = _record(createdAt: 0);
+      // base 0.72，半衰期 30 天；90 天后 0.72 * 0.125 = 0.09 < 0.15
+      expect(
+        r.score(const MemoryConfig(), clock: () => 90 * day),
+        lessThan(const MemoryConfig().archiveThreshold),
+      );
     });
   });
 
@@ -94,6 +105,40 @@ void main() {
       expect(restored!.version, 1);
       expect(restored.source.length, 2);
       expect(restored.source.first.messageIds, <String>['msg1']);
+    });
+
+    test('embeddings 按模型分槽 round-trip，旧单值 embedding 进 legacy 槽', () {
+      final MemoryRecord r = MemoryRecord(
+        id: 'm1',
+        level: MemoryLevel.l2,
+        type: MemoryType.fact,
+        tag: const <String>['test'],
+        version: 1,
+        title: '标题',
+        content: '内容',
+        importance: 0.8,
+        confidence: 0.7,
+        source: <MemorySource>[MemorySource(sessionId: 's1', score: 0.7)],
+        createdAt: 0,
+        updatedAt: 0,
+        embeddings: <String, List<double>>{
+          'embed-a': <double>[1, 2],
+          'embed-b': <double>[3, 4],
+        },
+        originalLevel: MemoryLevel.l1,
+      );
+      final MemoryRecord restored = MemoryRecord.tryFromJson(r.toJson())!;
+      expect(restored.embeddingFor('embed-a'), <double>[1, 2]);
+      expect(restored.embeddingFor('embed-b'), <double>[3, 4]);
+      expect(restored.originalLevel, MemoryLevel.l1);
+
+      final Map<String, dynamic> legacy = r.toJson()
+        ..remove('embeddings')
+        ..remove('original_level')
+        ..['embedding'] = <double>[9, 9];
+      final MemoryRecord old = MemoryRecord.tryFromJson(legacy)!;
+      expect(old.embeddingFor(''), <double>[9, 9]);
+      expect(old.originalLevel, isNull);
     });
   });
 

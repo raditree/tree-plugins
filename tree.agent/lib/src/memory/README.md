@@ -1,35 +1,35 @@
-# 分级记忆库（memory/，AGENT-MEM M1~M4）
+# 分级记忆库（memory/，AGENT-MEM M1~M6）
 
-> 方案：桌面仓 `docs/pluginization/agent-memory-upgrade-plan.md`。
-> 已落地：M1 存储骨架 / M2 REST + 配置 / M3 异步管道 / M4 `memory` 工具 + 快照段注入；
-> 剩余 M5（agent 配置页的「记忆管理」与「系统提示词」tab，归 UI 插件）。
+> 方案：桌面仓 `docs/pluginization/agent-memory-upgrade-plan.md`（M6 见 §11.2）。
+> 已落地：M1 存储骨架 / M2 REST + 配置 / M3 异步管道 / M4 `memory` 工具 + 快照段注入 /
+> M5 agent 配置页 / M6 衰减口径、embedding 分槽与层级恢复修复。
 
 ## 职责
 
 - 把跨会话长期记忆从 `.self/memory.md`（一个 markdown）升级为数据根下的**结构化分级库**：
   `<dataRoot>/memory/<agent_id>/records.semdb`（+ `config.json` / `pipeline.log` / `migrated.json`）。
-- 托管 L0~L4 五层条目的 schema、四维 score 计算、version 自增 / 归档、以及旧文件一次性迁移。
+- 托管 L0~L4 五层条目的 schema、静态分 × 全局衰减（D12）、version 自增 / 归档、以及旧文件一次性迁移。
 - M4 起同时负责**两件事的接缝**：把 L0/L1/L2 拼成系统提示词的「记忆」段（只在快照重建时生效），
   以及为模型提供 `memory` 工具；REST / 管道分别是 M2 / M3。
-- **不负责**：UI 的记忆管理页与快照查看器（M5）。
+- **不负责**：UI 的记忆管理页与快照查看器（M5，归 UI 插件 `tree.ui.default`）。
 
 ## 入口
 
 | 文件 | 用途 |
 | --- | --- |
 | `memory_config.dart` | `MemoryConfig`（D7~D11 全部阈值）+ `ScoreWeights` / `ReuseConfig` / `ClusterConfig`；`fromJson` 读容忍、`validate` 写严格 |
-| `memory_record.dart` | `MemoryRecord` / `MemorySource` schema + `score()` 惰性计算 + `reusableUnder()`（D10） |
-| `memory_db.dart` | `MemoryDb`（CRUD / version 自增 / 归档 / config）+ `MemoryDbRegistry`（每 agent 一库的句柄缓存） |
+| `memory_record.dart` | `MemoryRecord` / `MemorySource` schema + 静态分 × 全局衰减（D12）+ `embeddings{model_id: vector}` / `original_level`（D13/D15）+ `reusableUnder()`（D10） |
+| `memory_db.dart` | `MemoryDb`（CRUD / version 自增 / 归档保留原层级 / config）+ `MemoryDbRegistry`（每 agent 一库的句柄缓存） |
 | `memory_migrator.dart` | `MemoryMigrator`：旧 `.self/memory.md` 按 `##` 章节导入 + 幂等标记 + legacy 系统提示词备份 |
-| `memory_delegate.dart` | 9 条 REST 委派 handler（M2）：列表 / 增删改 / 检索（lexical）/ 配置 / 管道状态 / **快照查看器（M4，只读）** |
-| `memory_tool.dart` | `memory` 模型工具（M4）：`in` / `recall`（level、tags、归档）/ `forget`（带 reason）/ `archive` / `restore` / `overview`；id 冲突自动加位 |
+| `memory_delegate.dart` | 9 条 REST 委派 handler（M2）：列表 / 增删改 / 混合检索（M6）/ 配置 / 管道状态 / **快照查看器（M4，只读）** |
+| `memory_tool.dart` | `memory` 模型工具（M4/M6）：`in` / `recall`（level、tags、归档、混合检索）/ `forget`（带 reason）/ `archive` / `restore` / `overview`；写入时生成当前模型向量 |
 | `memory_section.dart` | 系统提示词「记忆」段（M4，D1/D9）：L0 预算裁剪 + L1/L2 TOP N；`splitPromptSections` / `memorySectionOfPrompt` 供快照查看器 |
-| `memory_vectors.dart` | 相似度工具（M3）：余弦 / Jaccard / tag 重叠（D8 判据单一真源） |
+| `memory_vectors.dart` | 相似度与排序工具（M3/M6）：余弦 / Jaccard / tag 重叠（D8 判据单一真源）+ 混合检索排序 |
 | `memory_pipeline_types.dart` | 管道注入契约（M3）：`MemoryLlm` / `MemoryEmbedder` / `PipelineMessage` / `PipelineTickResult` |
 | `l3_summarizer.dart` | L3 滚动摘要（M3，新 `llm.call` 纯文本路径，D5） |
 | `l2_extractor.dart` | L2 一点一条提取（M3，JSON + 容错解析） |
-| `memory_pipeline.dart` | 异步管道编排（M3）：L3→L2→去重/修正/合并（D8）→L1 提升（D10）→衰减归档；单飞 + 降级 |
-| `memory_pipeline_wiring.dart` | 接线层（M3）：从 runtime 的 llmCaller / DomainSettings / ConversationDb 构造管道；M4 起由 `AgentRuntime` 按 agent 懒建并在消息落库后 `tick` |
+| `memory_pipeline.dart` | 异步管道编排（M3/M6）：L3→L2→去重/修正/合并（D8）→当前模型向量回填（D13）→L1 提升（D10）→衰减归档；单飞 + 降级 |
+| `memory_pipeline_wiring.dart` | 接线层（M3/M6）：从 runtime 的 llmCaller / DomainSettings / ConversationDb 构造管道；配置与 embedding 模型按调用时机解析 |
 
 外接口统一从 `package:tree_agent_loop/tree_agent_loop.dart` export。
 
@@ -44,14 +44,29 @@
 - **触发**：入站消息落库、`deliver`、每轮收尾各触发一次 `MemoryPipeline.tick`
   （fire-and-forget；单飞 + 水位去重；失败只写日志，不阻断回答）。
 
+## M6 口径修正（D12~D15）
+
+- **衰减是全局乘数**：`score = 归一静态分 × 2^(-age/halfLife)`；`weights` 只剩
+  importance/confidence/relevance 三项相对权重，按和归一；`weights.time` 已移除
+  （旧 config.json 里的该键读时忽略）。
+- **embedding 按模型分槽**：条目存 `embeddings{model_id: vector}`。切换模型不删旧槽；
+  当前模型缺失的向量由 tick 分批回填（每 tick ≤64 条、每批 16 条）。
+  检索时先用当前模型向量算 cosine，缺向量回退 Jaccard / lexical。
+- **混合检索**：`memory recall` 与 `POST /memory/search` 的 rank =
+  `0.55*cosine + 0.25*lexical + 0.20*score`；无查询向量时用
+  `0.60*lexical + 0.40*score`，响应 `mode` 为 `hybrid` / `lexical`。
+- **活跃即续命**：同内容合并、L1 提升、正文修正都会把 `lastDecayAt` 刷成当前时间。
+- **归档保留原层级**：归档时写 `original_level`，`restore` 缺省恢复到它（旧数据回退 L2）。
+- **已知剩余项**：见桌面仓 `docs/known-issues.md` #55。
+
 ## 不变量（assertions）
 
 1. **tag / type / version 三者必备**：缺任一个的条目视为损坏，`MemoryRecord.tryFromJson` 返回 null，
    `readAll` 跳过并累积到 `lastCorrupt` 由调用方记日志——不静默补默认值（红线：不留静默失败）。
 2. **version 只由存储层自增**：`MemoryDb.put(asCorrection: true)` 先原子把旧 version 落 archive，
    再写 version+1 的新条目；工具 / UI / 领域模型都不得手填 version。
-3. **score 惰性、可注入时钟**：条目只存四维原始分量与 `last_decay_at`，衰减在 `score()` 读取时算，
-   不写盘、不改字节——分数变化不得触发系统提示词快照重建（D1）。
+3. **score 惰性、可注入时钟**：条目只存各维原始分量与 `last_decay_at`，衰减在 `score()` 读取时
+   作为全局乘数计算，不写盘、不改字节——分数变化不得触发系统提示词快照重建（D1）。
 4. **L0 frozen / 各层半衰期从配置读**：不再有第二个半衰期常量；默认 `0/180/30` 天（D7）。
 5. **D10 可复用**：`MemoryRecord.reusableUnder()` 仅对 L1 + active 生效，
    需 `sourceCount ≥ minSources` 且 `scoreSum > minScoreSum`；同会话多来源取最高分、不重复累加。
@@ -78,6 +93,10 @@
 17. **两处拼装同字节**：会话生成与压缩估算都走 `systemPromptWithWorkspace`，
     记忆段是最后一节；回归钉子见 `test/memory_prompt_pin_test.dart`。
 18. **工具不阻塞对话**：管道 `tick` 永远 fire-and-forget；单飞冲突与异常只记日志。
+19. **向量分槽不覆盖**（D13）：`embeddings` 以模型 id 为 key；切换模型只补当前槽，旧槽保留；
+    正文修正使旧向量失效时才整体清空并按当前模型重算。
+20. **归档可回原层**（D15）：归档写 `original_level`，恢复默认按它回 L0/L1/L2；旧数据缺该字段回 L2。
+21. **活跃即续命**（D14）：同内容合并、L1 提升、正文修正都刷新 `lastDecayAt`。
 
 ## 测试
 
@@ -88,7 +107,8 @@ cd plugins/tree.agent
   test/memory_delegate_test.dart test/memory_pipeline_test.dart
 ```
 
-覆盖：默认值与校验（D7~D11）/ 读容忍写严格 / 四维加权与指数衰减（假时钟）/ schema 强制字段 /
-D10 来源累加 / version 自增与归档 / 损坏条目跳过 / 迁移幂等与 legacy 备份 / 工具参数与 id 防覆盖 /
-记忆段预算与 TOP N / 两处拼装同字节与快照前后钉住 / 快照查看器的 source 与 dirty。
+覆盖：默认值与校验（D7~D11）/ 读容忍写严格 / 静态分 × 全局衰减（假时钟）/ 向量分槽与回填 /
+schema 强制字段 / D10 来源累加 / version 自增与归档原始层级 / 损坏条目跳过 / 迁移幂等与 legacy 备份 /
+工具参数与 id 防覆盖 / 混合检索 / 记忆段预算与 TOP N / 两处拼装同字节与快照前后钉住 /
+快照查看器的 source 与 dirty。
 全部用临时目录 + 假时钟 + 注入的 file reader，不依赖真实网络 / LLM / 睡眠。

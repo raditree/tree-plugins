@@ -45,6 +45,7 @@ class StationToolRunner implements ToolRunner {
     this.toolRunsRunner,
     this.specRunner,
     this.memoryRunner,
+    this.handoverRunner,
     this.hooks,
     this.policyFor,
     this.toolRuns,
@@ -69,6 +70,11 @@ class StationToolRunner implements ToolRunner {
 
   /// `memory`（分级记忆，AGENT-MEM M4）的执行回调（未接线时不声明该工具）。
   final Future<ToolOutcome> Function(ToolInvocation invocation)? memoryRunner;
+
+  /// `handover`（上下文交接）的执行回调（未接线时不声明该工具）。
+  ///
+  /// 只登记“待生效交接”，真正的重建在轮边界由会话层做。
+  final Future<ToolOutcome> Function(ToolInvocation invocation)? handoverRunner;
 
   /// terminal hook 管理器（start/status/cancel + 完成唤醒）。
   final TerminalHookManager? hooks;
@@ -246,6 +252,26 @@ class StationToolRunner implements ToolRunner {
         ),
         if (specRunner != null) SpecTool.spec(),
         if (memoryRunner != null) memoryToolSpec(),
+        if (handoverRunner != null)
+          ToolSpec(
+            name: 'handover',
+            description:
+                '[上下文管理] 在开启一件新任务前，把自己的上下文收束成一段交接说明。'
+                '本轮工具批结束后生效：旧历史不再进入模型上下文（界面上仍可回看），'
+                '下一轮请求从「系统提示词 + 这段交接说明」重新开始。'
+                '只在确实准备切换任务时用；继续当前任务 / 普通追问不要用。',
+            parameters: <String, dynamic>{
+              'type': 'object',
+              'properties': <String, dynamic>{
+                'summary': <String, dynamic>{
+                  'type': 'string',
+                  'description': '交接说明：新任务目标、已确认的约束与结论、'
+                      '关键文件/命令/标识符、下一步。写给“接手的新任务”看。',
+                },
+              },
+              'required': <String>['summary'],
+            },
+          ),
         if (toolRunsRunner != null)
           ToolSpec(
             name: 'tool_runs',
@@ -332,6 +358,12 @@ class StationToolRunner implements ToolRunner {
               memoryRunner;
           return runner == null
               ? const ToolOutcome('memory 工具未接线', isError: true)
+              : await runner(invocation);
+        case 'handover':
+          final Future<ToolOutcome> Function(ToolInvocation)? runner =
+              handoverRunner;
+          return runner == null
+              ? const ToolOutcome('handover 工具未接线', isError: true)
               : await runner(invocation);
         case 'list':
           return await _list(invocation, scope);

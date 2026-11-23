@@ -76,7 +76,12 @@ void main() {
         int? maxTokens,
       }) async =>
           const LlmOutcome.ok(''),
-      embedder: (List<String> inputs) async => <List<double>>[],
+      embedder: (List<String> inputs) async => EmbeddingBatch(
+        modelId: 'embed-test',
+        vectors: <List<double>>[
+          for (final String _ in inputs) <double>[1, 0],
+        ],
+      ),
       clock: () => 0,
     );
 

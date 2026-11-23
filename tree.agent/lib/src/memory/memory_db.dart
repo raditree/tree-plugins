@@ -156,6 +156,7 @@ class MemoryDb {
       final MemoryRecord archived = MemoryRecord(
         id: record.id,
         level: MemoryLevel.l4,
+        originalLevel: record.originalLevel ?? record.level,
         type: record.type,
         tag: record.tag,
         version: record.version,
@@ -170,7 +171,7 @@ class MemoryDb {
         lastDecayAt: record.lastDecayAt,
         keywords: record.keywords,
         recallConditions: record.recallConditions,
-        embedding: record.embedding,
+        embeddings: record.embeddings,
         status: MemoryStatus.archived,
         needsReview: record.needsReview || reason.isNotEmpty,
       );
@@ -187,7 +188,7 @@ class MemoryDb {
   /// 调用方只拿得到 id）。找不到返回 null。
   Future<MemoryRecord?> restoreById(
     String id, {
-    MemoryLevel originalLevel = MemoryLevel.l2,
+    MemoryLevel? originalLevel,
   }) async {
     final List<RecordSnapshot<String, Map<String, Object?>>> rows =
         await _archive.find(database);
@@ -200,18 +201,24 @@ class MemoryDb {
     return restore(best.key, originalLevel: originalLevel);
   }
 
-  /// 归档里恢复一条（回到 active store；level 保持条目的原 level——archive() 里把 level
-  /// 写成 l4 了，恢复时用 [originalLevel] 指定，缺省 l2）。
-  Future<MemoryRecord?> restore(String archiveKey, {MemoryLevel originalLevel = MemoryLevel.l2}) async {
+  /// 归档里恢复一条（回到 active store）。
+  ///
+  /// 层级顺序（D15）：调用方显式指定 > 归档里保存的 `original_level` > L2。
+  Future<MemoryRecord?> restore(
+    String archiveKey, {
+    MemoryLevel? originalLevel,
+  }) async {
     return database.transaction<MemoryRecord?>((Transaction txn) async {
       final Map<String, Object?>? value = await _archive.record(archiveKey).get(txn);
       if (value == null) return null;
       final MemoryRecord? record =
           MemoryRecord.tryFromJson(Map<String, dynamic>.from(value));
       if (record == null) return null;
+      final MemoryLevel restoredLevel =
+          originalLevel ?? record.originalLevel ?? MemoryLevel.l2;
       final MemoryRecord restored = MemoryRecord(
         id: record.id,
-        level: originalLevel,
+        level: restoredLevel,
         type: record.type,
         tag: record.tag,
         version: record.version,
@@ -226,7 +233,7 @@ class MemoryDb {
         lastDecayAt: record.lastDecayAt,
         keywords: record.keywords,
         recallConditions: record.recallConditions,
-        embedding: record.embedding,
+        embeddings: record.embeddings,
         status: MemoryStatus.active,
         needsReview: record.needsReview,
       );
@@ -270,7 +277,8 @@ class MemoryDb {
         lastDecayAt: record.lastDecayAt,
         keywords: record.keywords,
         recallConditions: record.recallConditions,
-        embedding: record.embedding,
+        embeddings: record.embeddings,
+        originalLevel: record.originalLevel,
         status: record.status,
         needsReview: record.needsReview,
       );

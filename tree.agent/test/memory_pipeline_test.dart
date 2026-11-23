@@ -69,6 +69,7 @@ void main() {
     List<PipelineMessage> messages = const <PipelineMessage>[],
     MemoryConfig? config,
     MemoryEmbedder? embedder,
+    String? embeddingModelId,
   }) =>
       MemoryPipeline(
         db: db,
@@ -76,8 +77,14 @@ void main() {
             messages.where((PipelineMessage m) => m.seq > w).toList(),
         llm: llm.call,
         embedder: embedder ??
-            (List<String> inputs) async =>
-                <List<double>>[for (final String _ in inputs) <double>[1, 0, 0]],
+            (List<String> inputs) async => EmbeddingBatch(
+                  modelId: embeddingModelId ?? 'embed-test',
+                  vectors: <List<double>>[
+                    for (final String _ in inputs) <double>[1, 0, 0],
+                  ],
+                ),
+        embeddingModelIdOf:
+            embeddingModelId == null ? null : (_) => embeddingModelId,
         clock: () => now,
         configOverride: config,
       );
@@ -124,7 +131,12 @@ void main() {
         messages: <PipelineMessage>[_msg(1, 'x')],
         embedder: (List<String> inputs) async {
           embedCalls++;
-          return <List<double>>[for (final String _ in inputs) <double>[0.1, 0.2, 0.3]];
+          return EmbeddingBatch(
+            modelId: 'embed-test',
+            vectors: <List<double>>[
+              for (final String _ in inputs) <double>[0.1, 0.2, 0.3],
+            ],
+          );
         },
       ).tick(agentId: 'agent1', sessionId: 's1');
       expect(embedCalls, 1, reason: 'L3 outline 要向量化');
@@ -177,6 +189,7 @@ void main() {
       expect(r2.merged, 1);
       final MemoryRecord record = (await db.readAll()).first;
       expect(record.sourceCount, 2, reason: '两个会话来源');
+      expect(record.lastDecayAt, 2000000, reason: 'D14：合并刷新衰减锚点');
     });
 
     test('内容不同但同题 → 修正，旧版进 L4、version=2', () async {
@@ -225,6 +238,87 @@ void main() {
     });
   });
 
+  group('embedding 分槽 / 回填（D13）', () {
+    test('候选落库前批量向量化，写入当前模型槽', () async {
+      final _FakeLlm llm = _FakeLlm(
+        summaryText: '摘要',
+        extractItems: <Map<String, dynamic>>[
+          <String, dynamic>{
+            'title': '偏好',
+            'content': '用户偏好深色',
+            'tag': <String>['preference'],
+            'type': 'preference',
+            'importance': 0.8,
+            'confidence': 0.8,
+          },
+        ],
+      );
+      final PipelineTickResult r = await pipeline(
+        llm,
+        messages: <PipelineMessage>[_msg(1, 'x')],
+        embeddingModelId: 'embed-a',
+      ).tick(agentId: 'agent1', sessionId: 's1');
+      expect(r.created, 1);
+      final MemoryRecord record = (await db.readAll()).first;
+      expect(record.embeddingFor('embed-a'), <double>[1, 0, 0]);
+      expect(record.embeddings.length, 1);
+    });
+
+    test('切换模型保留旧槽，并为新模型回填', () async {
+      await db.put(MemoryRecord(
+        id: 'm1',
+        level: MemoryLevel.l2,
+        type: MemoryType.fact,
+        tag: const <String>['x'],
+        version: 1,
+        title: '标题',
+        content: '内容',
+        importance: 0.5,
+        confidence: 0.5,
+        source: <MemorySource>[MemorySource(sessionId: 's1', score: 0.5)],
+        createdAt: 0,
+        updatedAt: 0,
+        embeddings: const <String, List<double>>{
+          'embed-a': <double>[1, 0, 0],
+        },
+      ));
+      String model = 'embed-b';
+      int calls = 0;
+      final MemoryPipeline p = MemoryPipeline(
+        db: db,
+        readMessages: (String a, String s, int w) async => const <PipelineMessage>[],
+        llm: _FakeLlm().call,
+        embedder: (List<String> inputs) async {
+          calls++;
+          return EmbeddingBatch(
+            modelId: model,
+            vectors: <List<double>>[
+              for (final String _ in inputs) <double>[0, 1, 0],
+            ],
+          );
+        },
+        embeddingModelIdOf: (_) => model,
+        clock: () => now,
+      );
+      final PipelineTickResult r1 =
+          await p.tick(agentId: 'agent1', sessionId: 's1');
+      expect(r1.embedded, 1);
+      expect(calls, 1);
+      MemoryRecord record = (await db.readAll()).first;
+      expect(record.embeddingFor('embed-a'), <double>[1, 0, 0]);
+      expect(record.embeddingFor('embed-b'), <double>[0, 1, 0]);
+
+      // 切回 embed-a：已有槽，不再重复生成。
+      model = 'embed-a';
+      final PipelineTickResult r2 =
+          await p.tick(agentId: 'agent1', sessionId: 's1');
+      expect(r2.embedded, 0);
+      expect(calls, 1, reason: '旧模型槽命中，不应重复调用 embedding');
+      record = (await db.readAll()).first;
+      expect(record.embeddings.length, 2);
+    });
+  });
+
   group('D10 L1 提升', () {
     test('L2 来源≥2 且 Σscore>阈值 → 提升 L1', () async {
       final _FakeLlm llm = _FakeLlm(
@@ -251,6 +345,7 @@ void main() {
       expect(r2.promotedToL1, 1);
       final MemoryRecord record = (await db.readAll()).first;
       expect(record.level, MemoryLevel.l1);
+      expect(record.lastDecayAt, 2000000, reason: 'D14：提升刷新衰减锚点');
       // 提升不是"修正"：不应在 L4 archive 留旧 L2 垃圾（回归钉子）。
       expect(await db.readArchive(), isEmpty, reason: 'L2→L1 提升不写 archive');
     });

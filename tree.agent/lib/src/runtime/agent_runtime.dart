@@ -41,6 +41,7 @@ import '../station/agent_loop.dart';
 import '../station/agent_tools.dart';
 import '../station/tool_contributions.dart';
 import '../store/file_store.dart';
+import '../store/prompt_snapshot_log.dart';
 import '../store/records.dart';
 import '../store/subagent_registry.dart';
 import '../store/subagent_store.dart';
@@ -155,6 +156,7 @@ class AgentRuntime {
       settings: settings,
     );
     usageLog = UsageLog(TreePaths(paths.root));
+    promptSnapshots = PromptSnapshotLog(TreePaths(paths.root));
     Map<String, Object?> overridesFor(String agentId) {
       for (final AgentRecord record in readAgentRecords(paths)) {
         if (record.id == agentId) return overridesOf(record);
@@ -193,6 +195,7 @@ class AgentRuntime {
       toolRunsRunner: runToolRuns,
       specRunner: _runSpecTool,
       memoryRunner: _runMemoryTool,
+      handoverRunner: _runHandoverTool,
       hooks: terminalHooks,
       client: _stationCommand,
       scopeFor: _stationScopeFor,
@@ -229,6 +232,8 @@ class AgentRuntime {
       agentInstances: agentInstances,
       engine: resolvedEngine,
     );
+    // 系统提示词快照留档（只读/写盘，不参与请求装配）。
+    conversation.promptSnapshots = promptSnapshots;
     teamService = TeamService(
       store: store,
       settings: settings,
@@ -325,6 +330,11 @@ class AgentRuntime {
   /// 真实 LLM 引擎（自定义引擎注入时为空）：工具表快照失效走它（C6-b）。
   late final LlmAgentEngine? llmEngine;
   late final UsageLog usageLog;
+
+  /// **系统提示词快照留档**（`data/<agent>/<session>/prompts.jsonl`）。
+  ///
+  /// 只做回溯与面板展示：不参与请求装配；写失败只记日志。
+  late final PromptSnapshotLog promptSnapshots;
   late final LlmJsonCaller llmCaller;
 
   /// 生成循环与宿主 `tool.call` 共用的工具执行器（构造期创建，只一份）。
@@ -764,8 +774,95 @@ class AgentRuntime {
       agentId: invocation.agentId,
       sessionId: invocation.sessionId,
       arguments: invocation.arguments,
+      textEmbedder: (String value) =>
+          embedMemoryText(invocation.agentId, value),
     );
     return ToolOutcome(text);
+  }
+
+  /// `handover` 工具（上下文交接）：只登记待生效记录，不直接改上下文。
+  ///
+  /// 真正的“写摘要 + 推进水位线 + 重建请求”在下一轮 LLM 调用前由会话层做
+  /// （工具批必须原子，不能在批中间切历史）。
+  Future<ToolOutcome> _runHandoverTool(ToolInvocation invocation) async {
+    if (registry.isSubagent(invocation.agentId)) {
+      return const ToolOutcome(
+        '临时员工不支持 handover：它没有自己的会话水位线',
+        isError: true,
+      );
+    }
+    final String summary =
+        (invocation.arguments['summary'] ?? '').toString().trim();
+    if (summary.isEmpty) {
+      return const ToolOutcome('handover 需要非空 summary', isError: true);
+    }
+    // 交接说明会进系统提示词侧，必须设上限：64 KiB 足够写目标/约束/文件清单。
+    const int maxChars = 64 * 1024;
+    if (summary.length > maxChars) {
+      return ToolOutcome(
+        'handover summary 过长（${summary.length} 字，上限 $maxChars）',
+        isError: true,
+      );
+    }
+    final String sessionId = invocation.sessionId.trim().isEmpty
+        ? CoreSession.defaultSessionId
+        : invocation.sessionId.trim();
+    if (store.session(invocation.agentId, sessionId) == null) {
+      return ToolOutcome(
+        'handover 登记的会话不存在：$sessionId',
+        isError: true,
+      );
+    }
+    final bool ok = store.setPendingHandover(
+      invocation.agentId,
+      sessionId,
+      summary: summary,
+      toolId: invocation.id,
+    );
+    if (!ok) {
+      return const ToolOutcome('handover 登记失败：会话写入失败', isError: true);
+    }
+    return ToolOutcome(
+      '已登记上下文交接（${summary.length} 字）：本轮工具批结束后生效，'
+      '下一轮请求从「系统提示词 + 交接说明」重新开始。',
+    );
+  }
+
+  /// 用当前 embedding 模型把一段文本向量化（D13）。
+  ///
+  /// 供 `memory` 工具写入 / 检索与 REST 快照外的手动写入共用；无模型或调用失败
+  /// 都返回 `vector = null`（调用方回退 lexical），只记日志不阻断业务。
+  Future<({String modelId, List<double>? vector})> embedMemoryText(
+    String agentId,
+    String text,
+  ) async {
+    final String trimmed = text.trim();
+    if (trimmed.isEmpty) {
+      return (modelId: '', vector: null);
+    }
+    try {
+      final MemoryDb db = await MemoryDbRegistry.openAt(paths.root, agentId);
+      final MemoryConfig config = await db.readConfig();
+      final CoreModelConfig? model =
+          resolveEmbeddingModel(config, settings.domain);
+      if (model == null) return (modelId: '', vector: null);
+      final EmbeddingClient client = EmbeddingClient();
+      try {
+        final EmbeddingResult result =
+            await client.embed(model: model, inputs: <String>[trimmed]);
+        return (
+          modelId: model.modelId,
+          vector: result.vectors.isEmpty || result.vectors.first.isEmpty
+              ? null
+              : result.vectors.first,
+        );
+      } finally {
+        client.close();
+      }
+    } catch (error) {
+      _memoryLog('记忆文本向量化失败（$agentId）：$error');
+      return (modelId: '', vector: null);
+    }
   }
 
   /// 重算并缓存某 agent 的记忆注入段（AGENT-MEM M4 / D1）。
@@ -2380,6 +2477,8 @@ class AgentRuntime {
     await agentInstances.disposeAll();
     // 引擎持有传输连接池与图像上传器；关停时一并释放（幂等）。
     await llmEngine?.close();
+    // 提示词快照是 write-behind：先落盘，再释放存储。
+    await promptSnapshots.flush();
     await store.close();
     // 记忆段缓存是进程级共享的：只回收本实例写入、且未被其它数据根覆盖的值。
     for (final MapEntry<String, String> entry in _writtenSections.entries) {

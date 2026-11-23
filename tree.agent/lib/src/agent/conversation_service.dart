@@ -3,6 +3,7 @@ import 'dart:convert';
 
 import '../compat/protocol_types.dart';
 import '../llm/llm_agent_engine.dart';
+import '../llm/llm_types.dart';
 import '../message/inbox_ledger.dart';
 import '../message/message_envelope.dart';
 
@@ -10,6 +11,7 @@ import '../plugin/agent_events.dart';
 import '../settings/core_settings.dart';
 import '../settings/domain_settings.dart';
 import '../store/tree_store.dart';
+import '../store/prompt_snapshot_log.dart';
 import '../util/ids.dart';
 import '../util/tokens.dart' as tokens;
 import '../ws/ws_hub.dart';
@@ -18,6 +20,7 @@ import '../tool/subagent_tool.dart';
 import 'agent_engine.dart';
 import 'agent_instance.dart';
 import 'compaction_service.dart';
+import 'handover_service.dart';
 import 'question_broker.dart';
 import 'scripted_agent.dart';
 import 'subagent_service.dart';
@@ -52,6 +55,10 @@ class _RunToken {
   /// 用户 2026-10-04 断言：「任何工具调用执行期间不被插话打断，插入消息（包括
   /// terminal/subagent hook 完成消息）在工具调用期间必须排队等待」。
   bool hardCancelled = false;
+
+  /// 本轮开始时刻（毫秒）：handover 切点用它区分“本轮新到的用户插话”与
+  /// “启动本轮的那条用户消息”（后者在 token 创建之前落库）。
+  int startedAt = 0;
 
   /// 这一轮是不是**人**叫停的（用户按停止 / 用户插话）。
   ///
@@ -236,6 +243,8 @@ class ConversationService {
     final AgentEngine target = this.engine;
     if (target is LlmAgentEngine) {
       target.toolTurnCompactor = _compactTurnContext;
+      // handover 的“整体替换”走单独钩子：压缩要保留在途工具轨迹，handover 不要。
+      target.contextReplacer = _replaceContextFor;
       // 压缩插件复用前缀：把"引擎这一轮会发的那份线形请求"供给压缩服务。
       compaction?.wireRequestProvider =
           (CoreAgent agent, CoreSession session) async {
@@ -1169,6 +1178,7 @@ class ConversationService {
     final _RunToken token = _RunToken()
       ..agentId = agent.id
       ..sessionId = session.sessionId
+      ..startedAt = DateTime.now().millisecondsSinceEpoch
       // 只有临时员工轮记归属：父 agent 的 stop / 插话要能连带停掉它
       ..ownerAgentId = subagent == null ? '' : ownerId;
     _running[runKey] = token;
@@ -1369,6 +1379,11 @@ class ConversationService {
     // 先把系统提示词钉好（内部会把所有冷热来源热完），**再**压缩：压缩用的线形前缀
     // 必须与这一轮实发的逐字一致——否则那一次压缩从第 0 个 token 起就吃不到端点缓存
     // （真机事故：重启后第一个请求正好是压缩，24 万 token 全价，见 known-issues #28）。
+    // handover 优先于压缩：它不需要总结模型，且消费后水位线已经推进。
+    // 临时员工轮不消费父会话的交接（历史口径不同，见上面的水位线说明）。
+    if (subagent == null && !freshContext) {
+      await _consumeHandover(agent, session);
+    }
     await _ensureSystemPromptPinned(agent, session.sessionId);
     final bool compacted = freshContext
         ? false
@@ -1376,7 +1391,11 @@ class ConversationService {
     if (compacted) {
       // compact 之后是允许重建系统提示词的时机之一（前缀本来就要重写）
       invalidateSystemPrompt(agent.id, session.sessionId);
-      await _ensureSystemPromptPinned(agent, session.sessionId);
+      await _ensureSystemPromptPinned(
+        agent,
+        session.sessionId,
+        reason: PromptSnapshotReason.compact,
+      );
     }
     final AgentRunContext context = _contextOf(
       agent,
@@ -2566,6 +2585,47 @@ class ConversationService {
   /// 一行，"这次有没有复用旧字节"因此一眼可见。
   void Function(String message)? log;
 
+  /// **系统提示词快照留档器**（可写字段，由 `AgentRuntime` 在构造后接线）。
+  ///
+  /// null = 不留档（测试 / 最小骨架），行为与接线前完全一致。留档只写
+  /// `prompts.jsonl`，不参与请求装配，写失败只记日志。
+  PromptSnapshotLog? promptSnapshots;
+
+  /// 本进程内已经补过 `legacy` 快照的会话键（只补一次，避免每次取用都读盘）。
+  final Set<String> _snapshotSeeded = <String>{};
+
+  /// 上下文交接的领域实现（只改存储：摘要 + 水位线）。
+  late final HandoverService _handover = HandoverService(store: store);
+
+  /// 记一条系统提示词快照（失败只记日志，绝不影响生成）。
+  Future<void> _recordPromptSnapshot(
+    CoreAgent agent,
+    CoreSession session, {
+    required String reason,
+  }) async {
+    final PromptSnapshotLog? logSink = promptSnapshots;
+    if (logSink == null) return;
+    // 重新取一次：压缩 / handover 刚改过摘要与水位线，传进来的对象可能过期。
+    final CoreSession current =
+        store.session(agent.id, session.sessionId) ?? session;
+    final String prompt = _systemPromptPinned(agent, current.sessionId);
+    if (prompt.trim().isEmpty) return;
+    try {
+      await logSink.record(
+        agentId: agent.id,
+        sessionId: current.sessionId,
+        reason: reason,
+        modelId: agent.modelId,
+        systemPrompt: prompt,
+        summary: current.compactedSummary,
+        watermark: current.compactedMessageCount,
+        relayContext: current.compactedContext.isNotEmpty,
+      );
+    } catch (error) {
+      log?.call('提示词快照留档失败（$reason，${agent.id}/${current.sessionId}）：$error');
+    }
+  }
+
   static String _promptKey(String agentId, String sessionId) =>
       '$agentId|$sessionId';
 
@@ -2605,10 +2665,21 @@ class ConversationService {
   /// 4. 都没钉过（新会话 / 老会话首次）⇒ 现拼一份、落库、记一行日志。
   Future<void> _ensureSystemPromptPinned(
     CoreAgent agent,
-    String sessionId,
-  ) async {
+    String sessionId, {
+    String reason = PromptSnapshotReason.initial,
+  }) async {
     final String key = _promptKey(agent.id, sessionId);
-    if (_systemPrompts.containsKey(key)) return;
+    final CoreSession? session = store.session(agent.id, sessionId);
+    if (_systemPrompts.containsKey(key)) {
+      // 内存里已有：正常路径是“复用”；若调用方明确要求重建原因（compact /
+      // handover），仍补一条留档（内容未变时日志层会按 sha256 去重）。
+      if (reason != PromptSnapshotReason.initial && session != null) {
+        await _recordPromptSnapshot(agent, session, reason: reason);
+      } else {
+        await _seedLegacySnapshot(agent, session);
+      }
+      return;
+    }
     await promptStatePrewarm?.call(agent.id, sessionId);
     final String stored = _pinnedOf(agent.id, sessionId);
     if (stored.isNotEmpty) {
@@ -2616,13 +2687,50 @@ class ConversationService {
       log?.call(
         '系统提示词复用会话里钉住的版本（${stored.length} 字，跨重启不改字节）',
       );
+      if (reason != PromptSnapshotReason.initial && session != null) {
+        await _recordPromptSnapshot(agent, session, reason: reason);
+      } else {
+        await _seedLegacySnapshot(agent, session);
+      }
       return;
     }
     final String built = systemPromptWithWorkspace(agent, sessionId: sessionId);
     _systemPrompts[key] = built;
     if (built.trim().isEmpty) return;
     store.setPinnedSystemPrompt(agent.id, sessionId, built);
+    _snapshotSeeded.add(key);
     log?.call('系统提示词已钉住并落库（${built.length} 字，初次拼装）');
+    if (session != null) {
+      await _recordPromptSnapshot(agent, session, reason: reason);
+    }
+  }
+
+  /// 老会话首次被本进程打开时的补档：已有钉住值、但 `prompts.jsonl` 还是空的，
+  /// 补一条 `legacy`（只补一次）。这样回溯列表不会从“下一次重建”才开始有记录。
+  Future<void> _seedLegacySnapshot(
+    CoreAgent agent,
+    CoreSession? session,
+  ) async {
+    final PromptSnapshotLog? sink = promptSnapshots;
+    if (sink == null || session == null) return;
+    final String key = _promptKey(agent.id, session.sessionId);
+    if (!_snapshotSeeded.add(key)) return;
+    try {
+      final PromptSnapshotHistory history = await PromptSnapshotLog.read(
+        sink.paths,
+        agent.id,
+        session.sessionId,
+      );
+      if (history.isNotEmpty) return;
+      if (_pinnedOf(agent.id, session.sessionId).isEmpty) return;
+      await _recordPromptSnapshot(
+        agent,
+        session,
+        reason: PromptSnapshotReason.legacy,
+      );
+    } catch (error) {
+      log?.call('提示词快照补档失败（${agent.id}/${session.sessionId}）：$error');
+    }
   }
 
   /// 同步取（`_contextOf` 是同步的，走这里）。
@@ -2653,6 +2761,71 @@ class ConversationService {
   String _pinnedOf(String agentId, String sessionId) =>
       store.session(agentId, sessionId)?.systemPromptPinned ?? '';
 
+  /// 消费待生效的 handover（轮边界调用）。
+  ///
+  /// 返回 true = 已重置，调用方必须用新的 `_contextOf` 重建请求。
+  /// 不依赖压缩服务 / 总结模型：只用 agent 自己写的交接说明。
+  Future<bool> _consumeHandover(CoreAgent agent, CoreSession session) async {
+    final CoreSession? current = store.session(agent.id, session.sessionId);
+    if (current == null || current.pendingHandover == null) return false;
+    final _RunToken? token = _running[_runKey(agent.id, current.sessionId)];
+    final HandoverApply result = await _handover.apply(
+      agent: agent,
+      session: current,
+      runStartedAt: token?.startedAt ?? 0,
+    );
+    if (!result.applied) {
+      final String notice;
+      if (result.reason == 'tool_not_found') {
+        notice = 'handover 已忽略：找不到对应的工具卡。';
+      } else if (result.reason == 'nothing_to_do') {
+        notice = 'handover 已忽略：没有可裁剪的新历史。';
+      } else if (result.reason == 'store_failed') {
+        notice = 'handover 生效失败：会话写入失败，将在下一轮重试。';
+      } else {
+        return false;
+      }
+      _sendNotice(agent, current, notice, llmHidden: true);
+      return false;
+    }
+    final int total = store.messages(agent.id, current.sessionId).length;
+    final int kept = total > result.cut ? total - result.cut : 0;
+    _sendNotice(
+      agent,
+      current,
+      '上下文已按 handover 重置：摘要 1 条，保留 $kept 条。',
+      llmHidden: true,
+    );
+    // handover 是“允许重建系统提示词”的第三个时机（前两个：初次对话 / compact）。
+    invalidateSystemPrompt(agent.id, current.sessionId);
+    await _ensureSystemPromptPinned(
+      agent,
+      current.sessionId,
+      reason: PromptSnapshotReason.handover,
+    );
+    return true;
+  }
+
+  /// 轮边界“整体替换上下文”的接线点（handover）。
+  ///
+  /// 返回非 null = 已重置，LlmSession 会替换 base 并清空在途轨迹。
+  Future<List<LlmMessage>?> _replaceContextFor(
+    String agentId,
+    String sessionId,
+  ) async {
+    if (subagents?.isSubagent(agentId) ?? false) return null;
+    final CoreAgent? agent = store.agent(agentId);
+    if (agent == null) return null;
+    final CoreSession? session = store.session(agentId, sessionId);
+    if (session == null) return null;
+    if (!await _consumeHandover(agent, session)) return null;
+    final AgentEngine target = engine;
+    if (target is! LlmAgentEngine) return null;
+    // 用重建后的存储（新摘要 + 新水位线）翻译线形消息；取不到模型配置时返回
+    // null，引擎保持旧上下文（下一次生成会自然读到新水位线）。
+    return target.buildMessagesFor(_contextOf(agent, session));
+  }
+
   /// 工具循环内压缩（Q1-③）：压动了就把**新的上下文快照**交给引擎重新装配。
   ///
   /// 返回 null = 没压（没配压缩器 / 没到阈值 / 已经没有可压的历史），引擎保持
@@ -2663,11 +2836,15 @@ class ConversationService {
     String sessionId, {
     required bool force,
   }) async {
-    if (compaction == null) return null;
+    // 临时员工轮不做压缩 / 交接：水位线是父会话的口径（与 _runTurn 同一断言）。
+    if (subagents?.isSubagent(agentId) ?? false) return null;
     final CoreAgent? agent = store.agent(agentId);
     if (agent == null) return null;
     final CoreSession? session = store.session(agentId, sessionId);
     if (session == null) return null;
+    // 注意：handover 不走这里——它由 `contextReplacer` 单独处理（要清在途轨迹），
+    // 这里只做“保留在途轨迹”的压缩。
+    if (compaction == null) return null;
     final bool compacted = await _autoCompact(
       agent,
       session,
@@ -2679,7 +2856,11 @@ class ConversationService {
     if (!compacted) return null;
     // 轮内 compact 同样是"允许重建"的时机（前缀本来就要重写）
     invalidateSystemPrompt(agent.id, session.sessionId);
-    await _ensureSystemPromptPinned(agent, session.sessionId);
+    await _ensureSystemPromptPinned(
+      agent,
+      session.sessionId,
+      reason: PromptSnapshotReason.compact,
+    );
     return _contextOf(agent, session);
   }
 

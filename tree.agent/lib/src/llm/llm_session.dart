@@ -226,6 +226,7 @@ class LlmSession {
     this.resultGate,
     this.statusText,
     this.compactContext,
+    this.replaceContext,
     this.llmHandler,
     this.llmRequestRewriter,
     this.toolResultProbe,
@@ -323,6 +324,14 @@ class LlmSession {
   /// [force] 为真表示端点已经报上下文超限，此时必须压（本地估算可能偏小）。
   final Future<List<LlmMessage>?> Function({required bool force})?
   compactContext;
+
+  /// **轮边界整体替换上下文**的钩子（handover）；null = 未接线。
+  ///
+  /// 与 [compactContext] 的区别只在**在途轨迹**：压缩重建是“在旧轨迹前面换一段
+  /// 摘要”，必须保留本轮已经发生的 tool_calls / 工具结果（测试钉子见
+  /// `llm_session_test`）；handover 是“把旧轨迹整体丢掉”，返回非 null 时
+  /// base 被替换且 `inFlight` 清空。
+  final Future<List<LlmMessage>?> Function()? replaceContext;
 
   /// 「LLM 处理」接管钩子（中转站点位 `system.relay.llm.handle`）；null = 未接线。
   final LlmTurnHandler? llmHandler;
@@ -428,6 +437,16 @@ class LlmSession {
       // 工具循环内压缩（Q1-③，照旧后端 llm.py:976-982 在每轮 API 调用前调
       // _compress_context）：长任务里上下文是一轮轮长起来的，只在生成前检查一次
       // 的话，任务跑到一半就已经超过 max_seqlen 了。
+      // handover 优先：它要求**整体替换**（连本轮在途轨迹一起丢），与压缩的
+      // “保留在途轨迹、只换前缀”是两种语义，所以走单独钩子。
+      final Future<List<LlmMessage>?> Function()? replace = replaceContext;
+      if (replace != null) {
+        final List<LlmMessage>? replaced = await replace();
+        if (replaced != null) {
+          base = replaced;
+          inFlight.clear();
+        }
+      }
       final List<LlmMessage>? compacted = await _compactBeforeTurn(
         force: false,
       );

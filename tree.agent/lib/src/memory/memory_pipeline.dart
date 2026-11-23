@@ -1,4 +1,5 @@
-/// 记忆异步管道（AGENT-MEM M3）：L3 摘要 → L2 提取 → 去重/修正/合并 → L1 提升 → 衰减归档。
+/// 记忆异步管道（AGENT-MEM M3 / D13）：L3 摘要 → L2 提取 → 去重/修正/合并
+/// → 当前模型向量回填 → L1 提升 → 衰减归档。
 ///
 /// 设计要点：
 /// - **纯编排**：LLM / embedding 通过 [MemoryLlm] / [MemoryEmbedder] 注入，时间通过
@@ -32,6 +33,7 @@ class MemoryPipeline {
     required this.readMessages,
     required this.llm,
     required this.embedder,
+    this.embeddingModelIdOf,
     this.clock,
     this.log,
     this.configOverride,
@@ -48,6 +50,10 @@ class MemoryPipeline {
 
   final MemoryLlm llm;
   final MemoryEmbedder embedder;
+
+  /// 当前 embedding 模型 id（D13）。按 tick 读到的 config 解析，不在构造时缓存，
+  /// 这样 UI 切换模型后下一次 tick 就能为新模型补向量。
+  final String Function(MemoryConfig config)? embeddingModelIdOf;
   final int Function()? clock;
   final void Function(String message)? log;
 
@@ -79,6 +85,8 @@ class MemoryPipeline {
     final List<String> errors = <String>[];
     try {
       final MemoryConfig config = configOverride ?? await db.readConfig();
+      final String currentModelId =
+          embeddingModelIdOf?.call(config).trim() ?? '';
       final int watermark = _watermarks[key] ?? 0;
       final List<PipelineMessage> messages =
           await readMessages(agentId, sessionId, watermark);
@@ -99,10 +107,10 @@ class MemoryPipeline {
           // L3 overview 向量化（D6：向量随条目存）。无模型 / 失败 ⇒ 存 null 并标降级。
           L3Summary toWrite = next;
           try {
-            final List<List<double>> vectors =
+            final EmbeddingBatch batch =
                 await embedder(<String>[next.outline]);
-            if (vectors.isNotEmpty && vectors.first.isNotEmpty) {
-              toWrite = next.withEmbedding(vectors.first);
+            if (batch.vectors.isNotEmpty && batch.vectors.first.isNotEmpty) {
+              toWrite = next.withEmbedding(batch.vectors.first);
             }
           } catch (error) {
             degraded = true;
@@ -130,11 +138,41 @@ class MemoryPipeline {
         }
         extractedCount = extracted.items.length;
 
+        // 候选批量向量化（D13）：一次调用覆盖本轮全部候选；失败降级 Jaccard。
+        List<List<double>?> candidateVectors =
+            List<List<double>?>.filled(extracted.items.length, null);
+        String candidateModelId = currentModelId;
+        if (extracted.items.isNotEmpty && currentModelId.isNotEmpty) {
+          try {
+            final EmbeddingBatch batch = await embedder(
+              <String>[
+                for (final ExtractedCandidate c in extracted.items)
+                  _embeddingTextOf(c.title, c.content),
+              ],
+            );
+            candidateModelId = batch.modelId.trim();
+            if (batch.vectors.length == extracted.items.length) {
+              candidateVectors = <List<double>?>[
+                for (final List<double> v in batch.vectors)
+                  v.isEmpty ? null : v,
+              ];
+            } else {
+              log?.call('候选向量数量不匹配（$key）：'
+                  '${batch.vectors.length} != ${extracted.items.length}');
+            }
+          } catch (error) {
+            degraded = true;
+            log?.call('候选向量化失败（$key）：$error（降级 lexical）');
+          }
+        }
+
         // ── 3) 去重 / 修正 / 合并 ────────────────────────────────────
-        for (final ExtractedCandidate candidate in extracted.items) {
+        for (int i = 0; i < extracted.items.length; i++) {
           final List<MemoryRecord> existing = await db.readAll();
           await _applyCandidate(
-            candidate: candidate,
+            candidate: extracted.items[i],
+            candidateEmbedding: candidateVectors[i],
+            embeddingModelId: candidateModelId,
             agentId: agentId,
             sessionId: sessionId,
             existing: existing,
@@ -144,11 +182,17 @@ class MemoryPipeline {
         }
       }
 
-      // ── 4) L1 提升（D10）────────────────────────────────────────
+      // ── 4) 当前模型缺失向量回填（D13）────────────────────────────
       final List<MemoryRecord> afterExtract = await db.readAll();
-      final int promoted = await _promoteReusable(afterExtract, config);
+      final ({int embedded, bool degraded}) backfill =
+          await _backfillEmbeddings(afterExtract, currentModelId);
+      degraded = degraded || backfill.degraded;
 
-      // ── 5) 衰减归档 ──────────────────────────────────────────────
+      // ── 5) L1 提升（D10）────────────────────────────────────────
+      final List<MemoryRecord> afterBackfill = await db.readAll();
+      final int promoted = await _promoteReusable(afterBackfill, config);
+
+      // ── 6) 衰减归档 ──────────────────────────────────────────────
       final List<MemoryRecord> afterPromote = await db.readAll();
       final int archived = await _archiveFaded(afterPromote, config);
 
@@ -161,6 +205,7 @@ class MemoryPipeline {
         corrected: stats.corrected,
         promotedToL1: promoted,
         archived: archived,
+        embedded: backfill.embedded,
         degraded: degraded,
         errors: errors,
       );
@@ -180,15 +225,27 @@ class MemoryPipeline {
 
   Future<void> _applyCandidate({
     required ExtractedCandidate candidate,
+    required List<double>? candidateEmbedding,
+    required String embeddingModelId,
     required String agentId,
     required String sessionId,
     required List<MemoryRecord> existing,
     required MemoryConfig config,
     required _Stats stats,
   }) async {
-    final MemoryRecord? same = _findSimilar(candidate, existing, config);
+    final MemoryRecord? same = _findSimilar(
+      candidate,
+      candidateEmbedding,
+      embeddingModelId,
+      existing,
+      config,
+    );
     final int now = _now;
     final double sourceScore = candidate.importance;
+    final Map<String, List<double>> embeddings =
+        candidateEmbedding != null && embeddingModelId.isNotEmpty
+            ? <String, List<double>>{embeddingModelId: candidateEmbedding}
+            : const <String, List<double>>{};
 
     if (same == null) {
       final MemoryRecord record = MemoryRecord(
@@ -209,6 +266,7 @@ class MemoryPipeline {
         updatedAt: now,
         keywords: candidate.keywords,
         recallConditions: candidate.recallConditions,
+        embeddings: embeddings,
       );
       await db.put(record);
       stats.created++;
@@ -218,8 +276,15 @@ class MemoryPipeline {
     final bool sameContent =
         _normalize(same.content) == _normalize(candidate.content);
     if (sameContent) {
-      // 幂等重复：只补来源（同会话取最高分）。
-      await db.put(_withExtraSource(same, sessionId, sourceScore, now));
+      // 幂等重复：只补来源（同会话取最高分），并刷新活跃时间（D14）。
+      await db.put(_withExtraSource(
+        same,
+        sessionId,
+        sourceScore,
+        now,
+        embeddingModelId: embeddingModelId,
+        embedding: candidateEmbedding,
+      ));
       stats.merged++;
       return;
     }
@@ -245,7 +310,10 @@ class MemoryPipeline {
       recallConditions: candidate.recallConditions.isEmpty
           ? same.recallConditions
           : candidate.recallConditions,
-      embedding: same.embedding,
+      // 正文变了 ⇒ 所有模型的旧向量都失效；只保留当前模型的新向量（D13）。
+      embeddings: candidateEmbedding != null && embeddingModelId.isNotEmpty
+          ? <String, List<double>>{embeddingModelId: candidateEmbedding}
+          : const <String, List<double>>{},
       status: MemoryStatus.active,
       needsReview: true, // 修正过的条目 UI 标"需复核"
     );
@@ -255,6 +323,8 @@ class MemoryPipeline {
 
   MemoryRecord? _findSimilar(
     ExtractedCandidate candidate,
+    List<double>? candidateEmbedding,
+    String embeddingModelId,
     List<MemoryRecord> existing,
     MemoryConfig config,
   ) {
@@ -267,9 +337,13 @@ class MemoryPipeline {
         continue;
       }
       if (r.type != _typeOf(candidate.type)) continue;
-      final ({double value, bool vector}) sim = _similarity(r, candidate);
-      // 阈值分两档：有向量用 cosine 阈值（0.82），否则用 Jaccard 阈值（0.6）。
-      // 早先统一用 0.82 当 Jaccard 阈值 —— 中文短句几乎到不了，去重形同虚设。
+      final ({double value, bool vector}) sim = _similarity(
+        r,
+        candidate,
+        candidateEmbedding,
+        embeddingModelId,
+      );
+      // 阈值分两档：有同模型向量用 cosine 阈值（0.82），否则用 Jaccard（0.6）。
       final double threshold =
           sim.vector ? config.cluster.similarity : config.cluster.lexicalJaccard;
       if (sim.value >= threshold && sim.value > bestScore) {
@@ -282,17 +356,86 @@ class MemoryPipeline {
 
   /// 相似度：`vector=true` 表示走余弦（调用方据此选阈值），否则 Jaccard。
   ///
-  /// **只对已有条目有向量这一侧判**：候选在落库前没有 embedding（M3 不对候选发
-  /// 向量调用，省一次网络往返），因此实际几乎总是 Jaccard —— 这是刻意的口径，
-  /// 由 [MemoryConfig.cluster.lexicalJaccard]（0.6）判定，不是用 0.82。
-  /// M4 起候选若带向量（例如经由 UI 手动建），会走 cosine 阈值。
+  /// 只有候选与旧条目都持有**当前模型**的向量时才走余弦；任一缺失即回退
+  /// [MemoryConfig.cluster.lexicalJaccard]，不把缺失向量当 0 参与比较。
   ({double value, bool vector}) _similarity(
     MemoryRecord existing,
     ExtractedCandidate candidate,
+    List<double>? candidateEmbedding,
+    String embeddingModelId,
   ) {
-    // 候选没有向量入参（ExtractedCandidate 无 embedding 字段），故永远 lexical。
+    if (candidateEmbedding != null && embeddingModelId.isNotEmpty) {
+      final List<double>? existingVector =
+          existing.embeddingFor(embeddingModelId);
+      if (existingVector != null &&
+          existingVector.length == candidateEmbedding.length) {
+        return (value: cosine(existingVector, candidateEmbedding), vector: true);
+      }
+    }
     final double score = jaccard(existing.content, candidate.content);
     return (value: score, vector: false);
+  }
+
+  // ── 当前模型缺失向量回填（D13）──────────────────────────────────────
+
+  /// 每个 tick 最多补写这么多条，避免切换模型后一次 tick 打爆接口。
+  static const int _maxBackfillPerTick = 64;
+
+  Future<({int embedded, bool degraded})> _backfillEmbeddings(
+    List<MemoryRecord> all,
+    String modelId,
+  ) async {
+    if (modelId.isEmpty) return (embedded: 0, degraded: false);
+    final List<MemoryRecord> missing = <MemoryRecord>[
+      for (final MemoryRecord r in all)
+        if (r.status == MemoryStatus.active &&
+            r.embeddingFor(modelId) == null &&
+            _embeddingTextOf(r.title, r.content).isNotEmpty)
+          r,
+    ];
+    if (missing.isEmpty) return (embedded: 0, degraded: false);
+    final List<MemoryRecord> todo = missing.length > _maxBackfillPerTick
+        ? missing.sublist(0, _maxBackfillPerTick)
+        : missing;
+    int embedded = 0;
+    bool degraded = false;
+    const int chunkSize = 16;
+    for (int start = 0; start < todo.length; start += chunkSize) {
+      final int end =
+          start + chunkSize > todo.length ? todo.length : start + chunkSize;
+      final List<MemoryRecord> chunk = todo.sublist(start, end);
+      try {
+        final EmbeddingBatch batch = await embedder(
+          <String>[
+            for (final MemoryRecord r in chunk)
+              _embeddingTextOf(r.title, r.content),
+          ],
+        );
+        if (batch.vectors.length != chunk.length) {
+          log?.call('向量回填数量不匹配：${batch.vectors.length} != ${chunk.length}');
+          degraded = true;
+          break;
+        }
+        for (int i = 0; i < chunk.length; i++) {
+          if (batch.vectors[i].isEmpty) continue;
+          await db.put(chunk[i].withEmbedding(modelId, batch.vectors[i]));
+          embedded++;
+        }
+      } catch (error) {
+        degraded = true;
+        log?.call('向量回填失败（$modelId）：$error（降级 lexical）');
+        break;
+      }
+    }
+    return (embedded: embedded, degraded: degraded);
+  }
+
+  static String _embeddingTextOf(String title, String content) {
+    final String t = title.trim();
+    final String c = content.trim();
+    if (t.isEmpty) return c;
+    if (c.isEmpty || c == t) return t;
+    return '$t\n$c';
   }
 
   // ── L1 提升（D10）────────────────────────────────────────────────────
@@ -318,10 +461,11 @@ class MemoryPipeline {
         source: r.source,
         createdAt: r.createdAt,
         updatedAt: _now,
-        lastDecayAt: r.lastDecayAt,
+        lastDecayAt: _now, // D14：提升也算活跃，刷新衰减锚点
         keywords: r.keywords,
         recallConditions: r.recallConditions,
-        embedding: r.embedding,
+        embeddings: r.embeddings,
+        originalLevel: r.originalLevel,
         status: MemoryStatus.active,
         needsReview: r.needsReview,
       );
@@ -418,8 +562,10 @@ class MemoryPipeline {
     MemoryRecord r,
     String sessionId,
     double score,
-    int now,
-  ) =>
+    int now, {
+    String embeddingModelId = '',
+    List<double>? embedding,
+  }) =>
       MemoryRecord(
         id: r.id,
         level: r.level,
@@ -434,10 +580,13 @@ class MemoryPipeline {
         source: _mergeSources(r.source, sessionId, score, now),
         createdAt: r.createdAt,
         updatedAt: now,
-        lastDecayAt: r.lastDecayAt,
+        lastDecayAt: now, // D14：同内容合并说明仍被命中，刷新衰减锚点
         keywords: r.keywords,
         recallConditions: r.recallConditions,
-        embedding: r.embedding,
+        embeddings: embedding != null && embeddingModelId.isNotEmpty
+            ? <String, List<double>>{...r.embeddings, embeddingModelId: embedding}
+            : r.embeddings,
+        originalLevel: r.originalLevel,
         status: r.status,
         needsReview: r.needsReview,
       );

@@ -18,6 +18,21 @@ import 'memory_db.dart';
 import 'memory_pipeline.dart';
 import 'memory_pipeline_types.dart';
 
+/// 解析当前应使用的 embedding 模型（D13）：显式配置优先，否则取模型池第一个
+/// `kind=embedding`。REST / 工具 / 管道共用这一处，避免三处口径漂移。
+CoreModelConfig? resolveEmbeddingModel(MemoryConfig cfg, DomainSettings domain) {
+  final String explicit = cfg.embeddingModel.trim();
+  if (explicit.isNotEmpty) {
+    final CoreModelConfig? model = domain.model(explicit);
+    if (model != null && model.kind == kModelKindEmbedding) return model;
+    return null;
+  }
+  for (final CoreModelConfig model in domain.models()) {
+    if (model.kind == kModelKindEmbedding) return model;
+  }
+  return null;
+}
+
 /// 构造管道的依赖（从 runtime 的公开成员取，不依赖私有字段）。
 class MemoryPipelineDeps {
   const MemoryPipelineDeps({
@@ -40,9 +55,11 @@ class MemoryPipelineDeps {
     void Function(String message)? log,
   }) async {
     final MemoryDb db = await MemoryDbRegistry.openAt(dataRoot, agentId, log: log);
-    final MemoryConfig cfg = config ?? await db.readConfig();
     final ConversationDb conversations =
         await ConversationDbRegistry.open(TreePaths(dataRoot), agentId, log: log);
+    // 配置按调用时机读取（D13）：UI 切换模型后，下一次 tick / 检索立刻生效，
+    // 不把 build 时的 config 固化进闭包。
+    Future<MemoryConfig> readConfig() async => config ?? await db.readConfig();
 
     return MemoryPipeline(
       db: db,
@@ -65,8 +82,10 @@ class MemoryPipelineDeps {
               ),
         ];
       },
-      llm: _llmOf(agentId, cfg, agentModelId),
-      embedder: _embedderOf(cfg),
+      llm: _llmOf(agentId, agentModelId, readConfig),
+      embedder: _embedderOf(readConfig),
+      embeddingModelIdOf: (MemoryConfig cfg) =>
+          resolveEmbeddingModel(cfg, domain)?.modelId ?? '',
       clock: clock,
       log: log,
       configOverride: config,
@@ -76,13 +95,18 @@ class MemoryPipelineDeps {
   /// 真实 LLM：优先 `config.extractLlmModel`，缺省用该 agent 主模型。
   ///
   /// 失败（模型不存在 / 缺 base_url）⇒ 返回 [LlmOutcome.fail]（管道据此记 error）。
-  MemoryLlm _llmOf(String agentId, MemoryConfig cfg, String agentModelId) {
+  MemoryLlm _llmOf(
+    String agentId,
+    String agentModelId,
+    Future<MemoryConfig> Function() readConfig,
+  ) {
     return ({
       required String prompt,
       String? system,
       bool json = false,
       int? maxTokens,
     }) async {
+      final MemoryConfig cfg = await readConfig();
       final String modelId =
           cfg.extractLlmModel.trim().isEmpty ? agentModelId.trim() : cfg.extractLlmModel.trim();
       if (modelId.isEmpty) {
@@ -103,11 +127,12 @@ class MemoryPipelineDeps {
     };
   }
 
-  /// 真实 embedding：优先 `config.embeddingModel`，缺省取第一个 kind=embedding。
-  /// 无模型 / 调用失败 ⇒ 抛异常（管道捕获后降级 lexical 并标 degraded）。
-  MemoryEmbedder _embedderOf(MemoryConfig cfg) {
+  /// 真实 embedding：按调用时的 config 解析模型（D13）；无模型 / 调用失败 ⇒ 抛异常
+  /// （管道捕获后降级 lexical 并标 degraded）。
+  MemoryEmbedder _embedderOf(Future<MemoryConfig> Function() readConfig) {
     return (List<String> inputs) async {
-      final CoreModelConfig? model = _embeddingModel(cfg);
+      final MemoryConfig cfg = await readConfig();
+      final CoreModelConfig? model = resolveEmbeddingModel(cfg, domain);
       if (model == null) {
         throw EmbeddingFailure(
           '没有可用的 embedding 模型（记忆配置或模型池 kind=embedding）',
@@ -118,23 +143,13 @@ class MemoryPipelineDeps {
       try {
         final EmbeddingResult result =
             await client.embed(model: model, inputs: inputs);
-        return result.vectors;
+        return EmbeddingBatch(
+          modelId: model.modelId,
+          vectors: result.vectors,
+        );
       } finally {
         client.close();
       }
     };
-  }
-
-  CoreModelConfig? _embeddingModel(MemoryConfig cfg) {
-    final String explicit = cfg.embeddingModel.trim();
-    if (explicit.isNotEmpty) {
-      final CoreModelConfig? model = domain.model(explicit);
-      if (model != null && model.kind == kModelKindEmbedding) return model;
-      return null;
-    }
-    for (final CoreModelConfig model in domain.models()) {
-      if (model.kind == kModelKindEmbedding) return model;
-    }
-    return null;
   }
 }

@@ -73,3 +73,25 @@ int tagOverlap(List<String> a, List<String> b) {
   final Set<String> sb = b.map((String s) => s.toLowerCase()).toSet();
   return sa.intersection(sb).length;
 }
+
+/// 混合检索排序（D13）：余弦为主、lexical 与 score 为辅。
+///
+/// 三个分量都先归一到 [0,1]；`score` 已是 [0,1]（D12）。没有查询向量 / 条目向量时
+/// 调用方应改用 [memoryLexicalRank]，不要把缺失的余弦当 0 参与加权（会压低分）。
+double memoryHybridRank({
+  required double cosineSimilarity,
+  required double lexical,
+  required double score,
+}) {
+  final double c = cosineSimilarity.clamp(0.0, 1.0);
+  final double l = lexical.clamp(0.0, 1.0);
+  final double s = score.clamp(0.0, 1.0);
+  return c * 0.55 + l * 0.25 + s * 0.20;
+}
+
+/// 纯词法排序（无查询向量时的回退）：lexical 为主、score 为辅。
+double memoryLexicalRank({required double lexical, required double score}) {
+  final double l = lexical.clamp(0.0, 1.0);
+  final double s = score.clamp(0.0, 1.0);
+  return l * 0.60 + s * 0.40;
+}

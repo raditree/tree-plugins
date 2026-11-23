@@ -25,11 +25,16 @@ void main() {
     if (dir.existsSync()) dir.deleteSync(recursive: true);
   });
 
-  Future<String> run(Map<String, dynamic> args) => runMemoryTool(
+  Future<String> run(
+    Map<String, dynamic> args, {
+    MemoryTextEmbedder? embedder,
+  }) =>
+      runMemoryTool(
         db: db,
         agentId: 'a1',
         sessionId: 's1',
         arguments: args,
+        textEmbedder: embedder,
         clock: () => now,
       );
 
@@ -50,6 +55,31 @@ void main() {
         'action': 'recall',
         'query': '深色',
       });
+      expect(recalled, contains('深色主题'));
+    });
+
+    test('in 写入当前模型向量；recall 有查询向量时走混合检索', () async {
+      Future<({String modelId, List<double>? vector})> embed(String text) async =>
+          (modelId: 'embed-a', vector: <double>[1, 0]);
+      await run(
+        <String, dynamic>{
+          'action': 'in',
+          'title': '深色主题',
+          'content': '用户偏好深色配色',
+          'tag': <String>['preference'],
+          'type': 'preference',
+        },
+        embedder: embed,
+      );
+      final MemoryRecord record = (await db.readAll()).first;
+      expect(record.embeddingFor('embed-a'), <double>[1, 0]);
+
+      // 查询与正文没有任何词法重叠，但向量一致 ⇒ 仍应命中并标“混合”。
+      final String recalled = await run(
+        <String, dynamic>{'action': 'recall', 'query': 'zzz'},
+        embedder: embed,
+      );
+      expect(recalled, contains('混合'));
       expect(recalled, contains('深色主题'));
     });
 

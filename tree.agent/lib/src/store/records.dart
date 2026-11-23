@@ -253,6 +253,47 @@ Map<String, double> _scoreMap(Object? raw) {
   return out;
 }
 
+/// **待生效的上下文交接**（`session.json` 的 `pending_handover`）。
+///
+/// agent 调 `handover` 工具时只登记这一条，不直接改上下文：工具批还没跑完，
+/// 中途切历史会把工具批切碎。会话层在**下一次 LLM 调用前**消费它——写摘要、
+/// 推进水位线、清空记录，然后重建请求。
+class PendingHandover {
+  const PendingHandover({
+    required this.summary,
+    required this.toolId,
+    required this.createdAt,
+  });
+
+  /// 交接说明正文（工具参数原样）。
+  final String summary;
+
+  /// 触发它的工具卡 id（`CoreMessage.id`）：切点要切到这张卡之后。
+  final String toolId;
+
+  /// 登记时刻（毫秒）。
+  final int createdAt;
+
+  bool get isUsable => summary.trim().isNotEmpty;
+
+  Map<String, dynamic> toJson() => <String, dynamic>{
+    'summary': summary,
+    'tool_id': toolId,
+    'created_at': JsonTime.encode(createdAt),
+  };
+
+  static PendingHandover? tryFromJson(Object? raw) {
+    if (raw is! Map) return null;
+    final String summary = '${raw['summary'] ?? ''}';
+    if (summary.trim().isEmpty) return null;
+    return PendingHandover(
+      summary: summary,
+      toolId: '${raw['tool_id'] ?? ''}',
+      createdAt: JsonTime.decode(raw['created_at']) ?? 0,
+    );
+  }
+}
+
 /// 会话记录（现状 server `sessions` 表的桌面替身）。
 class CoreSession {
   CoreSession({
@@ -269,6 +310,7 @@ class CoreSession {
     List<String>? selectedSpecIds,
     this.systemPromptPinned = '',
     this.systemPromptPinnedAt = 0,
+    this.pendingHandover,
   }) : selectedSpecIds = selectedSpecIds ?? <String>[],
        compactedContext = compactedContext ?? <Map<String, dynamic>>[];
 
@@ -342,6 +384,11 @@ class CoreSession {
   /// 钉住时刻（毫秒时间戳，0 = 没钉过）：只作排障/日志用（"钉于 …"）。
   int systemPromptPinnedAt;
 
+  /// **待生效的上下文交接**（见 [PendingHandover]）；null = 没有。
+  ///
+  /// 只由 `handover` 工具写入、由会话层在轮边界消费；消费成功后清空。
+  PendingHandover? pendingHandover;
+
   /// 是否已经压缩过上下文（内置摘要路径或中转站路径任一留下过产物）。
   bool get compacted =>
       compactedMessageCount > 0 &&
@@ -370,6 +417,8 @@ class CoreSession {
       if (systemPromptPinnedAt > 0)
         'system_prompt_pinned_at': JsonTime.encode(systemPromptPinnedAt),
     },
+    // 待生效交接：只在真的有时落盘（老会话文件不多一个空键）
+    if (pendingHandover != null) 'pending_handover': pendingHandover!.toJson(),
     'created_at': JsonTime.encode(createdAt),
     'updated_at': JsonTime.encode(updatedAt),
   };
@@ -410,6 +459,7 @@ class CoreSession {
       systemPromptPinned: json['system_prompt_pinned'] as String? ?? '',
       systemPromptPinnedAt:
           JsonTime.decode(json['system_prompt_pinned_at']) ?? 0,
+      pendingHandover: PendingHandover.tryFromJson(json['pending_handover']),
       createdAt: JsonTime.decode(json['created_at']) ?? now,
       updatedAt: JsonTime.decode(json['updated_at']) ?? now,
     );

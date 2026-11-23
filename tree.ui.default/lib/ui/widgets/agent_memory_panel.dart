@@ -161,7 +161,6 @@ class _AgentMemoryPanelState extends State<AgentMemoryPanel> {
     const Map<String, num> fields = <String, num>{
       'weights.importance': 0.35,
       'weights.confidence': 0.20,
-      'weights.time': 0.25,
       'weights.relevance': 0.20,
       'l0_threshold': 0.6,
       'archive_threshold': 0.15,
@@ -229,7 +228,6 @@ class _AgentMemoryPanelState extends State<AgentMemoryPanel> {
       'weights': <String, dynamic>{
         'importance': parsed['weights.importance'],
         'confidence': parsed['weights.confidence'],
-        'time': parsed['weights.time'],
         'relevance': parsed['weights.relevance'],
       },
       'l0_threshold': parsed['l0_threshold'],
@@ -717,7 +715,7 @@ class _AgentMemoryPanelState extends State<AgentMemoryPanel> {
         if (_searchTouched && _searchError == null && !_searching)
           if (_searchResults.isEmpty)
             Text(
-              '没有命中（检索是 lexical × score 混合，命中数为 0）',
+              '没有命中（向量 × 词法 × score 混合；无向量模型时回退词法）',
               style: TextStyle(fontSize: 11, color: cs.outline),
             )
           else
@@ -945,10 +943,9 @@ class _AgentMemoryPanelState extends State<AgentMemoryPanel> {
         _buildConfigGroup(
           title: '注入与归档',
           fields: <_ConfigField>[
-            _ConfigField('weights.importance', 'score 权重 · importance'),
-            _ConfigField('weights.confidence', 'score 权重 · confidence'),
-            _ConfigField('weights.time', 'score 权重 · time'),
-            _ConfigField('weights.relevance', 'score 权重 · relevance'),
+            _ConfigField('weights.importance', '静态分权重 · importance'),
+            _ConfigField('weights.confidence', '静态分权重 · confidence'),
+            _ConfigField('weights.relevance', '静态分权重 · relevance'),
             _ConfigField('l0_threshold', 'L0 全量注入阈值'),
             _ConfigField('archive_threshold', '归档阈值（低于进 L4）'),
             _ConfigField('confidence_default', '置信度缺省值'),

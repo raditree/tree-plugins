@@ -45,7 +45,8 @@ void main() {
     dataDir = dir.path;
   });
 
-  tearDown(() {
+  tearDown(() async {
+    await AgentRuntime.debugCloseAll();
     if (dir.existsSync()) dir.deleteSync(recursive: true);
   });
 
@@ -136,7 +137,7 @@ void main() {
     expect((_body(list)['records'] as List).isEmpty, isTrue);
   });
 
-  test('config：GET 回默认；PATCH 部分更新；非法权重和回 400', () async {
+  test('config：GET 回默认；PATCH 部分更新；非法权重回 400', () async {
     final Map<String, dynamic> get = await _call(
       'GET',
       '/api/agents/$agentId/memory-config',
@@ -155,7 +156,6 @@ void main() {
         'weights': <String, dynamic>{
           'importance': 0.5,
           'confidence': 0.2,
-          'time': 0.2,
           'relevance': 0.1,
         },
       },
@@ -170,10 +170,9 @@ void main() {
       params: <String, String>{'agentId': agentId},
       body: <String, dynamic>{
         'weights': <String, dynamic>{
-          'importance': 0.9,
-          'confidence': 0.2,
-          'time': 0.2,
-          'relevance': 0.1,
+          'importance': 0,
+          'confidence': 0,
+          'relevance': 0,
         },
       },
     );
@@ -286,6 +285,76 @@ void main() {
       contains('记忆'),
       reason: '当前记忆为空而快照里有记忆段 ⇒ 必须提示 dirty',
     );
+  });
+
+  test('prompt-snapshot：history 元数据 + ?version=N 取全文 + 不存在 404', () async {
+    const String pinned = '自己的提示词';
+    final AgentRuntime runtime = AgentRuntime.forDataDir(dataDir);
+    runtime.store.putAgent(
+      CoreAgent(
+        id: agentId,
+        name: '夹具',
+        createdAt: 1,
+        updatedAt: 1,
+        modelId: 'm1',
+      ),
+    );
+    runtime.store.createSession(agentId, sessionId: 's1');
+    runtime.store.setPinnedSystemPrompt(agentId, 's1', pinned);
+    await runtime.promptSnapshots.record(
+      agentId: agentId,
+      sessionId: 's1',
+      reason: 'initial',
+      modelId: 'm1',
+      systemPrompt: pinned,
+      summary: '',
+      watermark: 0,
+    );
+    await runtime.promptSnapshots.record(
+      agentId: agentId,
+      sessionId: 's1',
+      reason: 'compact',
+      modelId: 'm1',
+      systemPrompt: pinned,
+      summary: '压缩摘要',
+      watermark: 4,
+    );
+    await runtime.promptSnapshots.flush();
+    await runtime.store.flush();
+    await AgentRuntime.debugCloseAll();
+
+    final Map<String, dynamic> snap = await _call(
+      'GET',
+      '/api/agents/$agentId/sessions/s1/prompt-snapshot',
+      dataDir,
+      params: <String, String>{'agentId': agentId, 'sessionId': 's1'},
+    );
+    final Map<String, dynamic> body = _body(snap);
+    expect(body['latest_version'], 2);
+    final List<dynamic> history = body['history'] as List<dynamic>;
+    expect(history.length, 2);
+    expect((history.first as Map)['version'], 2, reason: 'history 按时间倒序');
+    expect((history.first as Map)['reason'], 'compact');
+
+    final Map<String, dynamic> versionOne = await _call(
+      'GET',
+      '/api/agents/$agentId/sessions/s1/prompt-snapshot',
+      dataDir,
+      params: <String, String>{'agentId': agentId, 'sessionId': 's1'},
+      query: <String, String>{'version': '1'},
+    );
+    expect(_status(versionOne), 200);
+    expect(_body(versionOne)['effective_system'], pinned);
+    expect(_body(versionOne)['watermark'], 0);
+
+    final Map<String, dynamic> missing = await _call(
+      'GET',
+      '/api/agents/$agentId/sessions/s1/prompt-snapshot',
+      dataDir,
+      params: <String, String>{'agentId': agentId, 'sessionId': 's1'},
+      query: <String, String>{'version': '99'},
+    );
+    expect(_status(missing), 404);
   });
 
   test('非法参数回 400（空 query / 缺 agentId）', () async {

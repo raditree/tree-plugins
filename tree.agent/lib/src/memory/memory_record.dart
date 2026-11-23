@@ -1,15 +1,17 @@
-/// 记忆条目统一 schema（AGENT-MEM 方案 §2.2）+ 四维 score 惰性计算（§3）。
+/// 记忆条目统一 schema（AGENT-MEM 方案 §2.2）+ 静态分 × 全局衰减（§3 / D12）。
 ///
 /// 不变量（M1 存储骨架的核心）：
 /// - `tag` / `type` / `version` 三者必备；缺任一个的条目视为**损坏**，读写都拒绝，
 ///   不静默补齐——静默补默认值会让"数据坏了"永久藏在库里（红线：不留静默失败）。
 /// - `version` 只由存储层自增，工具 / UI / 本模型都不许手填；"修正" = 新 version 的条目
 ///   替换旧条目 + 旧 version 进 L4 归档（见 memory_db.dart）。
-/// - score 是**惰性**的：条目只存四维原始分量（importance/confidence/relevance 与
-///   created_at/last_decay_at），时间衰减在读取时按当前时钟算，不写盘、不改字节
+/// - score 是**惰性**的：条目只存各维原始分量与 `created_at`/`last_decay_at`，时间衰减
+///   在读取时按当前时钟算成**全局乘数**，不写盘、不改字节
 ///   （D1：分数变化不触发快照重建）。
 /// - `source` 是带 score 的多来源列表（D10）：同一会话多次命中取最高分，
 ///   可复用判定用 `Σ来源score`。
+/// - `embeddings` 按 embedding 模型分槽（D13）：切换模型不删旧槽，当前模型缺向量由
+///   管道回填；旧版单值 `embedding` 读入 legacy 槽（key 为空串）。
 library;
 
 import 'dart:math' as math;
@@ -67,10 +69,11 @@ class MemoryRecord {
     this.recallConditions = const <String>[],
     this.relevance = 0.5,
     this.lastDecayAt = 0,
-    this.embedding,
+    Map<String, List<double>> embeddings = const <String, List<double>>{},
+    this.originalLevel,
     this.status = MemoryStatus.active,
     this.needsReview = false,
-  });
+  }) : embeddings = Map<String, List<double>>.unmodifiable(embeddings);
 
   final String id;
   final MemoryLevel level;
@@ -88,9 +91,44 @@ class MemoryRecord {
   final int lastDecayAt;
   final List<String> keywords;
   final List<String> recallConditions;
-  final List<double>? embedding;
+
+  /// `model_id → 向量`（D13）。切换 embedding 模型不删旧槽。
+  final Map<String, List<double>> embeddings;
+
+  /// 归档前的层级（D15）；仅归档条目有值，`restore` 缺省按它恢复。
+  final MemoryLevel? originalLevel;
   final MemoryStatus status;
   final bool needsReview;
+
+  /// 取某个模型的向量；没有则 null（由管道回填 / 检索回退 lexical）。
+  List<double>? embeddingFor(String modelId) => embeddings[modelId];
+
+  /// 复制一份并写入某个模型的向量（其余字段与旧槽保持不变）。
+  MemoryRecord withEmbedding(String modelId, List<double> vector) => MemoryRecord(
+        id: id,
+        level: level,
+        type: type,
+        tag: tag,
+        version: version,
+        title: title,
+        content: content,
+        importance: importance,
+        confidence: confidence,
+        relevance: relevance,
+        source: source,
+        createdAt: createdAt,
+        updatedAt: updatedAt,
+        lastDecayAt: lastDecayAt,
+        keywords: keywords,
+        recallConditions: recallConditions,
+        embeddings: <String, List<double>>{
+          ...embeddings,
+          modelId: vector,
+        },
+        originalLevel: originalLevel,
+        status: status,
+        needsReview: needsReview,
+      );
 
   /// 去重后的来源会话数（D10 第一条件）。
   int get sourceCount => source.map((MemorySource s) => s.sessionId).toSet().length;
@@ -129,10 +167,14 @@ class MemoryRecord {
   bool reusableUnder(MemoryConfig config) =>
       level == MemoryLevel.l1 && status == MemoryStatus.active && _meets(config);
 
-  /// 四维 score（惰性）：`w_i*importance + w_c*confidence + w_t*decay + w_r*relevance`。
+  /// score（惰性，D12）：静态分按权重归一后，再乘**全局时间衰减**。
   ///
-  /// [nowMs] 可注入（测试用假时钟）；不传取当前时间。L0 半衰期为 0 = frozen，
-  /// 衰减分量恒为 1.0。L3/L4 不进注入、score 无意义，但仍可算（衰减因子按 0 处理 = 1.0）。
+  /// `base = (w_i·importance + w_c·confidence + w_r·relevance) / (w_i+w_c+w_r)`，
+  /// `score = base × 2^(-age/halfLife)`。衰减不再是可独立加权的第四维，
+  /// 因此时间足够久时 score 会整体趋近 0，归档阈值才真正生效。
+  /// L0 半衰期为 0 = frozen，乘数恒为 1.0。
+  ///
+  /// [nowMs] 可注入（测试用假时钟）；不传取当前时间。
   double score(MemoryConfig config, {DateTime? now, int Function()? clock}) {
     final int nowMs = clock != null
         ? clock()
@@ -147,10 +189,14 @@ class MemoryRecord {
         decay = _pow2(-ageDays / halfLife);
       }
     }
-    return config.weights.importance * importance +
-        config.weights.confidence * confidence +
-        config.weights.time * decay +
-        config.weights.relevance * relevance;
+    final double weightSum = config.weights.sum;
+    final double base = weightSum > 0
+        ? (config.weights.importance * importance +
+                config.weights.confidence * confidence +
+                config.weights.relevance * relevance) /
+            weightSum
+        : 0;
+    return base * decay;
   }
 
   Map<String, dynamic> toJson() => <String, dynamic>{
@@ -172,7 +218,8 @@ class MemoryRecord {
         'last_decay_at': lastDecayAt,
         'keywords': keywords,
         'recall_conditions': recallConditions,
-        if (embedding != null) 'embedding': embedding,
+        if (embeddings.isNotEmpty) 'embeddings': embeddings,
+        if (originalLevel != null) 'original_level': levelName(originalLevel!),
         'status': status.name,
         if (needsReview) 'needs_review': true,
       };
@@ -204,6 +251,33 @@ class MemoryRecord {
     ];
     if (source.isEmpty) return null;
 
+    final Map<String, List<double>> embeddings = <String, List<double>>{};
+    final Object? embeddingsRaw = json['embeddings'];
+    if (embeddingsRaw is Map) {
+      for (final MapEntry<dynamic, dynamic> entry in embeddingsRaw.entries) {
+        final List<double>? vector = _vector(entry.value);
+        if (vector != null && vector.isNotEmpty) {
+          embeddings['${entry.key}'] = vector;
+        }
+      }
+    }
+    // 旧版单值 embedding 没有模型 id：收进 legacy 槽（空 key），不丢历史向量。
+    if (embeddings.isEmpty) {
+      final List<double>? legacy = _vector(json['embedding']);
+      if (legacy != null && legacy.isNotEmpty) embeddings[''] = legacy;
+    }
+
+    MemoryLevel? originalLevel;
+    final Object? originalRaw = json['original_level'];
+    if (originalRaw is String) {
+      for (final MemoryLevel l in MemoryLevel.values) {
+        if (l.name == originalRaw) {
+          originalLevel = l;
+          break;
+        }
+      }
+    }
+
     return MemoryRecord(
       id: '${json['id'] ?? ''}',
       level: level,
@@ -227,15 +301,18 @@ class MemoryRecord {
         for (final Object? item in json['recall_conditions'] as List<dynamic>? ?? const <dynamic>[])
           '$item',
       ],
-      embedding: json['embedding'] is List
-          ? <double>[
-              for (final Object? item in json['embedding'] as List<dynamic>)
-                (item is num) ? item.toDouble() : 0.0,
-            ]
-          : null,
+      embeddings: embeddings,
+      originalLevel: originalLevel,
       status: status,
       needsReview: json['needs_review'] == true,
     );
+  }
+
+  static List<double>? _vector(Object? raw) {
+    if (raw is! List) return null;
+    return <double>[
+      for (final Object? item in raw) (item is num) ? item.toDouble() : 0.0,
+    ];
   }
 
   static double _unit(Object? raw, double fallback) =>

@@ -12,10 +12,12 @@ import 'dart:math' as math;
 
 import 'memory_config.dart';
 import '../runtime/agent_runtime.dart';
+import '../store/prompt_snapshot_log.dart';
 import '../store/records.dart' show CoreSession;
 import 'memory_db.dart';
 import 'memory_record.dart';
 import 'memory_section.dart';
+import 'memory_vectors.dart';
 
 /// 委派信封形状（与主 delegate 同口径）。
 typedef MemoryReply = Map<String, dynamic>;
@@ -47,6 +49,15 @@ bool _matches(String pattern, String path) {
 }
 
 String _str(Object? value) => (value ?? '').toString().trim();
+
+/// 写入 / 检索共用的向量化文本：标题 + 正文（D13）。
+String _embeddingText(String title, String content) {
+  final String t = title.trim();
+  final String c = content.trim();
+  if (t.isEmpty) return c;
+  if (c.isEmpty || c == t) return t;
+  return '$t\n$c';
+}
 
 MemoryReply _json(int status, Map<String, dynamic> body) => <String, dynamic>{
       'status': status,
@@ -111,14 +122,29 @@ Future<MemoryReply?> handleMemoryRoute({
       if (tagRaw is List && tagRaw.isNotEmpty) {
         tag = <String>[for (final Object? t in tagRaw) _str(t)];
       }
+      final String nextTitle =
+          body.containsKey('title') ? _str(body['title']) : existing.title;
+      final String nextContent = body.containsKey('content')
+          ? _str(body['content'])
+          : existing.content;
+      // 文本变了 ⇒ 旧向量（所有模型槽）都失效：只保留按当前模型重算的一份（D13）。
+      Map<String, List<double>> embeddings = existing.embeddings;
+      if (body.containsKey('title') || body.containsKey('content')) {
+        final ({String modelId, List<double>? vector}) embedded =
+            await AgentRuntime.forDataDir(dataDir)
+                .embedMemoryText(agentId, _embeddingText(nextTitle, nextContent));
+        embeddings = embedded.vector != null && embedded.modelId.isNotEmpty
+            ? <String, List<double>>{embedded.modelId: embedded.vector!}
+            : const <String, List<double>>{};
+      }
       final MemoryRecord corrected = MemoryRecord(
         id: existing.id,
         level: existing.level,
         type: type ?? existing.type,
         tag: tag ?? existing.tag,
         version: existing.version, // put(asCorrection) 会 +1
-        title: body.containsKey('title') ? _str(body['title']) : existing.title,
-        content: body.containsKey('content') ? _str(body['content']) : existing.content,
+        title: nextTitle,
+        content: nextContent,
         importance: _numOr(body['importance'], existing.importance, 0, 1) ?? existing.importance,
         confidence: _numOr(body['confidence'], existing.confidence, 0, 1) ?? existing.confidence,
         relevance: _numOr(body['relevance'], existing.relevance, 0, 1) ?? existing.relevance,
@@ -130,12 +156,8 @@ Future<MemoryReply?> handleMemoryRoute({
             ? <String>[for (final Object? k in body['keywords'] as List) _str(k)]
             : existing.keywords,
         recallConditions: existing.recallConditions,
-        embedding: body['embedding'] is List
-            ? <double>[
-                for (final Object? v in body['embedding'] as List)
-                  (v is num) ? v.toDouble() : 0.0,
-              ]
-            : existing.embedding,
+        embeddings: embeddings,
+        originalLevel: existing.originalLevel,
         status: existing.status,
         needsReview: existing.needsReview,
       );
@@ -217,36 +239,65 @@ Future<MemoryReply?> handleMemoryRoute({
 
   // ── 系统提示词快照查看器（M4：钉住字节 + 各段来源 + dirty 提示）──────────
   if (_matches(promptSnapshotPattern, path) && method == 'GET') {
-    return _promptSnapshot(agentId, _str(params['sessionId']), dataDir);
+    return _promptSnapshot(
+      agentId,
+      _str(params['sessionId']),
+      dataDir,
+      query,
+    );
   }
 
-  // ── 检索（POST：M2 lexical，M3 接向量后走混合）──────────────────────────
+  // ── 检索（POST：cosine + lexical + score 混合，D13）────────────────────
   if (_matches(agentMemorySearchPattern, path) && method == 'POST') {
-    final String q = _str(body['query']).toLowerCase();
-    if (q.isEmpty) return _err(400, 'invalid_arguments', 'query 不能为空');
+    final String rawQuery = _str(body['query']);
+    if (rawQuery.isEmpty) return _err(400, 'invalid_arguments', 'query 不能为空');
+    final String q = rawQuery.toLowerCase();
     final bool includeArchive = body['include_archive'] == true;
     final List<String> wantedLevels = _levelsFrom(body['levels']);
     final int topK = _intOr(body['top_k'], 20, 1, 200);
     final MemoryConfig cfg = await db.readConfig();
+
+    final ({String modelId, List<double>? vector}) queryEmbedding =
+        await AgentRuntime.forDataDir(dataDir)
+            .embedMemoryText(agentId, rawQuery);
+    final String embeddingModelId = queryEmbedding.modelId.trim();
+    final List<double>? queryVector = queryEmbedding.vector;
 
     final List<MemoryRecord> pool = <MemoryRecord>[
       ...await db.readAll(),
       if (includeArchive) ...await db.readArchive(),
     ];
     final List<_Scored> hits = <_Scored>[];
+    bool hybrid = false;
     for (final MemoryRecord r in pool) {
       if (wantedLevels.isNotEmpty && !wantedLevels.contains(r.level.name)) {
         continue;
       }
       final double lexical = _lexical(q, r);
-      if (lexical <= 0) continue;
+      double? semantic;
+      final List<double>? recordVector =
+          embeddingModelId.isEmpty ? null : r.embeddingFor(embeddingModelId);
+      if (queryVector != null &&
+          recordVector != null &&
+          recordVector.length == queryVector.length) {
+        semantic = cosine(queryVector, recordVector);
+        if (semantic > 0) hybrid = true;
+      }
+      if (lexical <= 0 && (semantic == null || semantic < 0.15)) continue;
       final double score = r.score(cfg);
-      hits.add(_Scored(r, lexical * 0.6 + score * 0.4));
+      final double rank = semantic != null
+          ? memoryHybridRank(
+              cosineSimilarity: semantic,
+              lexical: lexical,
+              score: score,
+            )
+          : memoryLexicalRank(lexical: lexical, score: score);
+      hits.add(_Scored(r, rank, semantic: semantic));
     }
     hits.sort((_Scored a, _Scored b) => b.rank.compareTo(a.rank));
     return _json(200, <String, dynamic>{
       'ok': true,
-      'mode': 'lexical', // M3 之后为 'hybrid' / 'vector'
+      'mode': hybrid ? 'hybrid' : 'lexical',
       'query': q,
       'total': hits.length,
       'results': <Map<String, dynamic>>[
@@ -255,6 +306,8 @@ Future<MemoryReply?> handleMemoryRoute({
             'record': h.record.toJson(),
             'rank': double.parse(h.rank.toStringAsFixed(4)),
             'score': h.record.score(cfg),
+            if (h.semantic != null)
+              'semantic': double.parse(h.semantic!.toStringAsFixed(4)),
           },
       ],
     });
@@ -294,6 +347,12 @@ Future<MemoryReply?> handleMemoryRoute({
       final String? invalid = _validateNew(body);
       if (invalid != null) return _err(400, 'invalid_arguments', invalid);
       final int now = DateTime.now().millisecondsSinceEpoch;
+      final String title = _str(body['title']);
+      final String content = _str(body['content']);
+      // 手动新建也生成当前模型向量（D13）；失败不阻断写入，由管道回填。
+      final ({String modelId, List<double>? vector}) embedded =
+          await AgentRuntime.forDataDir(dataDir)
+              .embedMemoryText(agentId, _embeddingText(title, content));
       final MemoryRecord record = MemoryRecord(
         id: _str(body['id']).isNotEmpty
             ? _str(body['id'])
@@ -302,8 +361,8 @@ Future<MemoryReply?> handleMemoryRoute({
         type: _typeFrom(body['type'] as String?) ?? MemoryType.fact,
         tag: _stringList(body['tag']) ?? const <String>['manual'],
         version: 1,
-        title: _str(body['title']),
-        content: _str(body['content']),
+        title: title,
+        content: content,
         importance: _unit(body['importance'], 0.5),
         confidence: _unit(body['confidence'], cfg.confidenceDefault),
         relevance: _unit(body['relevance'], 0.5),
@@ -315,12 +374,9 @@ Future<MemoryReply?> handleMemoryRoute({
         updatedAt: now,
         keywords: _stringList(body['keywords']) ?? const <String>[],
         recallConditions: _stringList(body['recall_conditions']) ?? const <String>[],
-        embedding: body['embedding'] is List
-            ? <double>[
-                for (final Object? v in body['embedding'] as List)
-                  (v is num) ? v.toDouble() : 0.0,
-              ]
-            : null,
+        embeddings: embedded.vector != null && embedded.modelId.isNotEmpty
+            ? <String, List<double>>{embedded.modelId: embedded.vector!}
+            : const <String, List<double>>{},
       );
       final MemoryRecord written = await db.put(record);
       return _json(200, <String, dynamic>{
@@ -350,6 +406,7 @@ Future<MemoryReply> _promptSnapshot(
   String agentId,
   String sessionId,
   String dataDir,
+  Map<String, dynamic> query,
 ) async {
   // 读会话钉住的系统提示词（经 store；session 不存在时为空），并用**同一个
   // runtime、同一套 token 口径**算"如果现在重建会是什么样"——否则查看器与真实
@@ -357,14 +414,42 @@ Future<MemoryReply> _promptSnapshot(
   String pinned = '';
   int pinnedAt = 0;
   String currentMemorySection = '';
+  PromptSnapshotHistory history =
+      const PromptSnapshotHistory(<PromptSnapshot>[], 0);
   try {
     final AgentRuntime runtime = AgentRuntime.forDataDir(dataDir);
     final CoreSession? session = runtime.store.session(agentId, sessionId);
     pinned = session?.systemPromptPinned ?? '';
     pinnedAt = session?.systemPromptPinnedAt ?? 0;
     currentMemorySection = await runtime.refreshMemorySection(agentId);
+    history = await PromptSnapshotLog.read(
+      runtime.promptSnapshots.paths,
+      agentId,
+      sessionId,
+    );
   } catch (_) {
     // store 不可用：仍回空快照，不阻断查看器。
+  }
+
+  // `?version=N`：返回某一版全文（回溯用）；不存在时给可读 404。
+  final int? version = int.tryParse(_str(query['version']));
+  if (version != null) {
+    final PromptSnapshot? snapshot = history.byVersion(version);
+    if (snapshot == null) {
+      return _err(
+        404,
+        'prompt_snapshot_not_found',
+        '该会话没有版本 $version 的快照',
+      );
+    }
+    return _json(200, <String, dynamic>{
+      'ok': true,
+      'agent_id': agentId,
+      'session_id': sessionId.isEmpty ? 'session_default' : sessionId,
+      'version': snapshot.version,
+      ...snapshot.toJson(),
+      'history_total': history.length,
+    });
   }
 
   final List<Map<String, dynamic>> sections =
@@ -393,6 +478,13 @@ Future<MemoryReply> _promptSnapshot(
         ? DateTime.fromMillisecondsSinceEpoch(pinnedAt).toIso8601String()
         : '',
     'sections': sections,
+    // 快照历史（元数据，轻量）：按时间倒序，便于面板直接展示"最近一次在哪"。
+    'history': <Map<String, dynamic>>[
+      for (final PromptSnapshot snapshot in history.snapshots.reversed)
+        snapshot.toMetaJson(),
+    ],
+    'history_skipped': history.skipped,
+    'latest_version': history.latest?.version ?? 0,
     'dirty_sources': dirty,
     'next_rebuild_hint': pinned.isEmpty
         ? '本会话还没钉过快照：发出第一条消息时生成。'
@@ -521,7 +613,8 @@ void _deepMerge(Map<String, dynamic> base, Map<String, dynamic> patch) {
 }
 
 class _Scored {
-  const _Scored(this.record, this.rank);
+  const _Scored(this.record, this.rank, {this.semantic});
   final MemoryRecord record;
   final double rank;
+  final double? semantic;
 }

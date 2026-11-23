@@ -114,6 +114,14 @@ class LlmAgentEngine implements AgentEngine {
   /// 构造，两边在构造期互不可见；留一个显式接线点，谁先建好谁接上。
   ToolTurnCompactor? toolTurnCompactor;
 
+  /// **轮边界整体替换上下文**（handover）的接线点。
+  ///
+  /// 与 [toolTurnCompactor] 同范式（可写字段，由会话层接线）；区别是它要求
+  /// **丢掉本轮在途轨迹**（handover 语义），由 LlmSession 清空 `inFlight`。
+  /// 返回 null = 这次没有待生效的 handover。
+  Future<List<LlmMessage>?> Function(String agentId, String sessionId)?
+  contextReplacer;
+
   /// **自动修复落点**（用户 2026-10-03 口径：「在引擎的把关处，失败时自动修复」）。
   ///
   /// 与 [toolTurnCompactor] 同范式：可写字段，由会话层（`CoreServer` 构造时）接线——
@@ -365,6 +373,9 @@ class LlmAgentEngine implements AgentEngine {
         passBackReasoning: config.thinking,
         thinkingTurn: thinkingModel,
       ),
+      replaceContext: contextReplacer == null
+          ? null
+          : () => contextReplacer!(context.agentId, context.sessionId),
       llmHandler: llmTurnHandler,
       llmRequestRewriter: llmRequestRewriter,
       // AC-3 插入点：消息机攒下的 tip / system_message 在每次请求前补进上下文。
@@ -478,6 +489,36 @@ class LlmAgentEngine implements AgentEngine {
           );
     _transports[key] = created;
     return created;
+  }
+
+  /// **把运行上下文翻译成线形消息**（供 handover 的整体替换使用）。
+  ///
+  /// 与 `_rebuiltContext` 的区别：不走压缩钩子，只按当前存储（含刚写的摘要与
+  /// 水位线）重新装配。取不到模型配置时返回 null（调用方保持旧上下文）。
+  Future<List<LlmMessage>?> buildMessagesFor(AgentRunContext context) async {
+    final CoreModelConfig? resolved = resolveModel(context.modelId);
+    final CoreModelConfig? config = resolved?.withOverrides(
+      agentOverrides?.call(context.agentId) ?? const <String, Object?>{},
+    );
+    if (config == null) return null;
+    if (config.effectiveBaseUrl.isEmpty || config.effectiveApiKey.isEmpty) {
+      return null;
+    }
+    final ToolResultGate gate = ToolResultGate(
+      agentId: context.agentId,
+      tokenScale: config.tokenScale,
+      writer: resultRedirectWriter ?? _workspaceWriter(),
+      log: log,
+    );
+    final bool thinkingModel = resolved?.thinking ?? config.thinking;
+    return _buildMessages(
+      context,
+      gate,
+      config: config,
+      vision: config.ifVision ? visionResolver : null,
+      passBackReasoning: config.thinking,
+      thinkingTurn: thinkingModel,
+    );
   }
 
   /// 工具循环内压缩（Q1-③）：压完把**重建后的上下文**交回会话。

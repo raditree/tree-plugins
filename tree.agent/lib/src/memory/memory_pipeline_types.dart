@@ -53,8 +53,17 @@ typedef MemoryLlm = Future<LlmOutcome> Function({
   int? maxTokens,
 });
 
-/// 向量化：输入若干文本，返回等长向量列表；失败抛异常（由管道降级 lexical）。
-typedef MemoryEmbedder = Future<List<List<double>>> Function(List<String> inputs);
+/// 向量化：输入若干文本，返回等长向量列表与**当前模型 id**（D13 分槽用）。
+/// 失败抛异常（由管道降级 lexical）。
+typedef MemoryEmbedder = Future<EmbeddingBatch> Function(List<String> inputs);
+
+/// 一次 embedding 调用的结果：模型 id + 等长向量。
+class EmbeddingBatch {
+  const EmbeddingBatch({required this.modelId, required this.vectors});
+
+  final String modelId;
+  final List<List<double>> vectors;
+}
 
 /// 管道一次 tick 的结果（供日志 / REST pipeline/status / 测试断言）。
 class PipelineTickResult {
@@ -67,6 +76,7 @@ class PipelineTickResult {
     this.corrected = 0,
     this.archived = 0,
     this.promotedToL1 = 0,
+    this.embedded = 0,
     this.degraded = false,
     this.errors = const <String>[],
   });
@@ -79,6 +89,9 @@ class PipelineTickResult {
   final int corrected;
   final int archived;
   final int promotedToL1;
+
+  /// 本次补写了多少条当前模型的缺失向量（D13）。
+  final int embedded;
 
   /// 本次是否走了 lexical 降级（无 embedding 模型 / 调用失败）。
   final bool degraded;
@@ -93,6 +106,7 @@ class PipelineTickResult {
         'corrected': corrected,
         'archived': archived,
         'promoted_to_l1': promotedToL1,
+        'embedded': embedded,
         'degraded': degraded,
         if (errors.isNotEmpty) 'errors': errors,
       };

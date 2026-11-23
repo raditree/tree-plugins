@@ -3,7 +3,8 @@
 /// 工具语义（方案 §6）：
 /// - `in`：写入一条记忆（L0 用户明确要求 / L2 普通）。要求先 `recall` 去重（草案口径）；
 ///   这里**不强拦**（模型可能已在同轮 recall），但命中高相似时回提示让模型决定覆盖还是放弃。
-/// - `recall`：检索（向量缺省降级 lexical；`include_archive` 可召回 L4）。
+/// - `recall`：检索（有查询向量走 cosine + lexical + score 混合；无模型回退 lexical；
+///   `include_archive` 可召回 L4）。
 /// - `forget`：移入 L4（不硬删）。
 /// - `archive` / `restore`：状态切换。
 /// - `overview`：读 L3 摘要正文（给模型自省）。
@@ -25,6 +26,10 @@ import 'l3_summarizer.dart';
 
 /// 工具名（与 ToolSpec.name 一致）。
 const String kMemoryToolName = 'memory';
+
+/// 文本向量化入口（D13）：返回当前模型 id 与向量；无模型 / 失败返回空向量。
+typedef MemoryTextEmbedder = Future<({String modelId, List<double>? vector})>
+    Function(String text);
 
 /// `memory` 工具的 ToolSpec 声明（供 station_tool_runner 挂到 `_buildSpecs`）。
 ///
@@ -88,6 +93,7 @@ Future<String> runMemoryTool({
   required String agentId,
   required String sessionId,
   required Map<String, dynamic> arguments,
+  MemoryTextEmbedder? textEmbedder,
   int Function()? clock,
 }) async {
   final String action = _str(arguments['action']).toLowerCase();
@@ -96,9 +102,9 @@ Future<String> runMemoryTool({
 
   switch (action) {
     case 'in':
-      return _in(db, config, agentId, sessionId, arguments, now);
+      return _in(db, config, agentId, sessionId, arguments, now, textEmbedder);
     case 'recall':
-      return _recall(db, config, arguments, now);
+      return _recall(db, config, arguments, now, textEmbedder);
     case 'forget':
       return _forget(db, arguments);
     case 'archive':
@@ -119,6 +125,7 @@ Future<String> _in(
   String sessionId,
   Map<String, dynamic> arguments,
   int now,
+  MemoryTextEmbedder? textEmbedder,
 ) async {
   final String title = _str(arguments['title']);
   final String content = _str(arguments['content']);
@@ -153,6 +160,16 @@ Future<String> _in(
     id = '${baseId}_$suffix';
   }
 
+  // 写入前生成当前模型的向量（D13）；无模型 / 失败不阻断写入，由管道回填。
+  String embeddingModelId = '';
+  List<double>? embedding;
+  if (textEmbedder != null) {
+    final ({String modelId, List<double>? vector}) result =
+        await textEmbedder(_embeddingText(title, content));
+    embeddingModelId = result.modelId.trim();
+    embedding = result.vector;
+  }
+
   final MemoryRecord record = MemoryRecord(
     id: id,
     level: level,
@@ -175,6 +192,9 @@ Future<String> _in(
     updatedAt: now,
     keywords: _stringList(arguments['keywords']),
     recallConditions: _stringList(arguments['recall_conditions']),
+    embeddings: embedding != null && embeddingModelId.isNotEmpty
+        ? <String, List<double>>{embeddingModelId: embedding}
+        : const <String, List<double>>{},
   );
   final MemoryRecord written = await db.put(record);
   return '已记住（${written.level.name} · ${written.id}）：${written.title}';
@@ -185,6 +205,7 @@ Future<String> _recall(
   MemoryConfig config,
   Map<String, dynamic> arguments,
   int now,
+  MemoryTextEmbedder? textEmbedder,
 ) async {
   final String query = _str(arguments['query']);
   if (query.isEmpty) return 'memory recall 需要 query';
@@ -193,22 +214,53 @@ Future<String> _recall(
   final MemoryLevel? wantedLevel = _levelOrNull(arguments['level']);
   final List<String> wantedTags = _stringList(arguments['tags']);
 
+  String embeddingModelId = '';
+  List<double>? queryVector;
+  if (textEmbedder != null) {
+    final ({String modelId, List<double>? vector}) result =
+        await textEmbedder(query);
+    embeddingModelId = result.modelId.trim();
+    queryVector = result.vector;
+  }
+
   final List<MemoryRecord> pool = <MemoryRecord>[
     ...await db.readAll(),
     if (includeArchive) ...await db.readArchive(),
   ];
   final List<({MemoryRecord r, double rank})> hits = <({MemoryRecord r, double rank})>[];
+  bool hybrid = false;
   for (final MemoryRecord r in pool) {
     if (wantedLevel != null && r.level != wantedLevel) continue;
     if (wantedTags.isNotEmpty && !r.tag.any(wantedTags.contains)) continue;
     final double lexical = _lexical(query, r);
-    if (lexical <= 0) continue;
-    hits.add((r: r, rank: lexical * 0.6 + r.score(config, clock: () => now) * 0.4));
+    double? semantic;
+    final List<double>? recordVector =
+        embeddingModelId.isEmpty ? null : r.embeddingFor(embeddingModelId);
+    if (queryVector != null &&
+        recordVector != null &&
+        recordVector.length == queryVector.length) {
+      semantic = cosine(queryVector, recordVector);
+      if (semantic > 0) hybrid = true;
+    }
+    if (lexical <= 0 && (semantic == null || semantic < 0.15)) continue;
+    final double rank = semantic != null
+        ? memoryHybridRank(
+            cosineSimilarity: semantic,
+            lexical: lexical,
+            score: r.score(config, clock: () => now),
+          )
+        : memoryLexicalRank(
+            lexical: lexical,
+            score: r.score(config, clock: () => now),
+          );
+    hits.add((r: r, rank: rank));
   }
   hits.sort((({MemoryRecord r, double rank}) a, ({MemoryRecord r, double rank}) b) =>
       b.rank.compareTo(a.rank));
   if (hits.isEmpty) return '没有匹配「$query」的记忆';
-  final StringBuffer out = StringBuffer('匹配「$query」的记忆（${hits.length} 条）：\n');
+  final String mode = hybrid ? '混合' : '词法';
+  final StringBuffer out =
+      StringBuffer('匹配「$query」的记忆（${hits.length} 条，$mode）：\n');
   for (final ({MemoryRecord r, double rank}) h in hits.take(topK)) {
     out.writeln('- [${h.r.level.name}] ${h.r.title}：${_clip(h.r.content)}'
         '（rank ${h.rank.toStringAsFixed(2)}）');
@@ -326,4 +378,13 @@ double _lexical(String q, MemoryRecord r) {
 String _clip(String text) {
   final String t = text.replaceAll(RegExp(r'\s+'), ' ').trim();
   return t.length <= 120 ? t : '${t.substring(0, 120)}…';
+}
+
+/// 写入 / 检索共用的向量化文本：标题 + 正文（D13）。
+String _embeddingText(String title, String content) {
+  final String t = title.trim();
+  final String c = content.trim();
+  if (t.isEmpty) return c;
+  if (c.isEmpty || c == t) return t;
+  return '$t\n$c';
 }

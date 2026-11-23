@@ -32,7 +32,6 @@ class _FakeCore {
     'weights': <String, dynamic>{
       'importance': 0.35,
       'confidence': 0.2,
-      'time': 0.25,
       'relevance': 0.2,
     },
     'l0_threshold': 0.6,
@@ -330,7 +329,6 @@ void main() {
       <String, dynamic>{
         'importance': 0.35,
         'confidence': 0.2,
-        'time': 0.25,
         'relevance': 0.2,
       },
     );

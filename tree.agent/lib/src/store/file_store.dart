@@ -364,6 +364,38 @@ class FileTreeStore implements TreeStore {
     return true;
   }
 
+  @override
+  bool setPendingHandover(
+    String agentId,
+    String sessionId, {
+    required String summary,
+    required String toolId,
+  }) {
+    final String text = summary.trim();
+    if (text.isEmpty) return false;
+    final CoreSession? session = this.session(agentId, sessionId);
+    if (session == null) return false;
+    session.pendingHandover = PendingHandover(
+      summary: text,
+      toolId: toolId,
+      createdAt: DateTime.now().millisecondsSinceEpoch,
+    );
+    session.updatedAt = DateTime.now().millisecondsSinceEpoch;
+    _writeSession(session);
+    return true;
+  }
+
+  @override
+  bool clearPendingHandover(String agentId, String sessionId) {
+    final CoreSession? session = this.session(agentId, sessionId);
+    if (session == null) return false;
+    if (session.pendingHandover == null) return true;
+    session.pendingHandover = null;
+    session.updatedAt = DateTime.now().millisecondsSinceEpoch;
+    _writeSession(session);
+    return true;
+  }
+
   // ── 消息 ─────────────────────────────────────────────────────────────
 
   @override
