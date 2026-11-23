@@ -5,6 +5,7 @@ import 'package:test/test.dart';
 import 'package:tree_agent_loop/src/model_catalog.dart';
 import 'package:tree_agent_loop/src/paths.dart';
 import 'package:tree_agent_loop/src/settings/domain_settings.dart';
+import 'package:tree_agent_loop/src/settings/file_settings_sink.dart';
 import 'package:tree_agent_loop/src/settings/provider_settings.dart';
 
 /// 领域设置的独立自检（A3 从核心 `CoreSettings` 拆出的模型池半边）。
@@ -396,6 +397,30 @@ void main() {
       '该模型是 embedding，不能作为对话模型（需要 kind=chat）',
     );
   });
+
+  test('自动命名设置：默认开、落盘三键、读回（无变化不重复写）', () async {
+    final DomainSettings settings = loadDomainSettings(paths);
+    expect(settings.autoTitle, isTrue);
+    expect(settings.autoTitleRefine, isTrue);
+    expect(settings.titleLlmModel, isEmpty);
+
+    final FileDomainSettingsSink sink = FileDomainSettingsSink(paths);
+    settings.sink = sink;
+    expect(
+      settings.setAutoTitle(enabled: false, refine: false, model: 'm2'),
+      isTrue,
+    );
+    await sink.flush();
+
+    final DomainSettings reloaded = loadDomainSettings(paths);
+    expect(reloaded.autoTitle, isFalse);
+    expect(reloaded.autoTitleRefine, isFalse);
+    expect(reloaded.titleLlmModel, 'm2');
+    expect(
+      reloaded.setAutoTitle(enabled: false, refine: false, model: 'm2'),
+      isFalse,
+    );
+  });
 }
 
 class _RecordingSink implements DomainSettingsSink {
@@ -425,4 +450,11 @@ class _RecordingSink implements DomainSettingsSink {
 
   @override
   void saveTokenRate(int rate) => tokenRates.add(rate);
+
+  @override
+  void saveAutoTitle({
+    required bool enabled,
+    required bool refine,
+    required String model,
+  }) {}
 }

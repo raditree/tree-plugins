@@ -74,6 +74,25 @@ void main() {
     });
   });
 
+  group('精修提示词 buildAutoTitleRefinePrompt', () {
+    test('包含首条用户消息与首轮回复，超长按上限截断', () {
+      final String prompt = buildAutoTitleRefinePrompt(
+        userMessage: '帮我看下登录白屏',
+        agentReply: '已定位到 CSS 变量缺失',
+      );
+      expect(prompt, contains('【用户首条消息】'));
+      expect(prompt, contains('帮我看下登录白屏'));
+      expect(prompt, contains('已定位到 CSS 变量缺失'));
+
+      final String long = buildAutoTitleRefinePrompt(
+        userMessage: 'u' * 5000,
+        agentReply: 'a' * 5000,
+      );
+      expect(long, isNot(contains('u' * (autoTitleMaxUserChars + 1))));
+      expect(long, isNot(contains('a' * (autoTitleMaxReplyChars + 1))));
+    });
+  });
+
   group('title_source 序列化与旧数据回填', () {
     CoreSession session({String title = '新会话', String source = ''}) =>
         CoreSession(

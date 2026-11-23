@@ -372,4 +372,11 @@ class _RecordingSink implements DomainSettingsSink {
 
   @override
   void saveTokenRate(int rate) {}
+
+  @override
+  void saveAutoTitle({
+    required bool enabled,
+    required bool refine,
+    required String model,
+  }) {}
 }

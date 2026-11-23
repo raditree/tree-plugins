@@ -1592,6 +1592,7 @@ class ConversationService {
     // 临时员工跳过——它的消息落在父会话历史里，父会话下一跳会一起带上。
     if (subagent == null) {
       memoryTickRequest?.call(agent.id, session.sessionId);
+      autoTitleRefineRequest?.call(agent.id, session.sessionId);
     }
     // 本轮结束仍未取走的待注入消息：它们已经在历史里（下一次生成会读到），
     // 台账在这里收尾即可——不能留成 pending 让崩溃恢复重放。
@@ -2490,6 +2491,11 @@ class ConversationService {
   /// 与 [memoryTickRequest] 同范式：只报"某会话刚写入一条消息"，是否命名、
   /// 是否已是首条、标题来源能否覆盖，全部由接线方判断——这里不 await。
   void Function(String agentId, String sessionId)? autoTitleRequest;
+
+  /// 本轮收尾时的自动命名精修钩子（TITLE-AUTO T2）。
+  ///
+  /// 同样 fire-and-forget：接线方自己判断 `title_source=auto` 才真正调模型。
+  void Function(String agentId, String sessionId)? autoTitleRefineRequest;
 
   /// 构造引擎看到的运行上下文（生成前与工具循环内压缩后共用同一份装配逻辑）。
   AgentRunContext _contextOf(

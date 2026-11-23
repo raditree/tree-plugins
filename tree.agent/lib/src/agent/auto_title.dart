@@ -22,6 +22,28 @@ const String autoTitleSystemPrompt =
     '只输出一行纯文本，不超过 16 个字，不加引号、句号、序号或“标题：”前缀；'
     '保持用户语言；不编造消息里没有的信息。';
 
+/// 精修段的输入上限：只喂首条用户消息与首轮回复，长会话也保持一次小请求。
+const int autoTitleMaxUserChars = 2000;
+const int autoTitleMaxReplyChars = 1500;
+
+/// 拼精修提示词（纯函数，便于单测边界截断）。
+String buildAutoTitleRefinePrompt({
+  required String userMessage,
+  required String agentReply,
+  int maxUserChars = autoTitleMaxUserChars,
+  int maxReplyChars = autoTitleMaxReplyChars,
+}) {
+  String cut(String text, int limit) {
+    final String trimmed = text.trim();
+    if (trimmed.length <= limit) return trimmed;
+    return trimmed.substring(0, limit);
+  }
+
+  return '【用户首条消息】\n${cut(userMessage, maxUserChars)}\n\n'
+      '【助手首轮回复】\n${cut(agentReply, maxReplyChars)}\n\n'
+      '请输出标题。';
+}
+
 /// 从首条用户消息生成规则标题；无法生成时返回空串（调用方保持「新会话」）。
 ///
 /// 规则刻意保守：宁可不出标题，也不把代码块 / 链接 / 纯符号当成标题。

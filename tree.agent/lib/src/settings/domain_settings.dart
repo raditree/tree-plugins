@@ -426,6 +426,13 @@ abstract interface class DomainSettingsSink {
 
   /// token 速率变更（写 `config/agent_settings.yaml` 的 `token_acquisition_rate`）。
   void saveTokenRate(int rate);
+
+  /// 会话自动命名设置变更（写 `config/agent_settings.yaml` 的三个 `auto_title*` 键）。
+  void saveAutoTitle({
+    required bool enabled,
+    required bool refine,
+    required String model,
+  });
 }
 
 /// 一次模型解析的结果（模型池身份是 `provider/model_id`，旧绑定是裸 `model_id`）。
@@ -474,6 +481,16 @@ class DomainSettings {
   final Map<String, ProviderConfig> _providers = <String, ProviderConfig>{};
 
   int _tokenAcquisitionRate = tokenRateMax;
+
+  // ── 会话自动命名（TITLE-AUTO）─────────────────────────────────────
+  /// 总开关：关掉后规则段与 LLM 精修都不执行。
+  bool _autoTitle = true;
+
+  /// LLM 精修开关：关掉后只保留规则标题。
+  bool _autoTitleRefine = true;
+
+  /// 精修专用模型（空 = 用该 agent 主模型）。
+  String _titleLlmModel = '';
 
   /// 模型列表（按 `provider/model_id` 升序）。
   List<CoreModelConfig> models() {
@@ -787,6 +804,34 @@ class DomainSettings {
     sink?.saveTokenRate(_tokenAcquisitionRate);
     return _tokenAcquisitionRate;
   }
+
+  bool get autoTitle => _autoTitle;
+
+  bool get autoTitleRefine => _autoTitleRefine;
+
+  /// 精修专用模型；空串 = 用 agent 主模型（与记忆 `extract_llm_model` 同口径）。
+  String get titleLlmModel => _titleLlmModel;
+
+  /// 改自动命名设置；无变化不落盘。返回是否有变化。
+  bool setAutoTitle({bool? enabled, bool? refine, String? model}) {
+    final bool nextEnabled = enabled ?? _autoTitle;
+    final bool nextRefine = refine ?? _autoTitleRefine;
+    final String nextModel = (model ?? _titleLlmModel).trim();
+    if (nextEnabled == _autoTitle &&
+        nextRefine == _autoTitleRefine &&
+        nextModel == _titleLlmModel) {
+      return false;
+    }
+    _autoTitle = nextEnabled;
+    _autoTitleRefine = nextRefine;
+    _titleLlmModel = nextModel;
+    sink?.saveAutoTitle(
+      enabled: _autoTitle,
+      refine: _autoTitleRefine,
+      model: _titleLlmModel,
+    );
+    return true;
+  }
 }
 
 /// 读 `config/models/*.yaml`（含密钥的完整模型配置）。
@@ -831,6 +876,17 @@ DomainSettings loadDomainSettings(AgentDataPaths paths) {
   for (final CoreModelConfig model in readModelConfigs(paths)) {
     settings.putModel(model);
   }
+  // 自动命名设置与 token 速率同在 `agent_settings.yaml`，但彼此独立：
+  // 文件里没有 `token_acquisition_rate` 时也要能读到三个 auto_title 键。
+  final Map<String, dynamic>? agentSettings =
+      readYamlMap(File(paths.agentSettingsFile));
+  if (agentSettings != null) {
+    settings.setAutoTitle(
+      enabled: _boolOrNull(agentSettings['auto_title']),
+      refine: _boolOrNull(agentSettings['auto_title_refine']),
+      model: (agentSettings['title_llm_model'] as String?)?.trim(),
+    );
+  }
   final int? rate = _readTokenRate(paths.agentSettingsFile);
   if (rate != null) {
     settings.setTokenAcquisitionRate(rate);
@@ -857,5 +913,26 @@ int? _readTokenRate(String path) {
   final Object? raw = map['token_acquisition_rate'];
   if (raw is num) return raw.toInt();
   if (raw is String) return int.tryParse(raw.trim());
+  return null;
+}
+
+/// 布尔配置的宽容解析（yaml 手写可能是 `true` / `"false"` / `0`）。
+bool? _boolOrNull(Object? raw) {
+  if (raw is bool) return raw;
+  if (raw is num) return raw != 0;
+  if (raw is String) {
+    switch (raw.trim().toLowerCase()) {
+      case 'true':
+      case '1':
+      case 'yes':
+      case 'on':
+        return true;
+      case 'false':
+      case '0':
+      case 'no':
+      case 'off':
+        return false;
+    }
+  }
   return null;
 }

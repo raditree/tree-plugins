@@ -287,8 +287,9 @@ class AgentRuntime {
         (CoreAgent agent, String _) => _memorySections[agent.id] ?? '';
     // ② 消息落库后跑一次异步管道（单飞 + 失败只记日志，不阻断回答）。
     conversation.memoryTickRequest = _requestMemoryTick;
-    // ③ 会话自动命名（TITLE-AUTO T1）：首条用户消息落库后按规则出标题。
+    // ③ 会话自动命名（TITLE-AUTO）：首条用户消息规则出标题，本轮收尾 LLM 精修。
     conversation.autoTitleRequest = _requestAutoTitle;
+    conversation.autoTitleRefineRequest = _requestAutoTitleRefine;
   }
 
   final AgentDataPaths paths;
@@ -345,6 +346,9 @@ class AgentRuntime {
 
   /// 记忆管道工厂（测试可注入打桩；生产走 [MemoryPipelineDeps]）。
   Future<MemoryPipeline> Function(String agentId)? memoryPipelineFactory;
+
+  /// 正在精修标题的 `agentId|sessionId`（同一会话不并发两次模型调用）。
+  final Set<String> _refiningTitles = <String>{};
 
   final Map<String, Future<MemoryPipeline>> _memoryPipelines =
       <String, Future<MemoryPipeline>>{};
@@ -801,6 +805,7 @@ class AgentRuntime {
 
   Future<void> _autoTitle(String agentId, String sessionId) async {
     try {
+      if (!settings.domain.autoTitle) return;
       final CoreSession? session = store.session(agentId, sessionId);
       if (session == null) return;
       // 只覆盖「从未命名」：manual 是用户改的，auto / auto_final 是自动命名
@@ -822,6 +827,70 @@ class AgentRuntime {
       );
     } catch (error) {
       _memoryLog('会话自动命名失败（$agentId|$sessionId）：$error');
+    }
+  }
+
+  /// 会话自动命名——LLM 精修段（TITLE-AUTO T2，fire-and-forget）。
+  ///
+  /// 只处理规则段刚写过、且尚未精修的会话；模型失败 / 未配置时保留规则标题。
+  void _requestAutoTitleRefine(String agentId, String sessionId) {
+    unawaited(_refineAutoTitle(agentId, sessionId));
+  }
+
+  Future<void> _refineAutoTitle(String agentId, String sessionId) async {
+    final String key = '$agentId|$sessionId';
+    if (!_refiningTitles.add(key)) return;
+    try {
+      final DomainSettings domain = settings.domain;
+      if (!domain.autoTitle || !domain.autoTitleRefine) return;
+      final CoreSession? session = store.session(agentId, sessionId);
+      if (session == null) return;
+      // 只有规则段刚写、尚未精修的标题才允许覆盖；manual / auto_final 都不动。
+      if (session.titleSource != CoreSession.titleSourceAuto) return;
+      await store.ensureMessagesLoaded(agentId, sessionId);
+      final List<CoreMessage> messages = store.messages(agentId, sessionId);
+      String userMessage = '';
+      String agentReply = '';
+      for (final CoreMessage message in messages) {
+        if (message.kind != 'text' || message.content.trim().isEmpty) continue;
+        if (message.role == 'user' && userMessage.isEmpty) {
+          userMessage = message.content;
+        } else if (message.role == 'agent') {
+          agentReply = message.content;
+        }
+      }
+      if (userMessage.isEmpty) return;
+      final String configured = domain.titleLlmModel.trim();
+      final String modelId =
+          configured.isNotEmpty ? configured : (store.agent(agentId)?.modelId ?? '').trim();
+      if (modelId.isEmpty) return;
+      final Map<String, dynamic> reply = await llmCaller.call(
+        agentId: agentId,
+        modelId: modelId,
+        prompt: buildAutoTitleRefinePrompt(
+          userMessage: userMessage,
+          agentReply: agentReply,
+        ),
+        system: autoTitleSystemPrompt,
+        responseFormat: 'text',
+      );
+      final String error = '${reply['error'] ?? ''}';
+      if (error.isNotEmpty) {
+        _memoryLog('会话标题精修失败（$agentId|$sessionId）：$error');
+        return;
+      }
+      final String title = cleanRefinedTitle('${reply['text'] ?? ''}');
+      if (title.isEmpty) return;
+      _renameSessionTitle(
+        agentId,
+        sessionId,
+        title,
+        source: CoreSession.titleSourceAutoFinal,
+      );
+    } catch (error) {
+      _memoryLog('会话标题精修异常（$agentId|$sessionId）：$error');
+    } finally {
+      _refiningTitles.remove(key);
     }
   }
 

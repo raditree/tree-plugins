@@ -12,8 +12,8 @@ import 'provider_settings.dart';
 /// - `config/providers/<id>.yaml`：provider（含明文 api_key）；
 /// - `config/models/*.yaml`：与核心 `FileSettingsSink` 同格式（含明文 api_key，
 ///   文件头说明也一致）；旧模型写回原文件，新模型写 `<provider>__<model>.yaml`；
-/// - `config/agent_settings.yaml`：**只更新 token_acquisition_rate**，其余键（含核心平台
-///   设置）原样保留——插件不接管平台设置，不能把别人的键写丢。
+/// - `config/agent_settings.yaml`：**只更新本插件自己的键**（token 速率 / 自动命名），
+///   其余键（含核心平台设置）原样保留——插件不接管平台设置，不能把别人的键写丢。
 class FileDomainSettingsSink implements DomainSettingsSink {
   FileDomainSettingsSink(this.paths, {this.log});
 
@@ -78,6 +78,24 @@ class FileDomainSettingsSink implements DomainSettingsSink {
   void saveTokenRate(int rate) {
     // L-22 乙方案：领域键落 `config/agent_settings.yaml`（**不再**改写平台
     // settings.yaml，否则会与核心的全量重写互相覆盖）。
+    _patchAgentSettings(<String, dynamic>{'token_acquisition_rate': rate});
+  }
+
+  @override
+  void saveAutoTitle({
+    required bool enabled,
+    required bool refine,
+    required String model,
+  }) {
+    _patchAgentSettings(<String, dynamic>{
+      'auto_title': enabled,
+      'auto_title_refine': refine,
+      'title_llm_model': model,
+    });
+  }
+
+  /// 读-改-写 `agent_settings.yaml`：只覆盖 [patch] 里的键，其余内容原样保留。
+  void _patchAgentSettings(Map<String, dynamic> patch) {
     final String file = paths.agentSettingsFile;
     final String? current = AtomicFile.readStringOrNullSync(file);
     Map<String, dynamic> map = <String, dynamic>{};
@@ -85,11 +103,11 @@ class FileDomainSettingsSink implements DomainSettingsSink {
       try {
         map = Map<String, dynamic>.of(YamlCodec.decode(current));
       } catch (error) {
-        log?.call('agent_settings.yaml 解析失败，token 速率将覆盖写入：$file：$error');
+        log?.call('agent_settings.yaml 解析失败，将覆盖写入：$file：$error');
         map = <String, dynamic>{};
       }
     }
-    map['token_acquisition_rate'] = rate;
+    map.addAll(patch);
     final String content = YamlCodec.encode(map, header: _settingsHeader);
     _queue.enqueue(file, () => AtomicFile.writeStringAtomic(file, content));
   }
