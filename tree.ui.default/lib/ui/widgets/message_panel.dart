@@ -10,6 +10,7 @@ import '../models/agent.dart';
 import '../models/message.dart';
 import '../models/session.dart';
 import '../models/subagent_roster.dart';
+import '../models/usage_call.dart';
 import '../../io/api_service.dart';
 import '../../io/attachment_upload_service.dart';
 import '../../io/legacy_frame_bus.dart';
@@ -40,7 +41,6 @@ import 'terminal_panel.dart';
 import 'spec_panel.dart';
 import 'ssh_config_dialog.dart';
 import 'teammates_window_page.dart';
-import 'usage_calls_panel.dart';
 
 /// 消息交互面板（中栏）
 ///
@@ -78,23 +78,6 @@ class MessagePanel extends StatefulWidget {
   /// 与 [FilePanel.onCollapse] 同一约定：只有宿主（MainPage 的三栏布局）传了
   /// 回调，标题栏才有这颗键——单独 pump 本组件的测试布局一字不变。
   final VoidCallback? onCollapse;
-
-  /// 仅供测试：覆盖 `usage.jsonl` 的路径（`null` = 走正式入口，原样透传给
-  /// [UsageLogFiles.readRecent] 的 `override`）。
-  ///
-  /// 为什么需要这个口子：账本路径来自握手的**数据根**
-  /// （`CoreProcessLauncher.instance.coreDataRoot`），而握手只在真启动核心时发生——
-  /// 组件测试里拿不到"读历史成功"的那条路，本字段把它补上（与该服务自带的
-  /// `override`（"仅测试注入用"）是同一个用途，这里只是透传）。
-  @visibleForTesting
-  static String? debugUsageFileOverride;
-
-  /// 仅供测试：账本读数（`usage.jsonl`）**发出**那一刻的观测钩子（生产恒为 null）。
-  ///
-  /// 用来钉"读数时机"：切 agent 的关键路径只有两跳 HTTP，账本是"需要才查"的旁路
-  /// 读数，不许抢在历史页之前（见 `test/message_panel_agent_switch_test.dart` 用例 ④）。
-  @visibleForTesting
-  static void Function(String agentId, String sessionId)? debugUsageReadObserver;
 
   const MessagePanel({
     super.key,
@@ -277,33 +260,13 @@ class _MessagePanelState extends State<MessagePanel> {
   /// 防止因后端会话已绑定该模式的工具执行位置而出现模式切换"不生效"的困惑）
   bool _modeLocked = false;
 
-  /// 各 agent 最近一次回复的 token 用量（agent_id -> usage）。
+  /// 各 agent 最近一次回复的 token 用量（`agent_id::session_id` -> usage）。
   /// 用于展示"当前上下文长度"（prompt_tokens / max_tokens）。
+  ///
+  /// **跨会话 / 跨 agent 缓存**：切回来时先用手上这份读数，别让统计条先空一下
+  /// （历史显示行不带 usage，见 [_restoreUsageFromDetail]）。
   final Map<String, Map<String, dynamic>> _usageByAgent =
       <String, Map<String, dynamic>>{};
-
-  /// **逐调用**用量列表（当前 agent + 会话）：每一次调用留一行，喂给上下文条下面的
-  /// 「本轮调用列表」（`UsageCallsPanel`）。
-  ///
-  /// 与 [_usageByAgent] 是**两份口径、互不影响**：那份"按 (agent, 会话) 只留最新"，
-  /// 是「上下文长度」读数的依赖（一个字都不改）；这份"每一条都留一行"，回答的是
-  /// "这一轮到底跑了几次、每次花了多少"。实时帧与账本（`usage.jsonl`）都能喂进来。
-  final List<UsageCallView> _callUsages = <UsageCallView>[];
-
-  /// 这份列表当前的归属（`agentId::sessionId`）与"账本读过没有"的记账：
-  /// 同一个会话只读一次 `usage.jsonl`；换会话 / 换 agent 时连同列表一起清
-  /// （见 [_clearWindow] / [_scheduleCallUsagesHistory]）。
-  String _callUsagesKey = '';
-
-  /// 账本读不到时的**可读原因**（空串 = 没出问题）。
-  ///
-  /// 只在"一条调用都没有"时作为空态显示——"读不到账本"（核心没给数据根 / 文件不存在 /
-  /// IO 失败）与"这个会话还没调用过"必须分得开（见 [UsageHistoryRead.reason]）。
-  String _callUsagesNote = '';
-
-  /// 「本轮调用列表」最多展示**最近**多少次调用：长会话里"最近几次"才是有用的读数，
-  /// 面板会把截断写进标题（`maxRows <= 0` 表示全显示，这里取一个有界的上限）。
-  static const int _usageCallsMaxRows = 20;
 
   /// 当前 agent 的会话列表（多会话并行）
   List<ChatSession> _sessions = <ChatSession>[];
@@ -544,7 +507,8 @@ class _MessagePanelState extends State<MessagePanel> {
         _clearWindow();
         _sessions = <ChatSession>[];
         _currentSession = null;
-        _usageByAgent.clear();
+        // 用量读数按 `agent::session` 分键缓存：换 agent **不清**（切回来时
+        // 上下文长度条立即可用；清掉会表现为"统计消失"）。
         // 临时员工只活在会话里：换 agent 连"正在看谁"一起回到主会话
         _viewSubagentId = '';
         // 切换顶部 agent 后解除锁定，由新 agent 的历史/首条消息重新决定
@@ -814,11 +778,6 @@ class _MessagePanelState extends State<MessagePanel> {
     _replayGuard.clear();
     _loadingOlder = false;
     _visibleOldest = -1;
-    // 逐调用用量列表是**会话粒度**的：换了会话 / 换了 agent 就不是同一份账了，
-    // 连同"读过账本没有"的记账一起清（历史由下一次 _loadHistory 重新读）。
-    _callUsages.clear();
-    _callUsagesKey = '';
-    _callUsagesNote = '';
     // 临时员工的**落盘复查记账**同样是会话粒度：整表作废后重新进视角要能再拉一次
     // （跨会话不保留是硬不变量，别的会话的复查结果不该接着用）。
     _replayedSubagentIds.clear();
@@ -977,9 +936,6 @@ class _MessagePanelState extends State<MessagePanel> {
       // 临时员工的**入口列表**取自**落盘名册**（用户 2026-10-03）：它是权威来源，
       // 不随消息窗口的加载 / 淘汰抖动（见 [SubagentTranscript.setRoster]）。
       unawaited(_loadSubagentRoster(agent.id, sid, epoch: epoch));
-      // 账本（usage.jsonl）是"需要才查"的**旁路读数**：延后到末尾页落地之后，
-      // 不抢在关键路径（两跳 HTTP）前面（症状 3）。
-      _scheduleCallUsagesHistory(agent.id, sid);
       // 定位目标：历史加载完成后直接消费（面板会先把目标那一段拉回来）
       if (pendingScroll != null && pendingScroll.isNotEmpty) {
         _pendingScrollId = null;
@@ -1063,20 +1019,93 @@ class _MessagePanelState extends State<MessagePanel> {
       // 历史整批重建：驱动 MessageList 无动画直达底部（避免下滑动画）
       _bottomJump = true;
       _scrollRevision++;
-      // 从历史中恢复 token 用量：取最后一条带 usage 的 agent 消息。
-      // **只认主 agent 自己的消息**：临时员工的 usage 是它自己的上下文，
-      // 混进来就把主 agent 的上下文长度统计带偏（用户 2026-10-04）。
-      for (final ChatMessage m in _feed.loadedList.reversed) {
-        if (m.isSubagentMessage) continue;
-        final Map<String, dynamic>? usage = m.usage;
-        if (usage != null && usage.isNotEmpty) {
-          _usageByAgent['${agent.id}::$sessionId'] = usage;
-          break;
-        }
-      }
       // 临时员工的"过程分栏"跟着补全（合并语义：被淘汰的老过程也留着）
       SubagentTranscript.instance.sync(_feed.loadedList);
     });
+    // 上下文长度读数：显示行**不带 usage**（核心 `displayRowToJson` 恒为 null），
+    // 所以这里扫窗口文本行是扫不到的——按最后一条主 agent 文本消息的**详情**补齐
+    // （一次即查；已有缓存 / 实时帧读数的会话直接跳过）。用户 2026-11-23：
+    // 「切会话 / agent 时用量统计数据就消失了」。
+    unawaited(
+      _restoreUsageFromDetail(
+        agent: agent,
+        sessionId: sessionId,
+        tail: tail,
+      ),
+    );
+  }
+
+  /// 补齐「上下文长度」读数（切会话 / agent 后历史里没有 usage 的兜底）。
+  ///
+  /// 为什么不能扫显示行：[displayRowToJson] 明确把 `usage` 置 null（详细数据按 id
+  /// 即查），历史页里永远读不到 token 数；以前这里扫窗口等于白扫，切一次会话统计条
+  /// 就变「暂无数据」，直到下一次实时帧才恢复。
+  ///
+  /// 取**最后一条主 agent 的文本段**（最终回复挂 usage；临时员工与工具卡片跳过），
+  /// 发一次 `getMessageDetail`。详情也没有 usage（老数据）时退到账本里最近一次
+  /// `turn` 调用的输入长度（只有输入、没有分母，统计条降级显示，仍比"消失"有用）。
+  Future<void> _restoreUsageFromDetail({
+    required Agent agent,
+    required String sessionId,
+    required List<ChatMessage> tail,
+  }) async {
+    final String key = '${agent.id}::$sessionId';
+    if (_usageByAgent.containsKey(key)) return;
+    String? messageId;
+    for (final ChatMessage m in tail.reversed) {
+      if (m.isSubagentMessage) continue;
+      if (m.role != 'agent' || m.kind != 'text' || m.id.isEmpty) continue;
+      messageId = m.id;
+      break;
+    }
+    final int epoch = _windowEpoch;
+    if (messageId != null) {
+      try {
+        final Map<String, dynamic> detail = await ApiService.getMessageDetail(
+          agent.id,
+          messageId,
+          sessionId: sessionId,
+        );
+        if (!_isStillShowing(epoch, agent.id, sessionId)) return;
+        final Map<String, dynamic>? usage =
+            (detail['usage'] as Map<dynamic, dynamic>?)?.map(
+          (dynamic k, dynamic v) => MapEntry(k.toString(), v),
+        );
+        if (usage != null && usage.isNotEmpty) {
+          setState(() => _usageByAgent[key] = usage);
+          return;
+        }
+      } catch (_) {
+        // 详情拉不到就继续走账本兜底；读数补齐失败不该打扰用户。
+      }
+    }
+    final UsageHistoryRead read = await UsageLogFiles.readRecent(
+      agentId: agent.id,
+      sessionId: sessionId,
+      lines: UsageLogFiles.defaultLines,
+    );
+    if (!_isStillShowing(epoch, agent.id, sessionId)) return;
+    if (!read.ok || _usageByAgent.containsKey(key)) return;
+    for (final UsageCallView call in read.calls.reversed) {
+      if (call.source != 'turn' || call.estimated) continue;
+      if (call.promptTokens <= 0) continue;
+      setState(() {
+        _usageByAgent[key] = <String, dynamic>{
+          'prompt_tokens': call.promptTokens,
+          'completion_tokens': call.completionTokens,
+          'total_tokens': call.totalTokens,
+        };
+      });
+      return;
+    }
+  }
+
+  /// 读数回包是否还属于当前这一屏（代次 + agent + 会话三重校验）。
+  bool _isStillShowing(int epoch, String agentId, String sessionId) {
+    if (!mounted) return false;
+    if (epoch != _windowEpoch) return false;
+    if (agentId != (widget.selectedAgent?.id ?? '')) return false;
+    return sessionId == _currentSessionId;
   }
 
   /// 「回到底部」= **重载末尾一段**（用户 2026-10-04：「回到底部按钮直接重载入历史」）。
@@ -1393,12 +1422,10 @@ class _MessagePanelState extends State<MessagePanel> {
     }
 
     // 账本会在**没有对话帧**的时刻增长：压缩那两路（内置 `compact` / 插件中转经执行站
-    // `llm.call`）都是核心内部或**插件进程**发起的调用，只写 `usage.jsonl`、不发对话帧
-    // ⇒ 实时行入口（[_appendCallUsage] 那条路）永远收不到它们。
+    // `llm.call`）都是核心内部或**插件进程**发起的调用，只写 `usage.jsonl`、不发对话帧。
     // `llm_hidden` 系统提示帧（"上下文已压缩（来源：…）"这类，自动与手动压缩都会来）
-    // 就是"发生了帧之外的事"的权威信号 ⇒ 重读一次账本尾部
-    // （见 [_refreshCallUsagesHistory]；用户 2026-10-03 报告「压缩用的 LLM 没计进列表」）。
-    if (_isLlmHiddenFrame(data)) _refreshCallUsagesHistory();
+    // 就是"发生了帧之外的事"的权威信号 ⇒ 让右栏「LLM 调用」窗重读一次账本尾部。
+    if (_isLlmHiddenFrame(data)) _notifyUsageChanged();
 
     if (type == 'msg_start') {
       if (!_isForCurrentAgent(data) || !_isForCurrentSession(data)) return;
@@ -1504,8 +1531,6 @@ class _MessagePanelState extends State<MessagePanel> {
           _bottomJump = false;
           if (usage != null) {
             _recordUsage(data, usage);
-            // 逐调用列表是另一份口径（每次一行），与上面"只留最新"互不影响
-            _appendUsageCall(UsageCallView.fromUsage(usage));
           }
         });
       }
@@ -1520,16 +1545,12 @@ class _MessagePanelState extends State<MessagePanel> {
           row.usage = usage;
           if (usage != null) {
             _recordUsage(data, usage);
-            // 逐调用列表：每次调用留一行（缓存的文字消息也照收）
-            _appendUsageCall(UsageCallView.fromUsage(usage));
           }
         });
       } else if (usage != null) {
         // 会话粒度推进：工具循环中推送的 usage 没有对应文本消息（id 是工具卡片），
         // 仍要记录，使上下文统计持续更新
         _recordUsage(data, usage);
-        // 同上：这份读数也要在「本轮调用列表」里占一行
-        _appendUsageCall(UsageCallView.fromUsage(usage));
         if (mounted) setState(() {});
       }
     } else if (type == 'tool_start') {
@@ -1643,7 +1664,7 @@ class _MessagePanelState extends State<MessagePanel> {
           _workingAgents.remove(agentId);
         }
       });
-      if (wasCompacting && status != 'compacting') _refreshCallUsagesHistory();
+      if (wasCompacting && status != 'compacting') _notifyUsageChanged();
       // 有 agent 在跑 ⇒ 起兜底轮询；空闲时这一句会把轮询收掉。
       _ensureWorkingPoll();
       // 主 agent 自己空闲了 ⇒ 等待槽里发给它的消息到了可插入时机
@@ -1742,111 +1763,21 @@ class _MessagePanelState extends State<MessagePanel> {
   void _recordUsage(Map<String, dynamic> data, Map<String, dynamic> usage) {
     final String subagentId = (data['subagent_id'] as String?) ?? '';
     if (subagentId.isNotEmpty) return;
-    final String agentId = (data['agent_id'] as String?) ?? '';
+    final String agentId =
+        (data['agent_id'] as String?) ?? (widget.selectedAgent?.id ?? '');
     final String sessionId =
         (data['session_id'] as String?) ?? _currentSessionId;
     _usageByAgent['$agentId::$sessionId'] = usage;
+    // 右栏「LLM 调用」窗的数据源是 usage.jsonl：这次调用已经/即将落账，
+    // 通知它重读尾部（节流由服务自己合并，工具循环里高频推送不会打爆 IO）。
+    _notifyUsageChanged();
   }
 
-  /// 追加一条**实时帧**的用量（`msg_usage` / `msg_end` 的 `usage` map）。
-  ///
-  /// 与 [_recordUsage] 是并行的两条路，而不是复用它：后者"只留最新"（上下文长度读数），
-  /// 这里每一次调用都要留一行。**弱去重**（见 [_usageCallKey] / [_indexOfTwin]）：
-  /// - 同一次调用先推 `msg_usage`、再在 `msg_end` 里带一份字段完全相同的 `usage` ⇒ 只留一条；
-  /// - 断线补发把同一帧重播回来、而这次调用**已经落进账本**（列表里已有带 `at` 的那一行）
-  ///   ⇒ 就地补全既有行，不新增一行（否则"这一轮"会被数成两次）。
-  ///
-  /// **临时员工（subagent）的帧也照收**：它的 `agent_id` 虽然是会话主人，但这是一次
-  /// 真实的 LLM 调用、真实的花费，属于"这一轮花了多少"的一部分；而 [_recordUsage] 不收
-  /// 它是因为那份 `prompt_tokens` 描述的是它自己的上下文，混进去会把上下文长度带偏——
-  /// 两者是不同的问题（若要改成同口径，在这里加一行 `subagent_id` 判断即可）。
-  void _appendUsageCall(UsageCallView call) {
-    // ① 同键 = 同一次调用的两份读数（at 与来源/输入/输出都一样）
-    if (_indexOfUsageCall(call) >= 0) return;
-    // ② 孪生 = 一边有 at、一边没有（实时帧没有 at，账本行有）：合成一行，别数两次
-    final int twin = _indexOfTwin(call);
-    if (twin >= 0) {
-      _callUsages[twin] = _fillMissing(_callUsages[twin], call);
-      return;
-    }
-    _callUsages.add(call);
-  }
-
-  /// 弱去重键：`(at, source, prompt_tokens, completion_tokens)`。
-  ///
-  /// 口径取 `at + source + prompt_tokens`，**并列**带上 `completion_tokens`：实时帧没有
-  /// `at`（键里恒为空串），同来源、输入相同但输出不同的两次调用是**两次真实调用**，
-  /// 不该被合成一行；而真正重复的帧（同一次调用的两份读数）四个字段完全一致，照样只剩一条。
-  static String _usageCallKey(UsageCallView call) =>
-      '${call.at?.toUtc().toIso8601String() ?? ''}|${call.source}|'
-      '${call.promptTokens}|${call.completionTokens}';
-
-  /// 列表里同键条目的下标（-1 = 没有）。
-  int _indexOfUsageCall(UsageCallView call) {
-    final String key = _usageCallKey(call);
-    for (int i = 0; i < _callUsages.length; i++) {
-      if (_usageCallKey(_callUsages[i]) == key) return i;
-    }
-    return -1;
-  }
-
-  /// 列表里的"孪生"行：来源 + 输入 + 输出都对得上，且**两边只有一边**有时间戳。
-  ///
-  /// 为什么要认这一对：实时帧不带 `at` / `duration_ms`，账本行带——它们描述的是同一次
-  /// 调用（实时帧可能被断线补发重播，也可能这次调用已经落进账本）。认出来就**合成一行**
-  /// （见 [_fillMissing]）而不是让"这一轮"多算一次；两边都有时间戳的是账本里两次真调用，
-  /// 不算孪生。
-  int _indexOfTwin(UsageCallView call) {
-    for (int i = 0; i < _callUsages.length; i++) {
-      final UsageCallView row = _callUsages[i];
-      if (row.source != call.source) continue;
-      if (row.promptTokens != call.promptTokens) continue;
-      if (row.completionTokens != call.completionTokens) continue;
-      if (row.at != null && call.at != null) continue;
-      return i;
-    }
-    return -1;
-  }
-
-  /// 把 [extra] 有的、[base] 缺的字段补上（`at` / `duration_ms` / `cached_tokens` / 模型名）。
-  ///
-  /// `null ≠ 0` 的字段（`cached_tokens` / `duration_ms` / `at`）只补 `null` 的那些；
-  /// 计数与来源以 [base] 为准（孪生的两边本来就相同）。
-  UsageCallView _fillMissing(UsageCallView base, UsageCallView extra) {
-    return UsageCallView(
-      source: base.source,
-      model: base.model.isEmpty ? extra.model : base.model,
-      promptTokens: base.promptTokens,
-      cachedTokens: base.cachedTokens ?? extra.cachedTokens,
-      completionTokens: base.completionTokens,
-      // 两边只要有一边标了"估算"，这一行就是估算值
-      estimated: base.estimated || extra.estimated,
-      durationMs: base.durationMs ?? extra.durationMs,
-      at: base.at ?? extra.at,
+  /// 用量账本变了（有新调用落账 / 压缩完成）：让右栏对应窗口增量刷新。
+  void _notifyUsageChanged() {
+    WorkspaceRefreshService.instance.notifyWorkspaceChanged(
+      const <WorkspaceArea>[WorkspaceArea.usage],
     );
-  }
-
-  /// 作废"这个会话只读过一次账本"的记账，并立刻重读一次（账本尾部 50 行）。
-  ///
-  /// 为什么必须有它：账本会在**没有对话帧**的时刻增长 —— 压缩的内置 `compact` 走核心自己的
-  /// 总结器、插件中转经执行站 `llm.call`，两者都只写账本、不发对话帧，所以
-  /// [_appendUsageCall]（实时行入口）永远看不到它们。若只在挂载时读一次，用户点了压缩、
-  /// 账本明明多了一行，界面上却永远是「本轮调用列表（0 次）」——用户 2026-10-03 的真机报告。
-  ///
-  /// 两个触发信号（都在既有帧里，不新增协议）：
-  /// - `llm_hidden` 系统提示帧（[_isLlmHiddenFrame]）：`_notifyCompacted` 落库的那条
-  ///   "上下文已压缩（来源：…）"，**自动与手动压缩都会来** ⇒ 主信号；
-  /// - `agent_status` 离开 `compacting` 那一刻（[_handleIncomingMessage] 里）⇒ 兜底。
-  ///
-  /// 重读走 [_mergeUsageHistory]：同键去重 + 实时行孪生合并都在里面 ⇒ 重复读不会长出第二行，
-  /// 读不到也只是留一句可读原因（不抛、不红）。
-  void _refreshCallUsagesHistory() {
-    final Agent? agent = widget.selectedAgent;
-    if (agent == null) return;
-    // 还没读过（这个会话压根没加载）⇒ 交给 [_loadHistory] 那次读，别提前开跑。
-    if (_callUsagesKey.isEmpty) return;
-    _callUsagesKey = '';
-    _scheduleCallUsagesHistory(agent.id, _currentSessionId);
   }
 
   /// 这一帧是不是"给人看、不喂模型"的系统提示（`llm_hidden`）。
@@ -1857,68 +1788,6 @@ class _MessagePanelState extends State<MessagePanel> {
     if (data['llm_hidden'] == true) return true;
     final Object? inner = data['data'];
     return inner is Map && inner['llm_hidden'] == true;
-  }
-
-  /// 按 `(agent, 会话)` 读一次 `usage.jsonl`，把**历史**调用补进逐调用列表。
-  ///
-  /// 触发点：[_loadHistory] 开头——首次进入 / 换 agent（经 [_loadSessions]）/ 换会话 /
-  /// 整表重拉都汇合在那里，且那一刻 `(agent, 会话)` 已经确定。组件本身没有"展开回调"
-  /// （不改 `UsageCallsPanel`），所以不去等用户点展开：账本只读尾巴一段，代价很小。
-  ///
-  /// 同一个 `(agent, 会话)` 只读一次（[_callUsagesKey] 记账）；换会话 / 换 agent 会清掉
-  /// 这个记账（见 [_clearWindow]），下一次 [_loadHistory] 再读一遍。
-  void _scheduleCallUsagesHistory(String agentId, String sessionId) {
-    final String key = '$agentId::$sessionId';
-    if (key == _callUsagesKey) return;
-    _callUsagesKey = key;
-    unawaited(
-      _loadCallUsagesHistory(agentId: agentId, sessionId: sessionId, key: key),
-    );
-  }
-
-  /// 读账本并合并（**绝不抛**：读不到只留一句可读原因，已经拿到的实时行照旧显示）。
-  Future<void> _loadCallUsagesHistory({
-    required String agentId,
-    required String sessionId,
-    required String key,
-  }) async {
-    MessagePanel.debugUsageReadObserver?.call(agentId, sessionId);
-    final UsageHistoryRead read = await UsageLogFiles.readRecent(
-      agentId: agentId,
-      sessionId: sessionId,
-      lines: UsageLogFiles.defaultLines,
-      // 测试注入（见 [MessagePanel.debugUsageFileOverride]）；生产恒为 null。
-      override: MessagePanel.debugUsageFileOverride,
-    );
-    // 竞态防护：等待期间切了会话 / 换了 agent ⇒ 这份读数作废（不许写进新会话的列表）
-    if (!mounted || _callUsagesKey != key) return;
-    setState(() {
-      _callUsagesNote = read.ok ? '' : read.reason;
-      _mergeUsageHistory(read.calls);
-    });
-  }
-
-  /// 把账本行（文件顺序：早 → 晚）合进列表。
-  ///
-  /// 三条口径：
-  /// - 与列表里某条**同键**（同 `at` + 来源 + 输入 + 输出）⇒ 不重复添加（账本被读了两遍
-  ///   时不该长出第二行）；
-  /// - 与某条**实时行是孪生**（来源 + 输入 + 输出都对得上，且实时那条没有 `at`）⇒ 就地
-  ///   补全它的 `at` / `duration_ms`，**不**新增一行——两者描述的是同一次调用；
-  /// - 其余（更早的调用）整体插在实时行**之前**，列表保持"早 → 晚"。
-  void _mergeUsageHistory(List<UsageCallView> history) {
-    if (history.isEmpty) return;
-    final List<UsageCallView> older = <UsageCallView>[];
-    for (final UsageCallView row in history) {
-      if (_indexOfUsageCall(row) >= 0) continue;
-      final int twin = _indexOfTwin(row);
-      if (twin >= 0) {
-        _callUsages[twin] = _fillMissing(_callUsages[twin], row);
-        continue;
-      }
-      older.add(row);
-    }
-    if (older.isNotEmpty) _callUsages.insertAll(0, older);
   }
 
   /// 处理 agent 的提问（AskUserQuestion 工具）：以非阻塞内联卡片插入消息流。
@@ -2529,7 +2398,6 @@ class _MessagePanelState extends State<MessagePanel> {
             children: <Widget>[
               _buildTitleBar(agent),
               if (agent != null) _buildContextBar(),
-              if (agent != null) _buildUsageCallsSection(),
               if (agent == null)
                 Expanded(
                   child: Center(
@@ -2775,57 +2643,6 @@ class _MessagePanelState extends State<MessagePanel> {
             style: TextStyle(fontSize: 11, color: cs.onSurfaceVariant),
           ),
         ],
-      ),
-    );
-  }
-
-  /// 构建「本轮调用列表」折叠区：挂在上下文长度条下面一带。
-  ///
-  /// 两件事必须成立：
-  /// 1. **有界宽度**：面板内部是一个 `Row`（里面有 `Spacer`），父级必须给出确定的
-  ///    最大宽度——这里用 `Column(crossAxisAlignment: stretch)` 把中栏的宽度摊开传给
-  ///    卡片；不塞进任何宽度未约束的 `Row`；
-  /// 2. **默认收起 + 最多 20 行**：用量是"需要才查"的信息，折叠态只占一行标题，不把
-  ///    中栏的竖向空间挤变形（展开与截断都由面板自己处理）。
-  Widget _buildUsageCallsSection() {
-    return Padding(
-      padding: const EdgeInsets.fromLTRB(8, 6, 8, 0),
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.stretch,
-        mainAxisSize: MainAxisSize.min,
-        children: <Widget>[
-          // 说明行占**固定槽位**（没有原因时放零高度占位）：这样下面的
-          // UsageCallsPanel 在元素树里位置恒定，展开状态不会因为一行说明的出现 /
-          // 消失而被重建（折叠状态是面板自己的 State）。
-          _buildCallUsagesNote(),
-          UsageCallsPanel(
-            calls: _callUsages,
-            initiallyExpanded: false,
-            maxRows: _usageCallsMaxRows,
-          ),
-        ],
-      ),
-    );
-  }
-
-  /// 账本读不到时的空态说明（**只在一条调用都没有时**出现）。
-  ///
-  /// "读不到账本"（核心没给数据根 / 还没有这个文件 / IO 失败）与"这个会话还没调用过"
-  /// 是两件事，不该都显示成"暂无调用记录"——读不到时给一句人话，并且不抛、不红。
-  Widget _buildCallUsagesNote() {
-    final String note = _callUsages.isEmpty ? _callUsagesNote : '';
-    if (note.isEmpty) return const SizedBox.shrink();
-    final Color color = Theme.of(context).colorScheme.onSurfaceVariant;
-    return Padding(
-      padding: const EdgeInsets.only(bottom: 6),
-      child: Tooltip(
-        message: note,
-        child: Text(
-          note,
-          maxLines: 2,
-          overflow: TextOverflow.ellipsis,
-          style: TextStyle(fontSize: 11, height: 1.3, color: color),
-        ),
       ),
     );
   }

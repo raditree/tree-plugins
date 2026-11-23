@@ -124,7 +124,6 @@ class _FakeCore {
 
 void main() {
   late _FakeCore core;
-  late Directory tempDir;
 
   setUp(() async {
     // flutter_test 默认装了 HttpOverrides（请求被拦成 400）：这里要真打本机假核心
@@ -133,23 +132,13 @@ void main() {
     ApiService.baseUrl = core.baseUrl;
     ApiService.setToken('test-token');
     WebSocketService.baseUrl = core.baseUrl.replaceFirst('http://', 'ws://');
-    tempDir = Directory.systemTemp.createTempSync('tree_inflight_resume_');
-    final File ledger = File(
-      '${tempDir.path}${Platform.pathSeparator}usage.jsonl',
-    );
-    ledger.writeAsStringSync('');
-    MessagePanel.debugUsageFileOverride = ledger.path;
   });
 
   tearDown(() async {
-    MessagePanel.debugUsageFileOverride = null;
     await core.close();
     ApiService.setToken(null);
     ApiService.baseUrl = 'http://127.0.0.1:0';
     WebSocketService.baseUrl = 'ws://127.0.0.1:0';
-    try {
-      if (tempDir.existsSync()) tempDir.deleteSync(recursive: true);
-    } catch (_) {}
   });
 
   Agent agent(String id) =>

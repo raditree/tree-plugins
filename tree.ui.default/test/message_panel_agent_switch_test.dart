@@ -10,8 +10,6 @@
 // ③ **两跳 HTTP 并发**：会话列表（`GET /api/agents/{id}/sessions`）与历史页
 //    （`GET /api/conversations/{id}?limit=…`）必须并发发出——历史请求要在**会话响应
 //    回来之前**就已经上路（旧实现是串行：历史只能等会话列表回来）。
-// ④ **旁路读数延后**：切 agent 的关键路径只有那两跳 HTTP；账本（`usage.jsonl`）这类
-//    "需要才查"的读数不许抢在历史页之前（观测钩子见 `MessagePanel.debugUsageReadObserver`）。
 //
 // 骨架与 `test/message_panel_window_work_test.dart` 同一套路：真 socket + 假核心
 // （本机 HttpServer，含 WS 升级）+ 摘掉 flutter_test 的 HttpOverrides +
@@ -136,6 +134,10 @@ class _FakeCore {
           },
         ],
       };
+    } else if (path.contains('/messages/')) {
+      // 单条消息详情（面板给上下文长度条补 usage 用）：这里没有 usage，
+      // 也不占用历史请求的口径。
+      payload = <String, dynamic>{'success': true};
     } else if (path.contains('/conversations/')) {
       final String agentId = path.split('/').last;
       log.add('req history $agentId');
@@ -175,7 +177,6 @@ class _FakeCore {
 
 void main() {
   late _FakeCore core;
-  late Directory tempDir;
 
   setUp(() async {
     // flutter_test 默认装了 HttpOverrides（请求被拦成 400）：这里要真打本机假核心
@@ -184,32 +185,13 @@ void main() {
     ApiService.baseUrl = core.baseUrl;
     ApiService.setToken('test-token');
     WebSocketService.baseUrl = core.baseUrl.replaceFirst('http://', 'ws://');
-    tempDir = Directory.systemTemp.createTempSync('tree_switch_panel_');
-    // 账本口径：读到测试自己的临时文件（不许碰真实数据根；见 debugUsageFileOverride）
-    final File ledger = File('${tempDir.path}${Platform.pathSeparator}usage.jsonl');
-    ledger.writeAsStringSync(
-      '${jsonEncode(<String, dynamic>{
-        'agent_id': 'a2',
-        'session_id': 'session_default',
-        'source': 'agent',
-        'input_tokens': 11,
-        'output_tokens': 22,
-        'at': '2026-10-03T10:00:00.000',
-      })}\n',
-    );
-    MessagePanel.debugUsageFileOverride = ledger.path;
   });
 
   tearDown(() async {
-    MessagePanel.debugUsageFileOverride = null;
-    MessagePanel.debugUsageReadObserver = null;
     await core.close();
     ApiService.setToken(null);
     ApiService.baseUrl = 'http://127.0.0.1:0';
     WebSocketService.baseUrl = 'ws://127.0.0.1:0';
-    try {
-      if (tempDir.existsSync()) tempDir.deleteSync(recursive: true);
-    } catch (_) {}
   });
 
   Agent agent(String id) =>
@@ -435,34 +417,7 @@ void main() {
     await closePanel(tester);
   });
 
-  testWidgets('④ 切 agent 时账本（usage.jsonl）读数不抢在历史页之前',
-      (WidgetTester tester) async {
-    final List<String> reads = <String>[];
-    MessagePanel.debugUsageReadObserver = (String a, String s) {
-      reads.add('read $a::$s');
-    };
-    await pumpAgent(tester, 'a1');
-    reads.clear();
-    core.log.clear();
-
-    // 闸住历史：会话列表放行（否则连会话都没选出来）
-    core.closeHistoryGate();
-    await tester.pumpWidget(panel('a2'));
-    await flyIO(tester, rounds: 4);
-    expect(core.log.contains('resp history a2'), isFalse,
-        reason: '测试前提：历史响应还闸着：${core.log}');
-    expect(reads, isEmpty,
-        reason: '历史页还没回来就先读了账本——这是抢在关键路径前面的旁路读数：$reads');
-
-    core.openHistoryGate();
-    await flyIO(tester, rounds: 10);
-    expect(loadedOf(tester).length, greaterThanOrEqualTo(core.pageSize),
-        reason: '历史没到位：${core.log}');
-    expect(reads, isNotEmpty, reason: '末尾页落地后要把账本读数补上');
-    await closePanel(tester);
-  });
-
-  testWidgets('⑤ 历史加载失败：显示原因与重试，不许退回欢迎空态',
+  testWidgets('④ 历史加载失败：显示原因与重试，不许退回欢迎空态',
       (WidgetTester tester) async {
     core.historyFailure = 502;
     await pumpAgent(tester, 'a1');

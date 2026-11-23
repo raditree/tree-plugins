@@ -438,26 +438,29 @@
 20. **「用量」与「核心日志」两块读数都直接读本机文件，路径只能来自握手**（
     [ui/services/usage_log_files.dart](ui/services/usage_log_files.dart)、
     [ui/services/core_log_files.dart](ui/services/core_log_files.dart)、
-    [ui/widgets/usage_calls_panel.dart](ui/widgets/usage_calls_panel.dart)、
+    [ui/widgets/llm_calls_panel.dart](ui/widgets/llm_calls_panel.dart)、
     [ui/widgets/core_log_card.dart](ui/widgets/core_log_card.dart)）：
     ① 数据根只有一个来源 —— 附着环境里的 `TREE_DATA_ROOT` / 握手可选字段 `data_root`（[io/core_attachment.dart](io/core_attachment.dart)）；
     拿不到就说"没有入口"（老核心 / 附着模式 / 核心未起），**绝不猜** `%APPDATA%\Tree` 之类的替代路径；
     ② 目录名按核心口径拼（`data/<agent_id>/<session_id>/…`）并做**路径穿越校验**（只允许 `[A-Za-z0-9_.-]`，
     拒绝 `.` / `..` / 空串），非法 id 只是"这一条读不了"，不是崩溃；
-    ③ **只读尾部**（日志 200 行 ≤512 KiB、账本 50 行 ≤256 KiB）、坏行跳过并计数、任何 IO 异常都转成
+    ③ **只读尾部**（日志 200 行 ≤512 KiB、账本 600 行 ≤256 KiB）、坏行跳过并计数、任何 IO 异常都转成
     一句可读原因（"读不到"与"还没调用过"必须分得开）——这两块都是旁路读数，**永不抛、永不红**；
     ④ **账本会在"没有对话帧"的时刻增长**：压缩那两路（内置 `compact`、插件中转经执行站 `llm.call`）
-    只写 `usage.jsonl`、不发对话帧，实时行入口永远收不到它们 ⇒ 「本轮调用列表」在挂载读一次之外，
-    还必须**在 `llm_hidden` 系统提示帧到达时**（自动/手动压缩都会来）**以及离开 `compacting` 状态时**
-    重读账本尾部（重读走同键去重 + 孪生合并，重复读不会长出第二行）——
-    少了这一步，用户点了压缩、账本明明多了一行，界面却永远显示「0 次」（用户 2026-10-03 真机报告）；
-    ⑤ **展开区"最近一次在最上面"且有界可滚**（用户 2026-10-04：「展开后应该把最近一次的放顶上，
-    最早的放底下，并支持滚动（现在 20 条直接掉到页面外了，最近的调用反而看不到）」；
-    `test/usage_calls_panel_test.dart` 钉住）：截断口径**不变**（仍是"只取**最近** `maxRows` 次"，
-    中栏传 20），但**渲染翻成新→旧**（`calls` 仍是旧→新，只翻渲染那一层）——旧→新时"最新那次"
-    落在最底下，恰好是被页面切掉的那几条；展开区**高度有界**（`UsageCallsPanel.maxListHeight`，
-    缺省 240px ≈ 6 行；行数不足时按内容收缩）且**在区内滚动**（自己的 `ScrollController`，
-    不吃外层 primary 控制器）：行数涨上去只让这一块自己滚，**绝不把中栏的消息流挤出页面**。
+    只写 `usage.jsonl`、不发对话帧 ⇒ 右栏「LLM 调用」窗不靠对话帧，而是由中栏在收到用量帧 /
+    `llm_hidden` 系统提示帧 / 离开 `compacting` 状态时经 `WorkspaceArea.usage` 通知重读尾部
+    （用户 2026-11-23 把这块从对话顶部移到右栏；压缩那笔也必须计入）；
+    ⑤ **右栏窗的三条口径**（用户 2026-11-23：「信息还可以完全展开（超 20 分页），加折线统计图，
+    不同数据来源 / 不同模型不要混杂」；
+    [test/llm_calls_panel_test.dart](../test/llm_calls_panel_test.dart)：
+    摘要一行、点开铺满时间 / 来源 / 模型 / 输入 / 缓存命中 / 输出 / 总计 / 耗时 / 数值来源；
+    列表**每页 20 条**、从最近一页开始的页码翻页；折线的分组键恒为 `(source, model)`，
+    同一模型的不同来源、同一来源的不同模型各画一条线，图例逐组列出（[ui/services/usage_stats.dart](ui/services/usage_stats.dart)）；
+    来源 / 模型筛选同时作用于图与表 —— 图上是全部、表上是筛选后是禁止的；
+    ⑥ **上下文长度条切会话 / 切 agent 不许丢**：历史显示行不带 `usage`（核心
+    `displayRowToJson` 恒为 null），所以 `_restoreUsageFromDetail` 按最后一条主 agent 文本消息
+    即查详情补读数（详情也没有时退回账本里最近一次非估算的 `turn` 输入长度），
+    读数缓存按 `agent::session` 分键、跨切换保留（`_usageByAgent`）。
 
 21. **临时员工的入口列表取自落盘名册，不随消息窗口抖动**（用户 2026-10-03：「进入某个临时成员的
     选项经常会无端变化」；[test/subagent_transcript_test.dart](../test/subagent_transcript_test.dart)）：

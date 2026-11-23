@@ -38,6 +38,7 @@ import '../widgets/question_panel.dart';
 import '../widgets/right_panel_host.dart';
 import '../widgets/session_list_panel.dart';
 import '../widgets/teammates_window_page.dart';
+import '../widgets/llm_calls_panel.dart';
 import '../widgets/tool_runs_panel.dart';
 import '../widgets/todo_panel.dart';
 import 'settings_page.dart';
@@ -564,6 +565,9 @@ class _MainPageState extends State<MainPage> with WidgetsBindingObserver {
   int _todoRefreshTrigger = 0;
   int _toolRunsRefreshTrigger = 0;
 
+  /// LLM 用量账本刷新触发（右栏「LLM 调用」窗）：每次有新调用落账就重读尾部。
+  int _usageRefreshTrigger = 0;
+
   /// agent 列表退避重试的待触发计时器（dispose 时取消，避免页面销毁后仍挂着定时器）。
   Timer? _agentsRetryTimer;
 
@@ -615,6 +619,7 @@ class _MainPageState extends State<MainPage> with WidgetsBindingObserver {
       if (areas.contains(WorkspaceArea.files)) _fileRefreshTrigger++;
       if (areas.contains(WorkspaceArea.todo)) _todoRefreshTrigger++;
       if (areas.contains(WorkspaceArea.toolRuns)) _toolRunsRefreshTrigger++;
+      if (areas.contains(WorkspaceArea.usage)) _usageRefreshTrigger++;
     });
   }
 
@@ -2132,6 +2137,21 @@ class _MainPageState extends State<MainPage> with WidgetsBindingObserver {
           refreshTrigger: _toolRunsRefreshTrigger,
           onNavigate: _handleNavigateToToolRun,
         ),
+      ),
+      RightPanelEntry(
+        id: 'llmCalls',
+        label: 'LLM 调用',
+        icon: Icons.insights_outlined,
+        // 图表 + 可展开明细：窄了模型列与数值会互相挤
+        preferredWidth: 520,
+        bodyBuilder: (BuildContext context) => agentId.isEmpty
+            ? _buildNoAgentHint()
+            : LlmCallsPanel(
+                key: ValueKey<String>('llm-calls-$agentId-$_currentSessionId'),
+                agentId: agentId,
+                sessionId: _currentSessionId,
+                refreshTrigger: _usageRefreshTrigger,
+              ),
       ),
       RightPanelEntry(
         id: 'detail',

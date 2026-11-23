@@ -2,10 +2,10 @@ import 'dart:convert';
 import 'dart:io';
 
 import '../../io/core_attachment.dart';
-import '../widgets/usage_calls_panel.dart';
+import '../models/usage_call.dart';
 
 /// 逐调用用量账本 `usage.jsonl` 的定位与读取
-/// （会话用量面板「本轮调用列表」的唯一读取实现）。
+/// （右栏「LLM 调用」窗的唯一读取实现）。
 ///
 /// 为什么应用侧直接读文件而不新增 REST 端点：账本本来就是**本机文件**
 /// （`<数据根>/data/<agent_id>/<session_id>/usage.jsonl`，见核心侧
@@ -25,6 +25,10 @@ class UsageLogFiles {
 
   /// 默认读最近多少次调用（够看"刚才那几轮花了多少"，又不至于把面板塞爆）。
   static const int defaultLines = 50;
+
+  /// 「LLM 调用」窗一次回读的条数：右栏要能翻页看历史，取一个比首屏大得多的窗口
+  /// （仍受 [maxTailBytes] 约束，超长账本只回读尾部）。
+  static const int statsLines = 600;
 
   /// 单次最多回读的字节数：账本只追加、长会话会到几 MB，而这里只要看尾巴。
   static const int maxTailBytes = 256 * 1024;

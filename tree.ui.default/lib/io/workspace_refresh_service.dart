@@ -17,6 +17,10 @@ enum WorkspaceArea {
   /// 正在执行的工具（核心的内存登记表快照；工具开始 / 结束时重拉，
   /// 所以卡住的工具会自己出现在右栏「正在执行的 tool」页）
   toolRuns,
+
+  /// LLM 用量账本（`usage.jsonl`）：每次落账（含压缩 / 插件 `llm.call` 这些
+  /// 没有对话帧的调用）都要让右栏「LLM 调用」窗重读尾部。
+  usage,
 }
 
 /// 工作空间数据变更通知（文件 / Git / Todo），按 [WorkspaceArea] 区分。

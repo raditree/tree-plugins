@@ -4,7 +4,7 @@ import 'dart:io';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:tree_ui_default/io/core_attachment.dart';
 import 'package:tree_ui_default/ui/services/usage_log_files.dart';
-import 'package:tree_ui_default/ui/widgets/usage_calls_panel.dart';
+import 'package:tree_ui_default/ui/models/usage_call.dart';
 
 /// 逐调用用量账本入口的应用侧测试（**纯 Dart 逻辑 + 临时目录**，不起核心）。
 ///

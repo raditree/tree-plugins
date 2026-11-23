@@ -111,6 +111,9 @@ class _FakeCore {
           },
         ],
       };
+    } else if (path.contains('/messages/')) {
+      // 单条详情（面板补上下文 usage 用）：不占用分页请求口径。
+      payload = <String, dynamic>{'success': true};
     } else if (path.contains('/conversations/')) {
       queries.add(request.uri.query);
       await _throughGate();
