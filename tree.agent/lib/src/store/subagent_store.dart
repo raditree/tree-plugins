@@ -177,8 +177,12 @@ class SubagentStore implements TreeStore {
   }) => inner.createSession(agentId, title: title, sessionId: sessionId);
 
   @override
-  bool renameSession(String agentId, String sessionId, String title) =>
-      inner.renameSession(agentId, sessionId, title);
+  bool renameSession(
+    String agentId,
+    String sessionId,
+    String title, {
+    String source = CoreSession.titleSourceManual,
+  }) => inner.renameSession(agentId, sessionId, title, source: source);
 
   @override
   bool deleteSession(String agentId, String sessionId) {

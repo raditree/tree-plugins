@@ -641,4 +641,68 @@ void main() {
     expect(entries.single.status, InboxStatus.failed);
     await runtime.close();
   });
+
+  // ── 会话自动命名（TITLE-AUTO T1）──────────────────────────────────
+
+  test('首条用户消息触发规则命名：标题清洗落盘，来源 auto', () async {
+    final AgentRuntime runtime = AgentRuntime(
+      paths: paths,
+      engine: ScriptedAgent(chunkDelay: Duration.zero),
+    );
+    final Map<String, dynamic>? sent = await runtime.sendMessage(
+      agentId: 'agt',
+      content: '帮我看看登录页白屏怎么修？',
+      sessionId: CoreSession.defaultSessionId,
+    );
+    expect(sent?['success'], isTrue);
+    await runtime.waitIdle();
+    await _waitFor(
+      () =>
+          runtime.store
+              .session('agt', CoreSession.defaultSessionId)
+              ?.titleSource ==
+          CoreSession.titleSourceAuto,
+    );
+    final CoreSession session =
+        runtime.store.session('agt', CoreSession.defaultSessionId)!;
+    expect(session.title, '看看登录页白屏怎么修');
+    expect(session.titleSource, CoreSession.titleSourceAuto);
+    await runtime.close();
+  });
+
+  test('手动改名的标题不会被自动命名覆盖（来源 manual 优先）', () async {
+    final AgentRuntime runtime = AgentRuntime(
+      paths: paths,
+      engine: ScriptedAgent(chunkDelay: Duration.zero),
+    );
+    runtime.store.ensureDefaultSession('agt');
+    runtime.store.renameSession(
+      'agt',
+      CoreSession.defaultSessionId,
+      '我的标题',
+    );
+    final Map<String, dynamic>? sent = await runtime.sendMessage(
+      agentId: 'agt',
+      content: '帮我看看登录页白屏怎么修',
+      sessionId: CoreSession.defaultSessionId,
+    );
+    expect(sent?['success'], isTrue);
+    await runtime.waitIdle();
+    final CoreSession session =
+        runtime.store.session('agt', CoreSession.defaultSessionId)!;
+    expect(session.title, '我的标题');
+    expect(session.titleSource, CoreSession.titleSourceManual);
+    await runtime.close();
+  });
+}
+
+/// 自动命名是 fire-and-forget，等它落地（最多 3 秒）。
+Future<void> _waitFor(bool Function() predicate) async {
+  final DateTime deadline = DateTime.now().add(const Duration(seconds: 3));
+  while (!predicate()) {
+    if (DateTime.now().isAfter(deadline)) {
+      fail('自动命名未在 3 秒内完成');
+    }
+    await Future<void>.delayed(const Duration(milliseconds: 10));
+  }
 }

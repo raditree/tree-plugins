@@ -262,6 +262,7 @@ class CoreSession {
     required this.createdAt,
     required this.updatedAt,
     this.status = 'active',
+    this.titleSource = '',
     this.compactedSummary = '',
     this.compactedMessageCount = 0,
     List<Map<String, dynamic>>? compactedContext,
@@ -274,10 +275,32 @@ class CoreSession {
   /// 兜底默认会话 id（与前端 `_currentSessionId` 的缺省值一致）。
   static const String defaultSessionId = 'session_default';
 
+  /// 标题来源：用户手动改名（UI PATCH / `session.rename`）。
+  static const String titleSourceManual = 'manual';
+
+  /// 标题来源：自动命名规则段写出的初稿。
+  static const String titleSourceAuto = 'auto';
+
+  /// 标题来源：自动命名 LLM 精修完成（此后不再自动改）。
+  static const String titleSourceAutoFinal = 'auto_final';
+
+  /// 是否为"从未命名"的占位标题。
+  ///
+  /// 只用于**旧数据回填**：升级前的 `session.json` 没有 `title_source`，
+  /// 标题仍是这两个值的视为可自动命名，其余视为用户改过、永不覆盖。
+  static bool isPlaceholderTitle(String title) =>
+      title == '新会话' || title == '默认会话';
+
   final String sessionId;
   final String agentId;
   String title;
   String status;
+
+  /// 标题来源（`''` = 从未命名 / `auto` / `auto_final` / `manual`）。
+  ///
+  /// 自动命名只覆盖 `''` 与 `auto`：`manual` 是用户手动改的，`auto_final`
+  /// 是精修完成，两者都到位后自动命名不再有触发路径。
+  String titleSource;
   final int createdAt;
   int updatedAt;
   List<String> selectedSpecIds;
@@ -333,6 +356,8 @@ class CoreSession {
     'agent_id': agentId,
     'title': title,
     'status': status,
+    // 空串不落盘：未命名过的会话不该多一个空键
+    if (titleSource.isNotEmpty) 'title_source': titleSource,
     'selected_spec_ids': selectedSpecIds,
     'compacted_summary': compactedSummary,
     'compacted_message_count': compactedMessageCount,
@@ -351,11 +376,17 @@ class CoreSession {
 
   static CoreSession fromJson(Map<String, dynamic> json) {
     final int now = DateTime.now().millisecondsSinceEpoch;
+    final String title = json['title'] as String? ?? '新会话';
+    final String? rawSource = json['title_source'] as String?;
     return CoreSession(
       sessionId: json['session_id'] as String? ?? defaultSessionId,
       agentId: json['agent_id'] as String? ?? '',
-      title: json['title'] as String? ?? '新会话',
+      title: title,
       status: json['status'] as String? ?? 'active',
+      // 旧数据没有 title_source：占位标题视为「从未命名」，其余视为用户改过，
+      // 避免升级后把用户已有的标题当成自动初稿覆盖掉。
+      titleSource: rawSource ??
+          (isPlaceholderTitle(title) ? '' : titleSourceManual),
       compactedSummary: json['compacted_summary'] as String? ?? '',
       compactedMessageCount:
           (json['compacted_message_count'] as num?)?.toInt() ?? 0,

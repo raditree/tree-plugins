@@ -113,7 +113,16 @@ abstract interface class TreeStore {
   });
 
   /// 重命名会话；不存在返回 false。
-  bool renameSession(String agentId, String sessionId, String title);
+  ///
+  /// [source] 写进 `title_source`：UI PATCH / `session.rename` 用默认 `manual`
+  /// （用户或 agent 主动改名，自动命名不得覆盖）；自动命名传
+  /// [CoreSession.titleSourceAuto] / [CoreSession.titleSourceAutoFinal]。
+  bool renameSession(
+    String agentId,
+    String sessionId,
+    String title, {
+    String source = CoreSession.titleSourceManual,
+  });
 
   /// 删除会话及其消息；不存在返回 false。
   bool deleteSession(String agentId, String sessionId);

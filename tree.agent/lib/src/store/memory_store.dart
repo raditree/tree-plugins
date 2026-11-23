@@ -218,10 +218,18 @@ class MemoryStore implements TreeStore {
   }
 
   @override
-  bool renameSession(String agentId, String sessionId, String title) {
+  bool renameSession(
+    String agentId,
+    String sessionId,
+    String title, {
+    String source = CoreSession.titleSourceManual,
+  }) {
     final CoreSession? session = this.session(agentId, sessionId);
     if (session == null) return false;
-    session.title = title.isEmpty ? session.title : title;
+    if (title.isNotEmpty) {
+      session.title = title;
+      session.titleSource = source;
+    }
     session.updatedAt = DateTime.now().millisecondsSinceEpoch;
     return true;
   }

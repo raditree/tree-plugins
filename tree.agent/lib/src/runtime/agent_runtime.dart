@@ -6,6 +6,7 @@ import 'package:path/path.dart' as p;
 
 import '../agent/agent_engine.dart';
 import '../agent/agent_instance.dart';
+import '../agent/auto_title.dart';
 import '../agent/compaction_service.dart';
 import '../agent/conversation_service.dart';
 import '../agent/memory_service.dart';
@@ -286,6 +287,8 @@ class AgentRuntime {
         (CoreAgent agent, String _) => _memorySections[agent.id] ?? '';
     // ② 消息落库后跑一次异步管道（单飞 + 失败只记日志，不阻断回答）。
     conversation.memoryTickRequest = _requestMemoryTick;
+    // ③ 会话自动命名（TITLE-AUTO T1）：首条用户消息落库后按规则出标题。
+    conversation.autoTitleRequest = _requestAutoTitle;
   }
 
   final AgentDataPaths paths;
@@ -578,10 +581,10 @@ class AgentRuntime {
     });
   }
 
+  /// 会话尚无标题时的兜底：与自动命名规则段同一份清洗逻辑。
   static String _titleFrom(String content) {
-    final String text = content.trim();
-    if (text.isEmpty) return '新会话';
-    return text.length > 30 ? '${text.substring(0, 30)}…' : text;
+    final String title = autoTitleFromMessage(content);
+    return title.isEmpty ? '新会话' : title;
   }
 
   /// 发送一条用户消息：落库 + 打断同会话在途轮次 + 入队生成。
@@ -786,6 +789,61 @@ class AgentRuntime {
     _memorySections[agentId] = section;
     _writtenSections[agentId] = section;
     return section;
+  }
+
+  /// 会话自动命名——规则段（TITLE-AUTO T1，fire-and-forget）。
+  ///
+  /// 只处理「从未命名 + 首条消息是用户正文」的会话：规则标题立刻可见，
+  /// 之后由 T2 的 LLM 精修覆盖。失败只写日志，绝不打断回答。
+  void _requestAutoTitle(String agentId, String sessionId) {
+    unawaited(_autoTitle(agentId, sessionId));
+  }
+
+  Future<void> _autoTitle(String agentId, String sessionId) async {
+    try {
+      final CoreSession? session = store.session(agentId, sessionId);
+      if (session == null) return;
+      // 只覆盖「从未命名」：manual 是用户改的，auto / auto_final 是自动命名
+      // 自己的产物（后者已定稿），都不该被规则段再次改写。
+      if (session.titleSource.isNotEmpty) return;
+      await store.ensureMessagesLoaded(agentId, sessionId);
+      final List<CoreMessage> messages = store.messages(agentId, sessionId);
+      // 只看首条：出现第二条时标题应该已经定了，规则段不再介入。
+      if (messages.length != 1) return;
+      final CoreMessage first = messages.first;
+      if (first.role != 'user') return;
+      final String title = autoTitleFromMessage(first.content);
+      if (title.isEmpty) return;
+      _renameSessionTitle(
+        agentId,
+        sessionId,
+        title,
+        source: CoreSession.titleSourceAuto,
+      );
+    } catch (error) {
+      _memoryLog('会话自动命名失败（$agentId|$sessionId）：$error');
+    }
+  }
+
+  /// 写标题 + 广播 `session_renamed`（手动 `session.rename` 与自动命名共用）。
+  bool _renameSessionTitle(
+    String agentId,
+    String sessionId,
+    String title, {
+    required String source,
+  }) {
+    if (!store.renameSession(agentId, sessionId, title, source: source)) {
+      return false;
+    }
+    hub.broadcast(<String, dynamic>{
+      'type': WsOutboundType.sessionRenamed,
+      'data': <String, dynamic>{
+        'agent_id': agentId,
+        'session_id': sessionId,
+        'title': title,
+      },
+    });
+    return true;
   }
 
   /// 记忆管道的生产触发（fire-and-forget）：不阻塞对话，失败只写日志。
@@ -1509,17 +1567,15 @@ class AgentRuntime {
       return <String, dynamic>{'error': 'session.rename 需要非空 title'};
     }
     final String target = sessionId.isEmpty ? 'session_default' : sessionId;
-    if (!store.renameSession(agentId, target, title)) {
+    if (store.session(agentId, target) == null) {
       return <String, dynamic>{'error': '会话不存在：$target'};
     }
-    hub.broadcast(<String, dynamic>{
-      'type': WsOutboundType.sessionRenamed,
-      'data': <String, dynamic>{
-        'agent_id': agentId,
-        'session_id': target,
-        'title': title,
-      },
-    });
+    _renameSessionTitle(
+      agentId,
+      target,
+      title,
+      source: CoreSession.titleSourceManual,
+    );
     return <String, dynamic>{
       'renamed': true,
       'title': title,

@@ -707,6 +707,7 @@ class ConversationService {
     final CoreMessage appended = _appendInbound(agent, session, envelope);
     _broadcastInbound(agent, session, envelope, appended);
     memoryTickRequest?.call(agent.id, session.sessionId);
+    autoTitleRequest?.call(agent.id, session.sessionId);
 
     // 站点命令要"入队即回执"：返回 `queued` 让调用方知道它是排在在途轮次之后。
     final bool queued =
@@ -843,6 +844,7 @@ class ConversationService {
     await store.ensureMessagesLoaded(agent.id, session.sessionId);
     _appendInbound(agent, session, envelope);
     memoryTickRequest?.call(agent.id, session.sessionId);
+    autoTitleRequest?.call(agent.id, session.sessionId);
     await _submitInbound(
       envelope,
       session,
@@ -2482,6 +2484,12 @@ class ConversationService {
   /// 语义只有一句："这个会话又有了新消息"。触发方（`AgentRuntime`）负责
   /// fire-and-forget 与失败日志——**绝不能**在这里 await，否则管道会拖慢回答。
   void Function(String agentId, String sessionId)? memoryTickRequest;
+
+  /// 首条用户消息落库后的自动命名触发钩子（TITLE-AUTO T1）。
+  ///
+  /// 与 [memoryTickRequest] 同范式：只报"某会话刚写入一条消息"，是否命名、
+  /// 是否已是首条、标题来源能否覆盖，全部由接线方判断——这里不 await。
+  void Function(String agentId, String sessionId)? autoTitleRequest;
 
   /// 构造引擎看到的运行上下文（生成前与工具循环内压缩后共用同一份装配逻辑）。
   AgentRunContext _contextOf(
