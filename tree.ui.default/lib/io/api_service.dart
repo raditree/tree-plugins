@@ -1098,6 +1098,30 @@ class ApiService {
     return (data['token_rate'] as num?)?.toInt() ?? tokenRate;
   }
 
+  // ==================== 会话自动命名（TITLE-AUTO T3） ====================
+
+  /// 读取会话自动命名设置：`GET /api/settings/auto-title`
+  /// → `{enabled, refine, model}`。
+  static Future<Map<String, dynamic>> getAutoTitleSettings() async {
+    return _getJson('/api/settings/auto-title');
+  }
+
+  /// 写入会话自动命名设置；返回后端生效值（省略的参数保持原值）。
+  static Future<Map<String, dynamic>> setAutoTitleSettings({
+    required bool enabled,
+    required bool refine,
+    required String model,
+  }) async {
+    return _postJson(
+      '/api/settings/auto-title',
+      body: <String, dynamic>{
+        'enabled': enabled,
+        'refine': refine,
+        'model': model,
+      },
+    );
+  }
+
   // ==================== 心跳判活参数（M9 1.1：I × N） ====================
 
   /// 查询心跳判活参数（心跳间隔 I 秒 + 丢失阈值 N 次）

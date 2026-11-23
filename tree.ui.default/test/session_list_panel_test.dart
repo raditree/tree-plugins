@@ -230,6 +230,30 @@ void main() {
     expect(created, 0, reason: '锁定态也不该新建（新会话等于切走了）');
   });
 
+  testWidgets('默认会话可重命名（自动命名会改它），但菜单里没有删除',
+      (WidgetTester tester) async {
+    publish(
+      sessions: <ChatSession>[
+        session(
+          'session_default',
+          title: '默认会话',
+          isDefaultTitle: true,
+        ),
+      ],
+      currentSessionId: 'session_default',
+    );
+    await pumpPanel(tester);
+
+    await tester.longPress(
+      find.byKey(const ValueKey<String>('session-row-session_default')),
+    );
+    await tester.pumpAndSettle();
+
+    expect(find.text('重命名会话'), findsOneWidget,
+        reason: '默认会话必须能改回来');
+    expect(find.text('删除会话'), findsNothing, reason: '默认会话仍不可删除');
+  });
+
   group('SessionListBridge', () {
     test('内容没变不通知（中栏每帧都会发布一次）', () {
       int notified = 0;

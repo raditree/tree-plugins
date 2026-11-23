@@ -74,6 +74,8 @@ const String providerRefreshPattern = '/api/providers/{providerId}/refresh';
 const String providerModelsPattern = '/api/providers/{providerId}/models';
 const String tokenRatePattern =
     '/api/settings/token-rate'; // token 节奏 #1/#2
+const String autoTitleSettingsPattern =
+    '/api/settings/auto-title'; // 会话自动命名设置（TITLE-AUTO T3）
 const String teammatePattern =
     '/api/agents/{leaderId}/teammate/{memberId}'; // 团队写 #1
 const String teammateMessagePattern =
@@ -865,6 +867,31 @@ Future<Map<String, dynamic>> _dispatchDelegate(
     } finally {
       if (owns) catalog.close();
     }
+  }
+
+  // ── 会话自动命名设置（GET/POST /api/settings/auto-title）────────────
+  if (method == 'GET' && _matches(autoTitleSettingsPattern, path)) {
+    final AgentRuntime runtime = AgentRuntime.forDataDir(paths.root);
+    return _jsonReply(200, <String, dynamic>{
+      'enabled': runtime.settings.domain.autoTitle,
+      'refine': runtime.settings.domain.autoTitleRefine,
+      'model': runtime.settings.domain.titleLlmModel,
+    });
+  }
+  if (method == 'POST' && _matches(autoTitleSettingsPattern, path)) {
+    final Map<String, dynamic> body = _bodyOf(envelope);
+    final AgentRuntime runtime = AgentRuntime.forDataDir(paths.root);
+    runtime.settings.domain.setAutoTitle(
+      enabled: body['enabled'] is bool ? body['enabled'] as bool : null,
+      refine: body['refine'] is bool ? body['refine'] as bool : null,
+      model: body['model'] is String ? body['model'] as String : null,
+    );
+    await runtime.settingsSink.flush();
+    return _jsonReply(200, <String, dynamic>{
+      'enabled': runtime.settings.domain.autoTitle,
+      'refine': runtime.settings.domain.autoTitleRefine,
+      'model': runtime.settings.domain.titleLlmModel,
+    });
   }
 
   // ── token 节奏（GET/POST /api/settings/token-rate）──────────────────

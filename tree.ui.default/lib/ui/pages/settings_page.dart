@@ -92,6 +92,19 @@ class _SettingsPageState extends State<SettingsPage> {
   /// （1000，滑块最右端），加载完成后会左移到真实值，视觉上会先跳到最右再回来。
   bool _tokenRateLoaded = false;
 
+  // --- 会话自动命名（TITLE-AUTO T3） ---
+  /// 总开关：关掉后规则命中和 LLM 精修都不执行。
+  bool _autoTitle = true;
+
+  /// LLM 精修开关：关掉后只保留规则标题。
+  bool _autoTitleRefine = true;
+
+  /// 精修专用模型（空 = 跟随该 agent 主模型）。
+  String _titleLlmModel = '';
+
+  /// 后端设置是否已加载（加载前禁用控件，避免把默认值当成用户配置写回）。
+  bool _autoTitleLoaded = false;
+
   // --- 推送刷新帧率（把流式增量攒帧后合并下发的频率，帧/秒，20~1000） ---
   int _frameRate = 20;
   int _frameRateMin = 20;
@@ -179,6 +192,7 @@ class _SettingsPageState extends State<SettingsPage> {
   void initState() {
     super.initState();
     _loadTokenRateSetting();
+    _loadAutoTitleSetting();
     _loadFrameRateSetting();
     _loadHeartbeatSetting();
     _loadPluginReleaseSources();
@@ -276,6 +290,54 @@ class _SettingsPageState extends State<SettingsPage> {
       ScaffoldMessenger.of(context).showSnackBar(
         SnackBar(
           content: Text('token 帧率设置失败：$e'),
+          duration: const Duration(seconds: 2),
+        ),
+      );
+    }
+  }
+
+  /// 加载会话自动命名设置（后端不可达时保留默认：两个开关都开、模型跟随 agent）。
+  Future<void> _loadAutoTitleSetting() async {
+    try {
+      final Map<String, dynamic> data = await ApiService.getAutoTitleSettings();
+      if (!mounted) return;
+      setState(() {
+        _autoTitle = data['enabled'] is bool ? data['enabled'] as bool : true;
+        _autoTitleRefine =
+            data['refine'] is bool ? data['refine'] as bool : true;
+        _titleLlmModel = '${data['model'] ?? ''}';
+        _autoTitleLoaded = true;
+      });
+    } catch (_) {
+      if (mounted) setState(() => _autoTitleLoaded = true);
+    }
+  }
+
+  /// 提交会话自动命名设置（省缺参数保持原值；以后端返回的生效值为准）。
+  Future<void> _applyAutoTitle({bool? enabled, bool? refine, String? model}) async {
+    final bool nextEnabled = enabled ?? _autoTitle;
+    final bool nextRefine = refine ?? _autoTitleRefine;
+    final String nextModel = model ?? _titleLlmModel;
+    try {
+      final Map<String, dynamic> data = await ApiService.setAutoTitleSettings(
+        enabled: nextEnabled,
+        refine: nextRefine,
+        model: nextModel,
+      );
+      if (!mounted) return;
+      setState(() {
+        _autoTitle =
+            data['enabled'] is bool ? data['enabled'] as bool : nextEnabled;
+        _autoTitleRefine =
+            data['refine'] is bool ? data['refine'] as bool : nextRefine;
+        _titleLlmModel = '${data['model'] ?? nextModel}';
+      });
+    } catch (e) {
+      await _loadAutoTitleSetting();
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          content: Text('自动命名设置保存失败：$e'),
           duration: const Duration(seconds: 2),
         ),
       );
@@ -655,6 +717,7 @@ class _SettingsPageState extends State<SettingsPage> {
           ],
         ),
         () => _section('心跳判活', _buildHeartbeatCard()),
+        () => _section('会话自动命名', _buildAutoTitleCard()),
       ],
     ),
     _SettingsCategory(
@@ -1342,6 +1405,100 @@ class _SettingsPageState extends State<SettingsPage> {
     if (!mounted) return;
     ScaffoldMessenger.of(context).showSnackBar(
       const SnackBar(content: Text('版本信息已复制'), duration: Duration(seconds: 2)),
+    );
+  }
+
+  /// 会话自动命名卡片（TITLE-AUTO T3）
+  ///
+  /// 两个开关都即时保存：总开关控制规则段 + 精修，精修开关只关 LLM 那一段；
+  /// 模型下拉只列 chat 模型，空 = 跟随该 agent 的主模型。
+  Widget _buildAutoTitleCard() {
+    final List<Map<String, dynamic>> chatModels = _models
+        .where((Map<String, dynamic> m) {
+          final String kind = '${m['kind'] ?? ''}'.trim();
+          return kind.isEmpty || kind == 'chat';
+        })
+        .toList();
+    String keyOf(Map<String, dynamic> m) {
+      final String provider = '${m['provider'] ?? ''}'.trim();
+      final String id = '${m['model_id'] ?? ''}'.trim();
+      return provider.isEmpty ? id : '$provider/$id';
+    }
+
+    final List<String> keys = <String>[
+      for (final Map<String, dynamic> m in chatModels) keyOf(m),
+    ];
+    final String selected = keys.contains(_titleLlmModel) ? _titleLlmModel : '';
+    return Card(
+      margin: EdgeInsets.zero,
+      child: Padding(
+        padding: const EdgeInsets.fromLTRB(8, 12, 8, 16),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: <Widget>[
+            const Padding(
+              padding: EdgeInsets.fromLTRB(8, 0, 8, 4),
+              child: Text(
+                '会话自动命名',
+                style: TextStyle(fontSize: 15, fontWeight: FontWeight.w500),
+              ),
+            ),
+            const Padding(
+              padding: EdgeInsets.fromLTRB(8, 0, 8, 8),
+              child: Text(
+                '首条消息后立即生成标题；首轮回答后可用 LLM 精修一次',
+                style: TextStyle(fontSize: 12, color: Color(0xFF94A3B8)),
+              ),
+            ),
+            SwitchListTile(
+              dense: true,
+              title: const Text('启用自动命名'),
+              subtitle: const Text('关闭后新会话保持「新会话」'),
+              value: _autoTitle,
+              onChanged: _autoTitleLoaded
+                  ? (bool value) => _applyAutoTitle(enabled: value)
+                  : null,
+            ),
+            SwitchListTile(
+              dense: true,
+              title: const Text('首轮回答后 LLM 精修'),
+              subtitle: const Text('每个会话最多一次；无可用模型时保留规则标题'),
+              value: _autoTitleRefine,
+              onChanged: _autoTitleLoaded && _autoTitle
+                  ? (bool value) => _applyAutoTitle(refine: value)
+                  : null,
+            ),
+            const SizedBox(height: 4),
+            Padding(
+              padding: const EdgeInsets.symmetric(horizontal: 16),
+              child: DropdownButtonFormField<String>(
+                key: ValueKey<String>('auto-title-model-$selected'),
+                initialValue: selected,
+                isExpanded: true,
+                decoration: const InputDecoration(
+                  labelText: '精修模型',
+                  helperText: '留空 = 跟随该 agent 的主模型',
+                  isDense: true,
+                ),
+                items: <DropdownMenuItem<String>>[
+                  const DropdownMenuItem<String>(
+                    value: '',
+                    child: Text('跟随 agent 主模型'),
+                  ),
+                  for (final Map<String, dynamic> m in chatModels)
+                    DropdownMenuItem<String>(
+                      value: keyOf(m),
+                      child: Text('${m['name'] ?? m['model_id'] ?? keyOf(m)}'),
+                    ),
+                ],
+                onChanged: _autoTitleLoaded && _autoTitle && _autoTitleRefine
+                    ? (String? value) => _applyAutoTitle(model: value ?? '')
+                    : null,
+              ),
+            ),
+          ],
+        ),
+      ),
     );
   }
 

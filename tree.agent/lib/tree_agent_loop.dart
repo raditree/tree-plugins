@@ -19,6 +19,7 @@ import 'src/delegate.dart'
         agentModelsInfoPattern,
         agentsPattern,
         agentsStatePattern,
+        autoTitleSettingsPattern,
         cancelPattern,
         conversationsPattern,
         messageDetailPattern,
@@ -196,6 +197,9 @@ const List<Map<String, String>> kDeclaredRoutes = <Map<String, String>>[
   <String, String>{'method': 'DELETE', 'pattern': modelPattern},
   <String, String>{'method': 'GET', 'pattern': tokenRatePattern},
   <String, String>{'method': 'POST', 'pattern': tokenRatePattern},
+  // 会话自动命名设置（TITLE-AUTO T3）。
+  <String, String>{'method': 'GET', 'pattern': autoTitleSettingsPattern},
+  <String, String>{'method': 'POST', 'pattern': autoTitleSettingsPattern},
   // Provider 池（D7）：配置 CRUD + 目录刷新 + 缓存读取。
   <String, String>{'method': 'GET', 'pattern': providersPattern},
   <String, String>{'method': 'POST', 'pattern': providersPattern},

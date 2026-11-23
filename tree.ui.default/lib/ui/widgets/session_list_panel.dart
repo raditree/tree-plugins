@@ -72,7 +72,8 @@ class _SessionListPanelState extends State<SessionListPanel> {
 
   /// 右键 / 长按某个会话：弹「重命名 / 删除」
   Future<void> _showItemMenu(ChatSession session) async {
-    if (session.isDefault) return; // 默认会话不可重命名 / 删除
+    // 默认会话可以重命名（自动命名会改它的标题，用户必须能改回来），但不可删除。
+    final bool isDefault = session.isDefault;
     final RenderBox overlay =
         Overlay.of(context).context.findRenderObject() as RenderBox;
     final Offset tapPos = _lastTapPos ??
@@ -101,17 +102,18 @@ class _SessionListPanelState extends State<SessionListPanel> {
             ],
           ),
         ),
-        PopupMenuItem<String>(
-          value: 'delete',
-          child: Row(
-            mainAxisSize: MainAxisSize.min,
-            children: <Widget>[
-              Icon(Icons.delete_outline, size: 18, color: cs.error),
-              const SizedBox(width: 8),
-              Text('删除会话', style: TextStyle(color: cs.error)),
-            ],
+        if (!isDefault)
+          PopupMenuItem<String>(
+            value: 'delete',
+            child: Row(
+              mainAxisSize: MainAxisSize.min,
+              children: <Widget>[
+                Icon(Icons.delete_outline, size: 18, color: cs.error),
+                const SizedBox(width: 8),
+                Text('删除会话', style: TextStyle(color: cs.error)),
+              ],
+            ),
           ),
-        ),
       ],
     );
     if (action == 'rename') {
