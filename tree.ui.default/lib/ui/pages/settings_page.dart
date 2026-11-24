@@ -1477,7 +1477,7 @@ class _SettingsPageState extends State<SettingsPage> {
                 isExpanded: true,
                 decoration: const InputDecoration(
                   labelText: '精修模型',
-                  helperText: '留空 = 跟随该 agent 的主模型',
+                  helperText: '局部优先：该 agent 的后台异步处理模型非空时以它为准；留空则退到 agent 主模型',
                   isDense: true,
                 ),
                 items: <DropdownMenuItem<String>>[

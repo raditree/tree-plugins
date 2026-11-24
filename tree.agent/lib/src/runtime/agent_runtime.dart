@@ -957,13 +957,12 @@ class AgentRuntime {
         }
       }
       if (userMessage.isEmpty) return;
-      // 模型链：标题专用覆盖 > 该 agent 的后台异步处理模型 > agent 主模型。
-      String modelId = domain.titleLlmModel.trim();
-      if (modelId.isEmpty) {
-        final MemoryDb db = await MemoryDbRegistry.openAt(paths.root, agentId);
-        final MemoryConfig memoryConfig = await db.readConfig();
-        modelId = memoryConfig.asyncLlmModel.trim();
-      }
+      // 模型链（局部优先）：该 agent 的后台异步处理模型 > 全局标题专用模型 >
+      // agent 主模型。
+      final MemoryDb db = await MemoryDbRegistry.openAt(paths.root, agentId);
+      final MemoryConfig memoryConfig = await db.readConfig();
+      String modelId = memoryConfig.asyncLlmModel.trim();
+      if (modelId.isEmpty) modelId = domain.titleLlmModel.trim();
       if (modelId.isEmpty) {
         modelId = (store.agent(agentId)?.modelId ?? '').trim();
       }

@@ -809,7 +809,8 @@ class DomainSettings {
 
   bool get autoTitleRefine => _autoTitleRefine;
 
-  /// 精修专用模型；空串 = 用该 agent 的后台异步处理模型（再空则 agent 主模型）。
+  /// 全局标题精修兜底模型；局部优先：该 agent 的后台异步处理模型若非空，
+  /// 它不做覆盖（再空则 agent 主模型）。
   String get titleLlmModel => _titleLlmModel;
 
   /// 改自动命名设置；无变化不落盘。返回是否有变化。
