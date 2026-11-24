@@ -8,13 +8,13 @@ import '../services/model_pool.dart';
 /// agent 配置页里本面板负责的段（AGENT-MEM M5）。
 ///
 /// 模型与工具原本挤在同一个「模型信息」页里、共用一次 PATCH；拆成两个 tab 后
-/// 每段只保存自己的字段（模型段 = 模型 / 参数覆盖 / 记忆用模型；工具段 = `tool_policy`），
+/// 每段只保存自己的字段（模型段 = 模型 / 参数覆盖 / 后台异步处理模型；工具段 = `tool_policy`），
 /// 避免在 A tab 保存把 B tab 的旧值覆盖回去。
 enum ModelInfoSection { model, tools }
 
 /// agent 模型配置面板（右栏「agent 配置 → 模型配置 / 工具配置」）
 ///
-/// - 模型段：模型下拉 + 记忆用 embedding / 提取 LLM 选择器 + 模型参数覆盖 + 模型 info 卡片
+/// - 模型段：模型下拉 + 记忆用 embedding / 后台异步处理模型选择器 + 模型参数覆盖 + 模型 info 卡片
 /// - 工具段：工具白名单勾选（按后端 tool_groups 分组）
 ///
 /// 数据源：`GET /api/agents/{id}/models-info`、`PATCH /api/agents/{id}`；
@@ -61,8 +61,10 @@ class _ModelInfoPanelState extends State<ModelInfoPanel> {
   /// 记忆配置里的 embedding 模型（裸 `model_id`，空 = 不启用向量）。
   String _embeddingModelId = '';
 
-  /// 记忆配置里的提取 / 摘要 LLM（裸 `model_id`，空 = 跟随 agent 主模型）。
-  String _extractLlmModelId = '';
+  /// 后台异步处理模型（裸 `model_id`，空 = 跟随 agent 主模型）。
+  ///
+  /// 记忆提取/摘要与会话标题精修共用；不影响前台对话模型。
+  String _asyncLlmModelId = '';
 
   /// 记忆配置是否已读到（读失败时只显示提示，不阻塞模型配置）。
   bool _memoryConfigLoaded = false;
@@ -276,7 +278,7 @@ class _ModelInfoPanelState extends State<ModelInfoPanel> {
       if (!mounted) return;
       setState(() {
         _embeddingModelId = '${cfg['embedding_model'] ?? ''}'.trim();
-        _extractLlmModelId = '${cfg['extract_llm_model'] ?? ''}'.trim();
+        _asyncLlmModelId = '${cfg['async_llm_model'] ?? cfg['extract_llm_model'] ?? ''}'.trim();
         _memoryConfigLoaded = true;
         _memoryConfigError = '';
       });
@@ -351,7 +353,7 @@ class _ModelInfoPanelState extends State<ModelInfoPanel> {
       if (_memoryConfigLoaded) {
         await MemoryApi.updateConfig(widget.agentId, <String, dynamic>{
           'embedding_model': _embeddingModelId,
-          'extract_llm_model': _extractLlmModelId,
+          'async_llm_model': _asyncLlmModelId,
         });
       }
       if (!mounted) return;
@@ -587,12 +589,12 @@ class _ModelInfoPanelState extends State<ModelInfoPanel> {
         ),
         const SizedBox(height: 10),
         _buildKindModelDropdown(
-          label: '提取 / 摘要 LLM（空 = 跟随 agent 主模型）',
-          value: _extractLlmModelId,
+          label: '后台异步处理模型（记忆提取/摘要 + 会话标题精修；空 = 跟随 agent 主模型）',
+          value: _asyncLlmModelId,
           emptyLabel: '跟随 agent 主模型',
           kind: kModelKindChat,
           onChanged: (String value) =>
-              setState(() => _extractLlmModelId = value),
+              setState(() => _asyncLlmModelId = value),
         ),
         const SizedBox(height: 4),
         Text(

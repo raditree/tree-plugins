@@ -228,7 +228,9 @@ Future<MemoryReply?> handleMemoryRoute({
       },
       'config': <String, dynamic>{
         'embedding_model': cfg.embeddingModel,
-        'extract_llm_model': cfg.extractLlmModel,
+        'async_llm_model': cfg.asyncLlmModel,
+        // 旧键只在读接口保留：老版本 UI 仍读它；写盘与判定只用 async_llm_model。
+        'extract_llm_model': cfg.asyncLlmModel,
         'top_n': <String, dynamic>{'L1': cfg.topNL1, 'L2': cfg.topNL2},
         'l0_budget_tokens': cfg.l0BudgetTokens,
       },

@@ -957,9 +957,16 @@ class AgentRuntime {
         }
       }
       if (userMessage.isEmpty) return;
-      final String configured = domain.titleLlmModel.trim();
-      final String modelId =
-          configured.isNotEmpty ? configured : (store.agent(agentId)?.modelId ?? '').trim();
+      // 模型链：标题专用覆盖 > 该 agent 的后台异步处理模型 > agent 主模型。
+      String modelId = domain.titleLlmModel.trim();
+      if (modelId.isEmpty) {
+        final MemoryDb db = await MemoryDbRegistry.openAt(paths.root, agentId);
+        final MemoryConfig memoryConfig = await db.readConfig();
+        modelId = memoryConfig.asyncLlmModel.trim();
+      }
+      if (modelId.isEmpty) {
+        modelId = (store.agent(agentId)?.modelId ?? '').trim();
+      }
       if (modelId.isEmpty) return;
       final Map<String, dynamic> reply = await llmCaller.call(
         agentId: agentId,

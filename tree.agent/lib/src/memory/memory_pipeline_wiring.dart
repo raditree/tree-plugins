@@ -92,7 +92,10 @@ class MemoryPipelineDeps {
     );
   }
 
-  /// 真实 LLM：优先 `config.extractLlmModel`，缺省用该 agent 主模型。
+  /// 真实 LLM：优先后台异步处理模型（`async_llm_model`），缺省用该 agent 主模型。
+  ///
+  /// 该模型是**所有后台异步任务共用**的（记忆提取/摘要、会话标题精修），
+  /// 不影响前台对话模型。
   ///
   /// 失败（模型不存在 / 缺 base_url）⇒ 返回 [LlmOutcome.fail]（管道据此记 error）。
   MemoryLlm _llmOf(
@@ -107,10 +110,11 @@ class MemoryPipelineDeps {
       int? maxTokens,
     }) async {
       final MemoryConfig cfg = await readConfig();
-      final String modelId =
-          cfg.extractLlmModel.trim().isEmpty ? agentModelId.trim() : cfg.extractLlmModel.trim();
+      final String modelId = cfg.asyncLlmModel.trim().isEmpty
+          ? agentModelId.trim()
+          : cfg.asyncLlmModel.trim();
       if (modelId.isEmpty) {
-        return const LlmOutcome.fail('未配置提取/摘要模型', code: 'no_model');
+        return const LlmOutcome.fail('未配置后台异步处理模型', code: 'no_model');
       }
       final Map<String, dynamic> reply = await llmCaller.call(
         agentId: agentId,

@@ -28,7 +28,7 @@ class _FakeCore {
 
   Map<String, dynamic> _config = <String, dynamic>{
     'embedding_model': '',
-    'extract_llm_model': '',
+    'async_llm_model': '',
     'weights': <String, dynamic>{
       'importance': 0.35,
       'confidence': 0.2,
@@ -162,7 +162,7 @@ class _FakeCore {
         },
         'config': <String, dynamic>{
           'embedding_model': '',
-          'extract_llm_model': '',
+          'async_llm_model': '',
           'top_n': <String, dynamic>{'L1': 10, 'L2': 10},
           'l0_budget_tokens': 4000,
         },

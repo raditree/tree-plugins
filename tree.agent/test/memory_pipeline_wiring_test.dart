@@ -57,12 +57,12 @@ void main() {
   test('配置读写 round-trip：模型与阈值都进 config.json', () async {
     await db.writeConfig(const MemoryConfig(
       embeddingModel: 'embed-x',
-      extractLlmModel: 'chat-y',
+      asyncLlmModel: 'chat-y',
       l0BudgetTokens: 8000,
     ));
     final MemoryConfig read = await db.readConfig();
     expect(read.embeddingModel, 'embed-x');
-    expect(read.extractLlmModel, 'chat-y');
+    expect(read.asyncLlmModel, 'chat-y');
     expect(read.l0BudgetTokens, 8000);
     expect(read.validate(), isNull);
   });

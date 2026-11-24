@@ -128,7 +128,7 @@ class ClusterConfig {
 class MemoryConfig {
   const MemoryConfig({
     this.embeddingModel = '',
-    this.extractLlmModel = '',
+    this.asyncLlmModel = '',
     this.weights = const ScoreWeights(),
     this.l0Threshold = 0.6,
     this.archiveThreshold = 0.15,
@@ -144,7 +144,11 @@ class MemoryConfig {
   });
 
   final String embeddingModel;
-  final String extractLlmModel;
+  /// 后台异步处理模型：记忆提取/摘要与会话标题精修共用。
+  ///
+  /// 空串 = 跟随该 agent 的主模型。键名 `async_llm_model`；旧版键
+  /// `extract_llm_model` 在读取时兼容（见 [fromJson]）。
+  final String asyncLlmModel;
   final ScoreWeights weights;
   final double l0Threshold;
   final double archiveThreshold;
@@ -174,7 +178,7 @@ class MemoryConfig {
 
   Map<String, dynamic> toJson() => <String, dynamic>{
         'embedding_model': embeddingModel,
-        'extract_llm_model': extractLlmModel,
+        'async_llm_model': asyncLlmModel,
         'weights': weights.toJson(),
         'l0_threshold': l0Threshold,
         'archive_threshold': archiveThreshold,
@@ -201,7 +205,11 @@ class MemoryConfig {
 
     return MemoryConfig(
       embeddingModel: (map['embedding_model'] as String?) ?? '',
-      extractLlmModel: (map['extract_llm_model'] as String?) ?? '',
+      // 旧键 `extract_llm_model` 仅用于读兼容：定位已从"记忆提取模型"改为
+      // "后台异步处理模型"（记忆 + 标题精修共用），写盘只写新键。
+      asyncLlmModel:
+          ((map['async_llm_model'] ?? map['extract_llm_model']) as String?) ??
+              '',
       weights: ScoreWeights.fromJson(map['weights']),
       l0Threshold: _unit(map['l0_threshold'], 0.6),
       archiveThreshold: _unit(map['archive_threshold'], 0.15),

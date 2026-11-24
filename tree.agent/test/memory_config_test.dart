@@ -81,18 +81,27 @@ void main() {
 
     test('toJson → fromJson round-trip 保持全部字段', () {
       const MemoryConfig original = MemoryConfig(
-        extractLlmModel: 'extractor',
+        asyncLlmModel: 'extractor',
         embeddingModel: 'embed-1',
         l0BudgetTokens: 8000,
         reuse: ReuseConfig(minSources: 3, minScoreSum: 1.5),
       );
       final MemoryConfig restored = MemoryConfig.decode(jsonEncode(original.toJson()));
-      expect(restored.extractLlmModel, 'extractor');
+      expect(restored.asyncLlmModel, 'extractor');
       expect(restored.embeddingModel, 'embed-1');
       expect(restored.l0BudgetTokens, 8000);
       expect(restored.reuse.minSources, 3);
       expect(restored.reuse.minScoreSum, 1.5);
       expect(restored.validate(), isNull);
+    });
+
+    test('旧键 extract_llm_model 读取兼容，写盘只写新键', () {
+      final MemoryConfig legacy = MemoryConfig.decode(
+        jsonEncode(<String, dynamic>{'extract_llm_model': 'legacy-chat'}),
+      );
+      expect(legacy.asyncLlmModel, 'legacy-chat');
+      expect(legacy.toJson().containsKey('async_llm_model'), isTrue);
+      expect(legacy.toJson().containsKey('extract_llm_model'), isFalse);
     });
   });
 }
