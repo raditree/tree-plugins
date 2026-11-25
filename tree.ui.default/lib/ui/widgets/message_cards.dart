@@ -200,6 +200,7 @@ class _MessageBubbleState extends State<_MessageBubble>
   void initState() {
     super.initState();
     _wasStreaming = widget.message.isStreaming;
+    widget.message.contentVersion.addListener(_onContentChanged);
     if (widget.message.isStreaming) {
       // 中途挂上（切走再切回 / 滚出视口再滚回来）：已到达的正文全量显示，
       // 只对之后的增量做平滑追赶——不把整段话重打一遍打字机
@@ -209,9 +210,22 @@ class _MessageBubbleState extends State<_MessageBubble>
     }
   }
 
+  /// 流式增量落地（R7）：面板不再整屏重建，本卡片自己监听自己重画。
+  void _onContentChanged() {
+    if (!mounted || !widget.message.isStreaming) return;
+    // 账上有新积压就把揭示时钟叫醒，并刷一次（首帧光标 / 空行→有字的形态切换）
+    _syncReveal();
+    setState(() {});
+  }
+
   @override
   void didUpdateWidget(covariant _MessageBubble oldWidget) {
     super.didUpdateWidget(oldWidget);
+    if (!identical(widget.message, oldWidget.message)) {
+      // 落库替换（replacePersisted）换了对象：监听跟着换过去
+      oldWidget.message.contentVersion.removeListener(_onContentChanged);
+      widget.message.contentVersion.addListener(_onContentChanged);
+    }
     final bool nowStreaming = widget.message.isStreaming;
     if (nowStreaming == _wasStreaming) {
       if (nowStreaming) {
@@ -311,6 +325,7 @@ class _MessageBubbleState extends State<_MessageBubble>
 
   @override
   void dispose() {
+    widget.message.contentVersion.removeListener(_onContentChanged);
     _stopBlinking();
     _stopReveal();
     _copiedTimer?.cancel();

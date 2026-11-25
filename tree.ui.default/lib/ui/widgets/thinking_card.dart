@@ -24,6 +24,32 @@ class _ThinkingCardState extends State<ThinkingCard> {
   bool _hover = false;
 
   @override
+  void initState() {
+    super.initState();
+    // R7：流式增量不再整屏重建，本行监听正文版本自己刷新摘要。
+    widget.message.contentVersion.addListener(_onContentChanged);
+  }
+
+  @override
+  void didUpdateWidget(ThinkingCard oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (!identical(widget.message, oldWidget.message)) {
+      oldWidget.message.contentVersion.removeListener(_onContentChanged);
+      widget.message.contentVersion.addListener(_onContentChanged);
+    }
+  }
+
+  void _onContentChanged() {
+    if (mounted) setState(() {});
+  }
+
+  @override
+  void dispose() {
+    widget.message.contentVersion.removeListener(_onContentChanged);
+    super.dispose();
+  }
+
+  @override
   Widget build(BuildContext context) {
     final ChatMessage m = widget.message;
     final ColorScheme cs = Theme.of(context).colorScheme;

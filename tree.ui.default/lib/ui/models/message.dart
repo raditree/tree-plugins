@@ -1,3 +1,5 @@
+import 'package:flutter/foundation.dart';
+
 /// 提问里的一道题（`kind == "ask_user_question"` 时有效）
 ///
 /// 与核心 `packages/tree_core/lib/src/tool/question_channel.dart` 的 `AskedQuestion`
@@ -35,6 +37,20 @@ class ChatMessage {
 
   /// 消息内容（流式接收时会持续追加）
   String content;
+
+  /// **流式正文版本号**：每次 [appendContent] 递增。
+  ///
+  /// 渲染侧（气泡 / 思考行）监听它就地重画自己这一张卡片，中栏面板不再为
+  /// 一条 `msg_chunk` 整屏 setState（R7：流式增量只重建受影响的行，
+  /// 见 `docs/scroll-model-rewrite-recon.md` §4）。
+  final ValueNotifier<int> contentVersion = ValueNotifier<int>(0);
+
+  /// 追加一段流式增量（原地写 [content] 并通知监听者）。
+  void appendContent(String delta) {
+    if (delta.isEmpty) return;
+    content += delta;
+    contentVersion.value++;
+  }
 
   /// 时间戳
   final DateTime timestamp;

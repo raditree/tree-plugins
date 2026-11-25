@@ -638,7 +638,10 @@ class _MessageListViewState extends State<_MessageListView> {
     if (!_programmaticJump) _cancelSeekCorrection();
     if (_programmaticJump) return false;
     final ScrollMetrics m = notification.metrics;
-    final bool atBottom = m.pixels <= 1 && _feed.atTail;
+    // 贴底判据**不看尾巴缓冲**：缓冲里的只是还没合并回来的新消息，滚到底就该
+    // 合并并恢复跟随（用 atTail 会永远判不贴底，2026-11-25 真机报告）；
+    // 定位到中段（窗口不在尾部）时 newestIndex < total-1，pixels=0 也不算贴底。
+    final bool atBottom = m.pixels <= 1 && _feed.atTailIgnoringBuffer;
     _setUserDetached(!atBottom);
     return false;
   }

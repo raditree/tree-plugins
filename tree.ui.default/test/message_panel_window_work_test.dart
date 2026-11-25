@@ -4,7 +4,7 @@
 //    `before=` 单链补拉（滑到哪加载哪）；
 // ② 向上补页只追加在窗口末尾 ⇒ 视口像素与可见锚点零位移（不再有
 //    padAboveStamp / contentShiftStamp 那套补偿）；
-// ③ 页与本地窗口接不上（下标漂移）⇒ 整窗重载末尾一段自愈；空页 ⇒ 记一笔不再空转；
+// ③ 页与本地窗口接不上（下标漂移）⇒ 先 at= 保位自愈、仍失败才重载末尾页；空页 ⇒ 记一笔不再空转；
 // ④ 热重启 / 兜底轮询要让运行态与末尾页按落库真值重对齐。
 //
 // 面板是静态 ApiService 直连核心的：这里起一个**假核心**（本机 HttpServer，含 WS 升级），
@@ -364,7 +364,7 @@ void main() {
     await closePanel(tester);
   });
 
-  testWidgets('补页与本地窗口接不上（下标漂移）⇒ 整窗重载末尾一段自愈',
+  testWidgets('补页接不上（下标漂移）⇒ 先 at= 保位自愈，仍接不上才重载末尾页',
       (WidgetTester tester) async {
     core.total = 12000;
     await pumpPanel(tester, rounds: 24);
@@ -375,7 +375,8 @@ void main() {
         reason: '首屏窗口落在末尾一段内（随后按"视口外多留一页"裁过旧侧）');
 
     // 所有"更早段"（一页 51 条那种）都少回一条 ⇒ offset + 条数 != 本地最旧下标
-    // ⇒ appendOlder 失败（首屏那种 200 条的请求不受影响）
+    // ⇒ appendOlder 失败（首屏那种 200 条的请求不受影响；at= 重锚页同样被削，
+    // 用来验证"自愈只做一次"后退回重载末尾页）
     core.idsFor = (int start, int count) => count < kInitialDisplayRows
         ? <String>[for (int i = 0; i < count - 1; i++) 'm${start + i}']
         : null;
@@ -386,18 +387,31 @@ void main() {
     await flyIO(tester, rounds: 2);
     core.openGate();
 
-    /// 首屏那种"末尾一段"请求（limit=200、不带 before/from）出现了几次。
-    int tailQueries() => core.queries
-        .where((String q) =>
-            q.contains('limit=$kInitialDisplayRows') &&
-            !q.contains('before=') &&
-            !q.contains('from='))
-        .length;
+    /// 首屏那种"末尾一段"请求（limit=200、不带 before/from/at）出现了几次。
+    bool isTailQuery(String q) =>
+        q.contains('limit=$kInitialDisplayRows') &&
+        !q.contains('before=') &&
+        !q.contains('from=') &&
+        !q.contains('at=');
+    int tailQueries() =>
+        core.queries.where(isTailQuery).length;
+    int atQueries() =>
+        core.queries.where((String q) => q.contains('at=')).length;
 
+    final int mark = core.queries.length;
     final int tailBefore = tailQueries();
+    // 2026-11-25 热修 H3：连续性失败**先保位**（at= 重锚 + 按 id 落回视口），
+    // 不再一把甩回底部；保位后仍接不上（`_olderAnchorHealed` 一次性）才重载末尾页。
+    await until(tester, () => atQueries() > 0);
+    expect(atQueries(), greaterThan(0),
+        reason: '接不上 ⇒ 第一步是 at= 保位自愈');
     await until(tester, () => tailQueries() > tailBefore);
-    expect(tailQueries(), greaterThan(tailBefore),
-        reason: '接不上 ⇒ 退到确定路径：整窗重载末尾一段');
+    final int atIdx = core.queries.indexWhere(
+        (String q) => q.contains('at='), mark);
+    final int tailIdx = core.queries.indexWhere(isTailQuery, mark);
+    expect(atIdx, greaterThanOrEqualTo(mark));
+    expect(tailIdx, greaterThan(atIdx),
+        reason: '顺序：先保位重锚，再退到重载末尾一段');
     await until(tester, () => feed.newestIndex == core.total - 1);
     // 重载之后：窗口回到末尾一页（随后按"视口外多留一页"裁掉旧侧）
     expect(feed.newestIndex, core.total - 1);

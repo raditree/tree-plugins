@@ -106,6 +106,12 @@ class _MessagePanelState extends State<MessagePanel> {
   /// 更旧的一页正在路上（末尾哨兵的"加载中"与防重入）。
   bool _loadingOlder = false;
 
+  /// 本轮补页是否已经做过一次 **at= 保位自愈**（见 [_loadOlder] 的连续性失败分支）。
+  ///
+  /// 一次性：连续失败说明服务端下标本身就对不上，再重锚也只是原地打转 ⇒ 退到
+  /// 重载末尾页（确定路径）。成功补页 / 整窗作废时复位。
+  bool _olderAnchorHealed = false;
+
   /// 最近一次视口的**最旧**可见全局下标（-1 = 还没量出来；旧侧裁剪的基准）。
   int _visibleOldest = -1;
 
@@ -150,6 +156,9 @@ class _MessagePanelState extends State<MessagePanel> {
 
   /// 消息版本号：消息列表每次结构性变化时递增，驱动 MessageList 滚动到底部
   int _scrollRevision = 0;
+
+  /// 流式增量的右栏详情快照刷新是否已排到帧后（同帧去重，见 msg_chunk 分支）。
+  bool _detailRefreshScheduled = false;
 
   /// 运行状态快照的退避重试定时器（[dispose] 时取消，见 [_syncRunningState]）。
   Timer? _runningStateRetry;
@@ -777,6 +786,7 @@ class _MessagePanelState extends State<MessagePanel> {
     _historyError = '';
     _replayGuard.clear();
     _loadingOlder = false;
+    _olderAnchorHealed = false;
     _visibleOldest = -1;
     // 临时员工的**落盘复查记账**同样是会话粒度：整表作废后重新进视角要能再拉一次
     // （跨会话不保留是硬不变量，别的会话的复查结果不该接着用）。
@@ -1150,6 +1160,17 @@ class _MessagePanelState extends State<MessagePanel> {
     if (_historyLoading) return;
     _visibleOldest = first;
     _scheduleTrim();
+    // **前瞻补页**（2026-11-25 真机症状「滚到一半没法继续滚」）：旧触发点只有
+    // 末尾哨兵进入视口 = 零前瞻，页大小 51 还要经服务端字节预算截短，网络一来回
+    // 用户已经撞上 Clamping 物理的墙。这里在"视口最旧可见行离已加载最旧行不足
+    // 一页"时就提前请求，哨兵触发保留作兜底（[_loadingOlder] 天然防重入）。
+    // 阈值取**严格小于**一页：[_trimFeed] 稳态恰好留"视口 + 一页"（距离 == 半径），
+    // 用 `<=` 会让贴底的每个坐标帧都白启一轮补页（2026-11-25 测试暴露）。
+    if (_feed.hasOlder &&
+        !_loadingOlder &&
+        first - _feed.oldestIndex < kMessageWindowRadius) {
+      unawaited(_loadOlder());
+    }
   }
 
   /// 更旧的一页（`before=` 单链，用户 2026-11-22 路线 2）。
@@ -1184,11 +1205,60 @@ class _MessagePanelState extends State<MessagePanel> {
         messages: messages,
       );
       if (!ok) {
-        // 页与本地窗口接不上（下标漂移）：整窗重载末尾一段（确定性路径）
+        // 页与本地窗口接不上（下标漂移）：先**保位自愈**一次（2026-11-25 真机
+        // 症状「跳动」：直接重载末尾页会把正在往上读的用户一把甩回底部）——
+        // 按当前最旧那条重锚一页、视口按 id 落回原处；这条也失败才退回重载末尾页。
+        // 自愈只做一次（`_olderAnchorHealed`）：反复失败 = 服务端下标对不上，
+        // 再重锚只是 at= 请求空转。
+        final String oldestId = _feed.rows.isEmpty ? '' : _feed.rows.last.message.id;
+        if (oldestId.isNotEmpty && !_olderAnchorHealed) {
+          try {
+            final HistoryPage anchorPage =
+                await ApiService.getConversationHistoryPage(
+              agent.id,
+              sessionId: sessionId,
+              atId: oldestId,
+              limit: _historyPageSize,
+            );
+            final List<ChatMessage> anchorMessages = anchorPage.messages
+                .map(ChatMessage.fromJson)
+                .toList(growable: false);
+            if (mounted &&
+                epoch == _windowEpoch &&
+                sessionId == _currentSessionId &&
+                anchorMessages.isNotEmpty) {
+              setState(() {
+                // resetAround 整窗作废：先把还没封口的在途段摘存，装完页再接回
+                // （与 _clearWindow/_applyTailPage 同一口径，否则正在流式的
+                //  思考/正文/工具卡会被这份"保位"页顶掉）。
+                _captureInFlight();
+                _feed.resetAround(
+                  offset: anchorPage.offset,
+                  total: anchorPage.total,
+                  messages: anchorMessages,
+                );
+                _replayGuard.sealAll(
+                  anchorMessages.map((ChatMessage m) => m.id),
+                );
+                _restoreInFlight(_windowKey);
+                _bottomJump = false;
+                _scrollRevision++;
+                _scrollToMessageId = oldestId;
+                _scrollToRevision++;
+              });
+              _olderAnchorHealed = true;
+              SubagentTranscript.instance.sync(_feed.loadedList);
+              return;
+            }
+          } catch (_) {
+            // 落到底部重载（确定性路径）
+          }
+        }
         unawaited(_reloadTail());
         return;
       }
       _replayGuard.sealAll(messages.map((ChatMessage m) => m.id));
+      _olderAnchorHealed = false;
       setState(() {
         _bottomJump = false;
         _scrollRevision++;
@@ -1487,12 +1557,23 @@ class _MessagePanelState extends State<MessagePanel> {
         );
         return;
       }
-      setState(() {
-        // 窗口里的行交给 [MessageFeed.appendChunk]：阅读模式且这一行在视口下方时
-        // 它会先把增量记进缓冲（冻结尾巴），避免把用户正在读的那一段顶走。
-        if (_feed.appendChunk(id, chunk)) return;
-        detached?.content += chunk;
-      });
+      // R7（流式局部重建）：**不再整面板 setState**——正文原地写进消息对象
+      // （[ChatMessage.appendContent] 递增 contentVersion），气泡 / 思考行各自
+      // 监听它只重画自己这一张卡。一条增量顶起整棵列表重建 = 真机"卡顿"的主因。
+      // 窗口里的行交给 [MessageFeed.appendChunk]：阅读模式且这一行在视口下方时
+      // 它会先把增量记进缓冲（冻结尾巴），避免把用户正在读的那一段顶走。
+      if (!_feed.appendChunk(id, chunk)) {
+        detached?.appendContent(chunk);
+      }
+      // 右栏详情快照原先靠这次 setState 的 build 帧后刷新（见 build 里的
+      // DetailSelection.refresh）；现在没有 build 了，增量帧自己排一次（同帧去重）。
+      if (!_detailRefreshScheduled) {
+        _detailRefreshScheduled = true;
+        WidgetsBinding.instance.addPostFrameCallback((_) {
+          _detailRefreshScheduled = false;
+          if (mounted) DetailSelection.instance.refresh(_feed.loadedList);
+        });
+      }
       // 判据与记账成对：**放行的这一帧**就是"已消费到的高水位"。放在真正写入
       // 之后，保证水位只描述"正文里确实有的内容"。
       _replayGuard.markConsumed(id: id, seq: seq);
@@ -2342,7 +2423,11 @@ class _MessagePanelState extends State<MessagePanel> {
         agentName: agent?.name ?? '',
         sessions: _sessions,
         currentSessionId: _currentSessionId,
-        locked: _modeLocked,
+        // 左栏把这份锁当「正在看临时员工的过程、不许切会话」用（与标题栏
+        // SessionPicker 同一口径，见那里传的 inSubagentView）。
+        // **不能**传 `_modeLocked`——那是"运行模式锁定"（agent 有过消息就为真），
+        // 语义完全不同：误传会让左栏点任何会话都弹"先切回主会话"且切不动（2026-11-25 报告）。
+        locked: _viewSubagentId.isNotEmpty,
         error: _sessionsError,
         select: _handleSelectSession,
         create: _handleCreateSession,

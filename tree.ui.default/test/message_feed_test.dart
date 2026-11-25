@@ -96,6 +96,23 @@ void main() {
       expect(feed.following, isTrue);
       expect(feed.jumpStamp, stamp + 1);
     });
+
+    test('atTailIgnoringBuffer：缓冲非空仍判贴尾（滚回底部该合并，2026-11-25 热修 H4）', () {
+      final MessageFeed feed = feedOf(pageOf(0, 3), total: 3);
+      feed.following = false;
+      feed.appendTail(msg('m3'));
+      feed.appendTail(msg('m4'));
+      expect(feed.atTail, isFalse, reason: '旧判据在缓冲非空时恒假 ⇒ 贴底不合并');
+      expect(feed.atTailIgnoringBuffer, isTrue,
+          reason: '窗口最新端就是会话末尾：滚到底应恢复跟随');
+    });
+
+    test('atTailIgnoringBuffer：定位重锚（窗口不在末尾）不判贴尾', () {
+      final MessageFeed feed = feedOf(pageOf(0, 3), total: 3);
+      feed.resetAround(offset: 40, total: 100, messages: pageOf(40, 3));
+      expect(feed.atTailIgnoringBuffer, isFalse,
+          reason: '中段窗口 pixels=0 不是贴底，不许误恢复跟随');
+    });
   });
 
   group('向上补页（appendOlder）', () {
@@ -206,6 +223,32 @@ void main() {
       expect(feed.byId('a')!.content, '');
       feed.appendChunk('a', 'y');
       expect(feed.byId('a')!.content, 'y', reason: '回到尾部后不再冻结');
+    });
+
+    test('增量走 appendContent：contentVersion 递增（R7 卡片级重建信号）', () {
+      final MessageFeed feed = feedOf(<ChatMessage?>[
+        msg('a', content: ''),
+        msg('b', content: ''),
+      ]);
+      final ChatMessage a = feed.byId('a')!;
+      final ChatMessage b = feed.byId('b')!;
+      int aNotified = 0;
+      int bNotified = 0;
+      a.contentVersion.addListener(() => aNotified++);
+      b.contentVersion.addListener(() => bNotified++);
+      feed.appendChunk('a', '你');
+      expect(a.content, '你');
+      expect(aNotified, 1);
+      expect(bNotified, 0, reason: '只有被写正文的那条该收到通知');
+      // pending 合并进视口时同样走 appendContent（局部 1=a 在视口下方 ⇒ 冻结）
+      feed.following = false;
+      feed.setVisibleFirstLocal(2);
+      feed.appendChunk('a', '好');
+      expect(a.content, '你', reason: '冻结期不落正文');
+      expect(aNotified, 1);
+      feed.setVisibleFirstLocal(1);
+      expect(a.content, '你好');
+      expect(aNotified, 2);
     });
   });
 

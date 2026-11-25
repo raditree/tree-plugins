@@ -254,6 +254,13 @@ class MessageFeed {
   bool get atTail =>
       _buffered.isEmpty && _rows.isNotEmpty && newestIndex >= total - 1;
 
+  /// 窗口是否贴住最新端，**忽略尾巴缓冲**（缓冲里只是还没合并回来的在途新消息）。
+  ///
+  /// 用户滚回底部（`pixels == 0`）时按它判定"该恢复跟随"：若仍用 [atTail]，
+  /// 只要缓冲非空就永远判不贴底 ⇒ 缓冲永不合并、跟随不恢复（2026-11-25 真机报告）。
+  bool get atTailIgnoringBuffer =>
+      _rows.isNotEmpty && newestIndex >= total - 1 - bufferedCount;
+
   /// 尾巴缓冲里积压的新消息条数（阅读模式下角标用）。
   int get bufferedCount => _buffered.length;
 
@@ -417,14 +424,14 @@ class MessageFeed {
     final int local = _rows.indexOf(row);
     if (local < 0) {
       // 尾巴缓冲里的新消息：直接写对象（没有渲染，不会位移）
-      row.message.content += chunk;
+      row.message.appendContent(chunk);
       return true;
     }
     if (!following && _visibleFirstLocal >= 0 && local < _visibleFirstLocal) {
       _pendingChunks[id] = (_pendingChunks[id] ?? '') + chunk;
       return true;
     }
-    row.message.content += chunk;
+    row.message.appendContent(chunk);
     return true;
   }
 
@@ -445,7 +452,7 @@ class MessageFeed {
       final String id = _rows[i].message.id;
       final String? pending = _pendingChunks.remove(id);
       if (pending != null && pending.isNotEmpty) {
-        _rows[i].message.content += pending;
+        _rows[i].message.appendContent(pending);
       }
     }
   }
