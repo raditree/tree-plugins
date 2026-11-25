@@ -13,9 +13,10 @@ import 'support/message_feed_test_utils.dart';
 
 /// F4 折叠组（规格 §3.2/§6 Q4「有就折叠」口径）。
 ///
-/// TC-COLLAPSE-01（用户 2026-11-22 修订为 D3）：100 条混杂消息滚到第 50 条处——
-/// 展开后/收起后，**被点行（控制条）的顶边固定**；组上方（更旧）的内容整体一致位移，
-/// 不许出现零散抖动；收起后所有行回到原位。
+/// TC-COLLAPSE-01（用户 2026-11-25 修订为 D4「钉住向下展开」）：100 条混杂消息滚到
+/// 第 50 条处——展开后/收起后，**控制条的顶边固定**，组员摊在它**下面**（向下增量）；
+/// 组上方（更旧）的内容**零位移**；收起后所有行回到原位。
+/// 另钉一条：内容不足一屏时第一条消息贴顶、往下一条条长（不贴底）。
 final DateTime _base = DateTime(2026, 11, 1, 10);
 
 ChatMessage _text(int i, {bool user = false}) => ChatMessage(
@@ -44,12 +45,14 @@ ChatMessage _thinking(int i) => ChatMessage(
   kind: 'thinking',
 );
 
-/// 渲染树采样：这一趟真被布局过的子项 → 顶边（内容坐标）。
+/// 渲染树采样：这一趟真被布局过的子项 → **屏上纵坐标**（越大越靠下）。
 ///
-/// 与 message_list.dart 的 `_builtTopsFromRenderTree` 同一口径
-/// （`SliverMultiBoxAdaptorParentData.layoutOffset` 实测值，不读 `.size`）。
-/// **反向列表**里局部下标 0 = 最新；下标越大，`layoutOffset` 越大、屏幕上越靠上。
-Map<int, double> _builtTops(WidgetTester tester) {
+/// 反向列表里 `layoutOffset` 是"离最新端多远"，它随**下方**内容增长而整体变大，
+/// 光看它分不清"屏幕上到底动没动"；减掉 `pixels` 之后才是屏上位置
+/// （`pixels - (offset + 高度)`，差一个整屏常数，比较相对值足够）。
+/// `pixels` 必须取 `ScrollPosition.pixels`：子 sliver 的 `constraints.scrollOffset`
+/// 已经扣掉了列表内边距（`SliverPadding` 的 before padding），两种状态扣的不一样多。
+Map<int, double> _screenTops(WidgetTester tester) {
   final RenderObject root = tester.renderObject(find.byType(ListView).first);
   RenderSliverList? found;
   void visit(RenderObject node) {
@@ -67,6 +70,8 @@ Map<int, double> _builtTops(WidgetTester tester) {
     root.visitChildren(visit);
   }
   final RenderSliverList list = found!;
+  final double pixels =
+      tester.state<ScrollableState>(find.byType(Scrollable).first).position.pixels;
   final Map<int, double> out = <int, double>{};
   RenderBox? item = list.firstChild;
   while (item != null) {
@@ -77,7 +82,7 @@ Map<int, double> _builtTops(WidgetTester tester) {
         item.size.height > 0.5 &&
         data is SliverMultiBoxAdaptorParentData &&
         data.index != null) {
-      out[data.index!] = top;
+      out[data.index!] = pixels - (top + item.size.height);
     }
     item = list.childAfter(item);
   }
@@ -104,29 +109,8 @@ Widget _app(
   );
 }
 
-/// 断言：一组行在两次采样之间的位移**完全一致**（没有零散抖动）。
-void _expectUniformShift(
-  Map<int, double> before,
-  Map<int, double> after,
-  Iterable<int> indices,
-  String what,
-) {
-  final List<double> deltas = <double>[];
-  for (final int index in indices) {
-    final double? top = before[index];
-    final double? later = after[index];
-    if (top == null || later == null) continue;
-    deltas.add(later - top);
-  }
-  expect(deltas, isNotEmpty, reason: '$what：没有可比较的已渲染行');
-  for (final double d in deltas) {
-    expect((d - deltas.first).abs(), lessThan(0.01),
-        reason: '$what 的位移不一致（$deltas）：这就是用户看到的"抖/跳"');
-  }
-}
-
 void main() {
-  testWidgets('TC-COLLAPSE-01（D3）：展开/收起后被点行顶边固定、上方整段一致位移', (
+  testWidgets('TC-COLLAPSE-01（D4）：控制条钉住、组员向下展开、上方零位移', (
     WidgetTester tester,
   ) async {
     // 100 条混杂：文本/思考/工具交错；49-57 是目标 run（1 段思考 + 8 次工具调用）
@@ -165,7 +149,7 @@ void main() {
 
     await tester.pumpWidget(_app(slots));
     await tester.pumpAndSettle();
-    // 定位到 m60：折叠行（组首 49）进视口可点，其上方内容在视口里。
+    // 定位到 m60：控制条（挂在组尾）进视口可点，其上方（更旧）内容在视口里。
     await tester.pumpWidget(_app(slots, scrollTo: 'm60', scrollRev: 1));
     await tester.pumpAndSettle();
 
@@ -178,46 +162,113 @@ void main() {
       findsOneWidget,
     );
 
-    // 反向列表：全量 100 条时 local = 99 - global。组 m49..m57 的**最新端** m57
-    // 落在 local 42（控制条挂在那里），最旧端 m49 在 local 50。
-    final Map<int, double> tops0 = _builtTops(tester);
-    final double collapseTop = tops0[42]!;
+    // 反向列表：全量 100 条时 local = 99 - global。组 m49..m57 的**组首**（最新端）
+    // m57 落在 local 42、**组尾**（最旧端）m49 在 local 50。控制条挂在组尾那一格
+    // ⇒ 屏上它就是整组的最上面一行（local 50 的格子顶边）。
+    final Map<int, double> tops0 = _screenTops(tester);
+    final double rowTop0 = tester.getTopLeft(collapseRow).dy;
+    expect(tops0[50], isNotNull, reason: '控制条那一格要已布局');
 
-    // ① 展开
+    // ① 展开：控制条钉住、组员在它**下面**按时间摊开
     await tester.tap(collapseRow);
     await tester.pumpAndSettle();
-    final Map<int, double> tops1 = _builtTops(tester);
-    // D3（用户 2026-11-22）：被点行顶边固定
-    expect((tops1[42]! - collapseTop).abs(), lessThan(0.01),
-        reason: '被点行顶边必须钉住（用户 2026-11-22 D3）');
-    // 反向列表里组员在控制条**上方**（更旧）：展开 = 向上摊开
-    expect(tops1.containsKey(43) && tops1.containsKey(50), isTrue);
-    expect((tops1[43]! - tops1[50]!).abs(), greaterThan(100),
-        reason: '组员从零高度变成摊开：最旧端比最新端高出整组内容');
-    // 更旧的那一段（组尾之后）整体上移**同一个量**；更旧的零散行不许各跳各的
-    _expectUniformShift(
-      tops0,
-      tops1,
-      tops0.keys.where((int i) => i > 50),
-      '组上方',
+    final Map<int, double> tops1 = _screenTops(tester);
+    expect(
+      (tester.getTopLeft(collapseRow).dy - rowTop0).abs(),
+      lessThan(0.01),
+      reason: '控制条顶边必须钉住（用户 2026-11-25：钉住向下展开）',
     );
-    final double aboveShift = tops1[tops0.keys.firstWhere((int i) => i > 50)]! -
-        tops0[tops0.keys.firstWhere((int i) => i > 50)]!;
-    expect(aboveShift, greaterThan(10),
-        reason: 'layoutOffset 口径：向上展开 ⇒ 组上方整段一致增大（位移应一致且非零）');
+    for (int i = 42; i <= 49; i++) {
+      expect(tops1[i], isNotNull, reason: '展开后第 $i 行要摊开');
+      expect(
+        tops1[i]! - tops0[50]!,
+        greaterThan(1),
+        reason: '第 $i 行应摊在控制条**下面**（向下增量，不是往上顶）',
+      );
+    }
+    expect(
+      tops1[42]! - tops1[49]!,
+      greaterThan(100),
+      reason: '组首（最新）在最下面、组尾（最旧）紧贴控制条：组员从上往下按时间顺序',
+    );
+    // ② 组上方（更旧，local > 50）**零位移**（TC-COLLAPSE-01）
+    final List<int> above = tops0.keys.where((int i) => i > 50).toList();
+    expect(above.length, greaterThan(2), reason: '视口里要有几行"组上方"内容可比');
+    for (final int i in above) {
+      final double? later = tops1[i];
+      if (later == null) continue;
+      expect(
+        (later - tops0[i]!).abs(),
+        lessThan(0.01),
+        reason: '组上方第 $i 行位移了：上方必须零位移',
+      );
+    }
     expect(find.textContaining('点击收起 ›'), findsOneWidget);
 
-    // ② 收起：所有行回到展开前的位置（同一段内容零漂移）
+    // ③ 收起：所有行回到展开前的位置（同一段内容零漂移）
     await tester.tap(collapseRow);
     await tester.pumpAndSettle();
-    final Map<int, double> tops2 = _builtTops(tester);
+    final Map<int, double> tops2 = _screenTops(tester);
     for (final int index in tops0.keys) {
       final double? later = tops2[index];
       if (later == null) continue;
       expect((later - tops0[index]!).abs(), lessThan(0.01),
           reason: '收起后第 $index 行没回到原位（累计漂移）');
     }
+    expect(
+      (tester.getTopLeft(collapseRow).dy - rowTop0).abs(),
+      lessThan(0.01),
+      reason: '收起后控制条也要回到原位',
+    );
     expect(find.textContaining('折叠 8 次工具调用'), findsOneWidget);
+  });
+
+  testWidgets('内容不足一屏：第一条消息钉在顶部、往下一条条长', (
+    WidgetTester tester,
+  ) async {
+    final List<ChatMessage?> slots = <ChatMessage?>[_text(0, user: true)];
+    await tester.pumpWidget(_app(slots));
+    await tester.pumpAndSettle();
+
+    final Rect panel = tester.getRect(find.byType(MessageList));
+    final double firstTop = tester.getTopLeft(find.text('正文消息 0')).dy;
+    // 反向列表默认贴底 ⇒ 只有一条消息时它会蹲在最下面；这里必须贴着顶部
+    expect(firstTop - panel.top, lessThan(60),
+        reason: '第一条消息要被钉在对话页顶部（用户 2026-11-25）');
+    expect(panel.bottom - firstTop, greaterThan(200),
+        reason: '空白留在下方，不许把内容推到页底');
+    expect(tester.getRect(find.byType(ListView)).height,
+        lessThan(panel.height - 100),
+        reason: '列表外框要为"内容不够一屏"缩一段（底部空白）');
+
+    // 再来一条：第一条不位移，第二条长在它**下面**
+    slots.add(_text(1));
+    await tester.pumpWidget(_app(slots, revision: 2));
+    await tester.pumpAndSettle();
+    expect(
+      (tester.getTopLeft(find.text('正文消息 0')).dy - firstTop).abs(),
+      lessThan(0.01),
+      reason: '已有内容不许被顶走（向下增量）',
+    );
+    expect(
+      tester.getTopLeft(find.textContaining('正文消息 1', findRichText: true)).dy,
+      greaterThan(firstTop),
+      reason: '新消息要长在下面',
+    );
+
+    // 长到超过一屏后回到正常滚动：不再补空白
+    for (int i = 2; i <= 30; i++) {
+      slots.add(_text(i));
+    }
+    await tester.pumpWidget(_app(slots, revision: 3));
+    await tester.pumpAndSettle();
+    final ScrollableState scrollable =
+        tester.state(find.byType(Scrollable).first);
+    expect(scrollable.position.maxScrollExtent, greaterThan(0),
+        reason: '内容够长 → 恢复可滚动');
+    expect(tester.getRect(find.byType(ListView)).height,
+        moreOrLessEquals(panel.height, epsilon: 0.5),
+        reason: '够长之后不再补空白（列表回到满高）');
   });
 
   testWidgets('跑着的工具不折叠；完成即折叠', (WidgetTester tester) async {

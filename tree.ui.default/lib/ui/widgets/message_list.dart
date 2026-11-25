@@ -192,6 +192,14 @@ const int kMaxExpandedRuns = 2;
 /// agent 工作期间，底部**这么多张**工具/思考卡片豁免折叠。
 const int kWorkingTailExempt = 5;
 
+/// 列表内边距（下拉时留白；首/末各 12 也计入"内容够不够一屏"的实测里）。
+const EdgeInsets _listPadding = EdgeInsets.only(
+  left: 16,
+  right: 24,
+  top: 12,
+  bottom: 12,
+);
+
 /// 反向列表的滚动控制器。
 ///
 /// 只做两件事：
@@ -326,6 +334,12 @@ class _MessageListViewState extends State<_MessageListView> {
   /// 行高度实测（消息 id → px）：拖滑块落点估算与"顶部定位"用。
   final Map<String, double> _measuredHeights = <String, double>{};
 
+  /// 列表外框高度（`LayoutBuilder` 每帧写；量"内容够不够一屏"用）。
+  double _outerHeight = 0;
+
+  /// 内容比视口短时，列表下方补的空白高度（钉住顶部、向下长，见 `_updateBottomFill`）。
+  double _bottomFill = 0;
+
   /// 上一帧的"回到尾部"标记（didUpdateWidget 据此跳底）。
   ///
   /// 只有 [MessageFeed.jumpStamp] 触发跳底；`resetAround`（定位重锚）不改它，
@@ -415,6 +429,7 @@ class _MessageListViewState extends State<_MessageListView> {
       }
     }
     _measureBuiltHeights();
+    _updateBottomFill();
     if (_feed.isEmpty) {
       _builtFirst = -1;
       _builtLast = -1;
@@ -571,6 +586,46 @@ class _MessageListViewState extends State<_MessageListView> {
       item = list.childAfter(item);
     }
     return null;
+  }
+
+  /// 「内容不够一屏」时补的底部空白：让第一条消息钉在对话页顶部、向下增量。
+  ///
+  /// 反向列表的宿命是**内容贴底**——会话里只有一两条消息时，那一条会蹲在
+  /// 对话页最下面（用户 2026-11-25：「第一个消息应该在顶部，向下增量」）。
+  /// 这里只在列表**外面**缩掉一段（不动滚动模型、不动 `pixels`）：
+  /// 补多少 = 外框高 − (实测内容高 + 内边距)，够长时补 0。
+  void _updateBottomFill() {
+    if (!mounted) return;
+    final ScrollPosition? pos =
+        _controller.hasClients ? _controller.position : null;
+    if (pos == null || _feed.isEmpty || _outerHeight <= 0) {
+      _setBottomFill(0);
+      return;
+    }
+    // 能滚 ⇒ 内容一定超过一屏（补空白只会让 maxScrollExtent 变小），直接清零。
+    if (pos.maxScrollExtent > 0.5) {
+      _setBottomFill(0);
+      return;
+    }
+    final RenderSliverList? list = _sliverListFromRenderTree();
+    if (list == null || !list.attached) return;
+    double extent = 0;
+    RenderBox? item = list.firstChild;
+    while (item != null) {
+      final double? at = list.childScrollOffset(item);
+      if (at != null) extent = math.max(extent, at + item.size.height);
+      item = list.childAfter(item);
+    }
+    if (extent <= 0) return;
+    final double pad = _listPadding.vertical;
+    _setBottomFill(math.max(0, _outerHeight - (extent + pad)));
+  }
+
+  void _setBottomFill(double value) {
+    final double next = value < 0.5 ? 0 : value;
+    if ((next - _bottomFill).abs() < 0.5) return;
+    if (!mounted) return;
+    setState(() => _bottomFill = next);
   }
 
   /// 帧后量已构建行的高度（供落点估算）。
@@ -784,7 +839,7 @@ class _MessageListViewState extends State<_MessageListView> {
   /// 点开/收起折叠组：按实测锚点补一次滚动位置，保证**上方内容零位移**
   /// （TC-COLLAPSE-01）。
   void _toggleRun(_RunInfo run) {
-    _armAnchor(run.head);
+    _armAnchor(run.tail);
     setState(() {
       final int at = _expandedAnchorIds.indexOf(run.runId);
       if (run.collapsed) {
@@ -799,15 +854,21 @@ class _MessageListViewState extends State<_MessageListView> {
     _publishExpandedRuns();
   }
 
-  /// 布防：记下"被点行**更旧侧**第一行"的当前位置。
-  void _armAnchor(int head) {
+  /// 布防：记下"控制条（挂在组尾那一格）**更旧侧**第一行"的当前位置。
+  ///
+  /// 控制条本身在组尾卡片**前面**，它的屏上顶边 = 组尾那一格的顶边；组尾那一格的
+  /// `layoutOffset` 又只随"它下面的组员"变化，所以量**它更旧侧那一行**（下标
+  /// `tail + 1`）的偏移增量最稳：那一行的增量 = 整组高度增量 = 控制条以下长出来的
+  /// 全部高度，补偿掉就等价于"控制条钉住、上方零位移"。
+  void _armAnchor(int tail) {
     if (!_controller.hasClients) return;
-    int renderIndex = head + 1 + _cardCount;
+    int renderIndex = tail + 1 + _cardCount;
     double? at = _childOffset(renderIndex);
-    // 更旧侧那一行没布局：退而取视口里任意一行（它的偏移同样随组高变化）
+    // 更旧侧那一行没布局（组正好卡在已构建区间的顶端）：退而取更旧侧任意一行——
+    // 它们的偏移增量与控制条上方那一段完全同量；**不能**退进组内，组员的增量
+    // 只是"它下面那几个组员"的高度，补不全。
     if (at == null) {
-      for (int i = 0; i < _feed.rows.length && at == null; i++) {
-        if (i == head) continue;
+      for (int i = tail + 1; i < _feed.rows.length && at == null; i++) {
         at = _childOffset(i + _cardCount);
         if (at != null) renderIndex = i + _cardCount;
       }
@@ -957,19 +1018,24 @@ class _MessageListViewState extends State<_MessageListView> {
           // 与自绘滑块的几何同屏会互相打架。
           child: ScrollConfiguration(
             behavior: ScrollConfiguration.of(context).copyWith(scrollbars: false),
-            child: ListView.builder(
-              key: _listKey,
-              controller: _controller,
-              // **反向布局**：pixels 0 = 最新消息那一端（用户 2026-11-22 拍板路线 2）。
-              reverse: true,
-              padding: const EdgeInsets.only(
-                left: 16,
-                right: 24,
-                top: 12,
-                bottom: 12,
-              ),
-              itemCount: count,
-              itemBuilder: _buildItem,
+            child: LayoutBuilder(
+              builder: (BuildContext context, BoxConstraints constraints) {
+                _outerHeight = constraints.maxHeight;
+                return Padding(
+                  // 内容比视口短时**不贴底**：在列表外面留出这段空白，第一条消息
+                  // 就钉在对话页顶部、往后一条条向下长（用户 2026-11-25）。
+                  padding: EdgeInsets.only(bottom: _bottomFill),
+                  child: ListView.builder(
+                    key: _listKey,
+                    controller: _controller,
+                    // **反向布局**：pixels 0 = 最新消息那一端（用户 2026-11-22 拍板路线 2）。
+                    reverse: true,
+                    padding: _listPadding,
+                    itemCount: count,
+                    itemBuilder: _buildItem,
+                  ),
+                );
+              },
             ),
           ),
         ),
@@ -1024,11 +1090,18 @@ class _MessageListViewState extends State<_MessageListView> {
         (message.kind == 'tool' || message.kind == 'thinking')
             ? _runAt(local)
             : null;
-    if (run != null && run.collapsed && local != run.head) {
+    // 折叠行挂在组的**组尾**（`tail` = 时间上最旧的那条）：
+    // 反向列表里下标越大屏幕越靠上，所以组尾这一格就是整组屏上位置的顶端——
+    // 折叠行钉在这里，展开时新增的组员排在它**下面**（下标更小 = 更靠下），
+    // 即「钉住、向下展开」（用户 2026-11-25：「应钉住向下展开，上方零位移」；
+    // 规格 §3.2.2「折叠行以下方内容增长为唯一效果」）。
+    if (run != null && run.collapsed && local != run.tail) {
       return const SizedBox.shrink();
     }
     final Widget card = _buildMessageCard(context, local, message);
-    if (run == null || (!run.collapsed && local != run.head)) return card;
+    if (run == null || (!run.collapsed && local != run.tail)) return card;
+    // 控制条在前、组尾的卡片在后 ⇒ 屏上顺序「控制条 → 组尾卡片 → … → 组首卡片」，
+    // 展开的高度增量全在控制条**下方**（上方零位移由 `_armAnchor` 保）。
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: <Widget>[
