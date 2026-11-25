@@ -14,8 +14,12 @@ import 'tool_surface.dart';
 /// 连接策略与核心旧实现一致：启动 / 首次委派时全量补齐；注册时只连它自己；
 /// 连接失败按 [connectRetryDelay] 退避，避免死服务在每次 GET 时被反复拉起。
 class McpService {
-  McpService({McpConfigStore? store, this.connector, this.log})
-    : store = store ?? McpConfigStore(log: log);
+  McpService({
+    McpConfigStore? store,
+    this.connector,
+    this.log,
+    this.retryBaseDelay = connectRetryDelay,
+  }) : store = store ?? McpConfigStore(log: log);
 
   final McpConfigStore store;
 
@@ -23,6 +27,9 @@ class McpService {
   final Future<McpProtocolClient> Function(McpServerConfig config)? connector;
 
   final void Function(String message)? log;
+
+  /// 后台重试的**首次**延迟（单测把它压到毫秒级；生产用 [connectRetryDelay]）。
+  final Duration retryBaseDelay;
 
   /// 已连接的客户端（工具贡献 / 上下文工具直接读它）。
   final Map<String, McpProtocolClient> clients = <String, McpProtocolClient>{};
@@ -34,8 +41,24 @@ class McpService {
       <String, Future<McpProtocolClient?>>{};
   final Map<String, DateTime> _lastAttemptAt = <String, DateTime>{};
 
-  /// 连接失败后的重试退避窗口（注册/显式改动不受限，失败才产生）。
+  /// 失败后的**后台重试**定时器（服务名 → 定时器）。
+  ///
+  /// 为什么要有它：连接只由三处触发（启动、`GET /api/mcp/services`、`tools/call`）。
+  /// 现场是 `npx -y mcp-remote ...` 这类慢启动服务——插件启动时连一次失败（超时 /
+  /// 网络抖动），而用户没打开 MCP 配置页、也没调 MCP 工具，于是**再没人尝试连接**：
+  /// agent 的工具表里就一直缺这家服务的工具，看上去像"插件功能坏了"。
+  final Map<String, Timer> _retryTimers = <String, Timer>{};
+
+  /// 连续失败次数（成功或显式改动即清零）：只用于退避，不作为"放弃"依据。
+  final Map<String, int> _failures = <String, int>{};
+
+  bool _closed = false;
+
+  /// 连接失败后的首次重试延迟（之后按 2 倍退避，封顶 [retryMaxDelay]）。
   static const Duration connectRetryDelay = Duration(seconds: 30);
+
+  /// 后台重试的退避上限。
+  static const Duration retryMaxDelay = Duration(minutes: 5);
 
   /// HTTP 传输的限制文案（集中一处，README、GET errors、工具报错同源）。
   static const String httpUnsupported =
@@ -61,6 +84,8 @@ class McpService {
     }
     errors.clear();
     _lastAttemptAt.clear();
+    _failures.clear();
+    _cancelRetries();
   }
 
   /// 让连接缓存与当前配置对齐：删除/禁用即断开；启用且未连接的补齐。
@@ -82,6 +107,8 @@ class McpService {
       if (config.enabled) continue;
       await _disconnect(config.name);
       errors.remove(config.name);
+      _failures.remove(config.name);
+      _retryTimers.remove(config.name)?.cancel();
     }
     await Future.wait(<Future<void>>[
       for (final McpServerConfig config in configs)
@@ -91,6 +118,7 @@ class McpService {
 
   /// 懒连接**只连这一家**（已连直接返回；同名并发去重；失败带退避）。
   Future<McpProtocolClient?> ensureConnected(String name) async {
+    if (_closed) return null;
     final McpServerConfig? config = store.server(name);
     if (config == null) return null;
     if (!config.enabled) return null;
@@ -130,6 +158,8 @@ class McpService {
       clients[config.name] = client;
       errors.remove(config.name);
       _lastAttemptAt.remove(config.name);
+      _failures.remove(config.name);
+      _retryTimers.remove(config.name)?.cancel();
       log?.call('MCP 服务 ${config.name} 就绪（${client.tools.length} 个工具）');
       return client;
     } catch (error) {
@@ -137,8 +167,44 @@ class McpService {
       _lastAttemptAt[config.name] = DateTime.now();
       log?.call('MCP 服务 ${config.name} 不可用：$error');
       await _disconnect(config.name);
+      _scheduleRetry(config.name);
       return null;
     }
+  }
+
+  /// 失败后排一次后台重试（指数退避，封顶 [retryMaxDelay]；关闭/停用即取消）。
+  ///
+  /// 后台重试不受 [connectRetryDelay] 的"跳过窗口"约束——它自己就是窗口：
+  /// 到点时清掉 `_lastAttemptAt` 再连，否则 `ensureConnected` 会以为还在退避期。
+  void _scheduleRetry(String name) {
+    if (_closed) return;
+    final McpServerConfig? config = store.server(name);
+    if (config == null || !config.enabled) return;
+    final int failures = (_failures[name] ?? 0) + 1;
+    _failures[name] = failures;
+    // 30s → 60s → 120s → 240s → 300s（封顶）：坏配置不该每 30s 就去拉一个进程。
+    final int factor = 1 << (failures - 1).clamp(0, 4);
+    final Duration raw = retryBaseDelay * factor;
+    final Duration delay = raw > retryMaxDelay ? retryMaxDelay : raw;
+    _retryTimers.remove(name)?.cancel();
+    _retryTimers[name] = Timer(delay, () {
+      _retryTimers.remove(name);
+      if (_closed) return;
+      final McpServerConfig? current = store.server(name);
+      if (current == null || !current.enabled) return;
+      _lastAttemptAt.remove(name);
+      log?.call('MCP 服务 $name 后台重试（第 $failures 次失败后）');
+      unawaited(ensureConnected(name).then((_) {}));
+    });
+    log?.call('MCP 服务 $name 将在 ${delay.inSeconds}s 后自动重试');
+  }
+
+  /// 取消全部后台重试（关闭 / 换数据根用）。
+  void _cancelRetries() {
+    for (final Timer timer in _retryTimers.values) {
+      timer.cancel();
+    }
+    _retryTimers.clear();
   }
 
   /// 注册（或覆盖）一个服务；返回 `{success, service, tools}` 或 `{error}`。
@@ -158,6 +224,8 @@ class McpService {
     await _disconnect(config.name);
     errors.remove(config.name);
     _lastAttemptAt.remove(config.name);
+    _failures.remove(config.name);
+    _retryTimers.remove(config.name)?.cancel();
     if (config.enabled) await ensureConnected(config.name);
     final McpProtocolClient? client = clients[config.name];
     return <String, dynamic>{
@@ -191,6 +259,8 @@ class McpService {
     await _disconnect(name);
     errors.remove(name);
     _lastAttemptAt.remove(name);
+    _failures.remove(name);
+    _retryTimers.remove(name)?.cancel();
     return <String, dynamic>{'success': true, 'name': name};
   }
 
@@ -230,6 +300,8 @@ class McpService {
 
   /// 关闭全部连接（幂等）。
   Future<void> close() async {
+    _closed = true;
+    _cancelRetries();
     for (final String name in clients.keys.toList(growable: false)) {
       await _disconnect(name);
     }

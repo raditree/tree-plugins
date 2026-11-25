@@ -8,6 +8,7 @@
 //   GET/POST /api/mcp/services、DELETE /api/mcp/services/{name}
 // 路由经 `system.collect.api.routes` 申报，请求由核心转成 `api/delegate`；
 // 配置落 `<数据根>/config/mcp.yaml`（数据根来自委派信封的 data_dir）。
+import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 
@@ -18,7 +19,7 @@ import '../_kit/plugin_kit.dart';
 
 const String kPluginId = 'mcp';
 const String kDisplayName = 'MCP 协议客户端';
-const String kVersion = '0.4.0';
+const String kVersion = '0.4.1';
 const String kCollectStation = 'plugin.tree.agent.collect.tools';
 const String kMetaTool = 'mcp';
 const String kResourcesTool = 'mcp_resources';
@@ -50,8 +51,9 @@ PluginKitServer buildServer({bool exitOnShutdown = true}) => PluginKitServer(
 Future<void> _onReady(PluginKitServer server) async {
   _service = McpService(log: server.channel.log);
   _context = McpContextManager(_service.clients);
-  // 启动时能拿到数据根就先把 config/mcp.yaml 也连上，保证首轮工具表不缺项；
-  // 拿不到（核心未注入 TREE_DATA_ROOT）则延迟到第一次委派请求，见 README「限制」。
+  // 启动时能拿到数据根就先把 config/mcp.yaml 也连上，保证首轮工具表不缺项。
+  // 核心**无头插件也注入** `TREE_DATA_ROOT`（与 UI 插件同口径）；拿不到时
+  // 才退回"延迟到第一次委派请求"的老路径（见 README「限制」）。
   final String dataRoot =
       (Platform.environment['TREE_DATA_ROOT'] ??
               Platform.environment['TREE_HOME'] ??
@@ -68,7 +70,36 @@ Future<void> _onReady(PluginKitServer server) async {
   }
   // 保持旧插件的环境变量入口：JSON 数组，同名时文件配置优先。
   _service.loadEnvServers(Platform.environment['TREE_MCP_SERVERS'] ?? '');
-  await _service.syncConnections();
+  // **先订收集站、再连服务**：连接要起子进程 + 远端握手（几十秒量级），
+  // 串在"上线"之前会把工具表订阅推到核心的启动窗口之后，这段时间里 agent 的
+  // 工具表只有内置项。订阅是毫秒级，先做完；连接结果由后台补齐（连上后下一次
+  // 采集就能带回这家服务的工具）。
+  try {
+    final Map<String, dynamic> result = await server.channel.request(
+      M.stationSubscribe,
+      <String, dynamic>{'station_id': kCollectStation},
+    );
+    server.channel.log(
+      '订阅 tree.agent 收集站：${result['ok'] == true ? '成功' : result['error']}',
+    );
+  } catch (error) {
+    server.channel.log('订阅收集站失败：$error');
+  }
+  server.channel.log(
+    '已上线：v$kVersion（MCP 客户端；已申报 ${kDeclaredRoutes.length} 条委派路由）',
+  );
+  // 连接放到后台：失败会进 `errors` 并按退避自动重试（见 McpService）。
+  unawaited(_connectAll(server));
+}
+
+/// 启动期的全量连接（后台执行；结果只进日志与 `errors`，不阻塞上线）。
+Future<void> _connectAll(PluginKitServer server) async {
+  try {
+    await _service.syncConnections();
+  } catch (error) {
+    server.channel.log('MCP 连接补齐失败：$error');
+    return;
+  }
   for (final McpServerConfig config in _service.servers()) {
     final McpProtocolClient? client = _service.clients[config.name];
     if (client != null && !client.isClosed) {
@@ -82,20 +113,6 @@ Future<void> _onReady(PluginKitServer server) async {
         'MCP 服务 ${config.name} 不可用：${_service.errorOf(config.name)}',
       );
     }
-  }
-  server.channel.log(
-    '已上线：v$kVersion（MCP 客户端；已申报 ${kDeclaredRoutes.length} 条委派路由）',
-  );
-  try {
-    final Map<String, dynamic> result = await server.channel.request(
-      M.stationSubscribe,
-      <String, dynamic>{'station_id': kCollectStation},
-    );
-    server.channel.log(
-      '订阅 tree.agent 收集站：${result['ok'] == true ? '成功' : result['error']}',
-    );
-  } catch (error) {
-    server.channel.log('订阅收集站失败：$error');
   }
 }
 

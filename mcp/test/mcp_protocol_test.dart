@@ -113,6 +113,55 @@ void main() {
     expect(result.text, contains('A'));
   });
 
+  test('握手超时：失败原因带子进程 stderr（不是只有一句 TimeoutException）', () async {
+    // 现场回归：`npx -y mcp-remote <url>` 起得来但不回 initialize 时，旧实现
+    // 只留 `TimeoutException after 0:00:20`——子进程 stderr 里的真实原因
+    // （命令找不到 / 401 / OAuth 失败）全被丢掉，排查只能手工复现。
+    final String script = p.join(
+      Directory.current.path,
+      'test',
+      'fixtures',
+      'silent_mcp_server.dart',
+    );
+    Object? failure;
+    try {
+      await McpProtocolClient.connect(
+        McpServerConfig(
+          name: 'silent',
+          command: Platform.resolvedExecutable,
+          args: <String>[script],
+        ),
+        timeout: const Duration(milliseconds: 400),
+      );
+    } catch (error) {
+      failure = error;
+    }
+    expect(failure, isNotNull, reason: '一直不回 initialize ⇒ 必须失败，不能挂住');
+    final String text = '$failure';
+    expect(text, contains('silent'));
+    expect(text, contains('没有完成握手'), reason: '要说清是"超时"而不是某个协议错');
+    expect(text, contains('BOOM'), reason: '子进程 stderr 尾巴必须带上');
+    expect(text, contains('假 401'));
+  });
+
+  test('握手窗口：默认 60s；TREE_MCP_HANDSHAKE_TIMEOUT_MS 可覆盖，非法值退回默认', () {
+    expect(mcpHandshakeTimeoutOf(<String, String>{}), kMcpHandshakeTimeout);
+    expect(kMcpHandshakeTimeout, const Duration(seconds: 60));
+    expect(
+      mcpHandshakeTimeoutOf(<String, String>{kHandshakeTimeoutEnv: '1500'}),
+      const Duration(milliseconds: 1500),
+    );
+    // 写错的部署变量不该让 MCP 整个不可用：非数字 / ≤0 一律退回默认。
+    expect(
+      mcpHandshakeTimeoutOf(<String, String>{kHandshakeTimeoutEnv: 'abc'}),
+      kMcpHandshakeTimeout,
+    );
+    expect(
+      mcpHandshakeTimeoutOf(<String, String>{kHandshakeTimeoutEnv: '0'}),
+      kMcpHandshakeTimeout,
+    );
+  });
+
   test('上下文管理：按 agent 选择资源/提示词，build 渲染文本', () async {
     final McpContextManager manager = McpContextManager(
       <String, McpProtocolClient>{'fake': client},

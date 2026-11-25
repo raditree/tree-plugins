@@ -9,7 +9,29 @@ import 'methods.dart';
 const String kMcpProtocolVersion = '2025-06-18';
 
 /// 建连握手窗口：进程起得来但一直不回 `initialize` 时不无限等待。
-const Duration kMcpHandshakeTimeout = Duration(seconds: 20);
+///
+/// **为什么是 60s 而不是 20s**（2026-11-25 现场回归）：一次握手要盖住「起子进程 +
+/// npm/npx 解析 + 远端 OAuth 发现 + initialize + 三轮 */*list 分页」。实测
+/// `npx -y mcp-remote https://search.parallel.ai/mcp` 在**同一台机器**上第一次
+/// 8s、第二次 10s、核心目录做 cwd 时 14s，冷缓存还能更久——20s 上界正好卡在
+/// 分布尾部，于是"偶发"其实是"经常"。超时不再是灾难（见 [McpService] 的失败
+/// 后台重试），但把上界放在分布尾部之外才是对的做法。
+///
+/// 需要更紧/更宽的口径时用 `TREE_MCP_HANDSHAKE_TIMEOUT_MS` 覆盖（部署/调试用）。
+const Duration kMcpHandshakeTimeout = Duration(seconds: 60);
+
+/// 握手超时的环境变量名（毫秒）。
+const String kHandshakeTimeoutEnv = 'TREE_MCP_HANDSHAKE_TIMEOUT_MS';
+
+/// 解析握手窗口：环境变量给了正数毫秒就用它，否则用 [kMcpHandshakeTimeout]。
+///
+/// 非法值（非数字 / ≤0）按下限处理而不是报错：一个写错的部署变量不该让 MCP
+/// 整个不可用；日志由调用方决定是否记。
+Duration mcpHandshakeTimeoutOf(Map<String, String> env) {
+  final int? ms = int.tryParse((env[kHandshakeTimeoutEnv] ?? '').trim());
+  if (ms == null || ms <= 0) return kMcpHandshakeTimeout;
+  return Duration(milliseconds: ms);
+}
 
 class McpException implements Exception {
   McpException(this.message);
@@ -224,10 +246,17 @@ class McpProtocolClient {
   final List<String> logMessages = <String>[];
 
   /// 启动服务、握手并完成首轮自发现。
-  static Future<McpProtocolClient> connect(McpServerConfig config) async {
+  ///
+  /// [timeout] 是**整个建连**（起进程 → initialize → 首轮自发现）的上界；不给时
+  /// 取 [mcpHandshakeTimeoutOf]（`TREE_MCP_HANDSHAKE_TIMEOUT_MS` 可覆盖）。
+  static Future<McpProtocolClient> connect(
+    McpServerConfig config, {
+    Duration? timeout,
+  }) async {
     if (config.command.trim().isEmpty) {
       throw McpException('MCP 服务 ${config.name} 未配置 command');
     }
+    final Duration budget = timeout ?? mcpHandshakeTimeoutOf(Platform.environment);
     final Process process;
     try {
       process = await Process.start(
@@ -240,15 +269,49 @@ class McpProtocolClient {
       throw McpException('启动 MCP 服务 ${config.name} 失败：$error');
     }
     final McpProtocolClient client = McpProtocolClient._(config, process);
+    bool timedOut = false;
+    // 进程起得来却一直不回 initialize 时，不能让一次注册 / 列表把委派队列
+    // 永远挂住：握手有界，超时即关进程。
+    //
+    // **不用 `Future.timeout`**：它只让调用方不再等，`_initialize()` 还在后台跑，
+    // 关闭之后那些 `await` 会把异常抛成"未捕获"——日志里只剩一句没有上下文的
+    // 报错，真正的原因（子进程 stderr）反而看不到。这里到点先**关进程**，让在途
+    // 请求以"已关闭"立刻失败，再统一翻译成可读错误。
+    final Timer watchdog = Timer(budget, () {
+      timedOut = true;
+      unawaited(client.close());
+    });
     try {
-      // 进程起得来却一直不回 initialize 时，不能让一次注册 / 列表把委派队列
-      // 永远挂住：握手有界（20s），超时即关进程并回可读错误。
-      await client._initialize().timeout(kMcpHandshakeTimeout);
+      await client._initialize();
     } catch (error) {
+      // 关之前先把 stderr 尾巴取出来：子进程的报错（"npx 不是内部或外部命令"、
+      // 远端 401、OAuth 失败……）是唯一能解释这次失败的东西，丢了就只剩
+      // "TimeoutException"，排查只能靠手工复现。
+      final String tail = _stderrTailOf(client);
       await client.close();
-      rethrow;
+      throw McpException(
+        'MCP 服务 ${config.name} 连接失败：'
+        '${timedOut ? '${budget.inSeconds}s 内没有完成握手与工具自发现' : '$error'}'
+        '${tail.isEmpty ? '' : '\n子进程 stderr（末段）：\n$tail'}',
+      );
+    } finally {
+      watchdog.cancel();
     }
     return client;
+  }
+
+  /// 子进程 stderr 的末段（最多 [lines] 行），用作失败原因里的诊断信息。
+  static String _stderrTailOf(McpProtocolClient client, {int lines = 20}) {
+    final List<String> all = client.stderrTail
+        .split('\n')
+        .map((String line) => line.trimRight())
+        .where((String line) => line.trim().isNotEmpty)
+        .toList(growable: false);
+    if (all.isEmpty) return '';
+    final List<String> tail = all.length <= lines
+        ? all
+        : all.sublist(all.length - lines);
+    return tail.join('\n');
   }
 
   bool get isClosed => _closed;

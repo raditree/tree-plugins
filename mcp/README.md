@@ -71,9 +71,11 @@ servers:
 - **stdio**：`command / args / env`；**http**：`url / headers`。`transport` 缺省为
   `stdio`（老配置逐字兼容）。
 - 启动时若环境里有 `TREE_DATA_ROOT`（兼容旧键 `TREE_HOME`），先绑定数据根并连接
-  `config/mcp.yaml` 里的服务；
-  没有该变量时，文件配置在**第一次 `/api/mcp/services` 请求**（UI 打开 MCP 配置页）
-  时按信封 `data_dir` 延迟加载。此前首轮工具表只含 `TREE_MCP_SERVERS` 的服务。
+  `config/mcp.yaml` 里的服务；核心对无头插件也注入该变量（见核心插件 README
+  不变量 36），所以正常安装下走的就是这条路径。
+  没有该变量时（老核心），文件配置在**第一次 `/api/mcp/services` 请求**（UI 打开
+  MCP 配置页）时按信封 `data_dir` 延迟加载。此前首轮工具表只含
+  `TREE_MCP_SERVERS` 的服务。
 - `TREE_MCP_SERVERS`（JSON 数组，旧插件入口）继续支持，启动时读取：
   `[{"name":"files","command":"npx","args":["-y","pkg"]}]`。同名时**文件配置优先**；
   环境变量注入项不能通过 `DELETE` 删除（请改环境变量）。
@@ -91,9 +93,15 @@ servers:
 ## 限制
 
 - Streamable HTTP/SSE 连接未搬（字段已保留，便于后续补齐；见上节）。
-- 没有核心的 MCP 心跳判活；为保证委派不悬挂，`initialize` 握手有 20s 上界。
-- 拿不到 `TREE_DATA_ROOT` 时，`config/mcp.yaml` 的加载会推迟到第一次 REST 请求
-  （首次启动后、UI 打开配置页前的工具表可能缺这些服务）。
+- 没有核心的 MCP 心跳判活；为保证委派不悬挂，**整个建连**（起进程 → initialize
+  → 首轮自发现）有 60s 上界（`TREE_MCP_HANDSHAKE_TIMEOUT_MS` 可覆盖）。超时/失败
+  的可读错误里带子进程 stderr 末段——诊断只靠这一份。
+- 连接失败会按 30s→60s→…→5min 退避**自动重试**（插件关闭 / 服务停用即取消），
+  不再依赖"用户打开 MCP 配置页"这个外部触发。
+- 启动时的连接放在**收集站订阅之后**（后台进行）：订阅是毫秒级，连接是几十秒级，
+  串在一起会把首轮工具表推到核心启动窗口之后。
+- `TREE_DATA_ROOT` 由核心对**无头插件也注入**（与 UI 插件同口径）；真拿不到时
+  （老核心）才会把 `config/mcp.yaml` 的加载推迟到第一次 REST 请求。
 - 本插件只承接三条 REST 与配置；核心 MCP 库文件的删除/领域门禁是 A 任务，
   不在本插件内完成。插件不 import 核心包（tree_core / tree_protocol）。
 - UI 面板的 `needs_confirmation` 信任确认字段本插件不回（旧核心路由同样不回）。
