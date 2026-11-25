@@ -19,7 +19,7 @@ import '../_kit/plugin_kit.dart';
 
 const String kPluginId = 'mcp';
 const String kDisplayName = 'MCP 协议客户端';
-const String kVersion = '0.4.1';
+const String kVersion = '0.4.2';
 const String kCollectStation = 'plugin.tree.agent.collect.tools';
 const String kMetaTool = 'mcp';
 const String kResourcesTool = 'mcp_resources';
@@ -72,24 +72,53 @@ Future<void> _onReady(PluginKitServer server) async {
   _service.loadEnvServers(Platform.environment['TREE_MCP_SERVERS'] ?? '');
   // **先订收集站、再连服务**：连接要起子进程 + 远端握手（几十秒量级），
   // 串在"上线"之前会把工具表订阅推到核心的启动窗口之后，这段时间里 agent 的
-  // 工具表只有内置项。订阅是毫秒级，先做完；连接结果由后台补齐（连上后下一次
+  // 工具表只有内置项。订阅与连接都放后台，上线本身不等待它们（连上后下一次
   // 采集就能带回这家服务的工具）。
-  try {
-    final Map<String, dynamic> result = await server.channel.request(
-      M.stationSubscribe,
-      <String, dynamic>{'station_id': kCollectStation},
-    );
-    server.channel.log(
-      '订阅 tree.agent 收集站：${result['ok'] == true ? '成功' : result['error']}',
-    );
-  } catch (error) {
-    server.channel.log('订阅收集站失败：$error');
-  }
+  unawaited(_subscribeCollectStation(server));
   server.channel.log(
     '已上线：v$kVersion（MCP 客户端；已申报 ${kDeclaredRoutes.length} 条委派路由）',
   );
   // 连接放到后台：失败会进 `errors` 并按退避自动重试（见 McpService）。
   unawaited(_connectAll(server));
+}
+
+/// 订阅 tree.agent 的工具收集站；失败按 0.5s→1s→2s→4s→(封顶 5s) 退避重试。
+///
+/// 为什么必须重试：收集站由 tree.agent 注册，核心启动时两个插件的就绪顺序不固定
+/// （实测 mcp 早 1 秒就会拿到「站点不存在」）。只订一次的话，这一世进程直到被
+/// 重启前都不会再贡献工具——首轮工具表缺 MCP 工具，只能靠用户打开 MCP 配置页
+/// 触发延迟加载把它救回来。重试最长约 28 秒，够覆盖核心启动窗口。
+Future<void> _subscribeCollectStation(PluginKitServer server) async {
+  const int maxAttempts = 8;
+  Duration delay = const Duration(milliseconds: 500);
+  for (int attempt = 1; attempt <= maxAttempts; attempt++) {
+    try {
+      final Map<String, dynamic> result = await server.channel.request(
+        M.stationSubscribe,
+        <String, dynamic>{'station_id': kCollectStation},
+      );
+      if (result['ok'] == true) {
+        server.channel.log('订阅 tree.agent 收集站：成功（第 $attempt 次）');
+        return;
+      }
+      server.channel.log(
+        '订阅 tree.agent 收集站失败（第 $attempt/$maxAttempts 次）：'
+        '${result['error']}；${delay.inMilliseconds}ms 后重试',
+      );
+    } catch (error) {
+      server.channel.log(
+        '订阅 tree.agent 收集站异常（第 $attempt/$maxAttempts 次）：$error；'
+        '${delay.inMilliseconds}ms 后重试',
+      );
+    }
+    await Future<void>.delayed(delay);
+    delay = delay.inMilliseconds >= 5000
+        ? const Duration(seconds: 5)
+        : delay * 2;
+  }
+  server.channel.log(
+    '订阅 tree.agent 收集站：$maxAttempts 次均失败，放弃（本轮工具表不会带 MCP 工具）',
+  );
 }
 
 /// 启动期的全量连接（后台执行；结果只进日志与 `errors`，不阻塞上线）。
