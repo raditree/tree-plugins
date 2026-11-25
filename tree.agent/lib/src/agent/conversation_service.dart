@@ -1220,6 +1220,7 @@ class ConversationService {
       'type': WsOutboundType.agentStatus,
       'data': <String, dynamic>{
         'agent_id': ownerId,
+        'session_id': session.sessionId,
         'status': 'working',
         if (subagent != null) ...subagent.frameFields,
         // `own_running` 只出现在**主 agent 自己**的帧上（子级帧靠 `subagent_id`
@@ -1227,6 +1228,9 @@ class ConversationService {
         // 临时员工在跑不该把主视角变成停止键（用户 2026-10-03）。**加法**新键，
         // 既有键的语义一个字没改。
         if (subagent == null) 'own_running': true,
+        // per-session（2026-11-25）：这条会话正在跑；`agent_running` 是聚合。
+        'session_running': true,
+        'agent_running': true,
       },
     });
 
@@ -1619,38 +1623,58 @@ class ConversationService {
     // 本轮结束：清掉它的实时真值（下一轮会在**自己**首跳的 AgentUsage 里重新写入；
     // 预压缩不依赖它，故留着也不会误读，但及时回收避免跨轮脏值堆积）。
     _livePromptTokens.remove(runKey);
-    // 别的会话 / 别的后台临时员工可能还在跑：只有该 agent **一个在途轮次都不剩**
-    // 时才广播 idle（[isRunning] 把"它名下的临时员工"也算在内）。
+    // 别的会话 / 别的后台临时员工可能还在跑：**per-session 口径**下，"这一轮结束"
+    // 只对**这条会话**成立，所以这里总是发一条会话级 idle（带 session_id 与
+    // `session_running`），聚合口径另用 `own_running` / `agent_running` 表达——
+    // 以前"agent 还有别的会话在跑就整条不发"，于是多会话并行时：会话 A 结束了，
+    // 界面与飞书都拿不到 A 的收尾信号（发送键不换回来、飞书那轮永远不 finalize）。
     //
     // **临时员工例外**：它有自己的标记、自己的视角（用户 2026-10-04 起还能被用户直接
     // 停止/追问），所以它这一轮结束就**总是**报自己的 idle——否则父那轮还卡着等它时
     // （blocking 模式）它那边的"工作中"永远亮着，面板也就不会把停止键换回发送键。
-    if (subagent != null || !isRunning(ownerId)) {
+    final bool agentStillRunning = isRunning(ownerId);
+    final bool sessionStillRunning = isSessionRunning(ownerId, session.sessionId);
+    if (subagent != null) {
       hub.broadcast(<String, dynamic>{
         'type': WsOutboundType.agentStatus,
         'data': <String, dynamic>{
           'agent_id': ownerId,
+          'session_id': session.sessionId,
           'status': 'idle',
-          if (subagent != null) ...subagent.frameFields,
+          ...subagent.frameFields,
+          'session_running': sessionStillRunning,
+          'agent_running': agentStillRunning,
+        },
+      });
+    } else if (!agentStillRunning) {
+      hub.broadcast(<String, dynamic>{
+        'type': WsOutboundType.agentStatus,
+        'data': <String, dynamic>{
+          'agent_id': ownerId,
+          'session_id': session.sessionId,
+          'status': 'idle',
           // 「这个 agent 自己不再跑了」——与 working 帧同口径的加法键。
-          // 子级帧不带它（那不是关于它自己的结论）。
-          if (subagent == null) 'own_running': false,
-          if (subagent == null) 'subagent_running': false,
+          'own_running': false,
+          'session_running': false,
+          'agent_running': false,
+          'subagent_running': false,
         },
       });
     } else {
-      // **主 agent 自己的这一轮结束了，但它名下的临时员工还在跑**：以前这里什么都
-      // 不发（聚合口径靠 [isRunning] 继续算 working），于是主视角的停止键一直亮着
-      // ——用户 2026-10-03：「主 agent 的消息按钮不应变为停止按钮」。按 `own_running`
-      // 口径补一条：主 agent 自己不再跑（主视角换回发送键），而「还在干活」由
-      // `subagent_running: true` 表达（团队名单那类消费者据此继续显示 working）。
+      // **主 agent 自己的这一轮结束了，但它名下的会话 / 临时员工还在跑**：这条会话
+      // 报 idle（`session_running: false`），但 agent 整体仍在跑（`own_running: true`）
+      // ——主视角的停止键与团队名单这类聚合消费者因此不会被误导（用户 2026-10-03：
+      // 「主 agent 的消息按钮不应变为停止按钮」）。
       hub.broadcast(<String, dynamic>{
         'type': WsOutboundType.agentStatus,
         'data': <String, dynamic>{
           'agent_id': ownerId,
+          'session_id': session.sessionId,
           'status': 'idle',
-          'own_running': false,
-          'subagent_running': true,
+          'own_running': true,
+          'session_running': sessionStillRunning,
+          'agent_running': true,
+          'subagent_running': hasSubagentRunning(ownerId),
         },
       });
     }
@@ -2396,6 +2420,11 @@ class ConversationService {
   /// 状态机迁移 + `agent.state` 广播（状态没变则不广播；未接线 = no-op）。
   ///
   /// 两态口径见 C10：`asking` 是 working 的附加标记/事件，不引入第三种状态。
+  ///
+  /// **per-session**（2026-11-25）：真值迁到 [AgentInstance.markSession] 的会话表，
+  /// 广播里的 `state` 是**这条 session_id 对应会话**的状态，另加 `agent_state`
+  /// （聚合：任一会话 working ⇒ working）与 `session_running`。既有消费者只读
+  /// `data.state` 时行为与改动前一致（单会话时两者恒等）。
   void _markAgentState(
     String agentId,
     String sessionId,
@@ -2403,24 +2432,27 @@ class ConversationService {
   ) {
     final AgentInstance? instance = agentInstances?.instanceOf(agentId);
     if (instance == null) return;
-    final AgentActivityState previous = instance.state;
-    if (state == AgentActivityState.working) {
-      instance.markWorking();
-    } else {
-      instance.markIdle();
-    }
-    if (instance.state == previous) return;
+    final AgentActivityState previous = instance.stateOfSession(sessionId);
+    final AgentActivityState previousAgent = instance.state;
+    instance.markSession(sessionId, state);
+    final AgentActivityState sessionState = instance.stateOfSession(sessionId);
+    if (sessionState == previous && instance.state == previousAgent) return;
     hub.broadcast(<String, dynamic>{
       'type': WsOutboundType.agentState,
       'data': <String, dynamic>{
         'agent_id': agentId,
         'session_id': sessionId,
-        'state': instance.state.wire,
+        // 这条会话自己的状态（per-session）。
+        'state': sessionState.wire,
+        // 这个 agent 的聚合状态（任一会话在跑 ⇒ working）。
+        'agent_state': instance.state.wire,
         // `status` 是既有帧的字段名：两个都给，老消费者不用改。
-        'status': instance.state.wire,
+        'status': sessionState.wire,
         // 快照字段（与 `agent.state.list` 同口径）：晚到/断线的消费者能对上号。
         'queue_depth': queueDepth(agentId, sessionId),
         'own_running': isSessionRunning(agentId, sessionId),
+        'session_running': isSessionRunning(agentId, sessionId),
+        'agent_running': isRunning(agentId),
         'subagent_running': hasSubagentRunning(agentId),
         'updated_at': instance.updatedAt,
       },

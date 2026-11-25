@@ -1,0 +1,336 @@
+import 'package:flutter/material.dart';
+import 'package:window_manager/window_manager.dart';
+
+import '../io/core_ws.dart';
+import 'app_state.dart';
+import 'pages/agent_page.dart';
+import 'pages/commands_page.dart';
+import 'pages/connection_page.dart';
+import 'pages/messages_page.dart';
+import 'pages/plugins_page.dart';
+import 'pages/security_page.dart';
+import 'shell_controller.dart';
+
+/// 配置窗外壳：圆角面板 + 标题栏（可拖动）+ 左侧胶囊页签 + 内容。
+///
+/// 视觉口径（2026-11-25 现代化重做）：与默认 UI 一致的中性底 + 单一强调色，
+/// 圆角 16、分隔线 1px、无重投影；页签从"图标+小字贴边"改成**胶囊导航**
+/// （选中：主色浅底 + 左侧指示条 + 主色图标），内容区留白统一 16/12。
+class ConfigWindow extends StatefulWidget {
+  const ConfigWindow({
+    super.key,
+    required this.state,
+    required this.shell,
+  });
+
+  final AppState state;
+  final ShellController shell;
+
+  @override
+  State<ConfigWindow> createState() => _ConfigWindowState();
+}
+
+class _ConfigWindowState extends State<ConfigWindow> {
+  int _index = 0;
+
+  static const List<(IconData, String)> _tabs = <(IconData, String)>[
+    (Icons.link_rounded, '连接'),
+    (Icons.smart_toy_outlined, 'Agent'),
+    (Icons.forum_outlined, '消息'),
+    (Icons.terminal_rounded, '命令'),
+    (Icons.shield_outlined, '安全'),
+    (Icons.extension_outlined, '插件'),
+  ];
+
+  List<Widget> _pages() => <Widget>[
+    ConnectionPage(state: widget.state),
+    AgentPage(state: widget.state),
+    MessagesPage(state: widget.state),
+    const CommandsPage(),
+    SecurityPage(state: widget.state),
+    PluginsPage(state: widget.state),
+  ];
+
+  @override
+  Widget build(BuildContext context) {
+    final ColorScheme scheme = Theme.of(context).colorScheme;
+    return Container(
+      // 外层留 1px 给边框，圆角在 ClipRRect 里，透明窗口的直角不会露出来。
+      padding: const EdgeInsets.all(1),
+      decoration: BoxDecoration(
+        color: Colors.transparent,
+        borderRadius: BorderRadius.circular(17),
+      ),
+      child: ClipRRect(
+        borderRadius: BorderRadius.circular(16),
+        child: Material(
+          color: scheme.surface,
+          child: Column(
+            children: <Widget>[
+              _Header(shell: widget.shell, state: widget.state),
+              Divider(height: 1, color: scheme.outlineVariant),
+              Expanded(
+                child: Row(
+                  crossAxisAlignment: CrossAxisAlignment.stretch,
+                  children: <Widget>[
+                    _Nav(
+                      tabs: _tabs,
+                      index: _index,
+                      onSelect: (int value) => setState(() => _index = value),
+                    ),
+                    VerticalDivider(width: 1, color: scheme.outlineVariant),
+                    Expanded(
+                      child: AnimatedBuilder(
+                        animation: widget.state,
+                        builder: (BuildContext context, _) => IndexedStack(
+                          index: _index,
+                          children: _pages(),
+                        ),
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+class _Header extends StatelessWidget {
+  const _Header({required this.shell, required this.state});
+
+  final ShellController shell;
+  final AppState state;
+
+  @override
+  Widget build(BuildContext context) {
+    return SizedBox(
+      height: 52,
+      child: Row(
+        children: <Widget>[
+          Expanded(
+            child: DragToMoveArea(
+              child: Padding(
+                padding: const EdgeInsets.only(left: 12),
+                child: Row(
+                  children: <Widget>[
+                    Container(
+                      width: 28,
+                      height: 28,
+                      decoration: BoxDecoration(
+                        borderRadius: BorderRadius.circular(9),
+                        gradient: const LinearGradient(
+                          begin: Alignment.topLeft,
+                          end: Alignment.bottomRight,
+                          colors: <Color>[Color(0xFF7EA2FF), Color(0xFF2F62E8)],
+                        ),
+                      ),
+                      child: const Icon(
+                        Icons.flutter_dash,
+                        size: 16,
+                        color: Colors.white,
+                      ),
+                    ),
+                    const SizedBox(width: 10),
+                    Column(
+                      mainAxisAlignment: MainAxisAlignment.center,
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: <Widget>[
+                        Text(
+                          '飞书远程控制',
+                          style: Theme.of(context).textTheme.titleSmall,
+                        ),
+                        const SizedBox(height: 3),
+                        _StatusChip(ws: state.ws, feishu: state.feishuState),
+                      ],
+                    ),
+                  ],
+                ),
+              ),
+            ),
+          ),
+          IconButton(
+            tooltip: '收起为悬浮球',
+            iconSize: 18,
+            visualDensity: VisualDensity.compact,
+            onPressed: shell.collapse,
+            icon: const Icon(Icons.keyboard_arrow_down_rounded),
+          ),
+          const SizedBox(width: 6),
+        ],
+      ),
+    );
+  }
+}
+
+/// 状态胶囊：核心连接 + 飞书连接各一点，读起来是一句话而不是两个孤立圆点。
+class _StatusChip extends StatelessWidget {
+  const _StatusChip({required this.ws, required this.feishu});
+
+  final CoreWs ws;
+  final String feishu;
+
+  @override
+  Widget build(BuildContext context) {
+    final ColorScheme scheme = Theme.of(context).colorScheme;
+    return ListenableBuilder(
+      listenable: ws,
+      builder: (BuildContext context, _) {
+        final bool core = ws.connected;
+        final bool linked = feishu == 'online' || feishu == 'connected';
+        final Color color = core ? const Color(0xFF34C759) : scheme.outline;
+        return Row(
+          mainAxisSize: MainAxisSize.min,
+          children: <Widget>[
+            Container(
+              width: 6,
+              height: 6,
+              decoration: BoxDecoration(color: color, shape: BoxShape.circle),
+            ),
+            const SizedBox(width: 5),
+            Text(
+              core ? '核心已连接' : '核心未连接',
+              style: TextStyle(fontSize: 11, color: scheme.onSurfaceVariant),
+            ),
+            if (feishu.isNotEmpty) ...<Widget>[
+              Text(
+                ' · ',
+                style: TextStyle(fontSize: 11, color: scheme.onSurfaceVariant),
+              ),
+              Text(
+                linked ? '飞书在线' : '飞书$feishu',
+                style: TextStyle(
+                  fontSize: 11,
+                  color: linked ? color : scheme.onSurfaceVariant,
+                ),
+              ),
+            ],
+          ],
+        );
+      },
+    );
+  }
+}
+
+/// 左侧胶囊页签：选中态 = 主色浅底 + 左侧 3px 指示条；hover 有浅底。
+class _Nav extends StatelessWidget {
+  const _Nav({
+    required this.tabs,
+    required this.index,
+    required this.onSelect,
+  });
+
+  final List<(IconData, String)> tabs;
+  final int index;
+  final ValueChanged<int> onSelect;
+
+  @override
+  Widget build(BuildContext context) {
+    final ColorScheme scheme = Theme.of(context).colorScheme;
+    return SizedBox(
+      width: 92,
+      child: ListView.builder(
+        padding: const EdgeInsets.symmetric(vertical: 8, horizontal: 8),
+        itemCount: tabs.length,
+        itemBuilder: (BuildContext context, int i) {
+          final bool selected = i == index;
+          return Padding(
+            padding: const EdgeInsets.only(bottom: 2),
+            child: _NavItem(
+              icon: tabs[i].$1,
+              label: tabs[i].$2,
+              selected: selected,
+              scheme: scheme,
+              onTap: () => onSelect(i),
+            ),
+          );
+        },
+      ),
+    );
+  }
+}
+
+class _NavItem extends StatefulWidget {
+  const _NavItem({
+    required this.icon,
+    required this.label,
+    required this.selected,
+    required this.scheme,
+    required this.onTap,
+  });
+
+  final IconData icon;
+  final String label;
+  final bool selected;
+  final ColorScheme scheme;
+  final VoidCallback onTap;
+
+  @override
+  State<_NavItem> createState() => _NavItemState();
+}
+
+class _NavItemState extends State<_NavItem> {
+  bool _hovering = false;
+
+  @override
+  Widget build(BuildContext context) {
+    final ColorScheme scheme = widget.scheme;
+    final Color fg = widget.selected ? scheme.primary : scheme.onSurfaceVariant;
+    return MouseRegion(
+      cursor: SystemMouseCursors.click,
+      onEnter: (_) => setState(() => _hovering = true),
+      onExit: (_) => setState(() => _hovering = false),
+      child: GestureDetector(
+        behavior: HitTestBehavior.opaque,
+        onTap: widget.onTap,
+        child: AnimatedContainer(
+          duration: const Duration(milliseconds: 140),
+          padding: const EdgeInsets.symmetric(vertical: 9, horizontal: 8),
+          decoration: BoxDecoration(
+            color: widget.selected
+                ? scheme.primary.withValues(alpha: 0.10)
+                : (_hovering
+                      ? scheme.surfaceContainerHighest.withValues(alpha: 0.55)
+                      : Colors.transparent),
+            borderRadius: BorderRadius.circular(11),
+          ),
+          child: Row(
+            children: <Widget>[
+              // 选中指示条：靠左、圆头，宽度不随文字变化。
+              AnimatedContainer(
+                duration: const Duration(milliseconds: 140),
+                width: 3,
+                height: widget.selected ? 16 : 0,
+                decoration: BoxDecoration(
+                  color: scheme.primary,
+                  borderRadius: BorderRadius.circular(2),
+                ),
+              ),
+              const SizedBox(width: 7),
+              Icon(widget.icon, size: 17, color: fg),
+              const SizedBox(width: 7),
+              Expanded(
+                child: Text(
+                  widget.label,
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: TextStyle(
+                    fontSize: 12,
+                    height: 1.2,
+                    fontWeight: widget.selected
+                        ? FontWeight.w600
+                        : FontWeight.w400,
+                    color: fg,
+                  ),
+                ),
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+}

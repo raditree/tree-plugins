@@ -238,6 +238,33 @@ class _MessagePanelState extends State<MessagePanel> {
   /// 处于 working 状态的 agent 集合（用于标题栏显示状态与停止按钮）
   final Set<String> _workingAgents = <String>{};
 
+  /// **按会话**的"正在生成"真值（'agentId::sessionId'）。
+  ///
+  /// 用户 2026-11-25：「单 agent 多会话并行时，agent 状态以及发送按钮有问题」——
+  /// 以前只有 [_workingAgents]（agent 级）：同一 agent 里 A 会话在跑，切到空闲的 B
+  /// 会话，右下角照样是停止键；A 结束又把整个 agent 抹成空闲（B 还在跑）。
+  /// tree.agent 现在在 `agent_status` / `agent.state` 帧里带 `session_id` 与
+  /// `session_running`，这里按会话记；[_workingAgents] 退回**聚合视图**（任一会话
+  /// 在跑 ⇒ 在跑），会话列表那类 agent 级展示照旧。
+  final Set<String> _workingSessions = <String>{};
+
+  /// 收到过**会话级**真值的 agent（老核心没有 `session_running` ⇒ 不会进这里，
+  /// 发送/停止键退回 agent 级口径，与接线前逐字一致）。
+  final Set<String> _sessionScopedAgents = <String>{};
+
+  /// 会话真值的键（agent 与 session 都参与：不同 agent 的会话 id 可能撞）。
+  static String sessionStateKey(String agentId, String sessionId) =>
+      '$agentId::$sessionId';
+
+  /// 该会话是否在生成：会话级真值优先，没有就退回 agent 级（老核心口径）。
+  bool _sessionWorking(String agentId, String sessionId) {
+    if (agentId.isEmpty) return false;
+    if (_sessionScopedAgents.contains(agentId)) {
+      return _workingSessions.contains(sessionStateKey(agentId, sessionId));
+    }
+    return _workingAgents.contains(agentId);
+  }
+
   /// 处于 compacting（上下文压缩中）状态的 agent 集合（标题栏显示「压缩中」）
   final Set<String> _compactingAgents = <String>{};
 
@@ -351,6 +378,7 @@ class _MessagePanelState extends State<MessagePanel> {
       if (connected && mounted) {
         setState(() {
           _workingAgents.clear();
+          _workingSessions.clear();
           _compactingAgents.clear();
         });
         // 清空只描述「这条连接还没确认过」：立刻用快照补回真值。后端不再在
@@ -1732,11 +1760,42 @@ class _MessagePanelState extends State<MessagePanel> {
       final bool ownRunning = rawOwn is bool
           ? rawOwn
           : (status == 'working' || status == 'compacting');
+      // **per-session**（2026-11-25）：帧里有 `session_id` + `session_running` 就按
+      // 会话记真值；老核心两者都没有 ⇒ `_sessionScopedAgents` 不进这个 agent，
+      // 发送/停止键继续按 agent 级判（行为与接线前逐字一致）。
+      final String frameSessionId = (d['session_id'] as String?) ?? '';
+      final Object? rawSessionRunning = d['session_running'];
+      final bool sessionRunning = rawSessionRunning is bool
+          ? rawSessionRunning
+          : ownRunning;
+      final bool sessionScoped =
+          frameSessionId.isNotEmpty && rawSessionRunning is bool;
+      final String sessionKey = sessionScoped
+          ? sessionStateKey(agentId, frameSessionId)
+          : '';
       setState(() {
         if (status == 'compacting') {
           _compactingAgents.add(agentId);
         } else {
           _compactingAgents.remove(agentId);
+        }
+        if (sessionScoped) {
+          _sessionScopedAgents.add(agentId);
+          if (sessionRunning) {
+            _workingSessions.add(sessionKey);
+          } else {
+            _workingSessions.remove(sessionKey);
+          }
+        } else {
+          // 老口径帧（没有 `session_running`）：它的结论是**agent 级**的，说明这条
+          // 通道给不出会话真值 ⇒ 撤掉该 agent 的会话级标记，键退回 agent 级判断
+          // （否则快照里留下的会话记录会变成永远清不掉的"生成中"）。
+          _sessionScopedAgents.remove(agentId);
+          if (!ownRunning) {
+            _workingSessions.removeWhere(
+              (String key) => key.startsWith('$agentId::'),
+            );
+          }
         }
         // 主视角的发送 / 停止键只看**它自己**的轮次（名下的临时员工在跑不算）
         if (ownRunning) {
@@ -2178,11 +2237,11 @@ class _MessagePanelState extends State<MessagePanel> {
     ];
   }
 
-  /// 目标是否还在生成（主视角看 agent 自己，临时员工视角看它自己）。
+  /// 目标是否还在生成（主视角看**这个会话**自己，临时员工视角看它自己）。
   bool _pendingTargetWorking(PendingSend pending) =>
       pending.viewSubagentId.isNotEmpty
       ? _workingSubagents.contains(pending.viewSubagentId)
-      : _workingAgents.contains(pending.agentId);
+      : _sessionWorking(pending.agentId, pending.sessionId);
 
   /// 下一条可以发的等待消息：跳过还在生成的目标，但**同一目标只按到达顺序发**
   /// （前一条没发出去之前不许越过它发后一条）。
@@ -2536,8 +2595,8 @@ class _MessagePanelState extends State<MessagePanel> {
                         // 只记字段、不 setState（回调在列表的布局之前发出）
                         onExpandedRunsChanged: (List<MessageRange> ranges) =>
                             _expandedRunsKeep = ranges,
-                        // agent 工作中：底部 5 张工具/思考卡片豁免折叠
-                        working: _workingAgents.contains(agent.id),
+                        // agent 工作中：底部 5 张工具/思考卡片豁免折叠（按**当前会话**判）
+                        working: _sessionWorking(agent.id, _currentSessionId),
                         // 「回到底部」= 重载末尾一段（用户 2026-10-04）
                         onReloadTail: _reloadTail,
                         onAskAnswer: _handleAskAnswer,
@@ -2755,8 +2814,9 @@ class _MessagePanelState extends State<MessagePanel> {
             agentName: agent.name,
             transcript: viewTranscript,
           );
-    // 当前 agent 是否在工作
-    final bool working = agent != null && _workingAgents.contains(agent.id);
+    // 当前**会话**是否在工作（per-session：别的会话在跑不该把这里点亮）
+    final bool working =
+        agent != null && _sessionWorking(agent.id, _currentSessionId);
     // 当前 agent 是否在压缩上下文（compacting 状态，与 working 可并存：
     // working 是 agent 级、compacting 是会话级，跨会话可同时发生）
     final bool compacting =
@@ -3171,11 +3231,11 @@ class _MessagePanelState extends State<MessagePanel> {
     }
   }
 
-  /// 右下角那个键该看谁的"工作中"：主会话看 agent，临时员工视角看**它自己**。
+  /// 右下角那个键该看谁的"工作中"：主会话看**当前会话**，临时员工视角看**它自己**。
   bool _viewTargetIsWorking(String agentId) {
     final String viewId = _effectiveViewId;
     if (viewId.isNotEmpty) return _workingSubagents.contains(viewId);
-    return agentId.isNotEmpty && _workingAgents.contains(agentId);
+    return _sessionWorking(agentId, _currentSessionId);
   }
 
   /// 拉一次运行状态快照，补齐「工作中」真值（停止键的唯一恢复路径）。
@@ -3226,6 +3286,9 @@ class _MessagePanelState extends State<MessagePanel> {
     final List<dynamic> agents = data['agents'] as List<dynamic>? ?? const [];
     final Set<String> working = <String>{};
     final Set<String> compacting = <String>{};
+    // per-session（2026-11-25）：快照的 `sessions[].own_running` 是每个会话的真值。
+    final Set<String> workingSessions = <String>{};
+    final Set<String> sessionScopedAgents = <String>{};
     for (final dynamic raw in agents) {
       if (raw is! Map) continue;
       final String id = (raw['agent_id'] ?? '').toString();
@@ -3235,15 +3298,32 @@ class _MessagePanelState extends State<MessagePanel> {
       // 逐字一致（名下临时员工在跑不算）。
       final List<dynamic> sessions =
           raw['sessions'] as List<dynamic>? ?? const <dynamic>[];
-      final bool ownRunning = sessions.any(
-        (dynamic s) => s is Map && s['own_running'] == true,
-      );
+      bool ownRunning = false;
+      for (final dynamic s in sessions) {
+        if (s is! Map) continue;
+        final String sid = (s['session_id'] ?? '').toString();
+        final bool sessionRunning = s['session_running'] == true ||
+            s['own_running'] == true ||
+            (s['state'] ?? '').toString() == 'working';
+        if (sid.isEmpty) continue;
+        sessionScopedAgents.add(id);
+        if (sessionRunning) {
+          workingSessions.add(sessionStateKey(id, sid));
+          ownRunning = true;
+        }
+      }
       if (ownRunning) working.add(id);
     }
     setState(() {
       _workingAgents
         ..clear()
         ..addAll(working);
+      _workingSessions
+        ..clear()
+        ..addAll(workingSessions);
+      _sessionScopedAgents
+        ..clear()
+        ..addAll(sessionScopedAgents);
       _compactingAgents
         ..clear()
         ..addAll(compacting);
@@ -3254,13 +3334,13 @@ class _MessagePanelState extends State<MessagePanel> {
     unawaited(_drainPendingSends());
   }
 
-  /// 按 [_workingAgents] 起停兜底轮询：空闲时不跑任何定时器。
+  /// 按 [_workingAgents] / [_workingSessions] 起停兜底轮询：空闲时不跑任何定时器。
   ///
   /// 为什么按「有工作中」才跑：空转请求没有意义；而只要界面还认为有人在跑，
   /// 就必须有一个不依赖任何事件通道的真值来源（见 [_pollRunningState]）。
   void _ensureWorkingPoll() {
     if (!mounted) return;
-    if (_workingAgents.isEmpty) {
+    if (_workingAgents.isEmpty && _workingSessions.isEmpty) {
       _workingPoll?.cancel();
       _workingPoll = null;
       return;
@@ -3281,11 +3361,15 @@ class _MessagePanelState extends State<MessagePanel> {
     _pollingRunning = true;
     try {
       final Set<String> before = Set<String>.of(_workingAgents);
+      final Set<String> beforeSessions = Set<String>.of(_workingSessions);
       await _syncRunningState(attempts: 1);
       if (!mounted) return;
       _ensureWorkingPoll();
-      final bool changed = before.length != _workingAgents.length ||
-          !before.containsAll(_workingAgents);
+      final bool changed =
+          before.length != _workingAgents.length ||
+          !before.containsAll(_workingAgents) ||
+          beforeSessions.length != _workingSessions.length ||
+          !beforeSessions.containsAll(_workingSessions);
       if (changed) await _reconcileTail();
     } finally {
       _pollingRunning = false;

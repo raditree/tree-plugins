@@ -1,0 +1,391 @@
+import 'dart:async';
+import 'dart:convert';
+import 'dart:io';
+
+import 'package:flutter/foundation.dart';
+
+import '../remote/ports.dart';
+
+/// 一条来自飞书的文本消息（sidecar 归一化后的扁平帧）。
+class SidecarMessage {
+  const SidecarMessage({
+    required this.chatId,
+    required this.chatType,
+    required this.messageId,
+    required this.text,
+    required this.openId,
+    required this.mentioned,
+    required this.createAt,
+  });
+
+  final String chatId;
+
+  /// `p2p` / `group`。
+  final String chatType;
+  final String messageId;
+  final String text;
+
+  /// 发送者 open_id（绑定后用来校验"还是同一个人"）。
+  final String openId;
+
+  /// 群聊里是否 @ 了机器人。
+  final bool mentioned;
+  final int createAt;
+
+  bool get isGroup => chatType == 'group';
+
+  static SidecarMessage? fromFrame(Map<String, dynamic> frame) {
+    final String text = '${frame['text'] ?? ''}';
+    final String chatId = '${frame['chat_id'] ?? ''}';
+    if (text.isEmpty || chatId.isEmpty) return null;
+    return SidecarMessage(
+      chatId: chatId,
+      chatType: '${frame['chat_type'] ?? ''}',
+      messageId: '${frame['message_id'] ?? ''}',
+      text: text,
+      openId: '${frame['open_id'] ?? ''}',
+      mentioned: frame['mentioned'] == true,
+      createAt: int.tryParse('${frame['create_at'] ?? ''}') ?? 0,
+    );
+  }
+}
+
+/// sidecar 进程与 Feishu 两个状态机会话。
+enum SidecarProcessState { stopped, starting, ready, error }
+
+/// Go sidecar（`feishu_sidecar.exe`）的宿主封装。
+///
+/// 进程用 stdio JSON 行协议通信：写一行请求、按 `id` 等回执；事件帧（飞书
+/// 消息、连接状态、扫码进度）走回调。sidecar 异常退出时按 3 秒退避自动拉起
+/// ——插件重启（核心重启 UI 插件）与 sidecar 崩溃都靠它恢复。
+class SidecarClient extends ChangeNotifier implements FeishuSender {
+  SidecarClient({this.executablePath});
+
+  /// 显式指定 sidecar 路径（测试 / 开发用）；空 = 插件 exe 同目录。
+  final String? executablePath;
+
+  Process? _process;
+  StreamSubscription<String>? _stdoutSub;
+  StreamSubscription<String>? _stderrSub;
+  int _nextId = 0;
+  bool _wanted = false;
+  Timer? _restartTimer;
+  bool _disposed = false;
+  Completer<void>? _readyCompleter;
+
+  final Map<String, Completer<Map<String, dynamic>>> _pending =
+      <String, Completer<Map<String, dynamic>>>{};
+
+  SidecarProcessState processState = SidecarProcessState.stopped;
+
+  /// 飞书侧状态：`idle` / `connecting` / `online` / `error`。
+  String feishuState = 'idle';
+  String feishuDetail = '';
+
+  void Function(SidecarMessage message)? onMessage;
+
+  /// sidecar 就绪（首次与每次自动重启后都会触发）。
+  void Function()? onReady;
+  void Function(String url, int expireIn)? onRegisterQr;
+  void Function(String status, int interval)? onRegisterStatus;
+  void Function(String clientId, String clientSecret, String openId)?
+  onRegisterDone;
+  void Function(String code, String message)? onRegisterError;
+
+  bool get online => feishuState == 'online';
+
+  /// 解析 sidecar 可执行文件路径：
+  /// 1. 显式参数；2. `TREE_FEISHU_SIDECAR` 环境变量；3. 插件 exe 同目录。
+  String resolveExecutable() {
+    final String explicit = (executablePath ?? '').trim();
+    if (explicit.isNotEmpty) return explicit;
+    final String fromEnv = (Platform.environment['TREE_FEISHU_SIDECAR'] ?? '')
+        .trim();
+    if (fromEnv.isNotEmpty) return fromEnv;
+    final String dir = File(Platform.resolvedExecutable).parent.path;
+    return '$dir${Platform.pathSeparator}feishu_sidecar.exe';
+  }
+
+  /// 启动 sidecar（幂等；已在跑则直接返回）。
+  ///
+  /// 返回值在 sidecar 报 `ready` 后完成（最多等 10 秒，超时静默返回——调用方
+  /// 不该因为 sidecar 起不来而卡住 UI）。
+  Future<void> start() async {
+    _wanted = true;
+    _restartTimer?.cancel();
+    _restartTimer = null;
+    if (_process != null) {
+      await _waitReady();
+      return;
+    }
+    final String path = resolveExecutable();
+    if (!File(path).existsSync()) {
+      processState = SidecarProcessState.error;
+      feishuDetail = '找不到 sidecar：$path';
+      notifyListeners();
+      return;
+    }
+    processState = SidecarProcessState.starting;
+    _readyCompleter = Completer<void>();
+    notifyListeners();
+    try {
+      final Process process = await Process.start(
+        path,
+        const <String>[],
+        runInShell: false,
+        workingDirectory: File(path).parent.path,
+      );
+      _process = process;
+      _stdoutSub = process.stdout
+          .transform(utf8.decoder)
+          .transform(const LineSplitter())
+          .listen(_onLine);
+      _stderrSub = process.stderr
+          .transform(utf8.decoder)
+          .transform(const LineSplitter())
+          .listen((String line) {
+            if (line.trim().isNotEmpty) debugPrint('[feishu-sidecar] $line');
+          });
+      unawaited(process.exitCode.then(_onExit));
+    } catch (error) {
+      processState = SidecarProcessState.error;
+      feishuDetail = 'sidecar 启动失败：$error';
+      notifyListeners();
+      _scheduleRestart();
+      return;
+    }
+    await _waitReady();
+  }
+
+  Future<void> _waitReady() async {
+    final Completer<void>? completer = _readyCompleter;
+    if (completer == null) return;
+    try {
+      await completer.future.timeout(const Duration(seconds: 10));
+    } catch (_) {
+      // 超时不打断 UI：连接动作会自己失败并显示原因。
+    }
+  }
+
+  /// 把当前凭据交给 sidecar 并建立长连接（凭据错误会抛 [SidecarException]）。
+  Future<void> connect(String appId, String appSecret) async {
+    await request('connect', <String, dynamic>{
+      'app_id': appId,
+      'app_secret': appSecret,
+    });
+  }
+
+  Future<void> disconnect() => request('disconnect', const <String, dynamic>{});
+
+  /// 发一条文本消息，返回 `message_id`。
+  @override
+  Future<String> sendText(String chatId, String text) =>
+      _sendText(chatId, text, card: false);
+
+  /// 发一条互动卡片（后续用 `updateText` 原地改），返回 `message_id`。
+  @override
+  Future<String> sendEditable(String chatId, String text) =>
+      _sendText(chatId, text, card: true);
+
+  Future<String> _sendText(
+    String chatId,
+    String text, {
+    required bool card,
+  }) async {
+    final Map<String, dynamic> data = await request('send', <String, dynamic>{
+      'chat_id': chatId,
+      'text': text,
+      if (card) 'card': true,
+    });
+    return '${data['message_id'] ?? ''}'.trim();
+  }
+
+  /// 原地更新一条已发出的文本消息。
+  @override
+  Future<void> updateText(String messageId, String text) =>
+      request('update', <String, dynamic>{
+        'message_id': messageId,
+        'text': text,
+      });
+
+  Future<void> registerStart() =>
+      request('register_start', const <String, dynamic>{});
+
+  Future<void> registerStop() =>
+      request('register_stop', const <String, dynamic>{});
+
+  /// 发一条请求并等回执（30 秒；建连 / 凭据校验都在这个预算内）。
+  Future<Map<String, dynamic>> request(
+    String cmd, [
+    Map<String, dynamic> args = const <String, dynamic>{},
+  ]) async {
+    final Process? process = _process;
+    if (process == null) {
+      throw const SidecarException('sidecar 未运行', 'not_running');
+    }
+    final String id = '${_nextId++}';
+    final Completer<Map<String, dynamic>> completer =
+        Completer<Map<String, dynamic>>();
+    _pending[id] = completer;
+    final Map<String, dynamic> frame = <String, dynamic>{
+      'id': id,
+      'cmd': cmd,
+      ...args,
+    };
+    process.stdin.writeln(jsonEncode(frame));
+    try {
+      return await completer.future.timeout(const Duration(seconds: 30));
+    } on TimeoutException {
+      _pending.remove(id);
+      throw const SidecarException('sidecar 响应超时', 'timeout');
+    }
+  }
+
+  void _onLine(String line) {
+    if (line.trim().isEmpty) return;
+    Map<String, dynamic> frame;
+    try {
+      final Object? decoded = jsonDecode(line);
+      if (decoded is! Map) return;
+      frame = decoded.map((Object? k, Object? v) => MapEntry(k.toString(), v));
+    } catch (error) {
+      debugPrint('[Sidecar] 非协议行（已忽略）：$line');
+      return;
+    }
+    switch ('${frame['type'] ?? ''}') {
+      case 'ready':
+        processState = SidecarProcessState.ready;
+        final Completer<void>? ready = _readyCompleter;
+        if (ready != null && !ready.isCompleted) ready.complete();
+        notifyListeners();
+        onReady?.call();
+        return;
+      case 'ack':
+        _onAck(frame);
+        return;
+      case 'status':
+        feishuState = '${frame['state'] ?? 'idle'}';
+        feishuDetail = '${frame['detail'] ?? ''}';
+        notifyListeners();
+        return;
+      case 'message':
+        final SidecarMessage? message = SidecarMessage.fromFrame(frame);
+        if (message != null) onMessage?.call(message);
+        return;
+      case 'register_qr':
+        onRegisterQr?.call(
+          '${frame['url'] ?? ''}',
+          (frame['expire_in'] as num?)?.toInt() ?? 0,
+        );
+        return;
+      case 'register_status':
+        onRegisterStatus?.call(
+          '${frame['status'] ?? ''}',
+          (frame['interval'] as num?)?.toInt() ?? 0,
+        );
+        return;
+      case 'register_done':
+        onRegisterDone?.call(
+          '${frame['client_id'] ?? ''}',
+          '${frame['client_secret'] ?? ''}',
+          '${frame['open_id'] ?? ''}',
+        );
+        return;
+      case 'register_error':
+        onRegisterError?.call(
+          '${frame['code'] ?? ''}',
+          '${frame['message'] ?? ''}',
+        );
+        return;
+      case 'log':
+        debugPrint('[Sidecar] ${frame['level'] ?? 'info'}: ${frame['message'] ?? ''}');
+        return;
+    }
+  }
+
+  void _onAck(Map<String, dynamic> frame) {
+    final String id = '${frame['id'] ?? ''}';
+    final Completer<Map<String, dynamic>>? completer = _pending.remove(id);
+    if (completer == null || completer.isCompleted) return;
+    if (frame['ok'] == true) {
+      final Object? data = frame['data'];
+      completer.complete(
+        data is Map
+            ? data.map((Object? k, Object? v) => MapEntry(k.toString(), v))
+            : <String, dynamic>{},
+      );
+      return;
+    }
+    completer.completeError(
+      SidecarException(
+        '${frame['error'] ?? 'sidecar 请求失败'}',
+        '${frame['code'] ?? 'error'}',
+      ),
+    );
+  }
+
+  void _onExit(int code) {
+    _process = null;
+    _stdoutSub?.cancel();
+    _stdoutSub = null;
+    _stderrSub?.cancel();
+    _stderrSub = null;
+    feishuState = 'idle';
+    final Completer<void>? ready = _readyCompleter;
+    if (ready != null && !ready.isCompleted) {
+      ready.completeError(const SidecarException('sidecar 已退出', 'exited'));
+    }
+    _readyCompleter = null;
+    // 未完成的请求全部失败，避免调用方一直挂着。
+    final List<Completer<Map<String, dynamic>>> pending = _pending.values
+        .toList(growable: false);
+    _pending.clear();
+    for (final Completer<Map<String, dynamic>> completer in pending) {
+      if (!completer.isCompleted) {
+        completer.completeError(
+          const SidecarException('sidecar 已退出', 'exited'),
+        );
+      }
+    }
+    if (_disposed) return;
+    processState = SidecarProcessState.error;
+    feishuDetail = 'sidecar 退出（code=$code）';
+    notifyListeners();
+    if (_wanted) _scheduleRestart();
+  }
+
+  void _scheduleRestart() {
+    if (!_wanted || _disposed) return;
+    _restartTimer?.cancel();
+    _restartTimer = Timer(const Duration(seconds: 3), () {
+      if (_wanted) unawaited(start());
+    });
+  }
+
+  @override
+  void dispose() {
+    _disposed = true;
+    _wanted = false;
+    _restartTimer?.cancel();
+    _restartTimer = null;
+    _stdoutSub?.cancel();
+    _stderrSub?.cancel();
+    final Process? process = _process;
+    _process = null;
+    if (process != null) {
+      process.kill();
+    }
+    super.dispose();
+  }
+}
+
+/// sidecar 调用失败（code 来自 Go 侧，便于界面区分提示）。
+class SidecarException implements Exception {
+  const SidecarException(this.message, this.code);
+
+  final String message;
+  final String code;
+
+  @override
+  String toString() => message;
+}

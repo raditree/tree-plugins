@@ -1352,8 +1352,11 @@ class AgentRuntime {
           if (sessionId.isEmpty || session.sessionId == sessionId)
             <String, dynamic>{
               'session_id': session.sessionId,
+              // **per-session**（2026-11-25）：会话状态取它自己那一份；aggregate 在
+              // 下面 agent 级 `state`。以前这里读的是实例的聚合状态 ⇒ 多会话并行时
+              // 每条会话都显示 working（A 结束也抹不掉），发送/停止键因此per-agent。
               'state':
-                  instance?.state.wire ??
+                  instance?.stateOfSession(session.sessionId).wire ??
                   (conversation.isSessionRunning(agent.id, session.sessionId)
                       ? 'working'
                       : 'idle'),
@@ -1362,6 +1365,10 @@ class AgentRuntime {
                 session.sessionId,
               ),
               'own_running': conversation.isSessionRunning(
+                agent.id,
+                session.sessionId,
+              ),
+              'session_running': conversation.isSessionRunning(
                 agent.id,
                 session.sessionId,
               ),

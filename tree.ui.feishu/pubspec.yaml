@@ -1,0 +1,33 @@
+name: tree_ui_feishu
+description: 飞书远程控制 UI 插件（悬浮球 + 配置窗；只依赖 dart:io 与桌面窗口/托盘）
+# 防止意外发布到 pub.dev
+publish_to: 'none'
+
+# 插件版本（独立于核心版本；plugin.json 里的 version 与本文件 `+` 之前的部分保持一致）
+version: 0.2.0+1
+
+environment:
+  sdk: ^3.13.0
+
+dependencies:
+  flutter:
+    sdk: flutter
+  # 悬浮球 / 配置窗的窗口控制（无边框、置顶、跳过任务栏、透明背景）
+  window_manager: ^0.5.2
+  # 常驻系统托盘（显示悬浮球 / 打开配置 / 退出）
+  tray_manager: ^0.7.0
+  # 路径拼接（数据根、plugin.json 定位）
+  path: ^1.9.0
+  # 扫码注册页的二维码渲染（纯 Dart，无原生依赖）
+  qr_flutter: ^4.1.0
+
+dev_dependencies:
+  flutter_test:
+    sdk: flutter
+  # 代码规范 lint 规则集
+  flutter_lints: ^6.0.0
+
+flutter:
+  uses-material-design: true
+  assets:
+    - assets/tray_icon.ico

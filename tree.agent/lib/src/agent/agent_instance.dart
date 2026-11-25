@@ -47,6 +47,15 @@ class AgentInstance {
 
   final Map<String, MessageInbox> _inboxes = <String, MessageInbox>{};
 
+  /// **按会话**的活动状态（用户 2026-11-25：状态要 per-session）。
+  ///
+  /// 以前只有 [state] 一份：同一 agent 开两个会话并行时，A 结束会把整个 agent 标成
+  /// idle（B 还在跑），界面上的发送/停止键、飞书的"本轮结束"判断都跟着错。现在
+  /// 真值是这张表，[state] 只是**聚合视图**（任一会话 working ⇒ working），既有消费者
+  /// 一个字段都不用改。
+  final Map<String, AgentActivityState> _sessionStates =
+      <String, AgentActivityState>{};
+
   AgentActivityState _state = AgentActivityState.idle;
   late int _updatedAt;
 
@@ -54,6 +63,15 @@ class AgentInstance {
   AgentActivityState get state => _state;
 
   bool get isWorking => _state == AgentActivityState.working;
+
+  /// 某会话的活动状态（没跑过 = idle）。
+  AgentActivityState stateOfSession(String sessionId) =>
+      _sessionStates[sessionId] ?? AgentActivityState.idle;
+
+  /// 已记录的会话状态（快照 / 调试用）。
+  Map<String, AgentActivityState> get sessionStates =>
+      Map<String, AgentActivityState>.unmodifiable(_sessionStates);
+
 
   /// 最近一次状态变更时间（毫秒）。
   int get updatedAt => _updatedAt;
@@ -71,10 +89,40 @@ class AgentInstance {
   Iterable<MessageInbox> get inboxes => _inboxes.values;
 
   /// 进入 working（幂等；状态未变不更新时间）。
-  void markWorking() => _setState(AgentActivityState.working);
+  void markWorking() =>
+      markSession('', AgentActivityState.working);
 
   /// 进入 idle（幂等）。
-  void markIdle() => _setState(AgentActivityState.idle);
+  void markIdle() => markSession('', AgentActivityState.idle);
+
+  /// 迁移**某会话**的状态，并重算聚合 [state]。
+  ///
+  /// 空 [sessionId] 表示"只动聚合"（老调用点 / 无会话概念的场景）：此时直接把聚合
+  /// 设成 [next]，不写会话表——避免造出一个假的 `''` 会话。
+  void markSession(String sessionId, AgentActivityState next) {
+    if (sessionId.isEmpty) {
+      _setState(next);
+      return;
+    }
+    final AgentActivityState previous = stateOfSession(sessionId);
+    if (previous == next) {
+      // 会话状态没变也要重算聚合：聚合可能因**别的**会话变化而需要跟着动。
+      _recomputeAggregate();
+      return;
+    }
+    _sessionStates[sessionId] = next;
+    _recomputeAggregate();
+  }
+
+  /// 聚合口径：任一会话 working ⇒ working；否则 idle。
+  void _recomputeAggregate() {
+    final bool anyWorking = _sessionStates.values.any(
+      (AgentActivityState state) => state == AgentActivityState.working,
+    );
+    _setState(
+      anyWorking ? AgentActivityState.working : AgentActivityState.idle,
+    );
+  }
 
   /// 等待全部收件箱写入完成。
   Future<void> flush() async {

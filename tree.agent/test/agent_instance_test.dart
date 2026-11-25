@@ -61,6 +61,32 @@ void main() {
     expect(instance.updatedAt, greaterThanOrEqualTo(workingUpdatedAt));
   });
 
+  test('per-session 状态：任一会话 working ⇒ 聚合 working；会话各自独立', () {
+    // 用户 2026-11-25：「单 agent 多会话并行时，agent 状态有问题」——A 会话结束不能
+    // 把还在跑的 B 会话一起抹成 idle。
+    final AgentInstance instance = AgentInstance(agentId: 'agt', paths: paths);
+    expect(instance.stateOfSession('sa'), AgentActivityState.idle);
+
+    instance.markSession('sa', AgentActivityState.working);
+    expect(instance.stateOfSession('sa'), AgentActivityState.working);
+    expect(instance.state, AgentActivityState.working, reason: '聚合跟着亮');
+
+    instance.markSession('sb', AgentActivityState.working);
+    expect(instance.state, AgentActivityState.working);
+
+    instance.markSession('sa', AgentActivityState.idle);
+    expect(instance.stateOfSession('sa'), AgentActivityState.idle);
+    expect(
+      instance.state,
+      AgentActivityState.working,
+      reason: 'B 还在跑 ⇒ 聚合仍是 working（旧实现这里会错误地报 idle）',
+    );
+
+    instance.markSession('sb', AgentActivityState.idle);
+    expect(instance.state, AgentActivityState.idle);
+    expect(instance.sessionStates.keys, containsAll(<String>['sa', 'sb']));
+  });
+
   test('会话收件箱懒建、路径正确、同会话复用', () {
     final AgentInstance instance = AgentInstance(agentId: 'agt', paths: paths);
     expect(instance.inboxes, isEmpty);
