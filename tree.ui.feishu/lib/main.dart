@@ -12,6 +12,7 @@ import 'io/core_attachment.dart';
 import 'io/core_ws.dart';
 import 'io/sidecar_client.dart';
 import 'io/single_instance.dart';
+import 'io/lifecycle.dart';
 import 'io/tray_service.dart';
 import 'io/ui_identity.dart';
 import 'remote/chat_bindings.dart';
@@ -36,7 +37,7 @@ Future<void> main() async {
     skipTaskbar: true,
     alwaysOnTop: true,
     backgroundColor: Colors.transparent,
-    title: '飞书远程控制',
+    title: 'Tree 飞书远程控制',
   );
   await windowManager.waitUntilReadyToShow(options, () async {
     await windowManager.setAsFrameless();
@@ -73,10 +74,35 @@ Future<void> main() async {
     baseUrl: attachment.httpBaseUrl,
     token: attachment.token,
   );
+  // 生命周期能力必须写在**这条连接**的 hello 里（核心据此指名它收
+  // `plugin.suspend`）：同一插件重绑身份是允许的，能力集以最后一次为准。
+  final Map<String, dynamic>? identityHello = identity.helloFrame(
+    windowId: attachment.windowId,
+  );
+  final Map<String, dynamic>? helloWithLifecycle = identityHello == null
+      ? null
+      : <String, dynamic>{
+          ...identityHello,
+          'data': <String, dynamic>{
+            ...(identityHello['data'] as Map).map(
+              (Object? k, Object? v) => MapEntry(k.toString(), v),
+            ),
+            'capabilities': <Object?>[
+              ...((identityHello['data'] as Map)['capabilities']
+                      as List<Object?>? ??
+                  const <Object?>[]),
+              if (!(((identityHello['data'] as Map)['capabilities']
+                          as List<Object?>?) ??
+                      const <Object?>[])
+                  .contains('ui.lifecycle'))
+                'ui.lifecycle',
+            ],
+          },
+        };
   final CoreWs ws = CoreWs(
     wsBaseUrl: attachment.wsBaseUrl,
     token: attachment.token,
-    helloFrame: identity.helloFrame(windowId: attachment.windowId),
+    helloFrame: helloWithLifecycle,
   );
 
   final ShellController shell = ShellController();
@@ -99,6 +125,28 @@ Future<void> main() async {
     onBindingsChanged: state.reloadBindings,
     ws: ws,
   );
+  // UI 热重启：握手挂在同一条 CoreWs 上；起 sidecar / 起保活之前先等一次
+  // `plugin.resume`（等的是帧本身或离线横幅，不是定时器）。
+  final FeishuLifecycle lifecycle = FeishuLifecycle(
+    windowId: attachment.windowId,
+    pluginId: identity.pluginId,
+    remote: remote,
+    shell: shell,
+    sidecar: sidecar,
+  );
+  CoreWsSend.send = ws.send;
+  ws.onLifecycleFrame = lifecycle.handleFrame;
+  if (helloWithLifecycle == null) {
+    lifecycle.completeReady();
+  } else {
+    // 连不上核心时也要放行（界面照常起，离线提示自己会说）：建连失败是一个
+    // **确定事件**，用它收尾"等 resume"，而不是再起一个定时器。
+    ws.connectError.addListener(() {
+      if (ws.connectError.value != null) lifecycle.completeReady();
+    });
+  }
+  ws.start();
+  await lifecycle.ready;
   state.bindings = bindingStore;
   state.sidecar = sidecar;
   state.remote = remote;
@@ -116,7 +164,11 @@ Future<void> main() async {
     }
     if (!recoveredActiveTurns) {
       recoveredActiveTurns = true;
-      unawaited(remote.recoverActiveTurns());
+      // 热重启续上时不走崩溃语义：恢复路径**不得**调用 recoverActiveTurns
+      // （它会把还在跑的轮次改成"插件重启，本轮已中断"，计划 §4.7）。
+      if (!lifecycle.restored) {
+        unawaited(remote.recoverActiveTurns());
+      }
     }
   };
   remote.start();
@@ -148,7 +200,6 @@ Future<void> main() async {
   };
   await tray.install();
 
-  ws.start();
   runApp(FloatingBallApp(state: state, shell: shell));
 }
 
@@ -172,9 +223,9 @@ class _AttachmentErrorApp extends StatelessWidget {
   Widget build(BuildContext context) {
     return MaterialApp(
       debugShowCheckedModeBanner: false,
-      title: '飞书远程控制',
+      title: 'Tree 飞书远程控制',
       theme: ThemeData(
-        colorSchemeSeed: const Color(0xFF3370FF),
+        colorSchemeSeed: const Color(0xFF00D06C),
         useMaterial3: true,
       ),
       home: Scaffold(

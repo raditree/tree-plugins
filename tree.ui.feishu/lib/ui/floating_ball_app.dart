@@ -1,17 +1,17 @@
-import 'dart:math' as math;
-
 import 'package:flutter/material.dart';
 import 'package:window_manager/window_manager.dart';
 
 import 'app_state.dart';
 import 'config_window.dart';
 import 'shell_controller.dart';
+import 'tree_mark.dart';
 
 /// 应用根：按 [ShellMode] 在悬浮球与配置窗之间切换。
 ///
-/// 视觉口径（2026-11-25 现代化重做）：与默认 UI 同一套"中性底 + 单一强调色"
-/// 语汇——圆角、细分隔线、无重投影；悬浮球是一个玻璃质感的圆形按钮（内高光 +
-/// 状态光环），配置窗是圆角面板。两者都**不越出窗口边界**画阴影（悬浮球窗口只有
+/// 视觉口径（2026-11-26 Tree 品牌化）：这是 **Tree 的插件**，主色换成品牌绿，
+/// 悬浮球是一颗深色"夜玻璃"圆珠，球心是 RaddiTree 品牌标（[TreeMark]）；
+/// 飞书蓝只保留给"飞书链路"状态点，不再当全局强调色。配置窗沿用同一套
+/// 圆角/细分隔线语汇。两者都**不越出窗口边界**画阴影（悬浮球窗口只有
 /// 56×56，越界的阴影会被裁掉，所以光晕画在容器内部）。
 class FloatingBallApp extends StatelessWidget {
   const FloatingBallApp({
@@ -23,8 +23,11 @@ class FloatingBallApp extends StatelessWidget {
   final AppState state;
   final ShellController shell;
 
-  /// 强调色：飞书品牌蓝（与默认 UI 的紫蓝系同亮度）。
-  static const Color kAccent = Color(0xFF3370FF);
+  /// 强调色：Tree 品牌绿（raditree logo 主环中段亮度）。
+  static const Color kAccent = Color(0xFF00D06C);
+
+  /// 飞书品牌蓝：只用于"飞书在线"这类链路状态，不做全局主题色。
+  static const Color kFeishuBlue = Color(0xFF3370FF);
 
   @override
   Widget build(BuildContext context) {
@@ -34,7 +37,7 @@ class FloatingBallApp extends StatelessWidget {
     );
     return MaterialApp(
       debugShowCheckedModeBanner: false,
-      title: '飞书远程控制',
+      title: 'Tree 飞书远程控制',
       theme: ThemeData(
         colorScheme: scheme,
         useMaterial3: true,
@@ -109,7 +112,7 @@ class FloatingBallApp extends StatelessWidget {
   }
 }
 
-/// 悬浮球：玻璃底 + 渐变芯 + 状态光环；悬停放大、工作中呼吸。
+/// 悬浮球：深色玻璃珠 + Tree 品牌标 + 状态光环；悬停放大、工作中呼吸。
 class FloatingBall extends StatefulWidget {
   const FloatingBall({super.key, required this.shell, required this.state});
 
@@ -168,7 +171,7 @@ class _FloatingBallState extends State<FloatingBall>
           onTap: widget.shell.expand,
           child: Semantics(
             button: true,
-            label: '飞书远程控制，点击展开配置',
+            label: 'Tree 飞书远程控制悬浮球，点击展开配置',
             child: AnimatedScale(
               scale: _hovering ? 1.06 : 1,
               duration: const Duration(milliseconds: 140),
@@ -176,11 +179,12 @@ class _FloatingBallState extends State<FloatingBall>
               child: AnimatedBuilder(
                 animation: _pulse,
                 builder: (BuildContext context, _) {
-                  final double glow = 0.16 + 0.22 * _pulse.value;
+                  final bool busy = (widget.state.remote?.activeCount ?? 0) > 0;
+                  final double glow = 0.10 + 0.20 * _pulse.value;
                   return Stack(
                     alignment: Alignment.center,
                     children: <Widget>[
-                      // 呼吸光环（画在窗口内部，不会被裁）。
+                      // 呼吸光环（画在窗口内部，不会被裁）：品牌绿辉光。
                       Container(
                         margin: const EdgeInsets.all(2),
                         decoration: BoxDecoration(
@@ -196,80 +200,83 @@ class _FloatingBallState extends State<FloatingBall>
                           ],
                         ),
                       ),
-                      // 玻璃底：外圈高光 + 白边。
+                      // 球体：深色"夜玻璃"——近黑绿底 + 一圈发丝绿边 + 顶部微光。
                       Container(
-                        margin: const EdgeInsets.all(5),
+                        margin: const EdgeInsets.all(4),
                         decoration: BoxDecoration(
                           shape: BoxShape.circle,
-                          gradient: const LinearGradient(
-                            begin: Alignment.topLeft,
-                            end: Alignment.bottomRight,
-                            colors: <Color>[Color(0xFF7EA2FF), Color(0xFF2F62E8)],
+                          gradient: const RadialGradient(
+                            center: Alignment(-0.3, -0.5),
+                            radius: 1.1,
+                            colors: <Color>[Color(0xFF0C1D12), Color(0xFF010302)],
                           ),
                           border: Border.all(
-                            color: Colors.white.withValues(alpha: 0.85),
-                            width: 1.5,
+                            color: const Color(0xFF00E67C).withValues(alpha: 0.5),
+                            width: 1,
                           ),
                           boxShadow: <BoxShadow>[
                             BoxShadow(
-                              color: Colors.black.withValues(alpha: 0.18),
-                              blurRadius: 6,
-                              offset: const Offset(0, 2),
+                              color: Colors.black.withValues(alpha: 0.35),
+                              blurRadius: 8,
+                              offset: const Offset(0, 3),
                             ),
                           ],
                         ),
                         child: Stack(
                           alignment: Alignment.center,
                           children: <Widget>[
-                            // 内高光：让纯色渐变看起来像玻璃。
+                            // 顶部微光：很淡的一条弧面反光，压住"死黑"。
                             Positioned(
-                              top: 6,
+                              top: 5,
                               child: Container(
-                                width: 26,
-                                height: 12,
+                                width: 24,
+                                height: 10,
                                 decoration: BoxDecoration(
                                   borderRadius: BorderRadius.circular(20),
                                   gradient: LinearGradient(
                                     begin: Alignment.topCenter,
                                     end: Alignment.bottomCenter,
                                     colors: <Color>[
-                                      Colors.white.withValues(alpha: 0.35),
+                                      Colors.white.withValues(alpha: 0.07),
                                       Colors.white.withValues(alpha: 0),
                                     ],
                                   ),
                                 ),
                               ),
                             ),
-                            Icon(
-                              Icons.flutter_dash,
-                              color: Colors.white,
-                              size: 24 * (1 + 0.03 * math.sin(_pulse.value)),
+                            // 球心：RaddiTree 品牌标，工作时中心节点随呼吸点亮。
+                            TreeMark(
+                              size: 34,
+                              glow: busy ? _pulse.value : 0,
                             ),
                           ],
                         ),
                       ),
-                      // 连接状态点（右下）：绿=核心在、琥珀=断开；外圈白色描边让它
-                      // 在任何背景上都读得出来。
+                      // 连接状态点（右下）：绿=核心在、琥珀=断开；深色描边
+                      // 把它从球边上"切"出来，任何背景都读得出来。
                       Positioned(
                         right: 4,
                         bottom: 4,
                         child: ListenableBuilder(
                           listenable: widget.state.ws,
                           builder: (BuildContext context, _) => Container(
-                            width: 12,
-                            height: 12,
+                            width: 11,
+                            height: 11,
                             decoration: BoxDecoration(
                               shape: BoxShape.circle,
                               color: widget.state.ws.connected
                                   ? const Color(0xFF34C759)
                                   : const Color(0xFFFFC53D),
-                              border: Border.all(color: Colors.white, width: 2),
+                              border: Border.all(
+                                color: const Color(0xFF010302),
+                                width: 2,
+                              ),
                             ),
                           ),
                         ),
                       ),
                       // 进行中的轮次数（>0 才出现）。
-                      if ((widget.state.remote?.activeCount ?? 0) > 0)
+                      if (busy)
                         Positioned(
                           right: 2,
                           top: 2,
@@ -281,7 +288,10 @@ class _FloatingBallState extends State<FloatingBall>
                             decoration: BoxDecoration(
                               color: scheme.error,
                               borderRadius: BorderRadius.circular(8),
-                              border: Border.all(color: Colors.white, width: 1.5),
+                              border: Border.all(
+                                color: const Color(0xFF010302),
+                                width: 1.5,
+                              ),
                             ),
                             child: Text(
                               '${widget.state.remote!.activeCount}',

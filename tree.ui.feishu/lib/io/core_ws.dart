@@ -34,6 +34,21 @@ class CoreWs extends ChangeNotifier {
   /// 收到业务帧的回调。
   void Function(Map<String, dynamic> frame)? onFrame;
 
+  /// 生命周期帧（`plugin.suspend` / `plugin.resume`）的回调（UI 热重启）。
+  void Function(Map<String, dynamic> frame)? onLifecycleFrame;
+
+  /// 发一条帧（生命周期握手用：挂起应答）。
+  void send(Map<String, dynamic> frame) => _send(frame);
+
+  /// 在同一连接上重发一次 `ui.hello`（能力里带 `ui.lifecycle`）。
+  void declareLifecycle(Map<String, dynamic> frame) => _send(frame);
+
+  /// 最近一次建连失败原因（null = 没失败过）。
+  ///
+  /// UI 热重启用它收尾「等 `plugin.resume`」：连不上核心就没有快照可等，
+  /// 界面必须照常起来（离线提示自己会说），不能靠一个定时器兜底。
+  final ValueNotifier<String?> connectError = ValueNotifier<String?>(null);
+
   WebSocket? _socket;
   StreamSubscription<dynamic>? _subscription;
   Timer? _heartbeatTimer;
@@ -79,11 +94,13 @@ class CoreWs extends ChangeNotifier {
       );
       _connected = true;
       _attempts = 0;
+      connectError.value = null;
       notifyListeners();
       _sendHello();
       _subscribeStation();
       _startHeartbeat();
     } catch (error) {
+      connectError.value = '$error';
       debugPrint('[CoreWs] 连接失败：$error');
       _scheduleReconnect();
     }
@@ -132,6 +149,14 @@ class CoreWs extends ChangeNotifier {
       if (decoded is! Map<String, dynamic>) return;
       final String? type = decoded['type'] as String?;
       if (type == 'heartbeat' || type == 'pong') return;
+      // 生命周期握手（UI 热重启）：`plugin.suspend` / `plugin.resume` 不属业务帧，
+      // 先交给 [onLifecycleFrame]；没挂接收方时按未知帧丢弃（旧构建的既有行为）。
+      if (type == 'plugin.suspend' ||
+          type == 'plugin.resume' ||
+          type == 'plugin.suspendAck') {
+        onLifecycleFrame?.call(decoded);
+        return;
+      }
       onFrame?.call(decoded);
     } catch (error) {
       debugPrint('[CoreWs] 帧解析失败（已忽略）：$error');

@@ -156,6 +156,116 @@ class RemoteService extends ChangeNotifier {
     onBindingsChanged?.call();
   }
 
+  /// 是否从上一世快照续上了（热重启）：为 true 时**不许**再走
+  /// [recoverActiveTurns]——那是崩溃语义，会把还在跑的轮次改成"已中断"。
+  bool restoredFromSnapshot = false;
+
+  /// 本世要交给下一世的视图状态（计划 §5.3）：窗口/壳 + 在途轮次 + 待答提问。
+  ///
+  /// **只放视图状态**：轮次的占位 / 进度卡 id、已累积的文本段、保活分钟数。
+  /// 真相（消息、工具结果、轮次状态）仍在核心与 tree.agent 那边。
+  Map<String, dynamic> suspendSnapshot() => <String, dynamic>{
+    'turns': <Map<String, dynamic>>[
+      for (final _Turn turn in _turns.values)
+        <String, dynamic>{
+          'chat_id': turn.chatId,
+          'agent_id': turn.agentId,
+          'session_id': turn.sessionId,
+          'placeholder_id': turn.placeholderId,
+          'activity_message_id': turn.activityMessageId,
+          'started_at': turn.startedAt.millisecondsSinceEpoch,
+          'final_text': turn.finalText,
+          'midway_cards': turn.midwayCards,
+          'last_keepalive_minute': turn.lastKeepaliveMinute,
+          'pending_question_id': turn.pendingQuestionId,
+          'segments': <Map<String, dynamic>>[
+            for (final MapEntry<String, _Segment> entry in turn.segments.entries)
+              <String, dynamic>{
+                'id': entry.key,
+                'kind': entry.value.kind,
+                'text': entry.value.buffer.toString(),
+              },
+          ],
+        },
+    ],
+    'pending_questions': <Map<String, dynamic>>[
+      for (final MapEntry<String, _PendingQuestion> entry
+          in _pendingQuestions.entries)
+        <String, dynamic>{
+          'chat_id': entry.key,
+          'id': entry.value.id,
+          'options': entry.value.options,
+          'count': entry.value.count,
+        },
+    ],
+  };
+
+  /// 从上一世快照恢复（热重启路径；**不**调用 [recoverActiveTurns]）。
+  ///
+  /// 恢复后仍有 [start] 的保活定时器与 agent 广播：轮次是否真的还在跑，由
+  /// 核心广播（`agent_status` / `msg_*`）说话；只有"核心也说不跑了"才把占位卡
+  /// 收口成中断。这就是热重启与崩溃的区别（计划 §4.7）。
+  void restoreFromSnapshot(Object? payload) {
+    if (payload is! Map) return;
+    final Object? turns = payload['turns'];
+    if (turns is List) {
+      for (final Object? raw in turns) {
+        if (raw is! Map) continue;
+        final Map<String, dynamic> item = raw.map(
+          (Object? k, Object? v) => MapEntry(k.toString(), v),
+        );
+        final String chatId = '${item['chat_id'] ?? ''}';
+        if (chatId.isEmpty) continue;
+        final _Turn turn = _Turn(
+          chatId: chatId,
+          agentId: '${item['agent_id'] ?? ''}',
+          sessionId: '${item['session_id'] ?? ''}',
+          placeholderId: '${item['placeholder_id'] ?? ''}',
+          startedAt: DateTime.fromMillisecondsSinceEpoch(
+            (item['started_at'] as num?)?.toInt() ?? 0,
+          ),
+        );
+        turn.activityMessageId = '${item['activity_message_id'] ?? ''}';
+        turn.finalText = '${item['final_text'] ?? ''}';
+        turn.midwayCards = (item['midway_cards'] as num?)?.toInt() ?? 0;
+        turn.lastKeepaliveMinute =
+            (item['last_keepalive_minute'] as num?)?.toInt() ?? 0;
+        turn.pendingQuestionId = '${item['pending_question_id'] ?? ''}';
+        final Object? segments = item['segments'];
+        if (segments is List) {
+          for (final Object? seg in segments) {
+            if (seg is! Map) continue;
+            final String id = '${seg['id'] ?? ''}';
+            if (id.isEmpty) continue;
+            final _Segment segment = _Segment('${seg['kind'] ?? 'text'}');
+            segment.buffer.write('${seg['text'] ?? ''}');
+            turn.segments[id] = segment;
+          }
+        }
+        _turns[chatId] = turn;
+      }
+    }
+    final Object? pending = payload['pending_questions'];
+    if (pending is List) {
+      for (final Object? raw in pending) {
+        if (raw is! Map) continue;
+        final String chatId = '${raw['chat_id'] ?? ''}';
+        if (chatId.isEmpty) continue;
+        _pendingQuestions[chatId] = _PendingQuestion(
+          id: '${raw['id'] ?? ''}',
+          options: <String>[
+            for (final Object? option
+                in (raw['options'] as List<Object?>? ?? const <Object?>[]))
+              if (option is String) option,
+          ],
+          count: (raw['count'] as num?)?.toInt() ?? 1,
+        );
+      }
+    }
+    restoredFromSnapshot = _turns.isNotEmpty || _pendingQuestions.isNotEmpty;
+    _notifyTurns();
+  }
+
   /// 插件重启后收尾：内存里的轮次已经丢了，把上次遗留的占位消息改成"已中断"，
   /// 否则用户会一直看到「已工作 12 min」却等不到结果。
   Future<void> recoverActiveTurns() async {

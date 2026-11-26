@@ -41,7 +41,7 @@ class TrayService {
         return _fail('托盘图标资源不可读（$trayIconAsset）');
       }
       icon.icon = image;
-      icon.setTooltip('飞书远程控制');
+      icon.setTooltip('Tree 飞书远程控制');
 
       final Menu? menu = Menu.create();
       final MenuItem? showItem = MenuItem.createWithLabelAndType(

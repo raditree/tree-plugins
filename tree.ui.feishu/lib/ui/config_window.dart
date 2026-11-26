@@ -10,6 +10,7 @@ import 'pages/messages_page.dart';
 import 'pages/plugins_page.dart';
 import 'pages/security_page.dart';
 import 'shell_controller.dart';
+import 'tree_mark.dart';
 
 /// 配置窗外壳：圆角面板 + 标题栏（可拖动）+ 左侧胶囊页签 + 内容。
 ///
@@ -122,16 +123,17 @@ class _Header extends StatelessWidget {
                       height: 28,
                       decoration: BoxDecoration(
                         borderRadius: BorderRadius.circular(9),
-                        gradient: const LinearGradient(
-                          begin: Alignment.topLeft,
-                          end: Alignment.bottomRight,
-                          colors: <Color>[Color(0xFF7EA2FF), Color(0xFF2F62E8)],
+                        gradient: const RadialGradient(
+                          center: Alignment(-0.3, -0.5),
+                          radius: 1.1,
+                          colors: <Color>[Color(0xFF0C1D12), Color(0xFF010302)],
+                        ),
+                        border: Border.all(
+                          color: const Color(0xFF00E67C).withValues(alpha: 0.45),
                         ),
                       ),
-                      child: const Icon(
-                        Icons.flutter_dash,
-                        size: 16,
-                        color: Colors.white,
+                      child: const Center(
+                        child: TreeMark(size: 20),
                       ),
                     ),
                     const SizedBox(width: 10),
@@ -140,7 +142,7 @@ class _Header extends StatelessWidget {
                       crossAxisAlignment: CrossAxisAlignment.start,
                       children: <Widget>[
                         Text(
-                          '飞书远程控制',
+                          'Tree · 飞书远程控制',
                           style: Theme.of(context).textTheme.titleSmall,
                         ),
                         const SizedBox(height: 3),
@@ -166,7 +168,8 @@ class _Header extends StatelessWidget {
   }
 }
 
-/// 状态胶囊：核心连接 + 飞书连接各一点，读起来是一句话而不是两个孤立圆点。
+/// 状态胶囊：核心连接（Tree 绿）+ 飞书连接（飞书蓝）各一点，读起来是一句话
+/// 而不是两个孤立圆点。
 class _StatusChip extends StatelessWidget {
   const _StatusChip({required this.ws, required this.feishu});
 
@@ -181,14 +184,19 @@ class _StatusChip extends StatelessWidget {
       builder: (BuildContext context, _) {
         final bool core = ws.connected;
         final bool linked = feishu == 'online' || feishu == 'connected';
-        final Color color = core ? const Color(0xFF34C759) : scheme.outline;
+        final Color coreColor = core
+            ? const Color(0xFF00D06C)
+            : scheme.outline;
+        final Color feishuColor = linked
+            ? const Color(0xFF3370FF)
+            : scheme.onSurfaceVariant;
         return Row(
           mainAxisSize: MainAxisSize.min,
           children: <Widget>[
             Container(
               width: 6,
               height: 6,
-              decoration: BoxDecoration(color: color, shape: BoxShape.circle),
+              decoration: BoxDecoration(color: coreColor, shape: BoxShape.circle),
             ),
             const SizedBox(width: 5),
             Text(
@@ -196,16 +204,24 @@ class _StatusChip extends StatelessWidget {
               style: TextStyle(fontSize: 11, color: scheme.onSurfaceVariant),
             ),
             if (feishu.isNotEmpty) ...<Widget>[
+              const SizedBox(width: 4),
               Text(
-                ' · ',
+                '·',
                 style: TextStyle(fontSize: 11, color: scheme.onSurfaceVariant),
               ),
+              const SizedBox(width: 4),
+              Container(
+                width: 6,
+                height: 6,
+                decoration: BoxDecoration(
+                  color: feishuColor,
+                  shape: BoxShape.circle,
+                ),
+              ),
+              const SizedBox(width: 5),
               Text(
                 linked ? '飞书在线' : '飞书$feishu',
-                style: TextStyle(
-                  fontSize: 11,
-                  color: linked ? color : scheme.onSurfaceVariant,
-                ),
+                style: TextStyle(fontSize: 11, color: feishuColor),
               ),
             ],
           ],

@@ -362,6 +362,37 @@ class SidecarClient extends ChangeNotifier implements FeishuSender {
     });
   }
 
+  /// **挂起 / 退出前**的优雅停止：关 stdin（Go 侧见 EOF 即 return）→ 等退出
+  /// （宽限 [grace]）→ 到点才 kill。
+  ///
+  /// 为什么不直接 [dispose]：`dispose` 里是 `process.kill()`，父进程被硬杀时
+  /// Go 侧只能靠 EOF 有延迟地退出；下一次拉起就会短暂出现两条飞书长连接
+  /// （计划 §3.4）。这里等的是**进程退出事件**，不是"等一会儿"。
+  Future<void> stop({Duration grace = const Duration(seconds: 1)}) async {
+    _wanted = false;
+    _restartTimer?.cancel();
+    _restartTimer = null;
+    final Process? process = _process;
+    _process = null;
+    if (process == null) return;
+    try {
+      await process.stdin.close();
+    } catch (error) {
+      debugPrint('sidecar 关闭 stdin 失败（继续等退出）：$error');
+    }
+    try {
+      await process.exitCode.timeout(grace);
+      return;
+    } on TimeoutException {
+      process.kill();
+    }
+    try {
+      await process.exitCode.timeout(grace);
+    } catch (_) {
+      // 仍然不退：交给作业对象（核心退出时一并收走）。
+    }
+  }
+
   @override
   void dispose() {
     _disposed = true;
