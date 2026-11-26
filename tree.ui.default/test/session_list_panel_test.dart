@@ -1,7 +1,9 @@
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:shared_preferences/shared_preferences.dart';
 import 'package:tree_ui_default/ui/models/session.dart';
 import 'package:tree_ui_default/ui/services/session_list_bridge.dart';
+import 'package:tree_ui_default/ui/services/session_pin_store.dart';
 import 'package:tree_ui_default/ui/widgets/session_list_panel.dart';
 
 /// 左栏「会话列表」面板的回归测试（用户 2026-11-22：「现在 agent 列表的位置放会话，
@@ -34,6 +36,7 @@ void main() {
     String agentName = '契门',
     List<ChatSession> sessions = const <ChatSession>[],
     String currentSessionId = 'session_default',
+    Set<String> workingSessionIds = const <String>{},
     bool locked = false,
     String error = '',
     ValueChanged<ChatSession>? select,
@@ -47,6 +50,7 @@ void main() {
       agentName: agentName,
       sessions: sessions,
       currentSessionId: currentSessionId,
+      workingSessionIds: workingSessionIds,
       locked: locked,
       error: error,
       select: select ?? (ChatSession _) {},
@@ -57,6 +61,8 @@ void main() {
   }
 
   setUp(() {
+    SharedPreferences.setMockInitialValues(<String, Object>{});
+    SessionPinStore.instance.resetForTest();
     final Object? owner = SessionListBridge.instance.owner;
     if (owner != null) SessionListBridge.instance.release(owner);
   });
@@ -254,6 +260,126 @@ void main() {
     expect(find.text('删除会话'), findsNothing, reason: '默认会话仍不可删除');
   });
 
+  testWidgets('正在工作的会话行尾有转圈标记，空闲的没有', (WidgetTester tester) async {
+    publish(
+      sessions: <ChatSession>[session('s1'), session('s2', title: '第二轮')],
+      currentSessionId: 's1',
+      workingSessionIds: <String>{'s2'},
+    );
+    await pumpPanel(tester);
+
+    expect(
+      find.descendant(
+        of: find.byKey(const ValueKey<String>('session-row-s2')),
+        matching: find.byType(CircularProgressIndicator),
+      ),
+      findsOneWidget,
+      reason: 's2 在生成：行尾给转圈标记',
+    );
+    expect(
+      find.descendant(
+        of: find.byKey(const ValueKey<String>('session-row-s1')),
+        matching: find.byType(CircularProgressIndicator),
+      ),
+      findsNothing,
+      reason: 's1 空闲：不该有标记',
+    );
+  });
+
+  testWidgets('右键菜单可置顶：置顶会话排到最前并给图钉，再点取消置顶还原',
+      (WidgetTester tester) async {
+    publish(
+      sessions: <ChatSession>[session('s1'), session('s2', title: '第二轮')],
+      currentSessionId: 's1',
+    );
+    await pumpPanel(tester);
+
+    // 初始顺序：s1 在上（列表按活跃倒序发布）
+    expect(
+      tester.getTopLeft(find.byKey(const ValueKey<String>('session-row-s2'))).dy,
+      greaterThan(
+        tester.getTopLeft(find.byKey(const ValueKey<String>('session-row-s1'))).dy,
+      ),
+    );
+
+    await tester.longPress(
+      find.byKey(const ValueKey<String>('session-row-s2')),
+    );
+    await tester.pumpAndSettle();
+    expect(find.text('置顶会话'), findsOneWidget);
+    await tester.tap(find.text('置顶会话'));
+    // showMenu 的 future 续体（真正执行 toggle）跑在弹层动画收尾之后，
+    // 多泵一轮再断言，避免"续体还没落地"的假失败。
+    await tester.pump();
+    await tester.pumpAndSettle();
+
+    expect(
+      tester.getTopLeft(find.byKey(const ValueKey<String>('session-row-s2'))).dy,
+      lessThan(
+        tester.getTopLeft(find.byKey(const ValueKey<String>('session-row-s1'))).dy,
+      ),
+      reason: '置顶的 s2 排到最前',
+    );
+    expect(find.byIcon(Icons.push_pin), findsOneWidget);
+
+    // 再置顶一次 = 取消置顶，顺序还原
+    await tester.longPress(
+      find.byKey(const ValueKey<String>('session-row-s2')),
+    );
+    await tester.pumpAndSettle();
+    expect(find.text('取消置顶'), findsOneWidget);
+    await tester.tap(find.text('取消置顶'));
+    await tester.pump();
+    await tester.pumpAndSettle();
+
+    expect(
+      tester.getTopLeft(find.byKey(const ValueKey<String>('session-row-s2'))).dy,
+      greaterThan(
+        tester.getTopLeft(find.byKey(const ValueKey<String>('session-row-s1'))).dy,
+      ),
+    );
+    expect(find.byIcon(Icons.push_pin), findsNothing);
+  });
+
+  testWidgets('置顶按 agent 分键：A 的置顶不影响 B 的列表',
+      (WidgetTester tester) async {
+    publish(
+      sessions: <ChatSession>[session('s1'), session('s2')],
+      currentSessionId: 's1',
+    );
+    await pumpPanel(tester);
+    await tester.longPress(
+      find.byKey(const ValueKey<String>('session-row-s2')),
+    );
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('置顶会话'));
+    await tester.pump();
+    await tester.pumpAndSettle();
+    expect(
+      tester.getTopLeft(find.byKey(const ValueKey<String>('session-row-s2'))).dy,
+      lessThan(
+        tester.getTopLeft(find.byKey(const ValueKey<String>('session-row-s1'))).dy,
+      ),
+      reason: 'A 的 s2 已置顶在最前',
+    );
+
+    // 切到另一个 agent（会话 id 相同形态，默认会话 id 甚至就叫 session_default）
+    publish(
+      agentId: 'agent_b',
+      agentName: '另一个',
+      sessions: <ChatSession>[session('s1'), session('s2')],
+    );
+    await tester.pumpAndSettle();
+    expect(find.byIcon(Icons.push_pin), findsNothing,
+        reason: 'B 的 s2 没被置顶过，不该带着 A 的置顶状态');
+    expect(
+      tester.getTopLeft(find.byKey(const ValueKey<String>('session-row-s2'))).dy,
+      greaterThan(
+        tester.getTopLeft(find.byKey(const ValueKey<String>('session-row-s1'))).dy,
+      ),
+    );
+  });
+
   group('SessionListBridge', () {
     test('内容没变不通知（中栏每帧都会发布一次）', () {
       int notified = 0;
@@ -267,6 +393,25 @@ void main() {
 
       publish(sessions: <ChatSession>[session('s1', title: 'B')]);
       expect(notified, 2, reason: '标题变了要通知');
+    });
+
+    test('工作中集合变了要通知（左栏的"工作中"标记靠它刷新）', () {
+      int notified = 0;
+      void onChange() => notified++;
+      SessionListBridge.instance.addListener(onChange);
+      addTearDown(() => SessionListBridge.instance.removeListener(onChange));
+
+      publish(sessions: <ChatSession>[session('s1')]);
+      publish(
+        sessions: <ChatSession>[session('s1')],
+        workingSessionIds: <String>{'s1'},
+      );
+      expect(notified, 2, reason: '会话开始工作要通知');
+      publish(
+        sessions: <ChatSession>[session('s1')],
+        workingSessionIds: <String>{'s1'},
+      );
+      expect(notified, 2, reason: '同样的快照只通知一次');
     });
 
     test('旧实例的 release 清不掉新实例的发布（owner 身份校验）', () {

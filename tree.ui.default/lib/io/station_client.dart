@@ -126,6 +126,10 @@ class StationClient {
         // WebSocketChannel.connect 是惰性的：此刻只是"发起建连"，但写入会缓冲，
         // 因此订阅可以立即发出；真正的"确认在线"由 onSessionReady 给出。
         _subscribeAll(ws);
+        // 重连后身份要重发（协议 1.1：身份可以晚到，但重连必须重报）；
+        // 顺带把 `ui.lifecycle` 能力带上，核心才会在热重启时指名这条连接。
+        final Map<String, dynamic>? hello = _lifecycleHello;
+        if (hello != null) ws.send(hello);
       } else {
         _cancelAllRetries();
         _offlineStationId = null;
@@ -227,6 +231,30 @@ class StationClient {
   /// 已进入 [handleFrame] 的帧数（诊断：区分"没到"与"到了被过滤"）。
   int framesSeen = 0;
 
+  /// 生命周期帧（`plugin.suspend` / `plugin.resume`）的接收方。
+  ///
+  /// 由 `UiLifecycleClient` 挂上；为 null 时这两条帧按未知帧丢弃（旧构建的既有行为）。
+  void Function(Map<String, dynamic> frame)? onLifecycleFrame;
+
+  /// 补发一次 `ui.hello`（同一连接重绑身份），能力里带 [UiCapabilities.lifecycle]。
+  ///
+  /// 为什么复用 `ui.hello` 而不是新造一条帧：核心的连接身份本来就是 hello 建的，
+  /// 同一插件重新声明只是把能力集更新一次（`_handleHello` 允许同插件重入）。
+  void declareLifecycle(Map<String, dynamic> helloFrame) {
+    _lifecycleHello = helloFrame;
+    _ws?.send(helloFrame);
+  }
+
+  /// 发一条生命周期上行帧（挂起应答）。连接不在时返回 false（调用方仍会退出）。
+  bool sendLifecycleFrame(Map<String, dynamic> frame) {
+    final WebSocketService? ws = _ws;
+    if (ws == null) return false;
+    ws.send(frame);
+    return true;
+  }
+
+  Map<String, dynamic>? _lifecycleHello;
+
   /// 某个 topic 的当前水位（测试与排障用）。
   int? lastSeqFor(String topic) => _lastSeq[topic];
 
@@ -235,6 +263,12 @@ class StationClient {
   /// 公开可见是为了让测试在不起真实 socket 的情况下验证四态语义。
   void handleFrame(Map<String, dynamic> frame) {
     framesSeen += 1;
+    // 生命周期握手（UI 热重启）：走同一条连接，但不属于站点事务
+    // （没有 station_id / 没有回执码），先交给 [onLifecycleFrame]。
+    if (PluginLifecycleFrames.all.contains(frame['type'])) {
+      onLifecycleFrame?.call(frame);
+      return;
+    }
     if (framesSeen <= 40) {
       debugPrint(
         '[Station] 收帧 #$framesSeen type=${frame['type']} '

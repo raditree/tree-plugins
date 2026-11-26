@@ -10,6 +10,7 @@ import '../../io/platform_support.dart';
 import '../../io/service_availability.dart';
 import '../../io/ssh_executor_service.dart';
 import '../../io/station_client.dart';
+import '../../io/ui_state.dart';
 import '../../io/workspace_refresh_service.dart';
 import '../app_radius.dart';
 import '../services/detail_selection.dart';
@@ -159,6 +160,9 @@ class _MainPageState extends State<MainPage> with WidgetsBindingObserver {
 
   // 当前选中的 Agent（未选择时为 null）
   Agent? _selectedAgent;
+
+  /// 热重启：上一世选中的 agent id（列表回来后落位一次；空 = 冷启动）。
+  String _restoredSelectionAgentId = '';
 
   // 当前会话 ID（中栏切换会话时更新；Todo 面板按会话隔离查询 todos）
   String _currentSessionId = 'session_default';
@@ -587,6 +591,17 @@ class _MainPageState extends State<MainPage> with WidgetsBindingObserver {
     FileOpenRequest.instance.addListener(_onFileOpenRequested);
     // 工作空间数据变更（工具写文件 / git / todo / 工具启停）→ 右栏对应窗口增量刷新
     WorkspaceRefreshService.instance.addListener(_onWorkspaceChanged);
+    // 热重启：先认下"这一窗该选谁"（有快照时），再拉列表；列表回来时按它落位，
+    // 避免"先默认 agent 再跳"（计划 §4.5 恢复顺序第 2 条）。
+    final Map<String, dynamic>? selection = UiStateRegistry.instance.take(
+      UiStatePartKeys.selection,
+    );
+    if (selection != null) {
+      _restoredSelectionAgentId = '${selection['agent_id'] ?? ''}'.trim();
+      final String restoredSession = '${selection['session_id'] ?? ''}'.trim();
+      if (restoredSession.isNotEmpty) _currentSessionId = restoredSession;
+    }
+    UiStateRegistry.instance.register(_SelectionStatePart(page: this));
     _loadAgents();
     unawaited(_maybeShowGuide());
     unawaited(_checkAgentPluginVersion());
@@ -686,8 +701,23 @@ class _MainPageState extends State<MainPage> with WidgetsBindingObserver {
     try {
       final List<Agent> agents = await ApiService.getAgents();
       if (!mounted) return;
+      // 热重启：首屏就落在上一世那个 agent/会话上（列表刚到，正好这一次 setState）。
+      final String wanted = _restoredSelectionAgentId;
+      _restoredSelectionAgentId = '';
+      Agent? restored;
+      if (wanted.isNotEmpty) {
+        for (final Agent candidate in agents) {
+          if (candidate.id == wanted) {
+            restored = candidate;
+            break;
+          }
+        }
+      }
       setState(() {
         _agents = agents;
+        if (restored != null) {
+          _selectedAgent = restored;
+        }
       });
       return;
     } catch (e) {
@@ -2608,5 +2638,34 @@ class _DraggableDividerState extends State<DraggableDivider> {
         ),
       ),
     );
+  }
+}
+
+/// 主页面这一片视图状态（热重启）：选中项 + 路由。
+///
+/// 只放"用户在哪个 agent / 会话里"：这决定首屏拉哪一页历史。右栏页签与宽度、
+/// 折叠组展开态分别由右栏与列表自己提供（见 UiStatePartKeys）。
+class _SelectionStatePart extends UiStatePart {
+  const _SelectionStatePart({required this.page});
+
+  final _MainPageState page;
+
+  @override
+  String get key => UiStatePartKeys.selection;
+
+  @override
+  Map<String, dynamic> snapshot() => <String, dynamic>{
+    if (page._selectedAgent != null) 'agent_id': page._selectedAgent!.id,
+    if ((page._selectedAgent?.teamScopeId ?? '').isNotEmpty)
+      'team_scope_id': page._selectedAgent!.teamScopeId,
+    'session_id': page._currentSessionId,
+  };
+
+  @override
+  void restore(Map<String, dynamic> data) {
+    final String agentId = '${data['agent_id'] ?? ''}'.trim();
+    if (agentId.isNotEmpty) page._restoredSelectionAgentId = agentId;
+    final String sessionId = '${data['session_id'] ?? ''}'.trim();
+    if (sessionId.isNotEmpty) page._currentSessionId = sessionId;
   }
 }

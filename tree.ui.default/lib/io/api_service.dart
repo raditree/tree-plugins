@@ -2599,9 +2599,17 @@ class ApiService {
   /// `POST /api/agents/{agentId}/cancel`（tree.agent 承接）。
   ///
   /// A5 起 WS 上行 `stop` 同样已被核心移除，停止只有这一条通路。
-  /// 旧借口的 `session_id` 在 agent 级取消里被忽略，因此不再传。
-  static Future<Map<String, dynamic>> cancelAgent(String agentId) async {
-    return _postJson(ApiPaths.agentCancel.replaceFirst('{agentId}', agentId));
+  /// [sessionId] 非空时随请求体带上 `session_id`，表示**只停止该会话**（多会话
+  /// 并行下不再误伤同一 agent 的兄弟会话）；为空则保持旧形态，即 agent 级全停。
+  static Future<Map<String, dynamic>> cancelAgent(
+    String agentId, {
+    String sessionId = '',
+  }) async {
+    final String sid = sessionId.trim();
+    return _postJson(
+      ApiPaths.agentCancel.replaceFirst('{agentId}', agentId),
+      body: sid.isEmpty ? null : <String, dynamic>{'session_id': sid},
+    );
   }
 
   /// 一键重置 agent 工作空间里的系统提示词 / Spec。

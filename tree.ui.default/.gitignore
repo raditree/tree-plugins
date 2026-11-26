@@ -6,3 +6,6 @@ build/
 windows/flutter/ephemeral/
 *.pdb
 .flutter-plugins-dependencies
+
+# Flutter 崩溃报告（flutter_01.log 这类）：只留在本机，不进仓
+flutter_*.log

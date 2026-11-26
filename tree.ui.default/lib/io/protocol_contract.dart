@@ -529,6 +529,13 @@ abstract final class WsInboundType {
   /// 向**自己注册的**自建广播站发布事件（不得触发收集站 / 执行站）。
   static const String stationTrigger = PluginRpcMethods.stationTrigger;
 
+  /// 挂起应答 + 本窗口的视图状态切片（UI → 核心，热重启续跑）。
+  ///
+  /// 帧形状：`{type, data: {ok, dumped, window_id, plugin_id, bytes?, payload?,
+  /// error?}}`。[payload] 对核心**不透明**（核心只校验 JSON 与字节上限）。
+  /// 与下行 `plugin.suspend` 是同一条握手的两个方向，见 [PluginLifecycleFrames]。
+  static const String pluginSuspendAck = 'plugin.suspendAck';
+
   /// 全部上行类型（完备性测试与文档用）。
   static const Set<String> all = <String>{
     heartbeat,
@@ -546,6 +553,7 @@ abstract final class WsInboundType {
     stationRegister,
     stationUnregister,
     stationTrigger,
+    pluginSuspendAck,
   };
 }
 
@@ -665,6 +673,19 @@ abstract final class WsOutboundType {
   /// 回一条（成功也回）。失败按 [StationErrorCodes] 决策是否重试，**不得**匹配文案。
   static const String stationAck = 'station_ack';
 
+  /// 请求挂起（核心 → 指定窗口的连接；不是广播，有明确目标与回执）。
+  ///
+  /// 帧形状：`{type, data: {reason, generation, plugin_id}}`。只发给
+  /// `ui.hello.capabilities` 含 [UiCapabilities.lifecycle] 的连接。
+  static const String pluginSuspend = 'plugin.suspend';
+
+  /// 新世取回（核心 → UI，每次 `ui.hello` 之后都推一条）。
+  ///
+  /// 帧形状：`{type, data: {has_snapshot, generation, dump_id?, window_id,
+  /// payload?, reason?}}`。没有快照也推（`has_snapshot:false` + 可读 `reason`），
+  /// 界面用它做「首帧前先等一等」的确定性信号，**不得**改用定时器等待。
+  static const String pluginResume = 'plugin.resume';
+
   // ── 集成终端（Ctrl+J） ────────────────────────────────────────────────
   // 值复用 [TerminalOutboundType.*]（**别名**，不重复字面量），见 terminal.dart。
 
@@ -705,6 +726,8 @@ abstract final class WsOutboundType {
     pluginConfigChanged,
     stationDelivery,
     stationAck,
+    pluginSuspend,
+    pluginResume,
     terminalReady,
     terminalOutput,
     terminalExit,
@@ -718,6 +741,50 @@ abstract final class WsOutboundType {
     frameChunk,
     frameEnd,
   };
+}
+
+// ── UI 插件 · 生命周期握手（热重启续跑，2026-11-26）────────────────────
+/// `ui.hello.capabilities` 里 UI 侧认识的能力名。
+///
+/// 核心对未知 capability 一律原样透传到 `/api/meta`（不解释、不校验），
+/// 因此这里只钉**核心会读的那两个**：`plugin.manage` 决定要不要开引导窗，
+/// [lifecycle] 决定核心能不能把 `plugin.suspend` 发给这条连接。
+abstract final class UiCapabilities {
+  /// 本界面能完成插件安装 / 卸载 / 启停（`/api/meta.can_manage_plugins`）。
+  static const String pluginManage = 'plugin.manage';
+
+  /// 本界面支持**生命周期握手**：能接 `plugin.suspend`、回 `plugin.suspendAck`、
+  /// 在 `plugin.resume` 到达后恢复视图状态。
+  ///
+  /// 不声明 ⇒ 核心对该插件按冷重启处理（原因写「本构建不支持挂起」），
+  /// 这不是错误：旧构建照常工作，只是拿不到续跑。
+  static const String lifecycle = 'ui.lifecycle';
+}
+
+/// UI 侧生命周期握手的三个帧名（与 `WsInboundType` / `WsOutboundType` 同值）。
+///
+/// 为什么单列一类：[StationWsFrames] 是**站点事务**（订阅 / 回执码），而这三条是
+/// **生命周期原语**在 WS 侧的传输（与 stdio 插件的 `suspend` + `stateDump` /
+/// `stateFetch` 同义）。混进站点帧集合会让「UI 不下 station/command」这条边界变糊。
+/// **不要在别处再写字面量**：帧名漂移会让界面静默收不到挂起请求。
+abstract final class PluginLifecycleFrames {
+  /// 请求挂起（核心 → UI）。
+  static const String suspend = WsOutboundType.pluginSuspend;
+
+  /// 新世取回（核心 → UI；每次 `ui.hello` 之后都推一条）。
+  static const String resume = WsOutboundType.pluginResume;
+
+  /// 挂起应答 + 视图状态切片（UI → 核心）。
+  static const String suspendAck = WsInboundType.pluginSuspendAck;
+
+  /// 全部生命周期帧名。
+  static const Set<String> all = <String>{suspend, resume, suspendAck};
+
+  /// 上行（UI → 核心）。
+  static const Set<String> inbound = <String>{suspendAck};
+
+  /// 下行（核心 → UI）。
+  static const Set<String> outbound = <String>{suspend, resume};
 }
 
 // ── station_ws.dart ─────────────────────────────────────────────

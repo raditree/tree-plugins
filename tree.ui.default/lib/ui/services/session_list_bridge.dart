@@ -36,6 +36,7 @@ class SessionListBridge extends ChangeNotifier {
   String _agentName = '';
   List<ChatSession> _sessions = const <ChatSession>[];
   String _currentSessionId = '';
+  Set<String> _workingSessionIds = const <String>{};
   bool _locked = false;
   String _error = '';
 
@@ -61,6 +62,9 @@ class SessionListBridge extends ChangeNotifier {
 
   /// 当前选中的会话 id（中栏口径，缺省 `session_default`）。
   String get currentSessionId => _currentSessionId;
+
+  /// 正在生成（"工作中"）的会话 id 集合（左栏据此给会话行画标记）。
+  Set<String> get workingSessionIds => _workingSessionIds;
 
   /// 运行模式是否已锁定（会话已有消息）：锁定时不许切会话。
   bool get locked => _locked;
@@ -98,6 +102,7 @@ class SessionListBridge extends ChangeNotifier {
     required Future<void> Function() create,
     required Future<void> Function(ChatSession) rename,
     required Future<void> Function(ChatSession) remove,
+    Set<String> workingSessionIds = const <String>{},
   }) {
     final String signature = _signatureOf(
       agentId: agentId,
@@ -106,6 +111,7 @@ class SessionListBridge extends ChangeNotifier {
       currentSessionId: currentSessionId,
       locked: locked,
       error: error,
+      workingSessionIds: workingSessionIds,
     );
     final bool sameOwner = identical(_owner, owner);
     _owner = owner;
@@ -119,6 +125,7 @@ class SessionListBridge extends ChangeNotifier {
     _agentName = agentName;
     _sessions = List<ChatSession>.unmodifiable(sessions);
     _currentSessionId = currentSessionId;
+    _workingSessionIds = Set<String>.unmodifiable(workingSessionIds);
     _locked = locked;
     _error = error;
     notifyListeners();
@@ -137,6 +144,7 @@ class SessionListBridge extends ChangeNotifier {
     _agentName = '';
     _sessions = const <ChatSession>[];
     _currentSessionId = '';
+    _workingSessionIds = const <String>{};
     _locked = false;
     _error = '';
     notifyListeners();
@@ -171,6 +179,7 @@ class SessionListBridge extends ChangeNotifier {
     required String currentSessionId,
     required bool locked,
     required String error,
+    required Set<String> workingSessionIds,
   }) {
     final StringBuffer b = StringBuffer()
       ..write(agentId)
@@ -192,6 +201,13 @@ class SessionListBridge extends ChangeNotifier {
         ..write(s.updatedAt)
         ..write('\u0003')
         ..write(s.messageCount);
+    }
+    // 工作中集合无序：排序后入指纹，保证"内容没变就不通知"与顺序无关。
+    final List<String> working = workingSessionIds.toList()..sort();
+    for (final String id in working) {
+      b
+        ..write('\u0004')
+        ..write(id);
     }
     return b.toString();
   }

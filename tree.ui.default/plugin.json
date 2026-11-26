@@ -6,6 +6,7 @@
   "runtime": "ui",
   "command": "tree_ui.exe",
   "args": [],
+  "suspension": "keep",
   "granularity": "team",
   "scope": {},
   "requires": {

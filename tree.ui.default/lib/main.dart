@@ -14,6 +14,8 @@ import 'io/single_instance.dart';
 import 'io/station_client.dart';
 import 'io/tray_service.dart';
 import 'io/ui_identity.dart';
+import 'io/ui_lifecycle.dart';
+import 'io/ui_state.dart';
 import 'io/websocket_service.dart';
 import 'ui/app_radius.dart';
 import 'ui/app_theme.dart';
@@ -21,6 +23,7 @@ import 'ui/font_service.dart';
 import 'ui/pages/main_page.dart';
 import 'ui/scroll_damping_service.dart';
 import 'ui/services/editor_settings.dart';
+import 'ui/services/session_pin_store.dart';
 import 'ui/theme_service.dart';
 import 'ui/text_scale_service.dart';
 import 'ui/widgets/close_to_tray_dialog.dart';
@@ -94,6 +97,8 @@ Future<void> main() async {
   await FontService.instance.load();
   // 滚动阻尼：消息列表滚轮系数（读了才画界面，免得首帧按默认值滚一下再跳）
   await ScrollDampingService.instance.load();
+  // 会话置顶记录：左栏画列表前就要拿到，免得置顶项先画在下面再跳上去
+  await SessionPinStore.instance.load();
 
   // HTTP 与 WS 同源（由 UiHost 注入的 URL 推导）
   ApiService.baseUrl = attachment.httpBaseUrl;
@@ -110,6 +115,13 @@ Future<void> main() async {
     StationClient.instance.start();
     // A4：把站点投递翻译回旧帧名，交给面板（FrameRouter → LegacyFrameBus）。
     FrameRouter.instance.start();
+    // UI 热重启（2026-11-26）：生命周期握手挂到同一条站点连接上——核心会按
+    // `ui.lifecycle` 能力指名它收 `plugin.suspend`，新世 hello 后推 `plugin.resume`。
+    UiLifecycleClient.instance.attach(
+      station: StationClient.instance,
+      identity: identity,
+      windowId: attachment.windowId,
+    );
   }
 
   // **托盘归属**：同一核心的多个窗口里只有一个装托盘（否则会出现多个图标与多个
@@ -135,10 +147,34 @@ Future<void> main() async {
   // "窗口回来了"，而不是"点了图标什么都没发生"。托盘不可用时也要能唤起（show 与托盘无关）。
   SingleInstanceLock.instance.onActivate = TrayService.instance.showWindow;
 
+  // 首帧前先等一次 `plugin.resume`：有快照 ⇒ 视图状态已就绪；没有 ⇒ 冷启动。
+  // 等的是**帧本身**（或离线横幅这一确定事件），不是定时器——计划 §4.5-1。
+  if (WebSocketService.helloFrame != null) {
+    await UiLifecycleClient.instance.ready;
+    await _restoreWindowGeometry();
+  }
+
   // 启动期诊断（例如核心产物比界面旧、托盘不可用）随 App 一起渲染：这类问题一旦
   // 发生，现象是"界面有新功能、核心按旧行为跑"或"关窗行为与预期不符"，不主动提示
   // 几乎无法自证。
   runApp(AgentTeamApp(startupWarning: _startupWarning()));
+}
+
+/// 恢复窗口几何（一次；`windowManager` 已 ready 之后）。
+///
+/// 只在真的拿到上一世几何时动窗口：冷启动不要凭空改用户当前的窗口位置。
+Future<void> _restoreWindowGeometry() async {
+  final UiStateRegistry registry = UiStateRegistry.instance;
+  final List<double>? bounds = registry.windowBounds();
+  if (bounds == null) return;
+  try {
+    await windowManager.setBounds(
+      Rect.fromLTWH(bounds[0], bounds[1], bounds[2], bounds[3]),
+    );
+    if (registry.windowMaximized()) await windowManager.maximize();
+  } catch (error) {
+    debugPrint('恢复窗口几何失败（忽略）：$error');
+  }
 }
 
 /// 启动期诊断（合并多条；都为空时返回 null）。

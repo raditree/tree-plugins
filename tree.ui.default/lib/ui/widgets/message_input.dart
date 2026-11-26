@@ -9,6 +9,7 @@ import 'package:flutter/services.dart';
 import 'package:path_provider/path_provider.dart';
 
 import '../app_radius.dart';
+import '../../io/ui_state.dart';
 import '../services/onboarding_requests.dart';
 import 'attachment_preview.dart';
 import 'stop_button.dart';
@@ -96,6 +97,28 @@ class PendingSend {
   }
 }
 
+/// 草稿这一片视图状态（热重启）。
+///
+/// 只装"用户正在编辑什么"：文本 + 本机附件路径。附件**内容**不进来（它是文件，
+/// 不是视图状态），恢复后输入框按路径重新读取。
+class _DraftStatePart extends UiStatePart {
+  const _DraftStatePart({required this.dump});
+
+  final Map<String, dynamic> Function() dump;
+
+  @override
+  String get key => UiStatePartKeys.drafts;
+
+  @override
+  Map<String, dynamic> snapshot() => <String, dynamic>{
+    'drafts': UiStateRegistry.capDrafts(dump(), log: debugPrint),
+  };
+
+  @override
+  void restore(Map<String, dynamic> data) =>
+      MessageDraftCache.instance.restoreAll(data['drafts']);
+}
+
 /// 输入框草稿缓存（M9 Q6）：键 = team + session（见 [MessageInput.cacheKey]）。
 ///
 /// 为什么只放内存、不落盘：草稿是"切过去看一眼再切回来"的临时状态，重启后为空
@@ -130,6 +153,35 @@ class MessageDraftCache {
 
   /// 清空全部草稿（测试与整体重置用）。
   void clearAll() => _drafts.clear();
+
+  /// 全量视图（热重启转储用：键 → `{text, files}`）。
+  ///
+  /// 顺序 = 插入序（Map 保序），超限时据此丢最旧。
+  Map<String, dynamic> dump() => <String, dynamic>{
+    for (final MapEntry<String, MessageDraft> entry in _drafts.entries)
+      entry.key: <String, dynamic>{
+        'text': entry.value.text,
+        'files': List<String>.from(entry.value.filePaths),
+      },
+  };
+
+  /// 全量灌回（热重启恢复用；在输入框 `_restoreDraft` 之前调用）。
+  ///
+  /// 只收形状对得上的条目：坏数据丢掉比让输入框带着脏状态启动更好。
+  void restoreAll(Object? raw) {
+    if (raw is! Map) return;
+    raw.forEach((Object? key, Object? value) {
+      final String cacheKey = key?.toString() ?? '';
+      if (cacheKey.isEmpty || value is! Map) return;
+      final String text = '${value['text'] ?? ''}';
+      final List<String> files = <String>[
+        for (final Object? item
+            in (value['files'] as List<Object?>? ?? const <Object?>[]))
+          if (item is String && item.isNotEmpty) item,
+      ];
+      write(cacheKey, text, files);
+    });
+  }
 }
 
 /// 消息输入框组件
@@ -255,6 +307,9 @@ class _MessageInputState extends State<MessageInput> {
   @override
   void initState() {
     super.initState();
+    // 热重启：把上一世的草稿全量灌回缓存，**早于** [_restoreDraft]——否则当前
+    // 会话的草稿会因为"缓存里还没有"而被清空一次，首帧可见地闪一下（计划 §4.5-5）。
+    _restoreDraftsFromSnapshot();
     // 先回填草稿再挂监听：回填本身会改 controller.value，若监听已挂上，
     // 就会在 initState 里触发一次多余的 setState。
     _restoreDraft();
@@ -310,9 +365,25 @@ class _MessageInputState extends State<MessageInput> {
   bool get _canSend =>
       _controller.text.trim().isNotEmpty || _filePaths.isNotEmpty;
 
+  /// 热重启恢复：把上一世的全量草稿灌回缓存（只灌一次）。
+  ///
+  /// 为什么由输入框提供这一片：草稿就是输入控件的内部状态（见 [MessageDraftCache]
+  /// 的注释）；面板只负责把 team/session 拼成键，不该替它保管内容。
+  void _restoreDraftsFromSnapshot() {
+    final Map<String, dynamic>? part = UiStateRegistry.instance.take(
+      UiStatePartKeys.drafts,
+    );
+    if (part != null) {
+      MessageDraftCache.instance.restoreAll(part['drafts']);
+    }
+    // 无论有没有上一世的切片都要登记：下一次挂起时才有东西可交（冷启动也如此）。
+    UiStateRegistry.instance.register(
+      _DraftStatePart(dump: MessageDraftCache.instance.dump),
+    );
+  }
+
   /// 把当前文本 + 附件写回当前键（编辑即写，切换时无需再补存）
-  void _saveDraft() {
-    if (_restoringDraft) return;
+  void _saveDraft() {    if (_restoringDraft) return;
     final String? key = widget.cacheKey;
     if (key == null) return;
     MessageDraftCache.instance.write(key, _controller.text, _filePaths);

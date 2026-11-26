@@ -1,8 +1,11 @@
+import 'dart:async';
+
 import 'package:flutter/material.dart';
 
 import '../app_radius.dart';
 import '../models/session.dart';
 import '../services/session_list_bridge.dart';
+import '../services/session_pin_store.dart';
 import 'agent_list_format.dart';
 
 /// 左栏「会话列表」面板（用户 2026-11-22：「现在 agent 列表的位置放会话，
@@ -17,7 +20,11 @@ import 'agent_list_format.dart';
 /// - 当前 agent 一行（`session-current-agent`，点「切换」去开 Agent 列表）——
 ///   会话是**按 agent** 的，不写清现在是谁的会话，用户只能靠猜；
 /// - 列表项：**标题 + 最后活跃时间**（用户口径：简洁就好），点一下切会话，
-///   右键 / 长按给「重命名 / 删除」（默认会话不给，[ChatSession.isDefault]）；
+///   右键 / 长按给「置顶 / 重命名 / 删除」（默认会话不给删除，[ChatSession.isDefault]）；
+/// - 排序：**置顶在前，其余按最近活跃倒序**（用户 2026-11-26）——中栏发布的
+///   顺序本身就是活跃倒序，这里只把置顶的提到最前；
+/// - 正在生成（`session_running`）的会话在行尾给一个转圈标记（与标题栏
+///   「工作中」同一口径，数据经 [SessionListBridge.workingSessionIds] 发布）；
 /// - 列表下方空白区：点一下折叠左栏（与 Agent 列表同一套手势语言）。
 class SessionListPanel extends StatefulWidget {
   /// 构造。
@@ -38,6 +45,13 @@ class _SessionListPanelState extends State<SessionListPanel> {
   Offset? _lastTapPos;
 
   SessionListBridge get _bridge => SessionListBridge.instance;
+
+  /// 桥 + 置顶存储的合并监听：置顶翻转后要重排列表，光听桥不够
+  /// （两个都是全局单例，一次建好复用）。
+  late final Listenable _animation = Listenable.merge(<Listenable>[
+    _bridge,
+    SessionPinStore.instance,
+  ]);
 
   /// 锁定态下的统一回应：只说原因，不切会话（与标题栏 [SessionPicker] 同一句话）。
   ///
@@ -74,6 +88,8 @@ class _SessionListPanelState extends State<SessionListPanel> {
   Future<void> _showItemMenu(ChatSession session) async {
     // 默认会话可以重命名（自动命名会改它的标题，用户必须能改回来），但不可删除。
     final bool isDefault = session.isDefault;
+    final bool pinned =
+        SessionPinStore.instance.isPinned(_bridge.agentId, session.sessionId);
     final RenderBox overlay =
         Overlay.of(context).context.findRenderObject() as RenderBox;
     final Offset tapPos = _lastTapPos ??
@@ -90,6 +106,21 @@ class _SessionListPanelState extends State<SessionListPanel> {
       context: context,
       position: position,
       items: <PopupMenuEntry<String>>[
+        PopupMenuItem<String>(
+          value: 'pin',
+          child: Row(
+            mainAxisSize: MainAxisSize.min,
+            children: <Widget>[
+              Icon(
+                pinned ? Icons.push_pin : Icons.push_pin_outlined,
+                size: 18,
+                color: cs.onSurfaceVariant,
+              ),
+              const SizedBox(width: 8),
+              Text(pinned ? '取消置顶' : '置顶会话'),
+            ],
+          ),
+        ),
         PopupMenuItem<String>(
           value: 'rename',
           child: Row(
@@ -116,7 +147,9 @@ class _SessionListPanelState extends State<SessionListPanel> {
           ),
       ],
     );
-    if (action == 'rename') {
+    if (action == 'pin') {
+      unawaited(SessionPinStore.instance.toggle(_bridge.agentId, session.sessionId));
+    } else if (action == 'rename') {
       _bridge.renameSession(session);
     } else if (action == 'delete') {
       _bridge.deleteSession(session);
@@ -126,7 +159,7 @@ class _SessionListPanelState extends State<SessionListPanel> {
   @override
   Widget build(BuildContext context) {
     return AnimatedBuilder(
-      animation: _bridge,
+      animation: _animation,
       builder: (BuildContext context, Widget? _) {
         return Container(
           color: Theme.of(context).scaffoldBackgroundColor,
@@ -229,9 +262,27 @@ class _SessionListPanelState extends State<SessionListPanel> {
     );
   }
 
+  /// 显示顺序：**置顶在前，其余在后**（组内保持中栏发布的"最近活跃倒序"）。
+  ///
+  /// 中栏那份顺序本身就是按 `updatedAt` 倒序的（后端 `sessions()` 的口径，
+  /// 本地新建 / 补录也都插到最前），这里不再重排，只把置顶的提上来——
+  /// 用户 2026-11-26：「会话应该按最近一次活跃时间自上而下排」「支持会话置顶」。
+  List<ChatSession> _orderedSessions() {
+    final List<ChatSession> sessions = _bridge.sessions;
+    final String agentId = _bridge.agentId;
+    final List<ChatSession> pinned = <ChatSession>[];
+    final List<ChatSession> rest = <ChatSession>[];
+    for (final ChatSession s in sessions) {
+      (SessionPinStore.instance.isPinned(agentId, s.sessionId) ? pinned : rest)
+          .add(s);
+    }
+    if (pinned.isEmpty) return sessions;
+    return <ChatSession>[...pinned, ...rest];
+  }
+
   Widget _buildList() {
     final bool hasAgent = _bridge.hasAgent;
-    final List<ChatSession> sessions = _bridge.sessions;
+    final List<ChatSession> sessions = _orderedSessions();
     return CustomScrollView(
       slivers: <Widget>[
         if (hasAgent)
@@ -273,10 +324,13 @@ class _SessionListPanelState extends State<SessionListPanel> {
     );
   }
 
-  /// 单个会话项：标题 + 最后活跃时间（简洁口径）
+  /// 单个会话项：标题 + 最后活跃时间（简洁口径）；置顶给图钉、工作中给转圈
   Widget _buildSessionRow(ChatSession session) {
     final ColorScheme cs = Theme.of(context).colorScheme;
     final bool selected = session.sessionId == _bridge.currentSessionId;
+    final bool working = _bridge.workingSessionIds.contains(session.sessionId);
+    final bool pinned =
+        SessionPinStore.instance.isPinned(_bridge.agentId, session.sessionId);
     final String time = relativeTime(
       session.updatedAt > 0
           ? DateTime.fromMillisecondsSinceEpoch(session.updatedAt)
@@ -306,6 +360,13 @@ class _SessionListPanelState extends State<SessionListPanel> {
                 color: selected ? cs.primary : cs.onSurfaceVariant,
               ),
               const SizedBox(width: 8),
+              if (pinned) ...<Widget>[
+                Tooltip(
+                  message: '已置顶',
+                  child: Icon(Icons.push_pin, size: 12, color: cs.outline),
+                ),
+                const SizedBox(width: 4),
+              ],
               Expanded(
                 child: Text(
                   session.title.isEmpty ? '新会话' : session.title,
@@ -318,6 +379,20 @@ class _SessionListPanelState extends State<SessionListPanel> {
                   ),
                 ),
               ),
+              if (working) ...<Widget>[
+                const SizedBox(width: 6),
+                Tooltip(
+                  message: '工作中',
+                  child: SizedBox(
+                    width: 12,
+                    height: 12,
+                    child: CircularProgressIndicator(
+                      strokeWidth: 2,
+                      color: cs.primary,
+                    ),
+                  ),
+                ),
+              ],
               if (time.isNotEmpty) ...<Widget>[
                 const SizedBox(width: 6),
                 Text(

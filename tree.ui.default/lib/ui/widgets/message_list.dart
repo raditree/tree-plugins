@@ -21,6 +21,27 @@ import 'welcome_mark.dart';
 
 part 'message_cards.dart';
 
+/// 折叠组展开态的**跨世快照**持有者（热重启）。
+///
+/// 展开组是列表 State 的内部状态（`_expandedAnchorIds`），而挂起时要由面板统一
+/// 采集。用"谁的状态谁提供"的最小接口：State 在 initState 注册取函数、dispose 清掉，
+/// 面板的快照分片调用 [take]，恢复时把 id 放进 [restored] 等下一次 initState 灌回。
+abstract final class ExpandedRunsViewState {
+  /// 取当前展开组 id（MessageList 活着时非 null）。
+  static List<String> Function()? take;
+
+  /// 上一世留下的展开组 id（只读一次；initState 消费后清空）。
+  static List<String> restored = const <String>[];
+
+  /// 把上一世的展开组放进来（由面板的 `middle` 分片恢复时调用）。
+  static void adopt(Object? raw) {
+    restored = <String>[
+      for (final Object? item in (raw as List<Object?>? ?? const <Object?>[]))
+        if (item is String && item.isNotEmpty) item,
+    ];
+  }
+}
+
 /// 消息列表组件（StatelessWidget）
 ///
 /// 渲染中栏消息列表。用户消息右对齐（中性气泡 + 1px 中性边框）；agent 消息是
@@ -361,6 +382,14 @@ class _MessageListViewState extends State<_MessageListView> {
     _controller = _MessageScrollController();
     _lastJumpStamp = _feed.jumpStamp;
     _feed.following = true;
+    // 热重启：把上一世的展开组灌回来，再登记本片的取/灌函数（谁的状态谁提供）。
+    final List<String> expanded = ExpandedRunsViewState.restored;
+    if (expanded.isNotEmpty) {
+      _expandedAnchorIds
+        ..clear()
+        ..addAll(expanded.where((String id) => id.isNotEmpty));
+    }
+    ExpandedRunsViewState.take = () => List<String>.of(_expandedAnchorIds);
     _rebuildWorkingTailExempt();
     _scheduleCoordinateFlush();
   }
@@ -995,6 +1024,7 @@ class _MessageListViewState extends State<_MessageListView> {
 
   @override
   void dispose() {
+    ExpandedRunsViewState.take = null;
     _highlightTimer?.cancel();
     _coordinate.dispose();
     _controller.dispose();

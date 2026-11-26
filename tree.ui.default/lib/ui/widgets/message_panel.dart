@@ -19,6 +19,7 @@ import '../../io/platform_support.dart';
 import '../../io/question_update_service.dart';
 import '../../io/ssh_executor_service.dart';
 import '../../io/websocket_service.dart';
+import '../../io/ui_state.dart';
 import '../../io/workspace_refresh_service.dart';
 import '../services/conversation_view.dart';
 import '../services/detail_selection.dart';
@@ -268,9 +269,6 @@ class _MessagePanelState extends State<MessagePanel> {
   /// 处于 compacting（上下文压缩中）状态的 agent 集合（标题栏显示「压缩中」）
   final Set<String> _compactingAgents = <String>{};
 
-  /// 是否正在等待用户回答 agent 的问题（AskUserQuestion）
-  bool _asking = false;
-
   /// 本地运行模式是否启用
   bool _localEnabled = false;
 
@@ -352,9 +350,28 @@ class _MessagePanelState extends State<MessagePanel> {
   /// 一行，视口跟着跳（用户 2026-11-15「展开的长工具组滚到一半突然往下跳」）。
   List<MessageRange> _expandedRunsKeep = const <MessageRange>[];
 
+  /// 热重启：待定位的锚点（末尾页落地后消费一次）。
+  String _pendingRestoreAnchor = '';
+
+  /// 热重启：取回中间栏这一片（窗口两端 / 锚点 / 是否跟随 / 展开组），并登记本片。
+  ///
+  /// 锚点**不在这里立刻定位**：首屏末尾页还没落地。这里只记下 id，等
+  /// [_applyTailPage] 落地后走既有 `at=` 路径（计划 §4.5 的恢复顺序 2→3）。
+  void _restoreViewState() {
+    final Map<String, dynamic>? part = UiStateRegistry.instance.take(
+      UiStatePartKeys.middle,
+    );
+    if (part != null) {
+      final String anchor = '${part['anchor_id'] ?? ''}'.trim();
+      if (anchor.isNotEmpty) _pendingRestoreAnchor = anchor;
+    }
+    UiStateRegistry.instance.register(_MiddleStatePart(panel: this));
+  }
+
   @override
   void initState() {
     super.initState();
+    _restoreViewState();
     // Ctrl+J 的**全局**唤起：焦点不在中栏时由 MainPage 的「事件驿站」广播过来
     // （见 TerminalToggleRequest 的文档）。焦点在本面板里时走下面那层
     // CallbackShortcuts——内层先消费按键，所以两条路不会重复切换。
@@ -662,8 +679,19 @@ class _MessagePanelState extends State<MessagePanel> {
     final String title = chunk.isNotEmpty
         ? (chunk.length > 30 ? '${chunk.substring(0, 30)}…' : chunk)
         : '新会话';
+    // 活跃时间取"现在"：这条正是**正在来消息**的会话，补 0 会让它按
+    // 最近活跃排序沉到列表底部（2026-11-26 报告：新建会话排在最下）。
+    final int now = DateTime.now().millisecondsSinceEpoch;
     setState(() {
-      _sessions.insert(0, ChatSession(sessionId: sessionId, title: title));
+      _sessions.insert(
+        0,
+        ChatSession(
+          sessionId: sessionId,
+          title: title,
+          createdAt: now,
+          updatedAt: now,
+        ),
+      );
     });
     _webSocket.registerKnownSessions(<String>[sessionId]);
   }
@@ -680,12 +708,15 @@ class _MessagePanelState extends State<MessagePanel> {
     final Agent? agent = widget.selectedAgent;
     if (agent == null || agentId != agent.id) return;
     if (_sessions.any((ChatSession s) => s.sessionId == sessionId)) return;
+    final int now = DateTime.now().millisecondsSinceEpoch;
     setState(() {
       _sessions.insert(
         0,
         ChatSession(
           sessionId: sessionId,
           title: (d['title'] as String?) ?? '新会话',
+          createdAt: now,
+          updatedAt: now,
         ),
       );
     });
@@ -1060,6 +1091,20 @@ class _MessagePanelState extends State<MessagePanel> {
       // 临时员工的"过程分栏"跟着补全（合并语义：被淘汰的老过程也留着）
       SubagentTranscript.instance.sync(_feed.loadedList);
     });
+    // 热重启恢复（计划 §4.5-3）：末尾页落地后按锚点走一次既有 `at=` 定位。
+    // 不带高亮动画、不贴底（`_locateMessage` 自己会把 `_bottomJump` 置 false）。
+    final String anchor = _pendingRestoreAnchor;
+    _pendingRestoreAnchor = '';
+    if (anchor.isNotEmpty) {
+      if (_feed.containsId(anchor)) {
+        setState(() {
+          _scrollToMessageId = anchor;
+          _scrollToRevision++;
+        });
+      } else {
+        unawaited(_locateMessage(anchor));
+      }
+    }
     // 上下文长度读数：显示行**不带 usage**（核心 `displayRowToJson` 恒为 null），
     // 所以这里扫窗口文本行是扫不到的——按最后一条主 agent 文本消息的**详情**补齐
     // （一次即查；已有缓存 / 实时帧读数的会话直接跳过）。用户 2026-11-23：
@@ -1935,7 +1980,16 @@ class _MessagePanelState extends State<MessagePanel> {
   /// 不再弹全屏遮罩对话框，避免挡住模型最近输出与右侧信息；用户可先浏览
   /// 上下文再点选选项作答，由 [_handleAskAnswer] 发送 answer 并置位已作答状态。
   void _handleAskUserQuestion(Map<String, dynamic> data) {
-    if (_asking) return;
+    // 只看当前 agent + 当前会话的提问：并行会话各问各的，串到别的面板就是串台。
+    // 同一会话本就串行提问，故不需要全局闸（旧的 `_asking` 会丢弃并行会话的提问）。
+    //
+    // 临时员工提问的帧 `agent_id` 是 `sub_…` 自己（不是会话主人），所以不能只比
+    // agent id：只要它在**本会话名册**里，就属于当前会话，仍然要显示。
+    final String frameAgentId = (data['agent_id'] as String?) ?? '';
+    final bool ownSubagent = frameAgentId.startsWith('sub_') &&
+        SubagentTranscript.instance.ids.contains(frameAgentId);
+    if (!_isForCurrentAgent(data) && !ownSubagent) return;
+    if (!_isForCurrentSession(data)) return;
     final String qid = (data['id'] as String?) ?? '';
     if (qid.isEmpty) return;
     // 重播去重：卡片本身落库（历史里会有），断线期间重播的提问帧不得再插一张
@@ -1944,7 +1998,6 @@ class _MessagePanelState extends State<MessagePanel> {
       debugPrint('[消息] 忽略重播的提问卡片（同 id 已存在）: $qid');
       return;
     }
-    _asking = true;
     final String question = (data['question'] as String?) ?? '提问';
     final List<String> options =
         (data['options'] as List?)?.map((e) => e.toString()).toList() ??
@@ -1992,7 +2045,6 @@ class _MessagePanelState extends State<MessagePanel> {
   /// **作答成功才置"已作答"**：回传失败（核心不可达 / 问题已不在待答）时卡片保持
   /// 可重答并提示原因，绝不先置位再补发——否则答案没回传，界面却显示已答。
   Future<void> _handleAskAnswer(String messageId, List<String> answers) async {
-    _asking = false;
     if (_feed.indexOfId(messageId) < 0) return;
     // 作答会驱动 agent 继续（resume 后可能立刻发起工具调用）：若前端曾重启/
     // 断连导致执行器注册丢失，先补注册（幂等）再发送答案，避免续轮工具调用
@@ -2037,10 +2089,14 @@ class _MessagePanelState extends State<MessagePanel> {
     final String viewId = _effectiveViewId;
     // A5 起 WS `stop` 已被核心移除（会回 error 帧）：停下只走委派端点
     // （tree.agent 承接）。临时员工视角只停它自己（`sub_…` 收件人 cancel
-    // 时不做团队级联），所以收件人用它的 id。
+    // 时不做团队级联），所以收件人用它的 id。带上当前会话 id ⇒ 只停这条
+    // 会话，同 agent 的并行会话（含临时员工视角）不受牵连。
     unawaited(() async {
       try {
-        await ApiService.cancelAgent(viewId.isEmpty ? agent.id : viewId);
+        await ApiService.cancelAgent(
+          viewId.isEmpty ? agent.id : viewId,
+          sessionId: _currentSessionId,
+        );
       } catch (error) {
         _showSnackBar('停止失败：${_errorText(error)}');
       }
@@ -2476,12 +2532,30 @@ class _MessagePanelState extends State<MessagePanel> {
       _sessionPublishScheduled = false;
       if (!mounted) return;
       final Agent? agent = widget.selectedAgent;
+      // 正在生成的会话集合（左栏「工作中」标记）：会话级真值优先；
+      // 老核心没有 `session_running` 时退回 agent 级——它的工作就发生在
+      // 当前会话上，标当前会话不误伤别的。
+      final Set<String> workingSessionIds;
+      if (agent == null) {
+        workingSessionIds = const <String>{};
+      } else if (_sessionScopedAgents.contains(agent.id)) {
+        final String prefix = '${agent.id}::';
+        workingSessionIds = _workingSessions
+            .where((String k) => k.startsWith(prefix))
+            .map((String k) => k.substring(prefix.length))
+            .toSet();
+      } else if (_workingAgents.contains(agent.id)) {
+        workingSessionIds = <String>{_currentSessionId};
+      } else {
+        workingSessionIds = const <String>{};
+      }
       SessionListBridge.instance.publish(
         owner: this,
         agentId: agent?.id ?? '',
         agentName: agent?.name ?? '',
         sessions: _sessions,
         currentSessionId: _currentSessionId,
+        workingSessionIds: workingSessionIds,
         // 左栏把这份锁当「正在看临时员工的过程、不许切会话」用（与标题栏
         // SessionPicker 同一口径，见那里传的 inSubagentView）。
         // **不能**传 `_modeLocked`——那是"运行模式锁定"（agent 有过消息就为真），
@@ -3598,7 +3672,9 @@ class _MessagePanelState extends State<MessagePanel> {
       final ChatSession session = await ApiService.createSession(agent.id);
       if (!mounted) return;
       setState(() {
-        _sessions.add(session);
+        // 插到最前：列表按最近活跃倒序（后端 `sessions()` 即此口径），刚建的会话
+        // 活跃时间就是现在，追加到尾部会让它排在最下（2026-11-26 报告）。
+        _sessions.insert(0, session);
         _currentSession = session;
         _clearWindow();
         _scrollRevision++;
@@ -3780,5 +3856,39 @@ class _MessagePanelState extends State<MessagePanel> {
       ScaffoldMessenger.of(context)
           .showSnackBar(SnackBar(content: Text('压缩失败：$e')));
     }
+  }
+}
+
+/// 中间栏这一片视图状态（热重启）。
+///
+/// 只放"用户此刻看到哪一段"：窗口两端全局下标、锚点消息 id、是否跟随最新端、
+/// 展开组 id。**不放消息内容**——那是领域事实，恢复时按核心历史重拉
+/// （计划 §5.2 的 `middle`）。
+class _MiddleStatePart extends UiStatePart {
+  _MiddleStatePart({required this.panel});
+
+  final _MessagePanelState panel;
+
+  @override
+  String get key => UiStatePartKeys.middle;
+
+  @override
+  Map<String, dynamic> snapshot() {
+    final MessageFeed feed = panel._feed;
+    final List<ChatMessage> rows = feed.loadedList;
+    return <String, dynamic>{
+      'window': <int>[feed.oldestIndex, feed.newestIndex],
+      'total': feed.total,
+      if (rows.isNotEmpty) 'anchor_id': rows.first.id,
+      'following': feed.following,
+      'expanded_runs': ExpandedRunsViewState.take?.call() ?? const <String>[],
+    };
+  }
+
+  @override
+  void restore(Map<String, dynamic> data) {
+    ExpandedRunsViewState.adopt(data['expanded_runs']);
+    final String anchor = '${data['anchor_id'] ?? ''}'.trim();
+    if (anchor.isNotEmpty) panel._pendingRestoreAnchor = anchor;
   }
 }

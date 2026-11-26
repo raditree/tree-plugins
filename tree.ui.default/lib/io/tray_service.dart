@@ -303,6 +303,31 @@ class TrayService extends ChangeNotifier {
     }
   }
 
+  /// **挂起退出**专用收尾：与 [quit] 相同，但**不**调用 `_closeAllUiWindows`。
+  ///
+  /// 为什么必须分开：`_closeAllUiWindows` 是"用户退出应用"的信号——核心会因此
+  /// 把它当成整体收尾；而热重启只换 UI 进程，`tree.agent` 的轮次还在跑
+  /// （计划 §4.5 / §8-11）。这里只释放属于**本进程**的东西：
+  /// 托盘归属、单实例锁、关闭拦截、托盘图标。
+  Future<void> releaseForSuspend() async {
+    await _trayLock.release();
+    await SingleInstanceLock.instance.release();
+    try {
+      await windowManager.setPreventClose(false);
+    } catch (error) {
+      debugPrint('挂起退出：解除关闭拦截失败（继续退出）：$error');
+    }
+    try {
+      _icon?.dispose();
+      _icon = null;
+      attachedMenu = null;
+      _installed = false;
+      _ownsTray = false;
+    } catch (error) {
+      debugPrint('挂起退出：移除托盘图标失败（继续退出）：$error');
+    }
+  }
+
   /// **真正退出界面**：关闭全部 UI 窗口 → 解除托盘归属 → 拿掉托盘图标 → 销毁窗口。
   ///
   /// 顺序是有意的：先解除"拦截关闭"（否则后续关闭流程仍会被拦）、再拿掉图标
