@@ -81,6 +81,9 @@ void _onResume(PluginKitServer server, Map<String, dynamic> snapshot) {
   final int previous = (snapshot['era'] as num?)?.toInt() ?? _era - 1;
   _era = previous + 1;
   _pendingResume = snapshot;
+  // 有快照 ⇒ 本进程是**续跑**：冷启动清扫（inflight → failed）必须让路，
+  // 由 `resumeFromSnapshot` 按台账收尾并播恰好一次提示（顺序写在这里，别调）。
+  AgentRuntime.resumingFromSnapshot = true;
   server.channel.log('收到上一世快照（第 $previous 世）⇒ 就绪后按第 $_era 世续跑');
 }
 
@@ -90,6 +93,19 @@ void _onResume(PluginKitServer server, Map<String, dynamic> snapshot) {
 Future<void> _applyResume(PluginKitServer server) async {
   final Map<String, dynamic>? snapshot = _pendingResume;
   _pendingResume = null;
+  // 无论续跑成功 / 失败，**都要**把「本进程在续跑」的闸放下：否则之后新开的数据根
+  // 会永远跳过冷启动清扫，上一世的 inflight 就没人收（计划 §4.6-②）。
+  try {
+    await _applyResumeInner(server, snapshot);
+  } finally {
+    AgentRuntime.resumingFromSnapshot = false;
+  }
+}
+
+Future<void> _applyResumeInner(
+  PluginKitServer server,
+  Map<String, dynamic>? snapshot,
+) async {
   if (snapshot == null) return;
   final List<dynamic> raw =
       snapshot['runtimes'] as List<dynamic>? ?? const <dynamic>[];
@@ -1393,7 +1409,7 @@ Future<int> selfTest() async {
       'models-info：覆盖项',
       actual: '${infoBody['overrides']}',
     );
-    // P2 工具白名单：未配置 = null（全量默认）；目录是内置 9 项、全部可用。
+    // P2 工具白名单：未配置 = null（全量默认）；目录是内置 10 项、全部可用。
     check.that(
       infoBody.containsKey('tool_policy') && infoBody['tool_policy'] == null,
       'models-info：tool_policy 缺省 = null',
@@ -1403,8 +1419,8 @@ Future<int> selfTest() async {
         infoBody['tool_catalog'] as List<dynamic>? ?? const <dynamic>[];
     check.that(
       catalog.map((dynamic e) => '${(e as Map)['name']}').join(',') ==
-          'read,write,list,grep,terminal,edit,spec,memory,tool_runs',
-      'models-info：工具目录 = 内置 9 项',
+          'read,write,list,grep,terminal,edit,spec,memory,handover,tool_runs',
+      'models-info：工具目录 = 内置 10 项',
       actual: '${catalog.map((dynamic e) => '${(e as Map)['name']}').toList()}',
     );
     check.that(

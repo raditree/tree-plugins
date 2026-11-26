@@ -235,10 +235,7 @@ class QuestionBroker {
   /// （实测见 test/question_broker_test.dart『记录被摘掉』用例）。
   bool cancel(String qid, {String reason = ''}) {
     final QuestionRecord? record = questions.markCancelled(qid);
-    final bool settled = _finish(
-      qid,
-      const QuestionOutcome(cancelled: true),
-    );
+    final bool settled = _finish(qid, const QuestionOutcome(cancelled: true));
     if (record == null) {
       // 记录已不在：state 没变，但**在途等待被收尾**同样是有效结果（返回 true）
       if (settled) {
@@ -255,17 +252,41 @@ class QuestionBroker {
   }
 
   /// 取消某 agent 的全部待答提问（收到 `stop` 时调用），返回取消数。
-  int cancelForAgent(String agentId) {
+  ///
+  /// 兼容入口：等价于 [cancelForAgents] 只传这一个 id（全部会话）。会话级停止
+  /// 请传 agent id 集合 + `sessionId`。
+  int cancelForAgent(String agentId) => cancelForAgents(<String>{agentId});
+
+  /// 按「agent id 集合 + 会话」取消待答提问，返回取消数。
+  ///
+  /// [sessionId] 非空 = 会话级（只取消该会话的提问，调用方通常传入本 agent 与该
+  /// 会话内临时员工的 id）；空串 = 全部会话（agent 级停止）。
+  int cancelForAgents(Iterable<String> agentIds, {String sessionId = ''}) {
+    final Set<String> ids = agentIds.toSet();
+    if (ids.isEmpty) return 0;
     int count = 0;
-    for (final QuestionRecord record in pending(agentId: agentId)) {
+    for (final QuestionRecord record in pending()) {
+      if (!ids.contains(record.agentId)) continue;
+      if (sessionId.isNotEmpty && record.sessionId != sessionId) continue;
       if (cancel(record.qid, reason: 'agent 已停止')) count++;
     }
     return count;
   }
 
-  /// 关停：取消全部在途等待（进程要退出，不能让生成任务挂着）。
-  void dispose() {
-    for (final String qid in _inFlight.keys.toList(growable: false)) {
+  /// 关停 / 挂起：取消全部在途等待，并让**卡片可见地变成「已取消」**。
+  ///
+  /// 为什么不能只 `_finish`（老实现）：`_finish` 只完成 Completer，既不落库也不
+  /// 广播——进程一走，那两个定时器随进程消失，UI 那张提问卡就永久停在等待态，
+  /// 新世也没有任何一方去说「这个问题没了」（计划 §3.3-③）。
+  void dispose({String reason = '插件进程退出'}) {
+    final Set<String> ids = <String>{
+      ..._inFlight.keys,
+      // 台账里仍 pending、但本进程没有等待者的（上一世遗留 / 进程被硬杀）：
+      // 一并按取消收尾，避免卡片永远可点。
+      for (final QuestionRecord record in pending()) record.qid,
+    };
+    for (final String qid in ids.toList(growable: false)) {
+      cancel(qid, reason: reason);
       _finish(qid, const QuestionOutcome(cancelled: true));
     }
   }
@@ -287,6 +308,33 @@ class QuestionBroker {
       'type': WsOutboundType.askUserQuestionResolved,
       'data': data,
     });
+  }
+
+  /// 续跑时收尾**上一世遗留**的提问（硬杀 / 崩溃留下的 pending 记录）。
+  ///
+  /// 与 [dispose] 的区别：这里补一条 `llmHidden` 的可见提示，让用户知道
+  /// "这个问题随上一个进程没了，需要的话请重新提问"——只在续跑路径调用一次
+  /// （计划 §4.6-③）。
+  int cancelRemnants({String reason = '上一个进程遗留的提问'}) {
+    int count = 0;
+    for (final QuestionRecord record in pending()) {
+      final bool changed = cancel(record.qid, reason: reason);
+      if (!changed) continue;
+      transcript.appendMessage(
+        CoreMessage(
+          id: CoreIds.message(),
+          agentId: record.agentId,
+          sessionId: record.sessionId,
+          role: 'system',
+          content: '上一个进程遗留的提问已取消（$reason）；如仍需回答，请重新提问。',
+          timestamp: DateTime.now().millisecondsSinceEpoch,
+          llmHidden: true,
+        ),
+      );
+      count += 1;
+    }
+    if (count > 0) log?.call('续跑：收尾 $count 条上一世遗留的提问');
+    return count;
   }
 
   /// 收尾一个在途等待；返回是否真的完成了一个（记录已消失时也照样收尾）。

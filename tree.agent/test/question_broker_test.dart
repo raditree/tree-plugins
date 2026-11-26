@@ -29,9 +29,12 @@ void main() {
     List<String> options = const <String>['A', 'B'],
     List<AskedQuestion>? questions,
     bool Function()? isCancelled,
+    String? agentId,
+    String? session,
   }) => AskQuestionRequest(
-    agentId: agent.id,
-    sessionId: sessionId,
+    // 临时员工提问时 agentId 是 `sub_…`（会话主人仍是同一个会话）。
+    agentId: agentId ?? agent.id,
+    sessionId: session ?? sessionId,
     questions:
         questions ??
         <AskedQuestion>[AskedQuestion(question: question, options: options)],
@@ -201,6 +204,35 @@ void main() {
     expect(broker.cancelForAgent(agent.id), 1);
     expect((await forced).cancelled, isTrue);
     expect(broker.pending(), isEmpty);
+  });
+
+  test('cancelForAgents 按会话取消：只收目标会话（含其临时员工）的提问', () async {
+    // 病根：停止曾按 agent 全量取消待答提问，兄弟会话的提问被一并掐掉。
+    const String sessionA = 'session_a';
+    const String sessionB = 'session_b';
+    const String subId = 'sub_helper';
+    final Future<QuestionOutcome> askedA = broker.ask(request(session: sessionA));
+    final Future<QuestionOutcome> askedB = broker.ask(
+      request(session: sessionB, question: 'B 会话的问题'),
+    );
+    final Future<QuestionOutcome> askedSub = broker.ask(
+      request(session: sessionA, agentId: subId, question: '临时员工的问题'),
+    );
+    expect(broker.inFlightCount, 3);
+
+    expect(
+      broker.cancelForAgents(<String>{agent.id, subId}, sessionId: sessionA),
+      2,
+      reason: '只取消 A 会话的主 agent 与临时员工提问',
+    );
+    expect((await askedA).cancelled, isTrue);
+    expect((await askedSub).cancelled, isTrue);
+    expect(broker.inFlightCount, 1, reason: 'B 会话的提问仍在等作答');
+
+    final QuestionRecord pendingB = questions.list(sessionId: sessionB).single;
+    expect(pendingB.status, QuestionStatus.pending);
+    expect(broker.answer(pendingB.qid, <String>['A']), isTrue);
+    expect((await askedB).cancelled, isFalse, reason: '兄弟会话的提问不受牵连');
   });
 
   test('超时按取消收尾（默认不超时，可显式指定）', () async {

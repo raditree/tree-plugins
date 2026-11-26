@@ -48,8 +48,7 @@ const String sessionDetailPattern =
 const String sessionSpecsPattern =
     '/api/agents/{agentId}/sessions/{sessionId}/specs'; // 会话已选规范
 const String questionsPattern = '/api/questions'; // 提问列表
-const String questionAnswerPattern =
-    '/api/questions/{qid}/answer'; // 提问作答
+const String questionAnswerPattern = '/api/questions/{qid}/answer'; // 提问作答
 const String modelsPattern = '/api/models'; // 模型池 #14
 const String modelMetaPattern =
     '/api/models/{modelId}/meta'; // P8：端点元数据（价格 / 思考档位）
@@ -63,17 +62,14 @@ const String agentModelsInfoPattern =
     '/api/agents/{agentId}/models-info'; // agent 定义 #6
 const String agentToolPolicyPattern =
     '/api/agents/{agentId}/tool-policy'; // agent 工具白名单（P2 新增）
-const String messagesPattern =
-    '/api/agents/{agentId}/messages'; // C-08 新增：发消息
-const String cancelPattern =
-    '/api/agents/{agentId}/cancel'; // C-08 新增：停止
+const String messagesPattern = '/api/agents/{agentId}/messages'; // C-08 新增：发消息
+const String cancelPattern = '/api/agents/{agentId}/cancel'; // C-08 新增：停止
 const String modelPattern = '/api/models/{modelId}'; // 模型池 #16（PATCH/DELETE）
 const String providersPattern = '/api/providers'; // Provider 池（D7）
 const String providerPattern = '/api/providers/{providerId}';
 const String providerRefreshPattern = '/api/providers/{providerId}/refresh';
 const String providerModelsPattern = '/api/providers/{providerId}/models';
-const String tokenRatePattern =
-    '/api/settings/token-rate'; // token 节奏 #1/#2
+const String tokenRatePattern = '/api/settings/token-rate'; // token 节奏 #1/#2
 const String autoTitleSettingsPattern =
     '/api/settings/auto-title'; // 会话自动命名设置（TITLE-AUTO T3）
 const String teammatePattern =
@@ -89,7 +85,8 @@ const String sshReconnectPattern =
 const String agentActivatePattern =
     '/api/agents/{agentId}/activate'; // 执行器激活（非 G-1：终端开前真建连）
 const String specsPattern = '/api/agents/{agentId}/specs'; // spec 列表
-const String specDetailPattern = '/api/agents/{agentId}/specs/{specId}'; // spec 详情
+const String specDetailPattern =
+    '/api/agents/{agentId}/specs/{specId}'; // spec 详情
 const String toolsRunningPattern = '/api/tools/running'; // 运行监督 #1
 const String toolsRunningClosePattern =
     '/api/tools/running/{handle}/close'; // 运行监督 #2
@@ -149,9 +146,7 @@ Future<Map<String, dynamic>> handleApiDelegate(
     return _offloadLargeReply(reply, _str(envelope['data_dir']));
   } catch (error) {
     // 与核心 `_dispatch` 的兜底同形：未捕获异常 ⇒ 500 + 可读原因。
-    return _jsonReply(500, <String, dynamic>{
-      'detail': '核心进程内部错误：$error',
-    });
+    return _jsonReply(500, <String, dynamic>{'detail': '核心进程内部错误：$error'});
   }
 }
 
@@ -329,9 +324,7 @@ Future<Map<String, dynamic>> _dispatchDelegate(
     final String status = _queryString(query, 'status');
     final List<QuestionRecord> filtered = status.isEmpty
         ? records
-        : records
-              .where((QuestionRecord r) => r.status == status)
-              .toList();
+        : records.where((QuestionRecord r) => r.status == status).toList();
     filtered.sort(
       (QuestionRecord a, QuestionRecord b) =>
           b.createdAt.compareTo(a.createdAt),
@@ -353,14 +346,10 @@ Future<Map<String, dynamic>> _dispatchDelegate(
         : <String>[(body['answer'] ?? '').toString()];
     final QuestionRecord? record = runtime.questionStore.byId(qid);
     if (record == null || !record.isPending) {
-      return _jsonReply(404, <String, dynamic>{
-        'detail': '没有等待回答的问题',
-      });
+      return _jsonReply(404, <String, dynamic>{'detail': '没有等待回答的问题'});
     }
     if (!runtime.questions.answer(qid, answers)) {
-      return _jsonReply(400, <String, dynamic>{
-        'detail': '没有等待回答的问题',
-      });
+      return _jsonReply(400, <String, dynamic>{'detail': '没有等待回答的问题'});
     }
     return _jsonReply(200, <String, dynamic>{
       'success': true,
@@ -397,8 +386,9 @@ Future<Map<String, dynamic>> _dispatchDelegate(
       });
     }
     final AgentRuntime runtime = AgentRuntime.forDataDir(paths.root);
-    final String sessionId =
-        (_bodyOf(envelope)['session_id'] ?? '').toString().trim();
+    final String sessionId = (_bodyOf(envelope)['session_id'] ?? '')
+        .toString()
+        .trim();
     final Map<String, dynamic> result = await runtime.messageDispatcher
         .sendFromUser(
           targetId: _str(params['memberId']),
@@ -408,8 +398,7 @@ Future<Map<String, dynamic>> _dispatchDelegate(
     return _jsonReply(200, result);
   }
   if (method == 'GET' && _matches(teammateLogPattern, path)) {
-    final int lines =
-        int.tryParse(_queryString(query, 'lines')) ?? 60;
+    final int lines = int.tryParse(_queryString(query, 'lines')) ?? 60;
     final AgentRuntime runtime = AgentRuntime.forDataDir(paths.root);
     final Map<String, dynamic> read = await runtime.messageDispatcher
         .readActivityLog(_str(params['memberId']), lines: lines);
@@ -426,8 +415,9 @@ Future<Map<String, dynamic>> _dispatchDelegate(
     if (AgentRuntime.forDataDir(paths.root).store.agent(agentId) == null) {
       return _jsonReply(404, <String, dynamic>{'detail': 'agent 不存在'});
     }
-    final String target =
-        (_bodyOf(envelope)['target'] ?? 'all').toString().toLowerCase();
+    final String target = (_bodyOf(envelope)['target'] ?? 'all')
+        .toString()
+        .toLowerCase();
     if (target != 'system_prompt' && target != 'spec' && target != 'all') {
       return _jsonReply(400, <String, dynamic>{
         'detail': 'target 只能是 system_prompt / spec / all',
@@ -494,8 +484,9 @@ Future<Map<String, dynamic>> _dispatchDelegate(
     if (runtime.store.agent(agentId) == null) {
       return _jsonReply(404, <String, dynamic>{'detail': 'agent 不存在：$agentId'});
     }
-    final Map<String, dynamic> result =
-        await runtime.activateAgentExecutor(agentId);
+    final Map<String, dynamic> result = await runtime.activateAgentExecutor(
+      agentId,
+    );
     if (result['ok'] != true) {
       // 502：失败发生在下游执行器（SSH 连不上 / 工作空间不可写），不是请求本身不合法。
       return _jsonReply(502, <String, dynamic>{
@@ -511,7 +502,12 @@ Future<Map<String, dynamic>> _dispatchDelegate(
     final String agentId = _str(params['agentId']);
     final AgentRuntime runtime = AgentRuntime.forDataDir(paths.root);
     final String sessionId = (_bodyOf(envelope)['session_id'] ?? '').toString();
-    if (runtime.conversation.isRunning(agentId)) {
+    // 闸门按会话判定：其它会话在跑不阻塞本次压缩。
+    // （`CoreSession.defaultSessionId` 与核心 `TreeStore.defaultSessionId` 同值。）
+    final String gateSession = sessionId.isEmpty
+        ? CoreSession.defaultSessionId
+        : sessionId;
+    if (runtime.conversation.isSessionRunning(agentId, gateSession)) {
       return _jsonReply(200, <String, dynamic>{
         'success': true,
         'compressed': false,
@@ -524,10 +520,9 @@ Future<Map<String, dynamic>> _dispatchDelegate(
       sessionId,
     );
     if (result.error.isNotEmpty) {
-      return _jsonReply(
-        result.status,
-        <String, dynamic>{'detail': result.error},
-      );
+      return _jsonReply(result.status, <String, dynamic>{
+        'detail': result.error,
+      });
     }
     return _jsonReply(200, result.toJson());
   }
@@ -720,7 +715,8 @@ Future<Map<String, dynamic>> _dispatchDelegate(
     }
     final AgentRuntime runtime = AgentRuntime.forDataDir(paths.root);
     final String providerId = (body['provider'] as String? ?? '').trim();
-    if (providerId.isNotEmpty && runtime.settings.provider(providerId) == null) {
+    if (providerId.isNotEmpty &&
+        runtime.settings.provider(providerId) == null) {
       return _jsonReply(400, <String, dynamic>{
         'detail': 'provider 不存在：$providerId',
       });
@@ -728,7 +724,8 @@ Future<Map<String, dynamic>> _dispatchDelegate(
     final CoreModelConfig? model = runtime.settings.createModel(body);
     if (model == null) {
       return _jsonReply(409, <String, dynamic>{
-        'detail': '模型已存在：${providerId.isEmpty ? '' : '$providerId/'}'
+        'detail':
+            '模型已存在：${providerId.isEmpty ? '' : '$providerId/'}'
             '${body['model_id']}',
       });
     }
@@ -928,9 +925,9 @@ Future<Map<String, dynamic>> _dispatchDelegate(
   // 运行中工具：显式关闭（与执行站 tool.close 同一个实现）。
   if (method == 'POST' && _matches(toolsRunningClosePattern, path)) {
     final String handle = _str(params['handle']);
-    final ToolCloseOutcome outcome = await AgentRuntime.forDataDir(
-      paths.root,
-    ).toolRuns.close(handle);
+    final ToolCloseOutcome outcome = await AgentRuntime.forDataDir(paths.root)
+        .toolRuns
+        .close(handle);
     if (!outcome.closed) {
       return _jsonReply(404, <String, dynamic>{'detail': outcome.note});
     }
@@ -943,12 +940,10 @@ Future<Map<String, dynamic>> _dispatchDelegate(
     final Map<String, dynamic> body = _bodyOf(envelope);
     final String content = _str(body['content']);
     if (content.isEmpty) {
-      return _jsonReply(400, <String, dynamic>{
-        'detail': 'content 不能为空',
-      });
+      return _jsonReply(400, <String, dynamic>{'detail': 'content 不能为空'});
     }
-    final Map<String, dynamic>? result = await AgentRuntime.forDataDir(paths.root)
-        .sendMessage(
+    final Map<String, dynamic>? result =
+        await AgentRuntime.forDataDir(paths.root).sendMessage(
           agentId: agentId,
           content: content,
           sessionId: _str(body['session_id']),
@@ -957,9 +952,7 @@ Future<Map<String, dynamic>> _dispatchDelegate(
               : null,
         );
     if (result == null) {
-      return _jsonReply(404, <String, dynamic>{
-        'detail': '未知 agent：$agentId',
-      });
+      return _jsonReply(404, <String, dynamic>{'detail': '未知 agent：$agentId'});
     }
     return _jsonReply(200, result);
   }
@@ -971,9 +964,7 @@ Future<Map<String, dynamic>> _dispatchDelegate(
     final Map<String, dynamic>? summary = AgentRuntime.forDataDir(paths.root)
         .cancel(agentId, sessionId: _str(body['session_id']));
     if (summary == null) {
-      return _jsonReply(404, <String, dynamic>{
-        'detail': '未知 agent：$agentId',
-      });
+      return _jsonReply(404, <String, dynamic>{'detail': '未知 agent：$agentId'});
     }
     return _jsonReply(200, <String, dynamic>{
       'success': true,
@@ -1078,9 +1069,7 @@ Future<Map<String, dynamic>> _dispatchDelegate(
       }
       boundModel = resolution.model;
       if (boundModel == null) {
-        return _jsonReply(400, <String, dynamic>{
-          'detail': '模型不存在：$modelId',
-        });
+        return _jsonReply(400, <String, dynamic>{'detail': '模型不存在：$modelId'});
       }
       final String? kindError = DomainSettings.modelKindError(boundModel);
       if (kindError != null) {
@@ -1148,9 +1137,7 @@ Future<Map<String, dynamic>> _dispatchDelegate(
         );
         touched = true;
       } else {
-        return _jsonReply(400, <String, dynamic>{
-          'detail': 'ssh 必须是对象或 null',
-        });
+        return _jsonReply(400, <String, dynamic>{'detail': 'ssh 必须是对象或 null'});
       }
     }
     if (body['clear_model_overrides'] == true) {
@@ -1206,8 +1193,7 @@ Future<Map<String, dynamic>> _dispatchDelegate(
               : double.tryParse('$raw');
           if (parsed == null || parsed < 0.1 || parsed > 0.95) {
             return _jsonReply(400, <String, dynamic>{
-              'detail':
-                  'compress_threshold 必须在 0.1~0.95 之间，或 null 清除该项覆盖',
+              'detail': 'compress_threshold 必须在 0.1~0.95 之间，或 null 清除该项覆盖',
             });
           }
           agent.compressThreshold = parsed;
@@ -1457,15 +1443,10 @@ Future<Map<String, dynamic>> _dispatchDelegate(
       }
     }
     if (json == null) {
-      return _jsonReply(404, <String, dynamic>{
-        'detail': '消息不存在：$messageId',
-      });
+      return _jsonReply(404, <String, dynamic>{'detail': '消息不存在：$messageId'});
     }
     // 提问状态叠加（真源在 questions 存储；与列表页同一口径）。
-    json = _withQuestionOverlay(
-      FileQuestionStore(TreePaths(paths.root)),
-      json,
-    );
+    json = _withQuestionOverlay(FileQuestionStore(TreePaths(paths.root)), json);
     return _jsonReply(200, json);
   }
 
@@ -1611,9 +1592,8 @@ Future<Map<String, dynamic>> _dispatchDelegate(
       return _jsonReply(404, <String, dynamic>{'detail': 'agent 不存在'});
     }
     if (_matches(todosPattern, path)) {
-      final List<TodoItem> todos = FileTodoStore(
-      TreePaths(paths.root),
-    ).read(agentId, sessionId);
+      final List<TodoItem> todos = FileTodoStore(TreePaths(paths.root))
+          .read(agentId, sessionId);
       return _jsonReply(200, <String, dynamic>{
         'todos': todos.map((TodoItem todo) => todo.toApiJson()).toList(),
         'session_id': sessionId,
@@ -1740,8 +1720,7 @@ ModelMeta _failedMeta(AgentDataPaths paths, String modelId, String error) {
 /// 裸 `model_id` 命中多个 provider 时的可读回包（D7 绑定歧义）。
 Map<String, dynamic> _ambiguousModel(ModelResolution resolution) =>
     <String, dynamic>{
-      'detail':
-          '模型绑定有歧义，请重新选择（候选：${resolution.candidates.join(' / ')}）',
+      'detail': '模型绑定有歧义，请重新选择（候选：${resolution.candidates.join(' / ')}）',
       'candidates': resolution.candidates,
     };
 
@@ -1820,9 +1799,7 @@ String _queryString(Map<String, dynamic> query, String key) {
 String _str(Object? value) => (value ?? '').toString().trim();
 
 Map<String, dynamic> _map(Object? value) => value is Map
-    ? value.map(
-        (Object? key, Object? item) => MapEntry(key.toString(), item),
-      )
+    ? value.map((Object? key, Object? item) => MapEntry(key.toString(), item))
     : <String, dynamic>{};
 
 /// 运行时解析：默认走进程内按数据根缓存；[runtimeFor] 只给测试注入替身。
@@ -1832,7 +1809,8 @@ AgentRuntime _runtimeFor(
 ) => (runtimeFor ?? AgentRuntime.forDataDir)(paths.root);
 
 /// agent 的团队归属：成员取 `team_id`，顶层 agent 就是它自己。
-String _teamOfFor(CoreAgent agent) => agent.teamId.isEmpty ? agent.id : agent.teamId;
+String _teamOfFor(CoreAgent agent) =>
+    agent.teamId.isEmpty ? agent.id : agent.teamId;
 
 /// 停**单个** agent（不展开团队树）：与核心 `_stopAgentTree(cascade: false)` 同口径。
 void _stopOne(AgentRuntime runtime, String id) {

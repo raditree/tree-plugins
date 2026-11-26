@@ -38,10 +38,10 @@ class ToolRunsScope implements ToolRunsChannel {
     required String agentId,
     required String sessionId,
   }) {
-    final Set<String> scope = _scopeIds(agentId, sessionId);
+    final _ScopeIds scope = _scopeIds(agentId, sessionId);
     return registry
         .list()
-        .where((ToolRun run) => scope.contains(run.agentId))
+        .where((ToolRun run) => _visible(run, scope, sessionId))
         .toList(growable: false);
   }
 
@@ -59,13 +59,14 @@ class ToolRunsScope implements ToolRunsChannel {
       // 回它那句可读原因（"登记表是纯内存的……"），不在这里另写一份文案。
       return registry.close(key);
     }
-    final Set<String> scope = _scopeIds(agentId, sessionId);
-    if (!scope.contains(run.agentId)) {
+    final _ScopeIds scope = _scopeIds(agentId, sessionId);
+    if (!_visible(run, scope, sessionId)) {
       return ToolCloseOutcome.denied(
-        '这条运行不属于你或你的直属下级，拒绝关闭：handle=$key 的 '
+        '这条运行不属于你或你的直属下级（或不在本会话），拒绝关闭：handle=$key 的 '
         'agent_id=${run.agentId}（session_id=${run.sessionId}，tool=${run.tool}）。'
-        '你只能关自己（$agentId）与其直属下级的运行；别人的运行由它自己、它的上级'
-        '或用户/插件显式关闭。',
+        '${_crossSessionNote(run, scope, sessionId)}'
+        '你只能关闭自己（$agentId）与本会话临时员工的运行；'
+        '团队成员的运行由它自己、它的上级或用户/插件显式关闭。',
       );
     }
     final String expected = memberId.trim();
@@ -86,21 +87,62 @@ class ToolRunsScope implements ToolRunsChannel {
     return null;
   }
 
-  /// 本 agent 自己 + 其**直属**下级（判据全部来自既有关系，见类文档）。
-  Set<String> _scopeIds(String agentId, String sessionId) {
-    final Set<String> ids = <String>{agentId};
-    final TeamService? team = teamService;
-    if (team != null) {
-      for (final CoreAgent member in team.directMembers(agentId)) {
-        ids.add(member.id);
-      }
-    }
+  /// 本 agent 自己 + 其**直属**下级，拆成"按会话隔离"与"跨会话"两个小集合
+  /// （判据全部来自既有关系，见类文档；只在每次调用时算一次，避免逐条运行重算名册）。
+  ///
+  /// 为什么要分会话：临时员工只活在**召它的那个会话**里（名册按
+  /// `(会话主人, sessionId)` 分栏、跨会话不保留），工具运行也带着 `sessionId`；
+  /// 多会话并行后同 agent 的两个会话各有各的运行，再按 agent 全量可见/可关就会
+  /// "在 A 会话看见并关掉 B 会话的运行"。团队成员是**跨会话的独立 agent**
+  /// （它有自己的会话），因此维持既有口径、不按会话过滤。
+  _ScopeIds _scopeIds(String agentId, String sessionId) {
+    final Set<String> own = <String>{agentId};
     final SubagentChannel? subs = subagents;
     if (subs != null) {
-      for (final SubagentTag tag in subs.directSubagentsOf(agentId, sessionId)) {
-        ids.add(tag.id);
+      for (final SubagentTag tag in subs.directSubagentsOf(
+        agentId,
+        sessionId,
+      )) {
+        own.add(tag.id);
       }
     }
-    return ids;
+    final Set<String> team = <String>{};
+    final TeamService? service = teamService;
+    if (service != null) {
+      for (final CoreAgent member in service.directMembers(agentId)) {
+        team.add(member.id);
+      }
+    }
+    return _ScopeIds(own: own, team: team);
   }
+
+  /// 一条运行是否在作用域内：自己/本会话临时员工**只认本会话**（`sessionId` 为空
+  /// = agent 级、保持旧行为），团队成员照旧只看归属。
+  bool _visible(ToolRun run, _ScopeIds scope, String sessionId) {
+    final String sid = sessionId.trim();
+    if (scope.own.contains(run.agentId)) {
+      return sid.isEmpty || run.sessionId == sid;
+    }
+    return scope.team.contains(run.agentId);
+  }
+
+  /// 拒绝文案里"跨会话"那一句（不是自己/临时员工时为空：交给通用那句）。
+  String _crossSessionNote(ToolRun run, _ScopeIds scope, String sessionId) {
+    if (!scope.own.contains(run.agentId)) return '';
+    final String sid = sessionId.trim();
+    return '它属于你（或你的临时员工），但属于另一个会话'
+        '（当前会话=${sid.isEmpty ? '（空）' : sid}）——'
+        '临时员工与它在本会话的工具运行只在召它的会话内可见。';
+  }
+}
+
+/// 作用域的两组 id（见 `_scopeIds` 的注释）。
+class _ScopeIds {
+  const _ScopeIds({required this.own, required this.team});
+
+  /// 本 agent 自己 + 本会话的临时员工：**按会话隔离**。
+  final Set<String> own;
+
+  /// 团队成员：跨会话的独立 agent，**不按会话过滤**。
+  final Set<String> team;
 }

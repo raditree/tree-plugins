@@ -314,7 +314,8 @@ class ConversationService {
   static String _runKey(String agentId, String sessionId) =>
       '$agentId|$sessionId';
 
-  /// 每个 agent 的**任务代次**：stop 时 +1，丢弃此前还在排队、尚未开始的任务。
+  /// 每个**运行键**（`agentId|sessionId`）的**任务代次**：stop 时 +1，丢弃此前还在
+  /// 排队、尚未开始的任务。**代次是会话级**：停一个会话不会作废兄弟会话的排队 task。
   final Map<String, int> _epoch = <String, int>{};
 
   /// 每个 **agent×会话** 最近一次**端点真实** `prompt_tokens`（只认 `estimated != true`）。
@@ -334,7 +335,8 @@ class ConversationService {
   // （AC-1）。会话之间仍然并行（键里带 sessionId）。
   final Map<String, List<_MessageJob>> _directJobs =
       <String, List<_MessageJob>>{};
-  final Map<String, List<_MessageJob>> _queueJobs = <String, List<_MessageJob>>{};
+  final Map<String, List<_MessageJob>> _queueJobs =
+      <String, List<_MessageJob>>{};
 
   /// 正在排空的会话（同一个键只允许一个排空循环；空队列时同步清掉）。
   final Map<String, Future<void>> _pumping = <String, Future<void>>{};
@@ -352,6 +354,20 @@ class ConversationService {
   /// 只给热重启转储用：LLM 流与工具调用无法跨进程续，续跑时只能按 interrupted
   /// 收尾——没有这个映射就分不清"在跑的是哪条消息"，只剩一个空键。
   final Map<String, String> _runningMessageIds = <String, String>{};
+
+  /// 已被**旧世定性**为中断的消息 id（2026-11-26，热重启语义收口）。
+  ///
+  /// 定性权归旧世：挂起 / 关停时先把仍在跑的轮次在台账里写成 `failed`，并记在这里；
+  /// 之后 `_drainMessages` 无论如何都**不许**把它们写成 `done`——否则"用户看到一条
+  /// 完整回答 + 一句被中断"就会同时发生（计划 §4.6-①）。
+  final Set<String> _interruptedMessageIds = <String>{};
+
+  /// 本次进程里**已经由续跑重新入队过**的消息 id（幂等闸）。
+  ///
+  /// `resumeFromSnapshot` 连跑两次时，第一次入队的消息第二次可能已经被 pump 标成
+  /// `inflight`；如果不认这份账，第二次会把它当"上一世在途"再标一次 failed。
+  /// 续跑是幂等的：同一进程对同一条消息最多处理一次（计划 §4.6-④）。
+  final Set<String> _resumedMessageIds = <String>{};
 
   /// 已提示过的"压缩失败 / 模型没配 max_seqlen"（同一件事只打扰用户一次）。
   final Set<String> _notified = <String>{};
@@ -373,9 +389,8 @@ class ConversationService {
       _running.containsKey(_runKey(agentId, sessionId));
 
   /// 某 agent 是否有名下的临时员工在跑。
-  bool hasSubagentRunning(String agentId) => _running.values.any(
-    (_RunToken token) => token.ownerAgentId == agentId,
-  );
+  bool hasSubagentRunning(String agentId) =>
+      _running.values.any((_RunToken token) => token.ownerAgentId == agentId);
 
   /// 某会话当前排队的消息数（`direct + queue`；不含正在跑的那一条）。
   int queueDepth(String agentId, String sessionId) {
@@ -464,9 +479,13 @@ class ConversationService {
           in (snapshot['agent_ids'] as List<dynamic>? ?? const <dynamic>[]))
         if (id is String && id.isNotEmpty) id,
     };
-    // 转储那一刻**确实在跑**的消息。不能只信台账的最终状态：挂起后本进程还会
-    // 走一遍取消收尾，`_drainMessages` 可能把这条从 inflight 改成 done——那不代表
-    // 这一轮跑完了，只代表进程退出前把它"收"掉了。以快照为准才不会漏报中断。
+    // 转储那一刻**确实在跑**的消息：只用于日志与诊断，**不再参与定性**。
+    //
+    // 为什么不再用它覆盖终态（2026-11-26）：转储到退出之间有一个「写快照 → 等
+    // stateDump 回包 → ack → stop」的窗口，某一轮可能在这个窗口里正常跑完并写
+    // `done`。旧判据 `(wasRunning && 非 failed/cancelled)` 会把这条 done 改写成
+    // failed，用户于是看到一条完整回答 + 一句"被中断"。定性权因此归旧世：
+    // 旧世在 shutdown 时对仍在跑的轮次先写 failed，新世**只认台账 inflight**。
     final Set<String> runningAtDump = <String>{
       for (final Object? item
           in (snapshot['running'] as List<dynamic>? ?? const <dynamic>[]))
@@ -497,19 +516,25 @@ class ConversationService {
         try {
           entries = await inbox.readAll();
         } catch (error) {
-          log?.call(
-            '续跑读取台账失败（${agent.id}/${session.sessionId}）：$error',
-          );
+          log?.call('续跑读取台账失败（${agent.id}/${session.sessionId}）：$error');
           skipped += 1;
           continue;
         }
         for (final InboxEntry entry in entries) {
-          final bool wasRunning = runningAtDump.contains(entry.messageId);
-          final bool interruptedEntry =
-              entry.status == InboxStatus.inflight ||
-              (wasRunning &&
-                  entry.status != InboxStatus.failed &&
-                  entry.status != InboxStatus.cancelled);
+          if (_resumedMessageIds.contains(entry.messageId)) {
+            // 本进程已经处理过这一条（续跑幂等）：不重复收尾、不重复入队。
+            skipped += 1;
+            continue;
+          }
+          // **唯一判据**：台账写的是 inflight。快照说在跑、台账已 done ⇒ 那一轮
+          // 是旧世自己写下的终态，保持 done（不播中断提示）。
+          final bool interruptedEntry = entry.status == InboxStatus.inflight;
+          if (!interruptedEntry && runningAtDump.contains(entry.messageId)) {
+            log?.call(
+              '续跑诊断：${entry.messageId} 转储时在跑，但台账已是 '
+              '${entry.status.wire} ⇒ 以台账为准，保持原终态',
+            );
+          }
           if (interruptedEntry) {
             if (notifiedInterrupted.add(entry.messageId)) {
               await _markInboxFailed(
@@ -542,15 +567,23 @@ class ConversationService {
             settledTips += 1;
             continue;
           }
-          if (envelope.targetAgentId != agent.id ||
-              _isMessageKnown(entry.messageId)) {
-            // 归属不符 / 已在内存队列里（理论上只会在非冷启动的重复续跑里出现）：
-            // 不重复入队，保持 pending 等下一轮排空也不安全，直接按失败收尾。
-            await _markInboxFailed(inbox, entry.messageId, '续跑跳过：归属不符或已在队列中');
+          if (envelope.targetAgentId != agent.id) {
+            await _markInboxFailed(
+              inbox,
+              entry.messageId,
+              '续跑跳过：归属不符（${envelope.targetAgentId} ≠ ${agent.id}）',
+            );
+            skipped += 1;
+            continue;
+          }
+          if (_isMessageKnown(entry.messageId)) {
+            // **幂等**：已经在内存队列 / 在途里 ⇒ 不重复入队，也不改台账状态
+            // （由那条既有路径自己收尾）。连跑两次续跑时第二次必须走到这里。
             skipped += 1;
             continue;
           }
           _enqueueResumed(agent, session, envelope);
+          _resumedMessageIds.add(entry.messageId);
           requeued += 1;
         }
       }
@@ -569,9 +602,8 @@ class ConversationService {
   bool _isMessageKnown(String messageId) {
     if (messageId.isEmpty) return true;
     if (_runningMessageIds.containsValue(messageId)) return true;
-    for (final Map<String, List<_MessageJob>> queues in <
-      Map<String, List<_MessageJob>>
-    >[_directJobs, _queueJobs]) {
+    for (final Map<String, List<_MessageJob>> queues
+        in <Map<String, List<_MessageJob>>>[_directJobs, _queueJobs]) {
       for (final List<_MessageJob> jobs in queues.values) {
         for (final _MessageJob job in jobs) {
           if (job.envelope.messageId == messageId) return true;
@@ -592,7 +624,7 @@ class ConversationService {
       envelope: envelope,
       sessionId: session.sessionId,
       sequence: ++_jobSequence,
-      epoch: _epoch[agent.id] ?? 0,
+      epoch: _epoch[key] ?? 0,
       run: () => _runReply(agent, session, envelope.content),
     );
     (envelope.injectMode == InjectMode.direct ? _directJobs : _queueJobs)
@@ -644,10 +676,7 @@ class ConversationService {
         'agent_id': MessageSources.user,
         'session_id': MessageSources.mainSession,
       },
-      'target': <String, dynamic>{
-        'agent_id': agentId,
-        'session_id': sessionId,
-      },
+      'target': <String, dynamic>{'agent_id': agentId, 'session_id': sessionId},
       'content': content,
       'attachments': frame['attachments'],
     });
@@ -669,6 +698,7 @@ class ConversationService {
   /// 排空**后完成（`tip` 立即完成）——`waitIdle` 因此仍然等得到生成收尾。
   Future<Map<String, dynamic>> acceptMessage(
     Map<String, dynamic> frame, {
+
     /// 为 false 时**不等待这一批队列排空**（站点命令要在入队后立刻回执）。
     /// 默认 true：REST/UI 路径与 `waitIdle` 依赖"返回时本轮已收尾"。
     bool waitForTurn = true,
@@ -750,43 +780,71 @@ class ConversationService {
       'inject_mode': envelope.injectMode.wire,
       'woke': envelope.wakesLoop,
       'queued': queued,
-      'state': agentInstances?.instanceOf(agent.id).state.wire ??
+      'state':
+          agentInstances?.instanceOf(agent.id).state.wire ??
           (isRunning(agent.id) ? 'working' : 'idle'),
     };
   }
 
-
   /// 处理 `stop`（单个 agent；`agent_id` 为 TOP 时的**级联**由核心层展开，
   /// 见 `CoreServer._handleStop`）。
   ///
-  /// 帧字段：`{type, data:{agent_id, session_id}}`。
+  /// 帧字段：`{type, data:{agent_id, session_id}}`。带 `session_id` 时是**会话级**
+  /// 停止（只停这一条）；不带时退化为 agent 级（全部会话）。
   void handleStop(Map<String, dynamic> frame) {
     final Map<String, dynamic> data = _dataOf(frame);
     final String agentId =
         (data['agent_id'] as String?) ?? (frame['agent_id'] as String?) ?? '';
     if (agentId.isEmpty) return;
-    cancelAgent(agentId);
+    final String sessionId =
+        (data['session_id'] as String?) ??
+        (frame['session_id'] as String?) ??
+        '';
+    cancelSession(agentId, sessionId);
   }
 
-  /// 取消某 agent 的当前生成，并**作废它的排队任务**；返回是否真有在途任务。
+  /// 取消某 agent **全部会话**的当前生成，并作废它们的排队任务；返回是否真有在途任务。
+  ///
+  /// 语义 = **agent 级**（所有会话一起停，且包含名下临时员工的令牌）：删除 agent /
+  /// 团队成员窗口等没有会话上下文的入口用它。UI 的停止键走会话级 [cancelSession]。
   ///
   /// 为什么要作废排队任务：`stop` 之后那些还没开始的消息会接着把 agent 拉起来，
   /// 用户看到的"停止"就是假的。参考实现在 stop 时清空 broker 队列，这里用
   /// **epoch** 表达同一语义：入队时记下代次，stop 时代次 +1，旧代次的任务直接
   /// 丢弃（`droppedQueuedCount` 计数便于测试与排障）。
-  bool cancelAgent(String agentId) {
+  bool cancelAgent(String agentId) => _cancelScoped(agentId, sessionId: '');
+
+  /// 只停止某 agent 在**指定会话**里的工作；返回是否真有在途任务。
+  ///
+  /// [sessionId] 为空时退化为 agent 级 [cancelAgent]（兼容没有会话上下文的调用）。
+  bool cancelSession(String agentId, String sessionId) {
+    if (sessionId.isEmpty) return cancelAgent(agentId);
+    return _cancelScoped(agentId, sessionId: sessionId);
+  }
+
+  /// 停止的统一实现：[sessionId] 为空 = agent 级（全部会话），非空 = 只作用于该会话。
+  ///
+  /// 会话级时，受影响的是「本 agent + 该会话内召的临时员工（含下级）」在**该会话**
+  /// 的运行键；提问、排队 task、代次都按同一组 id / 会话收窄。
+  bool _cancelScoped(String agentId, {required String sessionId}) {
+    final Set<String> subIds = _subagentIdsOf(agentId, sessionId);
     // 先取消在途提问：等待中的工具会立刻拿到 cancelled 结果，工具循环才能收敛。
-    questions?.cancelForAgent(agentId);
-    _epoch[agentId] = (_epoch[agentId] ?? 0) + 1;
+    // 会话级只取消该会话（含其内临时员工）的提问，空串 = 全部会话。
+    questions?.cancelForAgents(<String>{
+      agentId,
+      ...subIds,
+    }, sessionId: sessionId);
+    _bumpEpochs(agentId, sessionId: sessionId, subagentIds: subIds);
     // 尚未开始的入站 task 一律作废（C8）：从逻辑队列摘掉，并在台账里标
     // `cancelled`——tip 不进队列，因此不受影响（它们只是上下文补充）。
-    _cancelQueuedMessages(agentId);
-    // stop 是 agent 级的：该 agent 的**每个在途会话**都要停（会话可以并行跑），
-    // **以及它名下正在跑的临时员工**（父那轮正卡在等它们）。
+    _cancelQueuedMessages(agentId, sessionId: sessionId, subagentIds: subIds);
+    // 在途令牌：agent 级 = 该 agent 的**每个在途会话** + 名下临时员工（父那轮正卡在
+    // 等它们）；会话级再加 `session_id` 收窄（子级令牌也各带自己的会话）。
     final List<_RunToken> tokens = _running.values
         .where(
           (_RunToken token) =>
-              token.agentId == agentId || token.ownerAgentId == agentId,
+              (_tokenMatches(token, agentId, subIds)) &&
+              (sessionId.isEmpty || token.sessionId == sessionId),
         )
         .toList(growable: false);
     if (tokens.isEmpty) return false;
@@ -798,6 +856,70 @@ class ConversationService {
       token.userStopped = true;
     }
     return true;
+  }
+
+  /// 令牌是否属于这次停止的目标：本 agent 自己、它当会话主人的临时员工、或
+  /// [subIds] 里点名的临时员工（停临时员工时才会用到后者）。
+  static bool _tokenMatches(
+    _RunToken token,
+    String agentId,
+    Set<String> subIds,
+  ) =>
+      token.agentId == agentId ||
+      token.ownerAgentId == agentId ||
+      subIds.contains(token.agentId);
+
+  /// 「本 agent 名下」的临时员工 id 集合（含整棵树的下级）。
+  ///
+  /// 名册按「会话主人 = 树根」分栏，因此 [agentId] 本身是临时员工（`sub_…`）时，
+  /// 先沿归属找到树根再取名册；[sessionId] 为空表示全部会话。
+  Set<String> _subagentIdsOf(String agentId, String sessionId) {
+    final SubagentRegistry? registry = subagents;
+    if (registry == null) return <String>{};
+    final String owner = registry.isSubagent(agentId)
+        ? (registry.ownerOf(agentId) ?? agentId)
+        : agentId;
+    final Set<String> ids = <String>{};
+    if (sessionId.isNotEmpty) {
+      ids.addAll(subagentTreeIds(registry.records(owner, sessionId), agentId));
+      return ids;
+    }
+    for (final CoreSession session in store.sessions(owner)) {
+      ids.addAll(
+        subagentTreeIds(registry.records(owner, session.sessionId), agentId),
+      );
+    }
+    return ids;
+  }
+
+  /// 把「受影响运行键」的代次 +1（键不存在时从 0 起算）。
+  ///
+  /// 非空会话 = 本 agent + 本会话内临时员工那组固定键；空会话 = 所有以
+  /// `'$agentId|'` 开头的键（覆盖 `_epoch` / `_chains` / `_directJobs` /
+  /// `_queueJobs` 里出现过的），与旧的「全会话一起作废」等价。
+  void _bumpEpochs(
+    String agentId, {
+    required String sessionId,
+    required Set<String> subagentIds,
+  }) {
+    void bump(String key) => _epoch[key] = (_epoch[key] ?? 0) + 1;
+    if (sessionId.isNotEmpty) {
+      for (final String id in <String>{agentId, ...subagentIds}) {
+        bump(_runKey(id, sessionId));
+      }
+      return;
+    }
+    final Set<String> keys = <String>{
+      ..._epoch.keys,
+      ..._chains.keys,
+      ..._directJobs.keys,
+      ..._queueJobs.keys,
+    };
+    final String prefix = '$agentId|';
+    for (final String key in keys) {
+      if (!key.startsWith(prefix)) continue;
+      bump(key);
+    }
   }
 
   /// 团队消息投递（M5c）：把 **agent** 发来的消息落库并触发一轮生成。
@@ -1098,7 +1220,46 @@ class ConversationService {
 
   /// 中止全部在途生成（服务器关闭时）。
   void dispose() {
-    for (final _RunToken token in _running.values) {
+    unawaited(shutdown(interrupted: false));
+  }
+
+  /// 关停 / 挂起前的收尾：**先给在途轮次定性**，再取消。
+  ///
+  /// 为什么定性必须发生在取消之前：`dispose()` 之后 `_drainMessages` 仍可能把
+  /// 那一轮正常跑完并写 `done`。若那样，新世只看台账就分不清"跑完了"还是
+  /// "被进程退出打断"——旧世的判据（快照说在跑）会把 done 覆盖成 failed，
+  /// 用户于是同时看到完整回答和"被中断"（计划 §3.3-①）。
+  ///
+  /// 因此口径是：**进程要走 ⇒ 在途轮次一律先写 failed（恰好一次）**，并把 id 记进
+  /// [_interruptedMessageIds] 作为 `_drainMessages` 的闸；新世只认台账 `inflight`。
+  ///
+  /// [interrupted] 为 false 只用于进程内的软关停（测试收尾）：仍然会写 failed
+  /// （那一轮确实跑不完了），但不播"热重启"文案——由 [reason] 决定文案。
+  Future<void> shutdown({
+    bool interrupted = true,
+    String reason = 'process_exit_interrupted',
+  }) async {
+    final Map<String, _RunToken> tokens = Map<String, _RunToken>.of(_running);
+    for (final MapEntry<String, _RunToken> entry in tokens.entries) {
+      final _RunToken token = entry.value;
+      final String messageId = _runningMessageIds[entry.key] ?? '';
+      if (messageId.isNotEmpty) {
+        _interruptedMessageIds.add(messageId);
+        final MessageInbox? inbox = agentInstances
+            ?.existing(token.agentId)
+            ?.inbox(token.sessionId);
+        if (inbox != null) {
+          try {
+            await _markInboxFailed(
+              inbox,
+              messageId,
+              interrupted ? '热重启中断：上一世在途轮次无法跨进程续跑' : '进程退出中断：该轮未收尾',
+            );
+          } catch (error) {
+            log?.call('中断收尾写台账失败（$messageId）：$error');
+          }
+        }
+      }
       token.cancelled = true;
       token.hardCancelled = true; // 关服 = 真取消：在途提问不能挂着
     }
@@ -1106,9 +1267,14 @@ class ConversationService {
     _runningMessageIds.clear();
     _chains.clear();
     _notified.clear();
+    _resumedMessageIds.clear();
     // 临时员工只活在会话里：内存索引随进程收起（落盘名册仍在会话数据里，
     // 下次打开同一会话原样回来）。
     subagents?.clear();
+    log?.call(
+      '关停收尾：${tokens.length} 条在途轮次按中断定性'
+      '（reason=$reason）',
+    );
   }
 
   // ── 内部实现 ─────────────────────────────────────────────────────────
@@ -1569,7 +1735,9 @@ class ConversationService {
     // 临时员工的"最终报告"：结束时仍开着的那段正文优先，否则用本轮最后一段正文
     // （它可能以工具调用收尾——那时最后一段中间正文就是它唯一说出来的话）。
     final String finalBody = finalText?.content.toString() ?? '';
-    final String report = finalBody.trim().isNotEmpty ? finalBody : lastTextBody;
+    final String report = finalBody.trim().isNotEmpty
+        ? finalBody
+        : lastTextBody;
 
     final String? failure = errorMessage;
     if (failure != null) {
@@ -1633,7 +1801,10 @@ class ConversationService {
     // 停止/追问），所以它这一轮结束就**总是**报自己的 idle——否则父那轮还卡着等它时
     // （blocking 模式）它那边的"工作中"永远亮着，面板也就不会把停止键换回发送键。
     final bool agentStillRunning = isRunning(ownerId);
-    final bool sessionStillRunning = isSessionRunning(ownerId, session.sessionId);
+    final bool sessionStillRunning = isSessionRunning(
+      ownerId,
+      session.sessionId,
+    );
     if (subagent != null) {
       hub.broadcast(<String, dynamic>{
         'type': WsOutboundType.agentStatus,
@@ -1705,9 +1876,7 @@ class ConversationService {
     }
     final CoreAgent? owner = store.agent(request.ownerAgentId);
     if (owner == null) {
-      return SubagentTurnResult(
-        error: '发起者不存在：${request.ownerAgentId}',
-      );
+      return SubagentTurnResult(error: '发起者不存在：${request.ownerAgentId}');
     }
     CoreSession? session = store.session(owner.id, request.sessionId);
     session ??= store.createSession(owner.id, sessionId: request.sessionId);
@@ -1843,7 +2012,10 @@ class ConversationService {
       await Future<void>.delayed(const Duration(milliseconds: 100));
     }
     final CoreAgent? owner = store.agent(record.ownerAgentId);
-    final CoreSession? session = store.session(record.ownerAgentId, record.sessionId);
+    final CoreSession? session = store.session(
+      record.ownerAgentId,
+      record.sessionId,
+    );
     if (owner == null || session == null) return;
     if (_running.containsKey(runKey)) {
       _sendNotice(
@@ -2206,7 +2378,7 @@ class ConversationService {
       envelope: envelope,
       sessionId: sessionId,
       sequence: ++_jobSequence,
-      epoch: _epoch[agentId] ?? 0,
+      epoch: _epoch[key] ?? 0,
       // tip 不需要生成：排空时只是一次台账收尾（不产生 LLM 调用）。
       run: envelope.isTip ? () async {} : run,
     );
@@ -2221,7 +2393,11 @@ class ConversationService {
   /// 插入点取件（AC-3）：把该会话攒着的待注入消息一次性交给引擎。
   ///
   /// 同步取出（引擎的 `pullInputs` 是同步回调）、异步收尾台账；顺序即到达顺序。
-  AgentInputBatch _drainPendingInputs(String key, String agentId, String sessionId) {
+  AgentInputBatch _drainPendingInputs(
+    String key,
+    String agentId,
+    String sessionId,
+  ) {
     final List<_PendingInput>? pending = _pendingInputs.remove(key);
     if (pending == null || pending.isEmpty) return const AgentInputBatch();
     final MessageInbox? inbox = agentInstances
@@ -2277,7 +2453,7 @@ class ConversationService {
       final _MessageJob? job = _takeNext(key);
       if (job == null) break;
       final bool isTip = job.envelope.isTip;
-      if (!isTip && (_epoch[agentId] ?? 0) != job.epoch) {
+      if (!isTip && (_epoch[key] ?? 0) != job.epoch) {
         // stop 已经作废这一代次的 task（tips 不在队列里等生成，因此保留）。
         droppedQueuedCount++;
         await _markInboxCancelled(inbox, job.envelope.messageId, 'stop');
@@ -2308,15 +2484,23 @@ class ConversationService {
         _runningMessageIds.remove(key);
       }
       if (!failed) {
-        if ((_epoch[agentId] ?? 0) != job.epoch) {
+        if (_interruptedMessageIds.contains(job.envelope.messageId)) {
+          // 旧世已经把它定性成中断了（shutdown 先写 failed）：这一轮即便正常
+          // 返回也不能写 done——否则"完整回答 + 被中断"会同时出现。
+          await _markInboxCancelled(
+            inbox,
+            job.envelope.messageId,
+            'hot_restart_interrupted',
+          );
+        } else if ((_epoch[key] ?? 0) != job.epoch) {
           await _markInboxCancelled(inbox, job.envelope.messageId, 'stop');
         } else {
           await _markInboxDone(inbox, job.envelope.messageId);
         }
       }
     }
-    // 排空后无在途轮次 → idle（其他会话/临时员工还在跑时保持 working）。
-    if (!isRunning(agentId)) {
+    // 排空后**本会话**无在途轮次 → idle（兄弟会话/临时员工还在跑不影响本会话收尾）。
+    if (!isSessionRunning(agentId, sessionId)) {
       _markAgentState(agentId, sessionId, AgentActivityState.idle);
     }
   }
@@ -2353,13 +2537,31 @@ class ConversationService {
   }
 
   /// `stop` 作废尚未开始的 task（C8）：从两条队列摘掉并在台账标 `cancelled`。
-  void _cancelQueuedMessages(String agentId) {
+  ///
+  /// [sessionId] 为空 = agent 级（该 agent 的所有会话，按运行键前缀匹配）；
+  /// 非空 = 会话级（只处理本会话键 + 本会话内临时员工的键）。
+  void _cancelQueuedMessages(
+    String agentId, {
+    String sessionId = '',
+    Set<String> subagentIds = const <String>{},
+  }) {
     final String prefix = '$agentId|';
-    for (final Map<String, List<_MessageJob>> queues in <
-      Map<String, List<_MessageJob>>
-    >[_directJobs, _queueJobs]) {
+    final Set<String>? sessionKeys = sessionId.isEmpty
+        ? null
+        : <String>{
+            _runKey(agentId, sessionId),
+            for (final String id in subagentIds) _runKey(id, sessionId),
+          };
+    for (final Map<String, List<_MessageJob>> queues
+        in <Map<String, List<_MessageJob>>>[_directJobs, _queueJobs]) {
       for (final String key in queues.keys.toList(growable: false)) {
-        if (!key.startsWith(prefix)) continue;
+        if (sessionKeys == null) {
+          if (!key.startsWith(prefix)) continue;
+        } else if (!sessionKeys.contains(key)) {
+          continue;
+        }
+        // 台账归属按运行键里的 agent id 取（临时员工的队列归它自己）。
+        final String runAgentId = key.substring(0, key.indexOf('|'));
         final List<_MessageJob> jobs = queues.remove(key) ?? <_MessageJob>[];
         final List<_MessageJob> tips = <_MessageJob>[];
         for (final _MessageJob job in jobs) {
@@ -2370,7 +2572,7 @@ class ConversationService {
           }
           droppedQueuedCount++;
           final MessageInbox? inbox = agentInstances
-              ?.existing(agentId)
+              ?.existing(runAgentId)
               ?.inbox(job.sessionId);
           unawaited(
             inbox?.markCancelled(job.envelope.messageId, reason: 'stop') ??
@@ -2471,7 +2673,7 @@ class ConversationService {
     final Future<void> previous = _chains[key] ?? Future<void>.value();
     final Completer<void> gate = Completer<void>();
     _chains[key] = gate.future;
-    final int epoch = _epoch[agentId] ?? 0;
+    final int epoch = _epoch[key] ?? 0;
     unawaited(() async {
       try {
         await previous;
@@ -2479,7 +2681,7 @@ class ConversationService {
         // 前序任务的错误已在内部上报，不阻断队列
       }
       // stop 之后旧代次的排队任务一律丢弃（参考实现清空 broker 队列的等价语义）
-      if (respectEpoch && (_epoch[agentId] ?? 0) != epoch) {
+      if (respectEpoch && (_epoch[key] ?? 0) != epoch) {
         droppedQueuedCount++;
         if (!gate.isCompleted) gate.complete();
         if (identical(_chains[key], gate.future)) _chains.remove(key);
@@ -2716,9 +2918,7 @@ class ConversationService {
     final String stored = _pinnedOf(agent.id, sessionId);
     if (stored.isNotEmpty) {
       _systemPrompts[key] = stored;
-      log?.call(
-        '系统提示词复用会话里钉住的版本（${stored.length} 字，跨重启不改字节）',
-      );
+      log?.call('系统提示词复用会话里钉住的版本（${stored.length} 字，跨重启不改字节）');
       if (reason != PromptSnapshotReason.initial && session != null) {
         await _recordPromptSnapshot(agent, session, reason: reason);
       } else {

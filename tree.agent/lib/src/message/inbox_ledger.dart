@@ -163,6 +163,28 @@ class MessageInbox {
     return inflight.length;
   }
 
+  /// **冷启动清扫**：把上一进程遗留的 `inflight` 收成 `failed`，返回收尾条数。
+  ///
+  /// 与 [recover] 的区别是**不重放**：`recover` 把 inflight 改回 pending ⇒ 下一轮
+  /// 会重跑，而重跑会重复已经发生的工具副作用。进程退出时那一轮的事实是「没跑完、
+  /// 也不知道跑到哪」，因此只能按失败收尾并让用户决定是否重发（计划 §4.6-②）。
+  ///
+  /// 幂等：没有 inflight 时返回 0，不写任何行。生产调用点是
+  /// `AgentRuntime.forDataDir`（本进程第一次碰某个数据根时，台账里的 inflight
+  /// 必定都来自上一世）；有续跑快照时跳过（续跑自己会按 inflight 收尾）。
+  Future<int> markOrphansFailed({
+    String reason = '上一进程退出时该轮未收尾',
+  }) async {
+    final List<InboxEntry> entries = await readAll();
+    final List<InboxEntry> inflight = entries
+        .where((InboxEntry e) => e.status == InboxStatus.inflight)
+        .toList(growable: false);
+    for (final InboxEntry entry in inflight) {
+      await markFailed(entry.messageId, reason);
+    }
+    return inflight.length;
+  }
+
   /// 读取全部记录（按 `message_id` 合并增量行，按入队时间稳定排序）。
   Future<List<InboxEntry>> readAll() async {
     await _writes.drain(path);

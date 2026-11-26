@@ -165,6 +165,14 @@ void main() {
       ),
     );
     expect(result.error, isNot(contains('未注册')));
+    // 停止临时员工（`sub_…`）：按名册解析归属会话，不再因为"真实 agent 名册里
+    // 查不到"而返回 null（端点 404）；会话级、不级联团队。
+    final Map<String, dynamic>? stopped = runtime.cancel(subId, sessionId: 's1');
+    expect(stopped, isNotNull);
+    expect(stopped!['cascade'], isFalse);
+    expect(stopped['cascade_ids'], <String>[subId]);
+    expect(stopped['any_running'], isFalse, reason: '这一轮已跑完');
+    expect(runtime.cancel('sub_ghost', sessionId: 's1'), isNull, reason: '名册里没有 ⇒ 404');
     await runtime.close();
   });
 

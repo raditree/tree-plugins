@@ -25,6 +25,7 @@ import '../agent/workspace_prompt.dart';
 import '../agent_store.dart';
 import '../compat/protocol_types.dart';
 import '../llm/embedding_client.dart';
+import '../message/inbox_ledger.dart';
 import '../llm/llm_agent_engine.dart';
 import '../llm/llm_json_caller.dart';
 import '../llm/llm_relay.dart';
@@ -288,8 +289,8 @@ class AgentRuntime {
     conversation.promptStatePrewarm = (String agentId, String sessionId) async {
       await refreshMemorySection(agentId);
     };
-    memorySectionProvider =
-        (CoreAgent agent, String _) => _memorySections[agent.id] ?? '';
+    memorySectionProvider = (CoreAgent agent, String _) =>
+        _memorySections[agent.id] ?? '';
     // ② 消息落库后跑一次异步管道（单飞 + 失败只记日志，不阻断回答）。
     conversation.memoryTickRequest = _requestMemoryTick;
     // ③ 会话自动命名（TITLE-AUTO）：首条用户消息规则出标题，本轮收尾 LLM 精修。
@@ -503,6 +504,13 @@ class AgentRuntime {
 
   static final Map<String, AgentRuntime> _byRoot = <String, AgentRuntime>{};
 
+  /// 本进程是否**正在续跑**（`hello` 带 `resume_dump_id`）。
+  ///
+  /// 冷启动清扫（[MessageInbox.markOrphansFailed]）必须跳过这种情况：续跑自己会按
+  /// 台账 `inflight` 收尾并播一条可见提示，先扫一遍会把「恰好一次的中断提示」吞掉、
+  /// 也会让续跑报告变成 0 interrupted（计划 §4.6-② 的顺序要求）。
+  static bool resumingFromSnapshot = false;
+
   /// 取（或创建）某个数据根的运行时。
   ///
   /// **数据接管**（agent_pluginization.md §4.5）在这里做：它是"本进程第一次
@@ -517,8 +525,38 @@ class AgentRuntime {
       if (!takeover.ok && !takeover.alreadyTakenOver) {
         stderr.writeln('[tree.agent] 数据接管未完成（继续使用现有数据）：${takeover.error}');
       }
-      return AgentRuntime(paths: paths);
+      final AgentRuntime runtime = AgentRuntime(paths: paths);
+      // 冷启动清扫：此刻台账里的 `inflight` 一定属于**上一世**（本进程还没跑过
+      // 任何一轮）。不调 `MessageInbox.recover()`——它把 inflight 改回 pending ⇒
+      // 重跑 ⇒ 工具副作用重复。续跑在场时跳过（续跑自己会收），见
+      // [resumingFromSnapshot]。
+      if (!resumingFromSnapshot) {
+        unawaited(runtime._sweepOrphanInflight());
+      }
+      return runtime;
     });
+  }
+
+  /// 把本数据根所有会话台账里遗留的 `inflight` 收成 `failed`（幂等，不重放）。
+  Future<void> _sweepOrphanInflight() async {
+    int swept = 0;
+    try {
+      for (final CoreAgent agent in store.agents()) {
+        if (registry.isSubagent(agent.id)) continue;
+        for (final CoreSession session in store.sessions(agent.id)) {
+          final MessageInbox inbox = agentInstances
+              .instanceOf(agent.id)
+              .inbox(session.sessionId);
+          swept += await inbox.markOrphansFailed();
+        }
+      }
+    } catch (error) {
+      stderr.writeln('[tree.agent] 冷启动清扫在途台账失败（不影响启动）：$error');
+      return;
+    }
+    if (swept > 0) {
+      stderr.writeln('[tree.agent] 冷启动清扫：$swept 条上一世遗留的在途轮次按中断收尾（不重放）');
+    }
   }
 
   /// 当前进程里**活着的**运行时（热重启转储用；`close()` 会把自己从表中摘掉）。
@@ -548,6 +586,9 @@ class AgentRuntime {
   /// 不认识 / 缺字段的快照按空对象处理：续跑失败一律降级为冷启动，
   /// **不能**因为快照形状漂移让插件起不来（不变量：续跑不是启动前置）。
   Future<InboxResumeReport> resumeSnapshot(Map<String, dynamic> snapshot) {
+    // 续跑路径先收上一世遗留的提问（硬杀后记录仍是 pending、卡片停在等待态），
+    // 再按台账收尾轮次。两步都只在新世执行一次。
+    questions.cancelRemnants();
     final Object? raw = snapshot['conversation'];
     final Map<String, dynamic> conversationState = raw is Map
         ? <String, dynamic>{
@@ -641,10 +682,55 @@ class AgentRuntime {
     };
   }
 
-  /// 停止该 agent（TOP 级联团队树；成员只停自己），返回 C-08 摘要。
+  /// 停止该 agent，返回 C-08 摘要。
   ///
+  /// 作用域由 [sessionId] 决定：非空 = **会话级**（只停这一条会话，**不**级联团队
+  /// 成员）；空 = **agent 级**（TOP 级联团队树，成员只停自己）。
+  ///
+  /// 收件人是临时员工（`sub_…`）时按会话名册解析归属，只停它（含本会话下级）在
+  /// 该会话的轮次——不再因为"真实 agent 名册里查不到"而 404。
   /// agent 不存在返回 null（端点回 404）。
   Map<String, dynamic>? cancel(String agentId, {String sessionId = ''}) {
+    // 先判临时员工：它们不在 readAgentRecords 的名册里。
+    if (registry.isSubagent(agentId)) {
+      CoreSubagent? record = registry.handle(agentId);
+      if (record == null) {
+        // 名册还没装载（冷启动 / 尚未被本进程加载）：遍历真实 agent 的会话做一次
+        // 有界兜底装载，再查一次。
+        for (final CoreAgent agent in store.agents()) {
+          if (registry.isSubagent(agent.id)) continue;
+          for (final CoreSession session in store.sessions(agent.id)) {
+            registry.ensureSession(agent.id, session.sessionId);
+            record = registry.handle(agentId);
+            if (record != null) break;
+          }
+          if (record != null) break;
+        }
+      }
+      if (record == null) return null;
+      final String sid = sessionId.isEmpty ? record.sessionId : sessionId;
+      final bool running = conversation.cancelSession(agentId, sid);
+      if (!running) {
+        hub.broadcast(<String, dynamic>{
+          'type': WsOutboundType.agentStatus,
+          'data': <String, dynamic>{
+            'agent_id': record.ownerAgentId,
+            'session_id': sid,
+            'status': 'idle',
+            'subagent_id': agentId,
+            'own_running': false,
+            'subagent_running': false,
+          },
+        });
+      }
+      return <String, dynamic>{
+        'cascade': false,
+        'cascade_ids': <String>[agentId],
+        'cancelled': running ? <String>[agentId] : <String>[],
+        'idle': running ? <String>[] : <String>[agentId],
+        'any_running': running,
+      };
+    }
     final List<AgentRecord> records = readAgentRecords(paths);
     AgentRecord? self;
     for (final AgentRecord record in records) {
@@ -654,7 +740,8 @@ class AgentRuntime {
       }
     }
     if (self == null) return null;
-    final bool cascade = self.teamId.isEmpty;
+    // 会话级停止不级联团队成员：团队成员是跨会话的独立 agent。
+    final bool cascade = sessionId.isEmpty && self.teamId.isEmpty;
     final List<String> ids = cascade
         ? <String>[
             agentId,
@@ -664,7 +751,9 @@ class AgentRuntime {
     final List<String> cancelled = <String>[];
     final List<String> idle = <String>[];
     for (final String id in ids) {
-      final bool running = conversation.cancelAgent(id);
+      final bool running = sessionId.isEmpty
+          ? conversation.cancelAgent(id)
+          : conversation.cancelSession(id, sessionId);
       if (running) {
         cancelled.add(id);
       } else {
@@ -675,6 +764,7 @@ class AgentRuntime {
             'agent_id': id,
             'status': 'idle',
             if (sessionId.isNotEmpty) 'session_id': sessionId,
+            if (sessionId.isNotEmpty) 'session_running': false,
             'own_running': false,
           },
         });
@@ -786,13 +876,11 @@ class AgentRuntime {
   /// （工具批必须原子，不能在批中间切历史）。
   Future<ToolOutcome> _runHandoverTool(ToolInvocation invocation) async {
     if (registry.isSubagent(invocation.agentId)) {
-      return const ToolOutcome(
-        '临时员工不支持 handover：它没有自己的会话水位线',
-        isError: true,
-      );
+      return const ToolOutcome('临时员工不支持 handover：它没有自己的会话水位线', isError: true);
     }
-    final String summary =
-        (invocation.arguments['summary'] ?? '').toString().trim();
+    final String summary = (invocation.arguments['summary'] ?? '')
+        .toString()
+        .trim();
     if (summary.isEmpty) {
       return const ToolOutcome('handover 需要非空 summary', isError: true);
     }
@@ -808,10 +896,7 @@ class AgentRuntime {
         ? CoreSession.defaultSessionId
         : invocation.sessionId.trim();
     if (store.session(invocation.agentId, sessionId) == null) {
-      return ToolOutcome(
-        'handover 登记的会话不存在：$sessionId',
-        isError: true,
-      );
+      return ToolOutcome('handover 登记的会话不存在：$sessionId', isError: true);
     }
     final bool ok = store.setPendingHandover(
       invocation.agentId,
@@ -843,13 +928,17 @@ class AgentRuntime {
     try {
       final MemoryDb db = await MemoryDbRegistry.openAt(paths.root, agentId);
       final MemoryConfig config = await db.readConfig();
-      final CoreModelConfig? model =
-          resolveEmbeddingModel(config, settings.domain);
+      final CoreModelConfig? model = resolveEmbeddingModel(
+        config,
+        settings.domain,
+      );
       if (model == null) return (modelId: '', vector: null);
       final EmbeddingClient client = EmbeddingClient();
       try {
-        final EmbeddingResult result =
-            await client.embed(model: model, inputs: <String>[trimmed]);
+        final EmbeddingResult result = await client.embed(
+          model: model,
+          inputs: <String>[trimmed],
+        );
         return (
           modelId: model.modelId,
           vector: result.vectors.isEmpty || result.vectors.first.isEmpty
@@ -1026,8 +1115,10 @@ class AgentRuntime {
   Future<void> _tickMemory(String agentId, String sessionId) async {
     try {
       final MemoryPipeline pipeline = await _memoryPipelineOf(agentId);
-      final PipelineTickResult result =
-          await pipeline.tick(agentId: agentId, sessionId: sessionId);
+      final PipelineTickResult result = await pipeline.tick(
+        agentId: agentId,
+        sessionId: sessionId,
+      );
       if (result.errors.isNotEmpty &&
           !result.errors.every((String e) => e.contains('已在运行'))) {
         _memoryLog('记忆管道（$agentId|$sessionId）：${result.errors.join('；')}');
@@ -1048,11 +1139,7 @@ class AgentRuntime {
           llmCaller: llmCaller,
           domain: settings.domain,
           dataRoot: paths.root,
-        ).build(
-          agentId,
-          agentModelId: agent?.modelId ?? '',
-          log: _memoryLog,
-        );
+        ).build(agentId, agentModelId: agent?.modelId ?? '', log: _memoryLog);
       });
 
   void _memoryLog(String message) => stderr.writeln('[tree.agent] $message');
@@ -1166,12 +1253,23 @@ class AgentRuntime {
               : const <String>[];
           asked.add(AskedQuestion.single(question, options));
         }
+        // **归属改写**（question_broker 的文档口径）：临时员工没有自己的会话，
+        // 提问卡片与提问记录都要归集到**会话主人**（agent_id=主人、session_id=
+        // 主人会话），否则前端按 agent 过滤时会被当成"别的 agent 的帧"丢掉，
+        // 卡片也会落到 `sub_…` 名下查不到。它自己的身份用 subagent_* 标记带上。
+        final CoreSubagent? askSub = registry.isSubagent(agentId)
+            ? registry.handle(agentId)
+            : null;
         final QuestionOutcome outcome = await questions.ask(
           AskQuestionRequest(
-            agentId: agentId,
+            agentId: askSub?.ownerAgentId ?? agentId,
             sessionId: sessionId,
             questions: asked,
             isCancelled: () => false,
+            subagentId: askSub?.id ?? '',
+            subagentName: askSub?.name ?? '',
+            subagentParentId: askSub?.parentId ?? '',
+            subagentLevel: askSub?.level ?? 0,
           ),
         );
         // fail-closed：唤醒不等于拿到了答案。非取消却一条答案都没收到时，绝不能
@@ -1712,13 +1810,17 @@ class AgentRuntime {
     };
   }
 
-  /// 手动压缩一次：与 REST `/compact` 同一个实现（生成中的 agent 拒绝）。
+  /// 手动压缩一次：与 REST `/compact` 同一个实现（**同会话**生成中才拒绝）。
   Future<Map<String, dynamic>> _agentCompact(
     Map<String, dynamic> arguments,
     String agentId,
   ) async {
     final String sessionId = _text(arguments['session_id']);
-    if (conversation.isRunning(agentId)) {
+    // 闸门按会话判定：其它会话在跑不阻塞本次压缩。
+    final String gateSession = sessionId.isEmpty
+        ? CoreSession.defaultSessionId
+        : sessionId;
+    if (conversation.isSessionRunning(agentId, gateSession)) {
       return <String, dynamic>{
         'success': true,
         'compressed': false,
@@ -2148,11 +2250,9 @@ class AgentRuntime {
       try {
         merged = mergePluginListTools(
           merged,
-          await _stationCommand(
-            'plugin.list',
-            const <String, dynamic>{'include_tools': true},
-            scope,
-          ),
+          await _stationCommand('plugin.list', const <String, dynamic>{
+            'include_tools': true,
+          }, scope),
         );
       } catch (_) {
         // 执行站不可用 / 老核心不认 include_tools：保持收集站那一份。
@@ -2482,9 +2582,12 @@ class AgentRuntime {
   }
 
   /// 关停：中止在途生成并释放存储（幂等）。
+  ///
+  /// 顺序有意义：**先给在途轮次定性**（台账写 failed + 关闸，防 `_drainMessages`
+  /// 把它写成 done），再收提问（让 UI 那张卡变成「已取消」），最后才落盘释放存储。
   Future<void> close() async {
-    conversation.dispose();
-    questions.dispose();
+    await conversation.shutdown(interrupted: true);
+    questions.dispose(reason: '插件进程退出 / 热重启');
     // 收件箱台账先落盘，再释放存储（AC-1 的零丢失保证）。
     await agentInstances.flush();
     await agentInstances.disposeAll();

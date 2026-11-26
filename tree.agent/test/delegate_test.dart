@@ -1484,6 +1484,181 @@ void main() {
       expect(session['subagent_running'], false);
     });
   });
+  // ── 会话级停止 / 压缩闸门（Task 6.4）────────────────────────────────
+  //
+  // REST 的 compact / cancel 路由固定从 `AgentRuntime.forDataDir` 取**缓存**运行时
+  // （不接受 `runtimeFor` 注入），所以要验证"会话 A 在跑、B 不受影响"，只能让真实
+  // 传输层卡在等响应上：[_startHangingEndpoint] 起一个永不回包的本机端点制造在途轮次。
+  group('会话级停止与压缩闸门（session_id）', () {
+    test(
+      'POST compact 的闸门按会话：A 在跑只挡 A，不挡 B',
+      () => _settleAbortedConnections(() async {
+      final HttpServer hanging = await _startHangingEndpoint(paths);
+      final FileTreeStore store = FileTreeStore(TreePaths(paths.root));
+      store.putAgent(
+        CoreAgent(
+          id: 'agt',
+          name: '夹具',
+          createdAt: 1,
+          updatedAt: 1,
+          modelId: 'm_hang',
+        ),
+      );
+      store.createSession('agt', sessionId: 'session_a');
+      store.createSession('agt', sessionId: 'session_b');
+      await store.flush();
+      await store.close();
+
+      final AgentRuntime runtime = AgentRuntime.forDataDir(paths.root);
+      try {
+        await runtime.sendMessage(
+          agentId: 'agt',
+          content: 'A 跑',
+          sessionId: 'session_a',
+        );
+        await _waitFor(
+          () => runtime.conversation.isSessionRunning('agt', 'session_a'),
+          'A 轮次进入在跑',
+        );
+
+        // B 会话没有在途轮次：其它会话在跑不得拒绝本次压缩。
+        final Map<String, dynamic> replyB = await _call(
+          'POST',
+          '/api/agents/agt/compact',
+          paths,
+          params: <String, String>{'agentId': 'agt'},
+          body: <String, dynamic>{'session_id': 'session_b'},
+        );
+        expect(replyB['status'], 200);
+        expect(
+          _bodyOf(replyB)['reason'],
+          isNot('agent_working'),
+          reason: 'B 无在途轮次，不得被 A 会话拖住',
+        );
+        expect(_bodyOf(replyB)['session_id'], 'session_b');
+
+        final Map<String, dynamic> replyA = await _call(
+          'POST',
+          '/api/agents/agt/compact',
+          paths,
+          params: <String, String>{'agentId': 'agt'},
+          body: <String, dynamic>{'session_id': 'session_a'},
+        );
+        expect(replyA['status'], 200);
+        expect(
+          _bodyOf(replyA)['reason'],
+          'agent_working',
+          reason: 'A 自己在跑，必须被同会话闸门挡住',
+        );
+      } finally {
+        runtime.cancel('agt');
+        await runtime.waitIdle();
+        await hanging.close(force: true);
+      }
+      }),
+    );
+
+    test(
+      'POST cancel 带 session_id 只停该会话；不带 session_id 仍级联团队',
+      () => _settleAbortedConnections(() async {
+      final HttpServer hanging = await _startHangingEndpoint(paths);
+      final FileTreeStore store = FileTreeStore(TreePaths(paths.root));
+      store.putAgent(
+        CoreAgent(
+          id: 'top',
+          name: '指挥',
+          createdAt: 1,
+          updatedAt: 1,
+          modelId: 'm_hang',
+        ),
+      );
+      store.putAgent(
+        CoreAgent(
+          id: 'mem1',
+          name: '成员',
+          createdAt: 2,
+          updatedAt: 2,
+          modelId: 'm_hang',
+        )
+          ..teamId = 'top'
+          ..parentAgentId = 'top'
+          ..level = 1,
+      );
+      store.createSession('top', sessionId: 'session_a');
+      store.createSession('top', sessionId: 'session_b');
+      await store.flush();
+      await store.close();
+
+      final AgentRuntime runtime = AgentRuntime.forDataDir(paths.root);
+      try {
+        await runtime.sendMessage(
+          agentId: 'top',
+          content: 'A 跑',
+          sessionId: 'session_a',
+        );
+        await runtime.sendMessage(
+          agentId: 'top',
+          content: 'B 跑',
+          sessionId: 'session_b',
+        );
+        await _waitFor(
+          () =>
+              runtime.conversation.isSessionRunning('top', 'session_a') &&
+              runtime.conversation.isSessionRunning('top', 'session_b'),
+          '两会话都在跑',
+        );
+
+        final Map<String, dynamic> scoped = await _call(
+          'POST',
+          '/api/agents/top/cancel',
+          paths,
+          params: <String, String>{'agentId': 'top'},
+          body: <String, dynamic>{'session_id': 'session_a'},
+        );
+        expect(scoped['status'], 200, reason: '带 session_id 的停止不得 404');
+        final Map<String, dynamic> scopedBody = _bodyOf(scoped);
+        expect(scopedBody['success'], true);
+        expect(scopedBody['cascade'], isFalse, reason: '会话级停止不级联团队成员');
+        expect(scopedBody['cascade_ids'], <dynamic>['top']);
+        expect(scopedBody['any_running'], isTrue);
+        expect(scopedBody['cancelled'], <dynamic>['top']);
+
+        await _waitFor(
+          () => !runtime.conversation.isSessionRunning('top', 'session_a'),
+          'A 轮次收尾',
+        );
+        expect(runtime.conversation.isSessionRunning('top', 'session_a'), isFalse);
+        expect(
+          runtime.conversation.isSessionRunning('top', 'session_b'),
+          isTrue,
+          reason: 'B 会话继续跑',
+        );
+
+        // 对照：不带 session_id = agent 级全停（TOP 级联团队成员）。
+        final Map<String, dynamic> all = _bodyOf(
+          await _call(
+            'POST',
+            '/api/agents/top/cancel',
+            paths,
+            params: <String, String>{'agentId': 'top'},
+          ),
+        );
+        expect(all['cascade'], isTrue);
+        expect(all['cascade_ids'], containsAll(<String>['top', 'mem1']));
+        expect(all['any_running'], isTrue, reason: 'B 会话此时仍在跑');
+        await _waitFor(
+          () => !runtime.conversation.isSessionRunning('top', 'session_b'),
+          'B 轮次收尾',
+        );
+        expect(runtime.conversation.isSessionRunning('top', 'session_b'), isFalse);
+      } finally {
+        runtime.cancel('top');
+        await runtime.waitIdle();
+        await hanging.close(force: true);
+      }
+      }),
+    );
+  });
 }
 
 ModelMeta _meta({String modelId = 'm1'}) => ModelMeta(
@@ -1803,6 +1978,80 @@ void _writeModels(AgentDataPaths paths) {
     'base_url: https://api.example.com/v1\n'
     'api_key: sk-jev\n',
   );
+}
+
+/// 起一个"永不回响应头"的本机端点，并写一个指向它的模型 `m_hang`。
+///
+/// 为什么需要它：REST 的 compact / cancel 路由固定从 `AgentRuntime.forDataDir`
+/// 取缓存运行时（不接受 `runtimeFor` 注入），要让路由看到"某会话正在跑"，只能让
+/// 真实 `LlmAgentEngine` 真的卡在等响应上。取消时传输层会 abort，轮次随即收尾。
+Future<HttpServer> _startHangingEndpoint(AgentDataPaths paths) async {
+  final HttpServer server = await HttpServer.bind(
+    InternetAddress.loopbackIPv4,
+    0,
+  );
+  Directory(paths.modelsDir).createSync(recursive: true);
+  File(p.join(paths.modelsDir, 'm_hang.yaml')).writeAsStringSync(
+    'model_id: m_hang\n'
+    'name: 挂起模型\n'
+    'base_url: http://127.0.0.1:${server.port}/v1\n'
+    'api_key: sk-hang\n'
+    'max_seqlen: 64000\n',
+  );
+  server.listen((HttpRequest request) async {
+    try {
+      // 只吞请求体、永不回包（handler 不结束，HttpServer 就不会自动收尾响应）：
+      // 客户端停在"等响应头"，这一轮就一直在跑。
+      await request.drain<void>();
+      await Completer<void>().future;
+    } catch (_) {
+      // 测试结束强关连接时的正常噪音。
+    }
+  });
+  return server;
+}
+
+/// 轮询等待条件成立（测试里的"在跑 / 收尾"都是异步落地的）。
+Future<void> _waitFor(
+  bool Function() predicate,
+  String reason, {
+  int tries = 5000,
+}) async {
+  for (int i = 0; i < tries; i++) {
+    if (predicate()) return;
+    await Future<void>.delayed(const Duration(milliseconds: 1));
+  }
+  fail('等待超时：$reason');
+}
+
+/// 等 abort 掉的 HTTP 连接把错误吐完，只吞掉那条连接噪音。
+///
+/// 停止生成时 `HttpSseTransport._awaitResponseHeaders` 会 `request.abort()`；它只
+/// ignore 了响应 future，`HttpClient` 底层仍可能把
+/// `HttpException: Connection closed before full header was received` 抛到当前 zone
+/// （既有传输层行为，与本次改动无关）。不接住它，测试会以
+/// "test failed after it had already completed" 把**已经通过的断言**判成失败。
+/// 只屏蔽这一种错误，其余（含断言失败）原样上抛。
+Future<void> _settleAbortedConnections(Future<void> Function() body) {
+  final Completer<void> done = Completer<void>();
+  runZonedGuarded<void>(
+    () async {
+      try {
+        await body();
+        if (!done.isCompleted) done.complete();
+      } catch (error, stack) {
+        if (!done.isCompleted) done.completeError(error, stack);
+      }
+    },
+    (Object error, StackTrace stack) {
+      if (error is HttpException &&
+          '$error'.contains('Connection closed before full header')) {
+        return;
+      }
+      if (!done.isCompleted) done.completeError(error, stack);
+    },
+  );
+  return done.future;
 }
 
 /// 会一直挂到 [release] 的引擎：用于稳定触发"运行中不能删"的 409。

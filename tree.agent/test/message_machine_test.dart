@@ -14,10 +14,17 @@ import 'ported_core.dart';
 class _GatedEngine implements AgentEngine {
   final List<String> prompts = <String>[];
   final List<bool> cancelledAtEnd = <bool>[];
+
+  /// 与 [cancelledAtEnd] **同下标**的会话 id：两会话并行时只看布尔值分不清
+  /// "被取消的是谁"，靠它把结论映射回具体会话。
+  final List<String> cancelledSessions = <String>[];
   final List<List<CoreMessageRef>> histories = <List<CoreMessageRef>>[];
 
   /// 非空时，这一轮在产出任何事件之前等它完成（模拟"正在跑"）。
   Completer<void>? gate;
+
+  /// 按会话的闸门：命中时优先于 [gate]（多会话并行用例要分别卡住不同会话）。
+  final Map<String, Completer<void>> gates = <String, Completer<void>>{};
 
   @override
   Stream<AgentEvent> run(
@@ -26,10 +33,11 @@ class _GatedEngine implements AgentEngine {
   }) async* {
     prompts.add(context.userContent);
     histories.add(context.history);
-    final Completer<void>? waiting = gate;
+    final Completer<void>? waiting = gates[context.sessionId] ?? gate;
     if (waiting != null) await waiting.future;
     yield AgentText('回复:${context.userContent}');
     cancelledAtEnd.add(isCancelled());
+    cancelledSessions.add(context.sessionId);
     yield const AgentDone(finishReason: 'stop');
   }
 
@@ -221,7 +229,8 @@ void main() {
       }
     });
 
-    MessageInbox inbox() => registry.instanceOf(agent.id).inbox(sessionId);
+    MessageInbox inbox([String? session]) =>
+        registry.instanceOf(agent.id).inbox(session ?? sessionId);
 
     Future<void> waitUntil(bool Function() predicate, String reason) async {
       for (int i = 0; i < 2000; i++) {
@@ -231,9 +240,9 @@ void main() {
       fail('等待超时：$reason');
     }
 
-    Future<void> waitInboxCount(int count) async {
+    Future<void> waitInboxCount(int count, {String? session}) async {
       for (int i = 0; i < 500; i++) {
-        if ((await inbox().readAll()).length >= count) return;
+        if ((await inbox(session).readAll()).length >= count) return;
         await Future<void>.delayed(const Duration(milliseconds: 5));
       }
       fail('等待收件箱落盘超时（期望 $count 条）');
@@ -252,6 +261,7 @@ void main() {
       int createdAt = 0,
       String content = '干活',
       String sourceAgent = 'user',
+      String? session,
     }) => <String, dynamic>{
       'message_id': ?id,
       'type': 'common_message',
@@ -264,7 +274,7 @@ void main() {
       },
       'target': <String, dynamic>{
         'agent_id': agent.id,
-        'session_id': sessionId,
+        'session_id': session ?? sessionId,
       },
       'content': content,
       'created_at': createdAt,
@@ -450,6 +460,92 @@ void main() {
       expect(statuses['msg_tip_keep'], InboxStatus.done);
     });
 
+    test('cancelSession 只作废本会话排队 task，兄弟会话照跑', () async {
+      // 病根：停止键曾按 agent 全量作废排队消息与代次，并行的兄弟会话被误伤。
+      const String sessionA = 'session_a';
+      const String sessionB = 'session_b';
+      engine.gates[sessionA] = Completer<void>();
+
+      final Future<Map<String, dynamic>> firstA = service.acceptMessage(
+        task(id: 'msg_a1', content: 'A 一', session: sessionA, createdAt: 100),
+      );
+      await waitUntil(() => engine.prompts.length == 1, 'A 首轮启动');
+
+      // A 的第一轮还卡着：这条 direct 任务只能排队。
+      final Future<Map<String, dynamic>> secondA = service.acceptMessage(
+        task(id: 'msg_a2', content: 'A 二', session: sessionA, createdAt: 101),
+      );
+      // B 没有闸门，会立刻跑完——用它证明停止 A 不牵连兄弟会话。
+      final Future<Map<String, dynamic>> onlyB = service.acceptMessage(
+        task(id: 'msg_b1', content: 'B 一', session: sessionB, createdAt: 102),
+      );
+      await waitInboxCount(2, session: sessionA);
+      await waitInboxCount(1, session: sessionB);
+      await waitUntil(() => engine.prompts.contains('B 一'), 'B 轮次启动');
+
+      expect(
+        service.cancelSession(agent.id, sessionA),
+        isTrue,
+        reason: 'A 有在途轮次，会话级停止必须生效',
+      );
+      engine.gates[sessionA]!.complete();
+      engine.gates.remove(sessionA);
+      await Future.wait(<Future<Map<String, dynamic>>>[firstA, secondA, onlyB]);
+
+      expect(
+        engine.prompts,
+        <String>['A 一', 'B 一'],
+        reason: 'A 的第二条排队任务已被作废，B 的照跑',
+      );
+      final Map<String, InboxStatus> statusesA = <String, InboxStatus>{
+        for (final InboxEntry entry in await inbox(sessionA).readAll())
+          entry.messageId: entry.status,
+      };
+      final Map<String, InboxStatus> statusesB = <String, InboxStatus>{
+        for (final InboxEntry entry in await inbox(sessionB).readAll())
+          entry.messageId: entry.status,
+      };
+      expect(statusesA['msg_a2'], InboxStatus.cancelled);
+      expect(statusesB['msg_b1'], InboxStatus.done);
+
+      // 收尾那一刻各自的取消标志：A 的首轮被取消，B 正常跑完。
+      final Map<String, bool> cancelledAtEnd = <String, bool>{
+        for (int i = 0; i < engine.cancelledSessions.length; i++)
+          engine.cancelledSessions[i]: engine.cancelledAtEnd[i],
+      };
+      expect(cancelledAtEnd[sessionA], isTrue);
+      expect(cancelledAtEnd[sessionB], isFalse);
+    });
+
+    test('cancelAgent 仍全会话：A、B 在跑都被取消', () async {
+      // 两档语义：没有会话上下文的入口（删除 agent / 团队成员窗口）走 agent 级全停。
+      const String sessionA = 'session_a';
+      const String sessionB = 'session_b';
+      engine.gates[sessionA] = Completer<void>();
+      engine.gates[sessionB] = Completer<void>();
+
+      final Future<Map<String, dynamic>> firstA = service.acceptMessage(
+        task(id: 'msg_a', content: 'A 在跑', session: sessionA, createdAt: 100),
+      );
+      final Future<Map<String, dynamic>> firstB = service.acceptMessage(
+        task(id: 'msg_b', content: 'B 在跑', session: sessionB, createdAt: 101),
+      );
+      await waitUntil(() => engine.prompts.length == 2, '两会话都在跑');
+      expect(service.isSessionRunning(agent.id, sessionA), isTrue);
+      expect(service.isSessionRunning(agent.id, sessionB), isTrue);
+
+      expect(service.cancelAgent(agent.id), isTrue);
+      for (final Completer<void> gate in engine.gates.values) {
+        gate.complete();
+      }
+      engine.gates.clear();
+      await Future.wait(<Future<Map<String, dynamic>>>[firstA, firstB]);
+
+      expect(engine.cancelledAtEnd, <bool>[true, true]);
+      expect(service.isSessionRunning(agent.id, sessionA), isFalse);
+      expect(service.isSessionRunning(agent.id, sessionB), isFalse);
+    });
+
     test('特殊来源不能作为目标：拒绝且不落库', () async {
       final Map<String, dynamic> result = await service.acceptMessage(
         <String, dynamic>{
@@ -531,12 +627,14 @@ void main() {
       await Future.wait(<Future<Map<String, dynamic>>>[running, queued]);
     });
 
-    test('热重启续跑：快照说在跑、台账已被退出收尾成 done，仍按中断处理', () async {
+    test('热重启续跑：快照说在跑、台账已被旧世写成 done ⇒ 保持 done，不播中断提示', () async {
       store.ensureDefaultSession(agent.id);
       const String id = 'msg_prev_done_race';
       await inbox().appendPending(task(id: id, content: '上一世在跑'));
       await inbox().markInflight(id);
-      // 挂起后的取消收尾可能把台账"收"成 done——那不代表这一轮跑完了。
+      // 旧世在"写快照 → ack → 退出"的窗口里把这一轮**正常跑完**并写下 done。
+      // 定性权归旧世：新世只认台账，不许把 done 覆盖成 failed（否则用户会同时
+      // 看到一条完整回答 + 一句"被中断"）。
       await inbox().markDone(id);
       final InboxResumeReport report = await service.resumeFromSnapshot(
         <String, dynamic>{
@@ -550,12 +648,93 @@ void main() {
           ],
         },
       );
-      expect(report.interrupted, 1, reason: '以转储那一刻的在途清单为准');
+      expect(report.interrupted, 0, reason: '台账已 done ⇒ 不按中断处理');
       final Map<String, InboxStatus> statuses = <String, InboxStatus>{
         for (final InboxEntry entry in await inbox().readAll())
           entry.messageId: entry.status,
       };
-      expect(statuses[id], InboxStatus.failed);
+      expect(statuses[id], InboxStatus.done);
+      // 不播中断提示（提示会以 message 帧出现）
+      expect(
+        hub.frames.where(
+          (Map<String, dynamic> f) =>
+              f['type'] == WsOutboundType.message &&
+              '${f['content'] ?? (f['data'] as Map<String, dynamic>?)?['content'] ?? ''}'
+                  .contains('热重启被中断'),
+        ),
+        isEmpty,
+      );
+    });
+
+    test('挂起收尾定性：在途轮次先写 failed，随后正常返回也不改写 done', () async {
+      store.ensureDefaultSession(agent.id);
+      const String id = 'msg_shutdown_race';
+      engine.gate = Completer<void>();
+      final Future<Map<String, dynamic>> running = service.acceptMessage(
+        task(id: id, content: '收尾竞争'),
+      );
+      await waitInboxCount(1);
+      await waitUntil(() => service.activeRunCount == 1, '首轮启动');
+
+      // 旧世退出：先定性（写 failed + 记闸），再取消。
+      await service.shutdown(interrupted: true);
+      final Map<String, InboxStatus> afterShutdown = <String, InboxStatus>{
+        for (final InboxEntry entry in await inbox().readAll())
+          entry.messageId: entry.status,
+      };
+      expect(afterShutdown[id], InboxStatus.failed, reason: '旧世必须先写下定性');
+
+      // 「跑完」发生在定性之后：`_drainMessages` 不许把它改写成 done。
+      engine.gate!.complete();
+      engine.gate = null;
+      await running;
+      final Map<String, InboxStatus> finalStatus = <String, InboxStatus>{
+        for (final InboxEntry entry in await inbox().readAll())
+          entry.messageId: entry.status,
+      };
+      expect(finalStatus[id], isNot(InboxStatus.done));
+    });
+
+    test('续跑幂等：连跑两次第二次 0 interrupted / 0 requeued，提示只播一次', () async {
+      store.ensureDefaultSession(agent.id);
+      const String runningId = 'msg_idem_running';
+      const String pendingId = 'msg_idem_pending';
+      await inbox().appendPending(task(id: runningId, content: '上一世在跑'));
+      await inbox().markInflight(runningId);
+      await inbox().appendPending(task(id: pendingId, content: '上一世排队'));
+      final Map<String, dynamic> snapshot = <String, dynamic>{
+        'agent_ids': <String>[agent.id],
+        'running': <Map<String, dynamic>>[
+          <String, dynamic>{
+            'agent_id': agent.id,
+            'session_id': sessionId,
+            'message_id': runningId,
+          },
+        ],
+      };
+      // 闸住重新入队的那条：让它在第二次续跑时仍处于 inflight（最坏情形）。
+      engine.gate = Completer<void>();
+      final InboxResumeReport first = await service.resumeFromSnapshot(snapshot);
+      expect(first.interrupted, 1);
+      expect(first.requeued, 1);
+      await waitUntil(() => service.activeRunCount == 1, '续跑重放启动');
+
+      final InboxResumeReport second = await service.resumeFromSnapshot(snapshot);
+      expect(second.interrupted, 0, reason: '同一条消息只定性一次');
+      expect(second.requeued, 0, reason: '同一条消息只重放一次');
+      final int notices = hub.frames
+          .where(
+            (Map<String, dynamic> f) =>
+                f['type'] == WsOutboundType.message &&
+                '${f['content'] ?? (f['data'] as Map<String, dynamic>?)?['content'] ?? ''}'
+                    .contains('热重启被中断'),
+          )
+          .length;
+      expect(notices, 1, reason: '中断提示恰好一条');
+
+      engine.gate!.complete();
+      engine.gate = null;
+      await waitUntil(() => !service.isRunning(agent.id), '重放轮次收尾');
     });
 
     test('热重启续跑：在途标 failed 收尾、pending task 重放、pending tip 结算', () async {
