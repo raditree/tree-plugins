@@ -1,11 +1,14 @@
-/// 行内解析：把一行文本切成行内节点序列（RENDER M1）。
+/// 行内解析：把一行文本切成行内节点序列（RENDER M1 / M4 补公式）。
 ///
 /// 覆盖：`` `code` ``、`**strong**` / `__strong__`、`*em*` / `_em_`、`~~del~~`、
-/// `[text](href)`、`![alt](src)`（只留 alt）。转义 `\*` 按字面量处理。
+/// `[text](href)`、`![alt](src)`（只留 alt）、`$…$` 行内公式。转义 `\*` 按字面量处理。
 ///
-/// **`$…$` 在 M1 不解析**：M1 的渲染层还不会排公式，若在这里先把 `$` 吃掉，正文里的
-/// `$HOME` / `$1` 会被吞掉美元符（命令与脚本里满地都是）。公式的解析与排版一起放进
-/// M3，AST 里的 [MdLatex] 已留好位置。
+/// **`$…$` 的口径（M4）**：正文里的 `$` 绝大多数是 shell 变量（`$HOME`、`$1`、
+/// `${VAR}`），所以公式判定刻意保守——三条同时满足才认：
+/// 1. 开 `$` 后面紧邻的字符不是空白；
+/// 2. 开 `$` 前面紧邻的字符不是字母 / 数字 / 下划线 / `$`（`a$b$` 不当公式）；
+/// 3. 同一行内能找到闭 `$`，且闭 `$` 前面不贴空白、后面不贴字母 / 数字
+///    （`echo $x$y` 是两个 shell 变量）。
 ///
 /// 口径与 CommonMark 对齐的两处（其余按"模型输出够用"简化）：
 /// - `_` 不做词内强调：`file_name_x` 不会被当成斜体；
@@ -133,6 +136,21 @@ List<MdInline> parseInlines(String text) {
       continue;
     }
 
+    // 行内公式 `$…$`
+    if (c == 0x24) {
+      final _MathSpan? math = _readInlineMath(text, i);
+      if (math != null) {
+        flush();
+        out.add(MdLatex(math.source));
+        i = math.end;
+        continue;
+      }
+      // 不成公式：美元符原样留着（`$HOME` / `$1` 一个字符都不许吞）
+      buffer.writeCharCode(c);
+      i++;
+      continue;
+    }
+
     // 普通字符：整段搬（长文本里避免逐字符 write）
     final int next = _nextSpecial(text, i + 1);
     buffer.write(text.substring(i, next));
@@ -211,6 +229,46 @@ int _findEmphasisClose(String text, int from, int c, int delimLen) {
   return -1;
 }
 
+// ───────────────────────── 公式 ─────────────────────────
+
+/// 一次行内公式命中：[source] 是不含 `$` 的公式体，[end] 是闭 `$` 之后的下标。
+class _MathSpan {
+  const _MathSpan(this.source, this.end);
+
+  final String source;
+  final int end;
+}
+
+/// 从 [at]（必须是一个 `$`）读一段行内公式。
+_MathSpan? _readInlineMath(String src, int at) {
+  // `$$` 归块级（`block_parser.dart` 的 `_readDisplayMath`）：行内一律不认，
+  // 免得 `$$x$$` 这种写法在两种规则下各解析一次、结果还不一样。
+  if (at + 1 >= src.length) return null;
+  final int nextChar = src.codeUnitAt(at + 1);
+  if (nextChar == 0x24 || _isWhitespace(nextChar)) return null;
+
+  // 左侧：`a$b$` / `1$2$` / `$$` 都不是公式开头（标识符、数字、金额、变量拼接里
+  // 美元符后面贴字母数字的情况远多于真公式）
+  if (at > 0) {
+    final int prev = src.codeUnitAt(at - 1);
+    if (prev == 0x24 || _isWordChar(prev)) return null;
+  }
+
+  for (int k = at + 1; k < src.length; k++) {
+    final int ch = src.codeUnitAt(k);
+    if (ch == 0x0A) return null; // 同一行内
+    if (ch != 0x24) continue;
+    // 闭 `$` 前面贴空白 ⇒ 这不是闭合（`价格 $5 到 $10` 的两段都不算公式）
+    if (_isWhitespace(src.codeUnitAt(k - 1))) return null;
+    // 闭 `$` 后面贴字母 / 数字 ⇒ 是 shell 变量拼接（`echo $x$y`）而不是公式
+    if (k + 1 < src.length && _isWordChar(src.codeUnitAt(k + 1))) return null;
+    // 公式体不含 `$`（上面已挡）且不能是空白（`$$` 与 `$ $` 都不算）
+    if (src.substring(at + 1, k).trim().isEmpty) return null;
+    return _MathSpan(src.substring(at + 1, k), k + 1);
+  }
+  return null;
+}
+
 // ───────────────────────── 小工具 ─────────────────────────
 
 bool _isSpecial(int c) =>
@@ -220,6 +278,7 @@ bool _isSpecial(int c) =>
     c == 0x5F || // _
     c == 0x7E || // ~
     c == 0x21 || // !
+    c == 0x24 || // $（公式；同时让 `\$` 成为转义写法）
     c == 0x5B; // [
 
 int _nextSpecial(String text, int from) {

@@ -1,0 +1,378 @@
+/// 自研公式排版（RENDER M3）：[LatexNode] → Widget。
+///
+/// 硬约束（用户拍板 R-D4）：
+/// 1. **不引第三方公式库**：排版全是 Widget 组合（`Stack` + `Transform.translate`
+///    排上下标，`Column` + 1px 横线排分式，`√` 字形 + 上边框排根号）；
+/// 2. **不自己再嵌 `WidgetSpan`**：行内公式由接线方把整个 [LatexView] 塞进一个
+///    `WidgetSpan`，所以这里必须是一个"可被测量的小 Widget"——宽高由内容决定，
+///    不给 `Expanded` / `double.infinity`；
+/// 3. **尺寸自洽**：内部所有 `Text` 都锁死 `height: 1.15`（[kLatexLineHeight]），
+///    单行公式的高度 = 字号 × 1.15，行内公式比正文小一档 ⇒ 塞进段落也不撑行高。
+///
+/// 为什么上下标不用 `RichText` 的 `baseline`：`TextStyle` 没有"基线偏移"能力，
+/// 想在同一行里把角标抬上去只有两条路——`WidgetSpan`（会在正文里再嵌一层文本，
+/// 行高/选区全脱离正文）或纯 Widget 的 `Transform.translate`。后者不动布局，
+/// 只挪绘制位置，公式的盒子仍然是"一行高"。
+library;
+
+import 'package:flutter/material.dart';
+
+import 'latex_ast.dart';
+import 'latex_parser.dart';
+
+/// 公式内部统一的文本行高倍数。
+///
+/// 显式写死（而不是继承正文的 1.55）：公式的盒子高度要是**可预测**的，
+/// 布局之后才敢断言"行内公式 ≈ 一行文本高"。
+const double kLatexLineHeight = 1.15;
+
+/// 一段公式（行内 / 块级）。
+///
+/// ```dart
+/// // 行内：整体塞进 WidgetSpan，跟着正文走
+/// WidgetSpan(child: LatexView(source: 'x^2', style: styles.body))
+/// // 块级：自己居中占一行
+/// Padding(padding: EdgeInsets.symmetric(vertical: 6), child: LatexView(source: '…', style: styles.body, display: true))
+/// ```
+///
+/// 解析不出来的源码**按原文显示**（绝不抛异常、绝不吞字）：公式排版是锦上添花，
+/// 退回源代码比让整条消息炸掉好。
+class LatexView extends StatelessWidget {
+  const LatexView({
+    super.key,
+    required this.source,
+    required this.style,
+    this.display = false,
+  });
+
+  /// 公式体（**不含** `$` / `$$` 定界符）。
+  final String source;
+
+  /// 基样式：行内传正文样式，块级可以传更大的一档。
+  final TextStyle style;
+
+  /// true = 块级（独占一行、水平居中）。
+  final bool display;
+
+  @override
+  Widget build(BuildContext context) {
+    if (source.trim().isEmpty) return const SizedBox.shrink();
+
+    final LatexNode? node = parseLatexMemo(source);
+    final TextStyle base = style.copyWith(
+      fontSize: _baseFontSize(),
+      height: kLatexLineHeight,
+    );
+
+    final Widget body;
+    if (node == null) {
+      // 解析失败：按原文显示。`maxLines: 1` + 不折行，免得把一段代码当正文排版。
+      body = Text(
+        source,
+        style: base,
+        maxLines: 1,
+        softWrap: false,
+        overflow: TextOverflow.visible,
+      );
+    } else {
+      body = _LatexComposer(
+        display: display,
+        lineColor: style.color ?? Theme.of(context).colorScheme.onSurface,
+      ).build(node, base);
+    }
+
+    // 块级：独占一行 + 水平居中。用 `Align`（不是 `Center`）是因为测试与接线方
+    // 都按 `Align` 找它，`Center` 是它的子类，`find.byType(Align)` 匹配不到。
+    if (!display) return body;
+    return Align(alignment: Alignment.center, child: body);
+  }
+
+  /// 公式的基准字号。
+  ///
+  /// 行内公式比正文**小一档**（-1，且不小于 8）：公式里的上下标还要再缩 0.66，
+  /// 跟正文一样大就会显得角标很挤，也更容易把行撑高。块级公式用调用方给的字号，
+  /// 由调用方决定"公式比正文大一点"。
+  double _baseFontSize() {
+    final double given = style.fontSize ?? 14;
+    if (display) return given;
+    final double inline = given - 1;
+    return inline < 8 ? 8 : inline;
+  }
+}
+
+/// 把语法树铺成 Widget（无状态、每次 build 现造，不持有任何缓存）。
+///
+/// 每层都传 `style` 下去：分式内部、上下标内部用的都是"上一层再缩一档"的样式，
+/// 所以同一个节点在不同深度的排版自动不同。
+final class _LatexComposer {
+  const _LatexComposer({required this.display, required this.lineColor});
+
+  /// 块级公式：算子极限排上下、分式用大字号。
+  final bool display;
+
+  /// 分式的横线、根号的上划线颜色。
+  final Color lineColor;
+
+  Widget build(LatexNode node, TextStyle style) {
+    switch (node) {
+      case LatexText(:final String text):
+        return text.isEmpty ? const SizedBox.shrink() : _text(text, style);
+
+      case LatexRow(:final List<LatexNode> children) ||
+            LatexGroup(:final List<LatexNode> children):
+        // 花括号分组本身不画东西：只把里面的节点并排放出来。
+        return _sequence(<Widget>[
+          for (final LatexNode child in children) build(child, style),
+        ]);
+
+      case LatexScript():
+        // 角标用的是"上一层再缩一档"的样式：嵌套角标会逐层变小。
+        final TextStyle scriptStyle = _scriptStyle(style);
+        return _scripts(
+          base: build(node.base, style),
+          sup: node.sup == null ? null : build(node.sup!, scriptStyle),
+          sub: node.sub == null ? null : build(node.sub!, scriptStyle),
+          style: style,
+          tallScripts: _tall(node.sup) || _tall(node.sub),
+        );
+
+      case LatexFraction():
+        return _fraction(node, style);
+
+      case LatexSqrt():
+        return _sqrt(node, style);
+
+      case LatexBigOperator():
+        return _bigOperator(node, style);
+
+      case LatexDelimited():
+        return _delimited(node, style);
+
+      case LatexUnknown(:final String command):
+        // 未知命令按原样显示（`\foo`），后面的内容照常排在它右边。
+        return _text(command, style);
+    }
+  }
+
+  // ───────────────────────────── 上下标 ─────────────────────────────
+
+  /// 上下标：基底原地不动，角标缩小后 `Transform.translate` 抬高 / 压低。
+  ///
+  /// `Transform` **不参与布局**，所以整个盒子的高度仍是基底那一行的
+  /// [kLatexLineHeight]；画到行盒外的那几像素由外层行距吃掉（正文行距 1.55）。
+  ///
+  /// [tallScripts]：角标里有分式 / 根号这类"多行高"结构时，角标区要放宽到两行 ——
+  /// 盒子高度是锁定的，硬塞一个分式进去 `Column` 会报 overflow。
+  Widget _scripts({
+    required Widget base,
+    Widget? sup,
+    Widget? sub,
+    required TextStyle style,
+    bool tallScripts = false,
+  }) {
+    if (sup == null && sub == null) return base;
+    final double line = _lineHeight(style);
+    final double boxHeight = tallScripts ? line * 2 : line;
+    final List<Widget> stacked = <Widget>[
+      if (sup != null)
+        Transform.translate(offset: Offset(0, -line * 0.08), child: sup),
+      if (sub != null)
+        Transform.translate(offset: Offset(0, line * 0.52), child: sub),
+    ];
+    return Row(
+      mainAxisSize: MainAxisSize.min,
+      crossAxisAlignment: CrossAxisAlignment.center,
+      children: <Widget>[
+        base,
+        // 高度锁在基线行：角标只改宽不改高（否则一个 `x^2` 就把行撑高）。
+        SizedBox(
+          height: boxHeight,
+          child: Stack(
+            alignment: Alignment.topLeft,
+            // 角标会画到盒子外面一点点，绝不能让 Stack 裁掉。
+            clipBehavior: Clip.none,
+            children: stacked,
+          ),
+        ),
+      ],
+    );
+  }
+
+  // ───────────────────────────── 分式 ─────────────────────────────
+
+  /// 分式：上下两块 + 中间 1px 横线。
+  ///
+  /// `IntrinsicWidth` 是为了让横线**跟最宽的那一半一样宽**（分子 `a`、分母 `bcd`
+  /// 时横线要撑到 `bcd` 的宽度）；公式都很短，这一趟固有尺寸计算可以忽略。
+  Widget _fraction(LatexFraction node, TextStyle style) {
+    final TextStyle part = style.copyWith(
+      fontSize: _fontSize(style) * (display ? 0.95 : 0.68),
+      height: kLatexLineHeight,
+    );
+    return IntrinsicWidth(
+      child: Column(
+        mainAxisSize: MainAxisSize.min,
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: <Widget>[
+          Center(child: build(node.numerator, part)),
+          Padding(
+            // 上下各留半像素：行内分式本来就比一行高一点，横线两侧再留白就明显撑行了。
+            padding: const EdgeInsets.symmetric(vertical: 0.5),
+            child: SizedBox(height: 1, child: ColoredBox(color: lineColor)),
+          ),
+          Center(child: build(node.denominator, part)),
+        ],
+      ),
+    );
+  }
+
+  // ───────────────────────────── 根号 ─────────────────────────────
+
+  /// 根号：`√` 字形 + 上边框当作上划线（不画真正的根号折线，够用且不会错位）。
+  Widget _sqrt(LatexSqrt node, TextStyle style) {
+    final double fontSize = _fontSize(style);
+    final List<Widget> children = <Widget>[
+      if (node.index != null)
+        // 根指数排在 `√` 左上角：同样靠 Transform 抬高，不占布局高度。
+        Transform.translate(
+          offset: Offset(0, -fontSize * 0.42),
+          child: build(node.index!, _scriptStyle(style)),
+        ),
+      _text(
+        '√',
+        style.copyWith(fontSize: fontSize * 1.15, height: kLatexLineHeight),
+      ),
+      // 上划线由容器上边框实现：被开方式多宽，线就多宽。
+      Container(
+        padding: const EdgeInsets.only(left: 2, top: 1),
+        decoration: BoxDecoration(
+          border: Border(top: BorderSide(color: lineColor, width: 1)),
+        ),
+        child: build(node.radicand, style),
+      ),
+    ];
+    return Row(
+      mainAxisSize: MainAxisSize.min,
+      crossAxisAlignment: CrossAxisAlignment.end,
+      children: children,
+    );
+  }
+
+  // ────────────────────────── 求和 / 积分 ──────────────────────────
+
+  /// 大型算子：块级把极限排在字形上下（`Column`），行内排在字形右侧。
+  ///
+  /// 行内为什么不能排上下：`∑` 上下各一行小字 = 三个字高，一条正文里蹦出这么高的
+  /// 一行，行距会立刻被撑开（用户明确要求"行内不撑行高"）。
+  Widget _bigOperator(LatexBigOperator node, TextStyle style) {
+    final double fontSize = _fontSize(style);
+    final Widget glyph = _text(
+      node.symbol,
+      style.copyWith(
+        // 块级的 ∑ / ∫ 放大一点才像"大型算子"（行内保持正文字号）。
+        fontSize: display ? fontSize * 1.7 : fontSize,
+        height: kLatexLineHeight,
+      ),
+    );
+    final Widget? lower =
+        node.lower == null ? null : build(node.lower!, _scriptStyle(style));
+    final Widget? upper =
+        node.upper == null ? null : build(node.upper!, _scriptStyle(style));
+
+    if (!display || !node.limits) {
+      return _scripts(
+        base: glyph,
+        sup: upper,
+        sub: lower,
+        style: style,
+        tallScripts: _tall(node.upper) || _tall(node.lower),
+      );
+    }
+    return Column(
+      mainAxisSize: MainAxisSize.min,
+      crossAxisAlignment: CrossAxisAlignment.center,
+      children: <Widget>[
+        ?upper,
+        glyph,
+        ?lower,
+      ],
+    );
+  }
+
+  // ─────────────────────────── 括号分组 ───────────────────────────
+
+  /// `\left( … \right)`：括号按正文字号画在两侧（不做真实的"随内容拉伸"）。
+  Widget _delimited(LatexDelimited node, TextStyle style) {
+    final TextStyle delimiter = style.copyWith(
+      fontSize: _fontSize(style) * 1.05,
+      height: kLatexLineHeight,
+    );
+    return _sequence(<Widget>[
+      if (node.open.isNotEmpty) _text(node.open, delimiter),
+      for (final LatexNode child in node.children) build(child, style),
+      if (node.close.isNotEmpty) _text(node.close, delimiter),
+    ]);
+  }
+
+  // ───────────────────────────── 公共件 ─────────────────────────────
+
+  /// 一段文本。
+  ///
+  /// `maxLines: 1` + `softWrap: false`：公式内部的文本永远不折行（折行的是整个
+  /// 公式盒子，见 [_sequence]），这样"字号 × 行高"就是它的确定高度。
+  Widget _text(String data, TextStyle style) => Text(
+    data,
+    style: style,
+    maxLines: 1,
+    softWrap: false,
+    overflow: TextOverflow.visible,
+  );
+
+  /// 水平序列。
+  ///
+  /// 用 `Wrap` 而不是 `Row`：公式比可用宽度还长时它会自己折行，绝不会画一条
+  /// 黄黑溢出条（`Row` 在受限宽度里只会硬溢）。宽度不受限时它就是一条 `Row`。
+  Widget _sequence(List<Widget> children) {
+    if (children.isEmpty) return const SizedBox.shrink();
+    if (children.length == 1) return children.single;
+    return Wrap(
+      crossAxisAlignment: WrapCrossAlignment.center,
+      alignment: WrapAlignment.start,
+      clipBehavior: Clip.none,
+      children: children,
+    );
+  }
+
+  static double _fontSize(TextStyle style) => style.fontSize ?? 14;
+
+  static double _lineHeight(TextStyle style) =>
+      _fontSize(style) * (style.height ?? kLatexLineHeight);
+
+  /// 这段内容里有没有"多行高"的结构（分式 / 根号 / 算子）？
+  ///
+  /// 角标区的盒子高度是按行锁死的，里面塞一个分式就会被约束压到 `Column` 报
+  /// overflow。这里只判"有没有"（不测量），有就把角标区放宽到两行——比任何
+  /// 额外的测量都便宜，也不会判错。
+  static bool _tall(LatexNode? node) {
+    switch (node) {
+      case null:
+        return false;
+      case LatexFraction() || LatexSqrt() || LatexBigOperator():
+        return true;
+      case LatexRow(:final List<LatexNode> children) ||
+            LatexGroup(:final List<LatexNode> children) ||
+            LatexDelimited(:final List<LatexNode> children):
+        return children.any(_tall);
+      case LatexScript(:final LatexNode base, :final LatexNode? sup, :final LatexNode? sub):
+        return _tall(base) || _tall(sup) || _tall(sub);
+      case LatexText() || LatexUnknown():
+        return false;
+    }
+  }
+
+  /// 角标样式：比上一层再小一档（块级稍大，行内更小）。
+  TextStyle _scriptStyle(TextStyle style) => style.copyWith(
+    fontSize: _fontSize(style) * (display ? 0.72 : 0.66),
+    height: 1.1,
+  );
+}

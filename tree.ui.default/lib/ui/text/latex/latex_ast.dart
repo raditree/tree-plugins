@@ -1,0 +1,155 @@
+/// 自研公式排版的语法树（RENDER M3）。
+///
+/// 为什么自己写：用户拍板（R-D4）公式不引第三方库（`flutter_math_fork` 那类会把
+/// 整棵公式树塞进一个 `WidgetSpan` 内部自绘，字号 / 行高 / 选区都脱离本仓的正文口径，
+/// 而且行内公式一撑就是两行高）。这里只覆盖模型输出真正常用的那一小撮语法，排版交给
+/// 纯 Widget 组合（见 `latex_view.dart`）。
+///
+/// 口径与 Markdown 引擎的 AST 一致：
+/// - **不可变**：全部 `final` 字段 + `const` 构造，解析一次可以多帧复用；
+/// - **与主题无关**：字体 / 颜色 / 字号都不进 AST ⇒ 解析结果可以按原文记忆化
+///   （[parseLatexMemo]），换肤不必重解析。
+///
+/// 节点只表达"结构"，不表达"怎么画"：`LatexScript` 不区分上标/下标同体，
+/// 上下标同体就是 `sup` 与 `sub` 都非空。
+library;
+
+/// 公式节点。
+sealed class LatexNode {
+  const LatexNode();
+}
+
+/// 纯文本（数字、字母、运算符号、希腊字母字形都在这里）。
+final class LatexText extends LatexNode {
+  const LatexText(this.text);
+
+  /// 已转成可直接显示的字面量（`\alpha` 在这一步就是 `α`）。
+  final String text;
+
+  @override
+  String toString() => 'LatexText(${text.isEmpty ? '""' : text})';
+}
+
+/// 水平序列：顶层多节点、以及 `{…}` 之外需要"一列并排"的地方都用它。
+final class LatexRow extends LatexNode {
+  const LatexRow(this.children);
+
+  final List<LatexNode> children;
+
+  @override
+  String toString() => 'LatexRow(${children.length})';
+}
+
+/// `{…}` 分组：**只影响结合**，本身不画出任何符号（`x^{n+1}` 的花括号不可见）。
+final class LatexGroup extends LatexNode {
+  const LatexGroup(this.children);
+
+  final List<LatexNode> children;
+
+  @override
+  String toString() => 'LatexGroup(${children.length})';
+}
+
+/// 上下标：`x^2` / `a_1` / `x_i^2` 都是它，`sup` 与 `sub` 同时非空即"上下标同体"。
+///
+/// `base` 可以是空文本（`^{14}C` 这种没有基底的写法），渲染时宽度为 0。
+final class LatexScript extends LatexNode {
+  const LatexScript({required this.base, this.sup, this.sub});
+
+  final LatexNode base;
+  final LatexNode? sup;
+  final LatexNode? sub;
+
+  /// 至少有一个标（构造后恒为 true，留着让渲染层少写一个判空）。
+  bool get hasScripts => sup != null || sub != null;
+
+  @override
+  String toString() => 'LatexScript(sup: ${sup != null}, sub: ${sub != null})';
+}
+
+/// 分式（`\frac{a}{b}`）。
+final class LatexFraction extends LatexNode {
+  const LatexFraction({required this.numerator, required this.denominator});
+
+  final LatexNode numerator;
+  final LatexNode denominator;
+
+  @override
+  String toString() => 'LatexFraction';
+}
+
+/// 根号（`\sqrt{x}` / `\sqrt[3]{x}`）。
+final class LatexSqrt extends LatexNode {
+  const LatexSqrt({required this.radicand, this.index});
+
+  /// 被开方式。
+  final LatexNode radicand;
+
+  /// 根指数（`[3]`）；平方根为 null。
+  final LatexNode? index;
+
+  @override
+  String toString() => 'LatexSqrt(index: ${index != null})';
+}
+
+/// 大型算子：求和 / 连乘 / 积分（`\sum_{i=1}^{n}`、`\int_{a}^{b}`）。
+///
+/// 为什么单独一类而不是"文本 + 上下标"：它的极限有**两种**排法——块级排在字形
+/// 上下（`Column`），行内排在右侧上下（否则一行变三行高）。`limits` 记录的是
+/// 语法的默认约定（`\sum` 上下、`\int` 右侧），最终排法还要看是不是块级。
+final class LatexBigOperator extends LatexNode {
+  const LatexBigOperator(
+    this.symbol, {
+    this.lower,
+    this.upper,
+    this.limits = false,
+  });
+
+  /// 直接可画的字形（`∑` / `∏` / `∫`）。
+  final String symbol;
+
+  final LatexNode? lower;
+  final LatexNode? upper;
+
+  /// 语法上默认把极限排在字形上下（求和为 true，积分为 false）。
+  final bool limits;
+
+  @override
+  String toString() => 'LatexBigOperator($symbol)';
+}
+
+/// 括号分组（`\left( … \right)`）：括号按内容高度画在两侧。
+///
+/// 与 [LatexGroup] 的区别：花括号分组是**不可见**的结合符号，这个是**要画出**的定界符。
+final class LatexDelimited extends LatexNode {
+  const LatexDelimited({
+    required this.open,
+    required this.close,
+    required this.children,
+  });
+
+  /// 左定界符（`(` / `[` / `\{`…）；`\left.` 即空串。
+  final String open;
+
+  /// 右定界符；`\right.` 即空串。
+  final String close;
+
+  final List<LatexNode> children;
+
+  @override
+  String toString() => 'LatexDelimited($open…$close)';
+}
+
+/// 未知命令（`\foo`）：**按原文显示**，绝不吞字、绝不抛异常。
+///
+/// 未知命令后面的 `{…}` 仍按正常分组解析并接在它后面 —— 于是 `\foo{x}` 显示成
+/// `\foo` 与 `x`，比整段回退成原文更接近作者意图。
+final class LatexUnknown extends LatexNode {
+  const LatexUnknown(this.command);
+
+  /// 带反斜杠的命令原文（`\foo`）。
+  final String command;
+
+  @override
+  String toString() => 'LatexUnknown($command)';
+}

@@ -4,7 +4,8 @@
 /// **不许**在 `build` 里跑全文解析（计划 §4.3 红线 1），所以中栏一律走记忆化入口。
 ///
 /// 首批支持的块（计划 §4.2）：围栏代码块 / 标题 / 引用 / 无序列表 / 有序列表 /
-/// 分隔线 / 段落。表格与可点链接是 M4，这里刻意不认（`|` 原样留在段落里）。
+/// 分隔线 / 表格（M4）/ 块级公式（M4）/ 段落。可点链接是 M4 的渲染侧（`render.dart`），
+/// 解析侧 M1 就已经产出 `MdLink`。
 library;
 
 import 'ast.dart';
@@ -29,6 +30,15 @@ final RegExp _divider = RegExp(
 
 /// 标题行尾那串 `###`（`## 标题 ##` 的收尾）。
 final RegExp _headingTail = RegExp(r'[ \t]*#+[ \t]*$');
+
+/// 表格分隔行的单个单元格：`:---` / `:---:` / `---:` / `---`。
+///
+/// 至少一个 `-`（GFM 要求三个以上，这里放宽：模型输出的短分隔行很常见，
+/// 放宽只是多认几张表，不会误伤别的语法——分隔行必须整行只有 `-:`/`|`）。
+final RegExp _tableDelimCell = RegExp(r'^:?-+:?$');
+
+/// 块级公式的围栏：独占一行（行首）的 `$$`。
+final RegExp _displayMathOpen = RegExp(r'^ {0,3}\$\$');
 
 /// 解析 Markdown 原文（不做记忆化）。
 MdDocument parseMarkdown(String source) {
@@ -117,7 +127,40 @@ List<MdBlock> _parseBlocks(List<String> lines) {
       continue;
     }
 
-    // ② 分隔线（要在列表之前判：`---` 也能被当成列表标记）
+    // ② 表格（GFM 管道表）：表头行 + 分隔行 + 若干数据行
+    //
+    // 放在分隔线之前判：表格的分隔行（`|---|:--:|`）本身也带着一堆 `-`，
+    // 让表格先认，后面 `_divider` 就不会把 `|---|` 这种行当成分隔线。
+    if (_hasPipe(line)) {
+      final (MdTable? table, int next) = _tryTable(lines, i);
+      if (table != null) {
+        flushParagraph();
+        blocks.add(table);
+        i = next > i ? next : i + 1;
+        continue;
+      }
+    }
+
+    // ③ 块级公式：独占一行的 `$$…$$`（同一行闭合或跨行到下一个 `$$`）
+    //
+    // 为什么在块层成块、而不是行内层产出 `display: true` 的 `MdLatex`：
+    // 块级公式要**独占一行并居中**，而行内节点只会落在某个段落的行内位置，
+    // 渲染层再想把它提升成整块就得回头改页面结构；在块层直接产出一个
+    // "只含一个 display 公式的段落"，渲染层看到这个形态就单独铺一块（见 render.dart）。
+    // AST 里刻意**不新增**块节点：`MdParagraph([MdLatex(display: true)])` 已经够表达。
+    if (_displayMathOpen.hasMatch(line)) {
+      final (String? latex, int after) = _readDisplayMath(lines, i);
+      if (latex != null) {
+        flushParagraph();
+        blocks.add(
+          MdParagraph(<MdInline>[MdLatex(latex, display: true)]),
+        );
+        i = after > i ? after : i + 1;
+        continue;
+      }
+    }
+
+    // ④ 分隔线（要在列表之前判：`---` 也能被当成列表标记）
     if (_divider.hasMatch(line)) {
       flushParagraph();
       blocks.add(const MdDivider());
@@ -125,7 +168,7 @@ List<MdBlock> _parseBlocks(List<String> lines) {
       continue;
     }
 
-    // ③ 标题
+    // ⑤ 标题
     final Match? heading = _heading.firstMatch(line);
     if (heading != null) {
       flushParagraph();
@@ -136,7 +179,7 @@ List<MdBlock> _parseBlocks(List<String> lines) {
       continue;
     }
 
-    // ④ 引用（连续 `>` 行 + 懒续行，空行结束）
+    // ⑥ 引用（连续 `>` 行 + 懒续行，空行结束）
     if (_quoteLine.hasMatch(line)) {
       flushParagraph();
       final List<String> inner = <String>[];
@@ -156,7 +199,7 @@ List<MdBlock> _parseBlocks(List<String> lines) {
       continue;
     }
 
-    // ⑤ 列表
+    // ⑦ 列表
     if (_listItem.hasMatch(line)) {
       flushParagraph();
       final (MdList list, int next) = _parseListLines(lines, i);
@@ -251,6 +294,161 @@ List<MdBlock> _parseBlocks(List<String> lines) {
   }
   closeItem();
   return (MdList(ordered: ordered, start: startNumber, items: items), i);
+}
+
+// ───────────────────────── 表格（RENDER M4） ─────────────────────────
+
+/// 行里有没有竖线（表格的入场券：没有竖线就不可能是管道表）。
+bool _hasPipe(String line) => line.contains('|');
+
+/// 试着从 [start]（表头行）解析一张表；不是表格就返回 `(null, start)`。
+///
+/// 判定口径（GFM 的简化版）：
+/// 1. 表头行含 `|`；
+/// 2. 下一行是**分隔行**（整行只有 `-` `:` `|` 与空白），且列数与表头一致；
+/// 3. 数据行一直吃到空行、不含 `|` 的行、或另一个块的开头（围栏 / 标题 / 引用 /
+///    分隔线）——GFM 是"表格在空行或另一个块开始时结束"，这里按行首特征提前收住。
+(MdTable?, int) _tryTable(List<String> lines, int start) {
+  final String head = lines[start];
+  if (start + 1 >= lines.length) return (null, start);
+  final String delim = lines[start + 1];
+  // 分隔行必须自带 `|`：否则 `| a |` + `---` 会被当成单列表格，把原来
+  // "标题行下面一条分隔线"（setext 风格 / 分隔线）的既有口径吃掉一半。
+  if (!_hasPipe(delim)) return (null, start);
+
+  final List<String> headCells = _splitTableRow(head);
+  final List<String> delimCells = _splitTableRow(delim);
+  if (headCells.isEmpty || delimCells.length != headCells.length) {
+    return (null, start);
+  }
+
+  final List<MdTableAlign> aligns = <MdTableAlign>[];
+  for (final String cell in delimCells) {
+    final String token = cell.trim();
+    if (!_tableDelimCell.hasMatch(token)) return (null, start);
+    final bool left = token.startsWith(':');
+    final bool right = token.endsWith(':');
+    aligns.add(
+      left && right
+          ? MdTableAlign.center
+          : right
+              ? MdTableAlign.right
+              : MdTableAlign.left,
+    );
+  }
+
+  MdTableCell cell(String text) => MdTableCell(parseInlines(text.trim()));
+
+  final List<MdTableCell> header = <MdTableCell>[
+    for (final String text in headCells) cell(text),
+  ];
+  final int columns = header.length;
+  final List<List<MdTableCell>> rows = <List<MdTableCell>>[];
+
+  int i = start + 2;
+  while (i < lines.length) {
+    final String line = lines[i];
+    if (line.trim().isEmpty) break;
+    if (!_hasPipe(line)) break; // 不含竖线 ⇒ 表格结束，余下内容回到正文
+    // 另一个块的开头：`_divider` 只对纯 `-` 行成立，这里额外挡围栏/标题/引用/列表
+    if (_fenceOpen.hasMatch(line) ||
+        _heading.hasMatch(line) ||
+        _quoteLine.hasMatch(line) ||
+        _divider.hasMatch(line) ||
+        _listItem.hasMatch(line)) {
+      break;
+    }
+    final List<String> cells = _splitTableRow(line);
+    rows.add(<MdTableCell>[
+      // 列数取表头：短行补空单元格、长行截断（GFM 也是"多出来的单元格丢弃"）
+      for (int c = 0; c < columns; c++) cell(c < cells.length ? cells[c] : ''),
+    ]);
+    i++;
+  }
+
+  return (MdTable(header: header, rows: rows, aligns: aligns), i);
+}
+
+/// 把一行切成单元格，`\|` 是单元格里的**字面竖线**。
+///
+/// 首尾的 `|` 是可选的（`| a | b |` 与 `a | b` 同义），切出来的首尾空壳要丢掉。
+///
+/// 已知限制：代码段里的竖线（`` `a|b` ``）也会被当成分隔符——GFM 要求这里必须写成
+/// `\|`，本实现跟随 GFM，不做"先认代码段再切"的两趟扫描（表格行是热路径，
+/// 两趟扫描会把解析成本翻倍，而模型输出里这种写法极少）。
+List<String> _splitTableRow(String line) {
+  final List<String> cells = <String>[];
+  final StringBuffer cell = StringBuffer();
+  for (int i = 0; i < line.length; i++) {
+    final int c = line.codeUnitAt(i);
+    if (c == 0x5C && i + 1 < line.length && line.codeUnitAt(i + 1) == 0x7C) {
+      cell.write('|');
+      i++;
+      continue;
+    }
+    if (c == 0x7C) {
+      cells.add(cell.toString());
+      cell.clear();
+      continue;
+    }
+    cell.writeCharCode(c);
+  }
+  cells.add(cell.toString());
+
+  final String trimmed = line.trim();
+  if (cells.length > 1 && cells.first.trim().isEmpty && trimmed.startsWith('|')) {
+    cells.removeAt(0);
+  }
+  if (cells.length > 1 &&
+      cells.last.trim().isEmpty &&
+      trimmed.endsWith('|') &&
+      !trimmed.endsWith(r'\|')) {
+    cells.removeLast();
+  }
+  return cells;
+}
+
+// ───────────────────────── 块级公式（RENDER M4） ─────────────────────────
+
+/// 读一段块级公式，返回公式体（不含 `$$`，null = 这一行不是块级公式）与下一行下标。
+///
+/// 只认两种写法，**都是"整行"口径**：
+/// - 独占一行 `$$`，读到出现 `$$` 的那一行为止（没闭合就吃到文末，
+///   与未闭合代码块同口径：宁可多吃，也不要把公式体漏回正文）；
+/// - 同一行闭合 `$$…$$`（整行就是这一条）。
+///
+/// 反例 `$$x$$ 后面还有字` 不算块级公式（行尾还有别的字）：交给正文，行内解析也不会
+/// 认 `$$`，所以整行原样显示。宁可退回文本，也不能因为一行写歪就把半篇文章吃进公式。
+(String?, int) _readDisplayMath(List<String> lines, int start) {
+  final String first = lines[start].trim();
+  final String rest = first.substring(2);
+
+  if (rest.isEmpty) {
+    final StringBuffer body = StringBuffer();
+    int i = start + 1;
+    while (i < lines.length) {
+      final String current = lines[i];
+      final int close = current.indexOf(r'$$');
+      if (close >= 0) {
+        final String tail = current.substring(0, close);
+        if (tail.isNotEmpty) {
+          if (body.isNotEmpty) body.write('\n');
+          body.write(tail);
+        }
+        i++;
+        return (body.toString().trim(), i);
+      }
+      if (body.isNotEmpty) body.write('\n');
+      body.write(current);
+      i++;
+    }
+    return (body.toString().trim(), i);
+  }
+
+  if (rest.length >= 2 && rest.endsWith(r'$$')) {
+    return (rest.substring(0, rest.length - 2).trim(), start + 1);
+  }
+  return (null, start);
 }
 
 // ───────────────────────── 小工具 ─────────────────────────

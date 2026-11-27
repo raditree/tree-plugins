@@ -47,6 +47,10 @@ final class MdStyles {
     required this.dividerSpacing,
     required this.codePadding,
     required this.codeLabelTop,
+    required this.tableHeader,
+    required this.tableHeaderBackground,
+    required this.tableBorder,
+    required this.tableCellPadding,
   });
 
   /// 正文
@@ -60,7 +64,7 @@ final class MdStyles {
   /// 行内代码
   final TextStyle code;
 
-  /// 链接文字（M1 弱色、不可点；M4 接上点击）
+  /// 链接文字（弱色；M4 起可点，hover 时加下划线）
   final TextStyle link;
 
   /// 引用正文（弱化色）
@@ -107,6 +111,34 @@ final class MdStyles {
 
   /// 代码块语言标签上方的留白。
   final double codeLabelTop;
+
+  /// 表格表头文字（正文同一档字号，字重 w600）。
+  final TextStyle tableHeader;
+
+  /// 表格表头底色（`surfaceContainerHighest` 半透明）。
+  final Color tableHeaderBackground;
+
+  /// 表格边框色（1px，`outlineVariant`）。
+  final Color tableBorder;
+
+  /// 表格单元格内边距（横向 10 / 纵向 6）——渲染与[标尺](metrics.dart)共用。
+  final EdgeInsets tableCellPadding;
+
+  /// 单元格文字的最大宽度（超出就折行）。
+  ///
+  /// 为什么要有上限：列宽由**内容**决定（`IntrinsicColumnWidth`），不封顶的话
+  /// 一个长单元格就能把表格撑到好几千像素；封顶之后"长格子折行、整表横向滚动"。
+  ///
+  /// 这个常量同时是[标尺](metrics.dart)算折行的依据：单元格的可用宽度恰好等于
+  /// `min(内容固有宽度, 本值)`（列宽由最宽的那个格子决定），所以标尺按本值预排
+  /// 出来的行高与实测一致（`test/markdown_table_test.dart` 有 ≤2px 断言）。
+  static const double tableCellMaxWidth = 360;
+
+  /// 表格一行的**文字部分**高度：纵向内边距 + 单元格文字折行后的高度。
+  ///
+  /// 渲染侧（`Table` 的一行 = 单元格内边距 + 文字）与标尺侧共用这个算式，
+  /// 两边只有"怎么排文字"的差别（`TextPainter` 预排 vs 真排版）。
+  double tableRowHeight(double textHeight) => tableCellPadding.vertical + textHeight;
 
   /// 等宽字的一行高度（字号 × 行距）：代码块按"行数 × 行高"算，不折行。
   double get monoLineHeight => (mono.fontSize ?? 12) * (mono.height ?? 1.5);
@@ -177,6 +209,11 @@ final class MdStyles {
       dividerSpacing: dividerSpacing,
       codePadding: codePadding,
       codeLabelTop: codeLabelTop,
+      // 表格：引用内也要能看清表格，所以表头文字跟着换色；底色/边框是中性色，原样保留
+      tableHeader: recolor(tableHeader),
+      tableHeaderBackground: tableHeaderBackground,
+      tableBorder: tableBorder,
+      tableCellPadding: tableCellPadding,
     );
   }
 
@@ -267,6 +304,12 @@ final class MdStyles {
       dividerSpacing: 8,
       codePadding: const EdgeInsets.fromLTRB(12, 5, 12, 8),
       codeLabelTop: 6,
+      // 表格（RENDER M4）：表头一档浅底 + w600，1px outlineVariant 网格，
+      // 单元格 10/6 内边距。三个都是**渲染与标尺共用**的常量。
+      tableHeader: text(fontSize, fontWeight: FontWeight.w600),
+      tableHeaderBackground: cs.surfaceContainerHighest.withValues(alpha: 0.55),
+      tableBorder: cs.outlineVariant,
+      tableCellPadding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
     );
   }
 

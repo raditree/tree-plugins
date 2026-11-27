@@ -66,9 +66,10 @@ final class MdLink extends MdInline {
   final bool image;
 }
 
-/// 行内公式（`$…$`）。
+/// 行内公式（`$…$`）与块级公式（独占一行的 `$$…$$`）。
 ///
-/// M1 先按**原文**显示（`source` 含两侧 `$` 之外的公式体）；真正的排版是 M3。
+/// `source` 是**不含**两侧 `$` 的公式体；排版由 M3 的 `LatexView` 负责，M4 只负责
+/// 把它接进渲染（见 `render.dart` 的 `MdLatex` 分支）。
 final class MdLatex extends MdInline {
   const MdLatex(this.source, {this.display = false});
 
@@ -140,6 +141,46 @@ final class MdListItem {
   const MdListItem(this.blocks);
 
   final List<MdBlock> blocks;
+}
+
+/// 表格列对齐（由分隔行的 `:` 决定：`:---` 左 / `:---:` 中 / `---:` 右）。
+///
+/// 放在 AST 而不是样式里：对齐是**原文的一部分**（同一个主题下不同表格有不同对齐），
+/// 与颜色/字号无关，所以跟着解析结果一起记忆化。
+enum MdTableAlign { left, center, right }
+
+/// 表格的一个单元格。
+///
+/// 内容走行内解析（`List<MdInline>`）而不是纯字符串：GFM 表格里的 `**粗**`、
+/// `` `code` ``、`[链接](p)` 都要生效，复用同一套行内节点就不必在渲染层另写一遍。
+final class MdTableCell {
+  const MdTableCell(this.inlines);
+
+  final List<MdInline> inlines;
+}
+
+/// 表格（GFM 管道表，RENDER M4）。
+///
+/// 口径：
+/// - **列数取表头**（分隔行列数对不上就不认这张表，见 `block_parser.dart`）；
+/// - [rows] 每行的长度都等于 [header] 的长度（短行补空单元格、长行截断）——
+///   渲染层用 `Table`，它要求每行列数一致，补齐就省得渲染层再判一次越界；
+/// - 表格块**整体横向滚动**、不折行（单元格文字自身可在上限宽度内折行）。
+final class MdTable extends MdBlock {
+  const MdTable({
+    required this.header,
+    required this.rows,
+    required this.aligns,
+  });
+
+  /// 表头单元格（列数 = 表格列数）。
+  final List<MdTableCell> header;
+
+  /// 数据行（每行长度都等于 [header] 的长度）。
+  final List<List<MdTableCell>> rows;
+
+  /// 每列对齐（长度等于 [header] 的长度）。
+  final List<MdTableAlign> aligns;
 }
 
 /// 分隔线（`---` / `***` / `___`）。

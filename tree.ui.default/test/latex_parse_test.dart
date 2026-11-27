@@ -1,0 +1,334 @@
+import 'package:flutter_test/flutter_test.dart';
+
+import 'package:tree_ui_default/ui/text/latex/latex_ast.dart';
+import 'package:tree_ui_default/ui/text/latex/latex_parser.dart';
+
+/// 自研公式解析的口径（RENDER M3，用户拍板 R-D4 的首批语法）。
+///
+/// 这里只测**纯函数**：AST 结构与"解析不了就返回 null"。
+/// 排版形态（尺寸 / 居中 / 角标更小）在 `latex_layout_test.dart` 里按 widget 断言。
+void main() {
+  /// 取顶层序列的第 [index] 个子节点（顶层多节点会被包成 [LatexRow]）。
+  LatexNode childOf(LatexNode? node, int index) {
+    if (node is LatexRow) return node.children[index];
+    expect(index, 0, reason: '单节点结果不能取第 $index 个');
+    return node!;
+  }
+
+  group('上下标', () {
+    test(r'x^2：基底 + 上标', () {
+      final LatexNode node = parseLatex('x^2')!;
+      expect(node, isA<LatexScript>());
+      final LatexScript script = node as LatexScript;
+      expect((script.base as LatexText).text, 'x');
+      expect((script.sup! as LatexText).text, '2');
+      expect(script.sub, isNull);
+      expect(script.hasScripts, isTrue);
+    });
+
+    test(r'a_1：只有下标', () {
+      final LatexScript script = parseLatex('a_1')! as LatexScript;
+      expect((script.base as LatexText).text, 'a');
+      expect((script.sub! as LatexText).text, '1');
+      expect(script.sup, isNull);
+    });
+
+    test(r'x^{n+1}：花括号组整体当指数（一个节点，不是三个）', () {
+      final LatexScript script = parseLatex(r'x^{n+1}')! as LatexScript;
+      expect(script.sup, isA<LatexGroup>());
+      final LatexGroup group = script.sup! as LatexGroup;
+      expect(group.children, hasLength(1));
+      expect((group.children.single as LatexText).text, 'n+1');
+    });
+
+    test(r'a_{ij}', () {
+      final LatexScript script = parseLatex(r'a_{ij}')! as LatexScript;
+      final LatexGroup group = script.sub! as LatexGroup;
+      expect((group.children.single as LatexText).text, 'ij');
+    });
+
+    test(r'x_i^2：上下标同体（同一次挂载，不分两个节点）', () {
+      final LatexNode node = parseLatex('x_i^2')!;
+      expect(node, isA<LatexScript>());
+      final LatexScript script = node as LatexScript;
+      expect(script.sup, isNotNull);
+      expect(script.sub, isNotNull);
+      expect((script.sub! as LatexText).text, 'i');
+      expect((script.sup! as LatexText).text, '2');
+    });
+
+    test(r'x^2n：`^` 只吃一个原子，后面的 n 是同级节点', () {
+      final LatexNode node = parseLatex('x^2n')!;
+      expect(node, isA<LatexRow>(), reason: 'x^2 与 n 是两个并排节点');
+      expect((childOf(node, 0) as LatexScript).sup, isA<LatexText>());
+      expect((childOf(node, 1) as LatexText).text, 'n');
+    });
+
+    test(r'嵌套角标 x^{2^{n}}', () {
+      final LatexScript outer = parseLatex(r'x^{2^{n}}')! as LatexScript;
+      final LatexGroup group = outer.sup! as LatexGroup;
+      final LatexScript inner = group.children.single as LatexScript;
+      expect((inner.base as LatexText).text, '2');
+      expect(inner.sup, isA<LatexGroup>());
+    });
+  });
+
+  group('希腊字母', () {
+    test('常用小写', () {
+      const Map<String, String> cases = <String, String>{
+        r'\alpha': 'α',
+        r'\beta': 'β',
+        r'\gamma': 'γ',
+        r'\theta': 'θ',
+        r'\lambda': 'λ',
+        r'\mu': 'μ',
+        r'\pi': 'π',
+        r'\sigma': 'σ',
+        r'\phi': 'φ',
+        r'\omega': 'ω',
+      };
+      cases.forEach((String source, String glyph) {
+        final LatexNode? node = parseLatex(source);
+        expect(node, isA<LatexText>(), reason: source);
+        expect((node! as LatexText).text, glyph, reason: source);
+      });
+    });
+
+    test('常用大写', () {
+      const Map<String, String> cases = <String, String>{
+        r'\Delta': 'Δ',
+        r'\Sigma': 'Σ',
+        r'\Omega': 'Ω',
+        r'\Theta': 'Θ',
+        r'\Lambda': 'Λ',
+      };
+      cases.forEach((String source, String glyph) {
+        expect((parseLatex(source)! as LatexText).text, glyph, reason: source);
+      });
+    });
+
+    test(r'公式里的希腊字母不会被吞：\alpha+\beta 是三个节点', () {
+      final LatexNode node = parseLatex(r'\alpha+\beta')!;
+      expect(node, isA<LatexRow>());
+      expect((childOf(node, 0) as LatexText).text, 'α');
+      expect((childOf(node, 1) as LatexText).text, '+');
+      expect((childOf(node, 2) as LatexText).text, 'β');
+    });
+
+    test(r'希腊字母也能带角标：\theta_1', () {
+      final LatexScript script = parseLatex(r'\theta_1')! as LatexScript;
+      expect((script.base as LatexText).text, 'θ');
+      expect((script.sub! as LatexText).text, '1');
+    });
+  });
+
+  group('分式', () {
+    test(r'\frac{a}{b}：分子分母都是花括号组', () {
+      final LatexNode node = parseLatex(r'\frac{a}{b}')!;
+      expect(node, isA<LatexFraction>());
+      final LatexFraction fraction = node as LatexFraction;
+      expect(
+        ((fraction.numerator as LatexGroup).children.single as LatexText).text,
+        'a',
+      );
+      expect(
+        ((fraction.denominator as LatexGroup).children.single as LatexText).text,
+        'b',
+      );
+    });
+
+    test(r'\frac{1}{x+1}：分母里还能有结构', () {
+      final LatexFraction fraction = parseLatex(r'\frac{1}{x+1}')! as LatexFraction;
+      final LatexGroup denominator = fraction.denominator as LatexGroup;
+      expect((denominator.children.single as LatexText).text, 'x+1');
+    });
+
+    test(r'分式里套角标：\frac{x^2}{2}', () {
+      final LatexFraction fraction = parseLatex(r'\frac{x^2}{2}')! as LatexFraction;
+      final LatexGroup numerator = fraction.numerator as LatexGroup;
+      expect(numerator.children.single, isA<LatexScript>());
+    });
+
+    test(r'\frac{a}：缺分母 ⇒ 解析失败（null）', () {
+      expect(parseLatex(r'\frac{a}'), isNull);
+    });
+  });
+
+  group('根号', () {
+    test(r'\sqrt{x}：没有根指数', () {
+      final LatexNode node = parseLatex(r'\sqrt{x}')!;
+      expect(node, isA<LatexSqrt>());
+      final LatexSqrt sqrt = node as LatexSqrt;
+      expect(sqrt.index, isNull);
+      expect(((sqrt.radicand as LatexGroup).children.single as LatexText).text, 'x');
+    });
+
+    test(r'\sqrt[3]{x}：根指数单独解析', () {
+      final LatexSqrt sqrt = parseLatex(r'\sqrt[3]{x}')! as LatexSqrt;
+      expect(sqrt.index, isA<LatexText>());
+      expect((sqrt.index! as LatexText).text, '3');
+      expect(((sqrt.radicand as LatexGroup).children.single as LatexText).text, 'x');
+    });
+
+    test(r'\sqrt[n+1]{x}：根指数本身可以是一小段公式', () {
+      final LatexSqrt sqrt = parseLatex(r'\sqrt[n+1]{x}')! as LatexSqrt;
+      expect((sqrt.index! as LatexText).text, 'n+1');
+    });
+
+    test(r'\sqrt[3{x}：`[` 没闭合 ⇒ null', () {
+      expect(parseLatex(r'\sqrt[3{x}'), isNull);
+    });
+
+    test(r'\sqrt：没有参数 ⇒ null', () {
+      expect(parseLatex(r'\sqrt'), isNull);
+    });
+  });
+
+  group('求和 / 积分', () {
+    test(r'\sum_{i=1}^{n}：极限进算子字段，默认排上下', () {
+      final LatexNode node = parseLatex(r'\sum_{i=1}^{n}')!;
+      expect(node, isA<LatexBigOperator>());
+      final LatexBigOperator op = node as LatexBigOperator;
+      expect(op.symbol, '∑');
+      expect(op.limits, isTrue);
+      expect(
+        ((op.lower! as LatexGroup).children.single as LatexText).text,
+        'i=1',
+      );
+      expect(((op.upper! as LatexGroup).children.single as LatexText).text, 'n');
+    });
+
+    test(r'\int_{a}^{b}：积分按惯例排右侧（limits = false）', () {
+      final LatexBigOperator op = parseLatex(r'\int_{a}^{b}')! as LatexBigOperator;
+      expect(op.symbol, '∫');
+      expect(op.limits, isFalse);
+      expect(op.lower, isNotNull);
+      expect(op.upper, isNotNull);
+    });
+
+    test(r'不带极限也成立：\sum 与 \prod', () {
+      final LatexBigOperator sum = parseLatex(r'\sum')! as LatexBigOperator;
+      expect(sum.symbol, '∑');
+      expect(sum.lower, isNull);
+      expect(sum.upper, isNull);
+      expect((parseLatex(r'\prod')! as LatexBigOperator).symbol, '∏');
+    });
+
+    test(r'\sum_{i=1}^{n} i：主体与算子并排', () {
+      final LatexNode node = parseLatex(r'\sum_{i=1}^{n} i')!;
+      expect(node, isA<LatexRow>());
+      expect(childOf(node, 0), isA<LatexBigOperator>());
+      expect((childOf(node, 1) as LatexText).text, 'i');
+    });
+  });
+
+  group('括号分组与未知命令', () {
+    test(r'\left( a+b \right)：定界符进 AST', () {
+      final LatexNode node = parseLatex(r'\left( a+b \right)')!;
+      expect(node, isA<LatexDelimited>());
+      final LatexDelimited delimited = node as LatexDelimited;
+      expect(delimited.open, '(');
+      expect(delimited.close, ')');
+      expect(delimited.children, hasLength(1));
+    });
+
+    test(r'\left( 没有配对的 \right ⇒ null', () {
+      expect(parseLatex(r'\left( a+b'), isNull);
+    });
+
+    test(r'未知命令 \foo 按原文显示', () {
+      final LatexNode node = parseLatex(r'\foo')!;
+      expect(node, isA<LatexUnknown>());
+      expect((node as LatexUnknown).command, r'\foo');
+    });
+
+    test(r'未知命令后面的花括号照常解析：\foo{x} 不丢内容', () {
+      final LatexNode node = parseLatex(r'\foo{x}')!;
+      expect(node, isA<LatexRow>());
+      expect(childOf(node, 0), isA<LatexUnknown>());
+      expect(childOf(node, 1), isA<LatexGroup>());
+    });
+
+    test(r'希腊字母前缀不能被误判：\rightarrow 是箭头，不是 \right', () {
+      final LatexNode node = parseLatex(r'a \rightarrow b')!;
+      expect(node, isA<LatexRow>());
+      expect((childOf(node, 1) as LatexText).text, '→');
+    });
+  });
+
+  group('容错：解析不了就返回 null（调用方按原文显示）', () {
+    test('空串 / 全空白', () {
+      expect(parseLatex(''), isNull);
+      expect(parseLatex('   '), isNull);
+    });
+
+    test('花括号不配对', () {
+      expect(parseLatex('{a'), isNull, reason: '左括号没闭合');
+      expect(parseLatex('a}'), isNull, reason: '游离的右括号');
+      expect(parseLatex(r'x^{2'), isNull, reason: '角标的花括号没闭合');
+    });
+
+    test('不支持的写法整体回退', () {
+      expect(parseLatex(r'\begin{matrix} a \end{matrix}'), isNull, reason: '环境');
+      expect(parseLatex(r'a \\ b'), isNull, reason: '换行（矩阵/多行）');
+    });
+
+    test('重复角标 x^1^2 ⇒ null', () {
+      expect(parseLatex(r'x^1^2'), isNull);
+    });
+
+    test('病态深嵌套不炸栈（有深度上限）', () {
+      final String deep = '${'{' * 200}x${'}' * 200}';
+      expect(parseLatex(deep), isNull, reason: '超过上限判失败，而不是 StackOverflow');
+    });
+
+    test('空白不影响结构：a + b 与 a+b 同构', () {
+      final LatexNode? spaced = parseLatex('a + b');
+      final LatexNode? tight = parseLatex('a+b');
+      expect((spaced! as LatexText).text, (tight! as LatexText).text);
+      expect((spaced as LatexText).text, 'a+b');
+    });
+  });
+
+  group('契约：不可变 + 记忆化', () {
+    test('AST 节点都能 const 构造（解析结果可以多帧复用）', () {
+      const LatexText text = LatexText('x');
+      const LatexRow row = LatexRow(<LatexNode>[text]);
+      const LatexGroup group = LatexGroup(<LatexNode>[text]);
+      const LatexScript script =
+          LatexScript(base: text, sup: LatexText('2'), sub: LatexText('i'));
+      const LatexFraction fraction = LatexFraction(numerator: text, denominator: text);
+      const LatexSqrt sqrt = LatexSqrt(radicand: text, index: text);
+      const LatexBigOperator op = LatexBigOperator('∑', upper: text, limits: true);
+      const LatexDelimited delimited = LatexDelimited(
+        open: '(',
+        close: ')',
+        children: <LatexNode>[text],
+      );
+      const LatexUnknown unknown = LatexUnknown(r'\foo');
+
+      expect(<LatexNode>[
+        text,
+        row,
+        group,
+        script,
+        fraction,
+        sqrt,
+        op,
+        delimited,
+        unknown,
+      ], hasLength(9));
+    });
+
+    test('parseLatexMemo：同一份源码返回同一个对象', () {
+      final LatexNode? a = parseLatexMemo(r'\frac{a}{b}');
+      final LatexNode? b = parseLatexMemo(r'\frac{a}{b}');
+      expect(identical(a, b), isTrue);
+    });
+
+    test('parseLatexMemo：解析失败（null）也会被记住，不重复失败', () {
+      expect(parseLatexMemo('{未闭合'), isNull);
+      expect(parseLatexMemo('{未闭合'), isNull);
+    });
+  });
+}

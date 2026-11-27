@@ -13,11 +13,15 @@
 ///   下的高度，结果按 `(指纹, 宽度, 样式键)` 缓存 —— 布局**之前**就能知道高度。
 ///
 /// 与渲染的一致性：所有间距（块间距 / 标题间距 / 引用内边距 / 代码块内边距 /
-/// 列表缩进）都从 [MdStyles] 取同一份常量，渲染层也用它们——改一处两边一起变，
-/// 标尺不会跟实测漂。
+/// 列表缩进 / 表格单元格内边距与表头字重）都从 [MdStyles] 取同一份常量，渲染层也用
+/// 它们——改一处两边一起变，标尺不会跟实测漂。表格的行高还额外要求"折行宽度同源"：
+/// 列宽上限取 [MdStyles.tableCellMaxWidth]，见 `_measureBlock` 的表格分支。
 ///
 /// **M1.1 只提供能力，不接线**：消费点在 S3（补白改成布局期一次算定）与 S7
 /// （行高缓存 + 增量渲染）。接线时按 [structureKey] 做键即可。
+///
+/// 已知限制：**公式块**的高度无法预排（`LatexView` 的排版跟 `TextPainter` 不是一套），
+/// 标尺只能把公式体当纯文本估个高度；含块级公式的消息，补白可能与实测差几 px。
 library;
 
 import 'package:flutter/painting.dart';
@@ -41,19 +45,21 @@ final class MdMetrics {
   /// 解析结果（parseMarkdownMemo 的同一个对象；渲染层也是用它）。
   final MdDocument doc;
 
-  /// **结构指纹**：块数量 + 每块类型与"硬行数"（代码行 / 列表项 / 标题级别）。
+  /// **结构指纹**：块数量 + 每块类型与"硬行数"（代码行 / 列表项 / 标题级别 /
+  /// 表格的列数×行数）。
   ///
   /// 与宽度、主题无关 ⇒ 同一段文本恒等。行高缓存用它当键：
   /// 文本一变（增量、编辑、换消息）指纹就变，不会拿旧高度套新内容。
   final String structureKey;
 
-  /// 块数（段落 / 标题 / 代码块 / 引用 / 列表 / 分隔线的总数）。
+  /// 块数（段落 / 标题 / 代码块 / 引用 / 列表 / 表格 / 分隔线的总数）。
   final int blockCount;
 
-  /// **与宽度无关**的可数行数：代码块行数 + 分隔线 1 行 + 列表项数（每项至少一行）。
+  /// **与宽度无关**的可数行数：代码块行数 + 分隔线 1 行 + 列表项数（每项至少一行）
+  /// + 表格（表头 1 行 + 数据行数，整表不折行）。
   final int hardLineCount;
 
-  /// 需要按宽度折行的正文字符数（段落 / 标题 / 引用 / 列表项内容）。
+  /// 需要按宽度折行的正文字符数（段落 / 标题 / 引用 / 列表项 / 表格单元格内容）。
   final int proseChars;
 
   final int codeLineCount;
@@ -134,6 +140,16 @@ class _Tally {
         case MdDivider():
           hardLines += 1;
           key.write('d.');
+        case MdTable(:final List<MdTableCell> header, :final List<List<MdTableCell>> rows):
+          // 表格是"硬行"：表头 1 行 + 数据行数，宽度再大也不折行（整表横向滚动）
+          hardLines += rows.length + 1;
+          proseChars += _cellsChars(header) + rows.fold<int>(
+                0,
+                (int sum, List<MdTableCell> cells) => sum + _cellsChars(cells),
+              );
+          // 指纹带上"列数 × 行数"：列数变了高度会变（每行高度取该行最高单元格），
+          // 行数变了更会变，两者都必须进键。
+          key.write('t${header.length}x${rows.length}.');
         case MdQuote(:final List<MdBlock> blocks):
           key.write('q(');
           walk(blocks);
@@ -169,6 +185,15 @@ class _Tally {
     }
     return n;
   }
+
+  /// 一行单元格的字符数（表格里的正文也算 proseChars：它确实占宽度）。
+  static int _cellsChars(List<MdTableCell> cells) {
+    int n = 0;
+    for (final MdTableCell cell in cells) {
+      n += _chars(cell.inlines);
+    }
+    return n;
+  }
 }
 
 // ───────────────────────── 预排高度 ─────────────────────────
@@ -187,6 +212,15 @@ double _measureBlock(MdBlock block, MdStyles styles, double width,
     {int depth = 0}) {
   switch (block) {
     case MdParagraph(:final List<MdInline> inlines):
+      // 块级公式（独占一行、居中、上下各留半个块间距）：与 render.dart 的
+      // display 分支同源。公式**排版出来的高度**由 M3 的 `LatexView` 决定，这里只能
+      // 按公式体当纯文本预排，是近似值（见文件头的已知限制）。
+      if (inlines.length == 1 &&
+          inlines.first is MdLatex &&
+          (inlines.first as MdLatex).display) {
+        return styles.blockSpacing +
+            _textHeight(_plain(inlines), styles.body, width);
+      }
       return _textHeight(_plain(inlines), styles.body, width);
 
     case MdHeading(:final int level, :final List<MdInline> inlines):
@@ -224,7 +258,40 @@ double _measureBlock(MdBlock block, MdStyles styles, double width,
 
     case MdDivider():
       return styles.dividerSpacing * 2 + 1;
+
+    case MdTable(:final List<MdTableCell> header, :final List<List<MdTableCell>> rows):
+      // 表格高度 = 表头行高 + 数据行数 × 行高 + 边框/内边距。
+      // - 行高 = 单元格内边距（[MdStyles.tableCellPadding]，渲染与标尺同源）
+      //   + 该行最高单元格的文字高度；
+      // - 文字高度按 [MdStyles.tableCellMaxWidth] 预排：列宽由最宽的格子决定，
+      //   而任何"超过上限"的格子拿到的可用宽度恰好就是上限（见该常量的注释），
+      //   所以预排的折行位置与实测一致；
+      // - `Table` 的 `TableBorder` 只画不占尺寸（RenderTable 的 size 不含边框），
+      //   所以这里不加边框宽度。
+      double height = styles.tableRowHeight(
+        _cellsHeight(header, styles.tableHeader),
+      );
+      for (final List<MdTableCell> cells in rows) {
+        height += styles.tableRowHeight(
+          _cellsHeight(cells, styles.body),
+        );
+      }
+      return height;
   }
+}
+
+/// 一行单元格的文字高度（取最高的那个，与 `Table` 的行高口径一致）。
+double _cellsHeight(List<MdTableCell> cells, TextStyle style) {
+  double height = 0;
+  for (final MdTableCell cell in cells) {
+    final double cellHeight = _textHeight(
+      _plain(cell.inlines),
+      style,
+      MdStyles.tableCellMaxWidth,
+    );
+    if (cellHeight > height) height = cellHeight;
+  }
+  return height;
 }
 
 double _textHeight(String text, TextStyle style, double width) {
