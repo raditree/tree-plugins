@@ -34,11 +34,17 @@ class ScrollDriver {
   double _start = 0;
   Duration _duration = const Duration(milliseconds: 180);
 
-  /// 上一拍的 ticker 读数（ticker 的 elapsed 是累计值）。
-  Duration _last = Duration.zero;
+  /// 上一拍的 ticker 读数（ticker 的 elapsed 是累计值；**null = 还没打第一拍**）。
+  ///
+  /// 不能用 `Duration.zero` 当哨兵：`Ticker` 的第一拍 `elapsed` 恰好就是 0，
+  /// 那样每帧都会被判成"还没建立基准"而原地踏步（真实会话实测：阻尼用例位移恒为 0）。
+  Duration? _last;
 
   /// 收敛后的回调（跳底到达后清"脱离跟随"标记等）。
   VoidCallback? _onSettled;
+
+  /// 单帧位移上限（px）：滚轮连发时目标会累加，必须按帧夹住才是连续追赶。
+  double? _maxStep;
 
   bool get isRunning => _ticker.isActive;
 
@@ -52,6 +58,7 @@ class ScrollDriver {
   void setTarget(
     double pixels, {
     Duration duration = const Duration(milliseconds: 180),
+    double? maxStep,
     VoidCallback? onSettled,
   }) {
     if (!_controller.hasClients) return;
@@ -67,23 +74,33 @@ class ScrollDriver {
       onSettled?.call();
       return;
     }
+    // 已经在跑（滚轮连发）时**不要重置基准**：`_last` 一清零，下一帧又会被当成
+    // "第一拍只建基准"而原地踏步（真实会话实测：连滚 400 格 pixels 一点没动）。
+    final bool running = _ticker.isActive;
     _target = clamped;
-    _start = pos.pixels;
+    if (!running) {
+      _start = pos.pixels;
+      _last = null;
+    }
     _duration = duration;
-    _last = Duration.zero;
+    _maxStep = maxStep;
     _onSettled = onSettled;
-    if (!_ticker.isActive) _ticker.start();
+    if (!running) _ticker.start();
   }
 
   /// 追一个**增量**（滚轮 / 触控板）。多事件自动合并：目标在上一次目标上累加。
+  ///
+  /// [delta] 是**目标 pixels 的增量**（正值 = 向更旧的方向前进）；
+  /// 调用方负责把 `ScrollPosition.pointerScroll` 的符号翻过来。
   void addTarget(
     double delta, {
-    Duration duration = const Duration(milliseconds: 140),
+    Duration duration = const Duration(milliseconds: 40),
+    double? maxStep = 8,
   }) {
     if (!_controller.hasClients || delta == 0) return;
     final ScrollPosition pos = _controller.position;
     final double base = _target ?? pos.pixels;
-    setTarget(base + delta, duration: duration);
+    setTarget(base + delta, duration: duration, maxStep: maxStep);
   }
 
   /// 立即到位（滑块拖拽 / 定位重锚 / 初始化）：不进动画，直接夹取。
@@ -121,11 +138,12 @@ class ScrollDriver {
       _ticker.stop();
       return;
     }
-    if (_last == Duration.zero) {
+    final Duration? last = _last;
+    if (last == null) {
       _last = elapsed;
       return; // 第一拍只建立基准
     }
-    final double dt = (elapsed - _last).inMicroseconds / 1e6;
+    final double dt = (elapsed - last).inMicroseconds / 1e6;
     _last = elapsed;
     if (dt <= 0) return;
     final ScrollPosition pos = _controller.position;
@@ -134,9 +152,14 @@ class ScrollDriver {
     // easeOutCubic：起步快、收尾稳（用户 2026-11-22 的"阻尼"口径）
     final double t = total <= 0 ? 1 : (elapsed.inMicroseconds / 1e6) / total;
     final double eased = 1 - _pow3(1 - t.clamp(0, 1));
-    final double next = _start + span * eased;
+    double next = _start + span * eased;
+    // 单帧位移封顶：滚轮连发时目标可能一次拉很远，一帧走太多就是"台阶"
+    final double? cap = _maxStep;
+    if (cap != null && (next - pos.pixels).abs() > cap) {
+      next = pos.pixels + cap * (next - pos.pixels).sign;
+    }
     final bool done = t >= 1 || (target - next).abs() < 0.5;
-    final double clamped = (done ? target : next).clamp(
+    final double clamped = next.clamp(
       pos.minScrollExtent,
       pos.maxScrollExtent,
     );

@@ -284,7 +284,9 @@ class _MessageScrollPosition extends ScrollPositionWithSingleContext {
     final double scaled = factor == 1.0 ? delta : delta * factor;
     final void Function(double delta)? wheel = controller.onWheel;
     if (wheel != null) {
-      // 交给目标制推进器：多事件自然合并，掉帧变成"追得更快"而不是跳一级（S4）
+      // 交给目标制推进器：多事件自然合并，掉帧变成"追得更快"而不是跳一级（S4）。
+      // **符号要取反**：`ScrollPosition.pointerScroll(delta)` 的 delta 是"内容滚动方向"
+      // （正值 = 向下滚 = pixels 减小），而推进器收的是"目标 pixels 增量"。
       wheel(scaled);
       return;
     }
