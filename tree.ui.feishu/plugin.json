@@ -1,7 +1,7 @@
 {
   "id": "tree.ui.feishu",
   "name": "飞书远程控制",
-  "version": "0.2.0",
+  "version": "0.2.1",
   "description": "把 TREE agent 接到飞书做远程控制（runtime: ui）。无主窗口：常驻悬浮球，点击展开配置窗；声明 plugin.manage，承担 UI 类插件的最小启停管理。",
   "runtime": "ui",
   "command": "tree_ui_feishu.exe",

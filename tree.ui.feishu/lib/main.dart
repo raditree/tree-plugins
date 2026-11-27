@@ -144,6 +144,15 @@ Future<void> main() async {
     ws.connectError.addListener(() {
       if (ws.connectError.value != null) lifecycle.completeReady();
     });
+    // 旧核心兼容：`plugin.resume` 是后加的能力，装机版核心可能根本不推这条帧
+    // （连接正常但永远等不到）。给它一个很短的兜底，避免整个界面卡在 runApp
+    // 之前——支持该帧的核心会在 hello 处理时当场推回，走不到这里。
+    unawaited(
+      lifecycle.ready.timeout(const Duration(seconds: 2), onTimeout: () {
+        debugPrint('生命周期握手：未收到 plugin.resume，按冷启动继续启动界面');
+        lifecycle.completeReady();
+      }),
+    );
   }
   ws.start();
   await lifecycle.ready;

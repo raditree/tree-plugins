@@ -383,4 +383,148 @@ void main() {
       expect(sender.sent.single.$2, contains('已解除绑定'));
     });
   });
+
+  group('会话级自动推送', () {
+    setUp(() async {
+      final String code = remote.generateBindCode();
+      await remote.onMessage(_msg('/bind $code'));
+      sender.sent.clear();
+      sender.editable.clear();
+      sender.updates.clear();
+      gateway.sent.clear();
+    });
+
+    Future<void> bindSession(String sessionId) async {
+      final ChatBinding binding = bindings.get('c1')!;
+      binding.sessionId = sessionId;
+      await bindings.put(binding);
+    }
+
+    void frame(String session, Map<String, dynamic> payload) {
+      remote.handleFrame(<String, dynamic>{
+        'type': 'station_delivery',
+        'payload': <String, dynamic>{
+          'agent_id': 'a1',
+          'session_id': session,
+          ...payload,
+        },
+      });
+    }
+
+    test('桌面端发起（无飞书消息）也自动推送中途正文与收尾', () async {
+      config = config.copyWith(pushToolCalls: true);
+      await bindSession('sess-1');
+
+      frame('sess-1', <String, dynamic>{'type': 'agent_status', 'status': 'working'});
+      frame('sess-1', <String, dynamic>{'type': 'msg_start', 'id': 's1', 'kind': 'text'});
+      frame('sess-1', <String, dynamic>{'type': 'msg_chunk', 'id': 's1', 'chunk': '先看一下'});
+      frame('sess-1', <String, dynamic>{'type': 'msg_end', 'id': 's1'});
+      frame('sess-1', <String, dynamic>{'type': 'tool_start', 'name': 'terminal'});
+      frame('sess-1', <String, dynamic>{'type': 'msg_start', 'id': 's2', 'kind': 'text'});
+      frame('sess-1', <String, dynamic>{'type': 'msg_chunk', 'id': 's2', 'chunk': '最终结果'});
+      frame('sess-1', <String, dynamic>{'type': 'msg_end', 'id': 's2'});
+      frame('sess-1', <String, dynamic>{
+        'type': 'agent_status',
+        'status': 'idle',
+        'session_running': false,
+      });
+      await Future<void>.delayed(const Duration(milliseconds: 50));
+
+      expect(
+        sender.sent.map(((String, String) item) => item.$2),
+        contains('先看一下'),
+        reason: '中途正文要推送（旧实现只推最后回复）',
+      );
+      expect(
+        sender.sent.map(((String, String) item) => item.$2),
+        contains('🔧 调用工具：terminal'),
+      );
+      expect(
+        sender.updates.values.last,
+        contains('最终结果'),
+        reason: '最后一张卡承载最终答复',
+      );
+      expect(sender.updates.values.last, contains('工作结束'));
+      expect(remote.activeCount, 0);
+    });
+
+    test('收尾后唤醒继续工作会重新开一轮推送', () async {
+      await bindSession('sess-1');
+      frame('sess-1', <String, dynamic>{'type': 'agent_status', 'status': 'working'});
+      frame('sess-1', <String, dynamic>{'type': 'msg_start', 'id': 's1', 'kind': 'text'});
+      frame('sess-1', <String, dynamic>{'type': 'msg_chunk', 'id': 's1', 'chunk': '第一次'});
+      frame('sess-1', <String, dynamic>{'type': 'msg_end', 'id': 's1'});
+      frame('sess-1', <String, dynamic>{
+        'type': 'agent_status',
+        'status': 'idle',
+        'session_running': false,
+      });
+      await Future<void>.delayed(const Duration(milliseconds: 40));
+      expect(sender.updates.values.last, contains('第一次'));
+      sender.sent.clear();
+      sender.editable.clear();
+      sender.updates.clear();
+
+      // 唤醒后同一会话继续跑。
+      frame('sess-1', <String, dynamic>{'type': 'agent.state', 'state': 'working'});
+      frame('sess-1', <String, dynamic>{'type': 'msg_start', 'id': 's2', 'kind': 'text'});
+      frame('sess-1', <String, dynamic>{'type': 'msg_chunk', 'id': 's2', 'chunk': '续跑结果'});
+      frame('sess-1', <String, dynamic>{'type': 'msg_end', 'id': 's2'});
+      frame('sess-1', <String, dynamic>{
+        'type': 'agent.state',
+        'state': 'idle',
+        'session_running': false,
+      });
+      await Future<void>.delayed(const Duration(milliseconds: 50));
+
+      expect(
+        sender.editable.any(
+          ((String, String) item) => item.$2.contains('会话开始执行'),
+        ),
+        isTrue,
+        reason: '唤醒续跑也要让飞书侧看到开始',
+      );
+      expect(sender.updates.values.last, contains('续跑结果'));
+    });
+  });
+
+  group('会话锁定', () {
+    setUp(() async {
+      final String code = remote.generateBindCode();
+      await remote.onMessage(_msg('/bind $code'));
+      sender.sent.clear();
+      sender.editable.clear();
+      sender.updates.clear();
+      gateway.sent.clear();
+    });
+
+    test('飞书触发的一轮未结束时拒绝 /new', () async {
+      await remote.onMessage(_msg('跑一下'));
+      expect(remote.activeCount, 1);
+      final String before = bindings.get('c1')!.sessionId;
+      await remote.onMessage(_msg('/new 新会话'));
+      expect(sender.sent.last.$2, contains('当前会话仍在执行中'));
+      expect(bindings.get('c1')?.sessionId, before, reason: '被拒绝时不能换会话');
+      expect(remote.activeCount, 1);
+    });
+
+    test('桌面端发起的执行未结束时也拒绝 /new', () async {
+      final ChatBinding binding = bindings.get('c1')!;
+      binding.sessionId = 'sess-1';
+      await bindings.put(binding);
+      remote.handleFrame(<String, dynamic>{
+        'type': 'station_delivery',
+        'payload': <String, dynamic>{
+          'type': 'agent_status',
+          'agent_id': 'a1',
+          'session_id': 'sess-1',
+          'status': 'working',
+        },
+      });
+      await Future<void>.delayed(const Duration(milliseconds: 20));
+      await remote.onMessage(_msg('/new 新会话'));
+      expect(sender.sent.last.$2, contains('当前会话仍在执行中'));
+      expect(bindings.get('c1')?.sessionId, 'sess-1');
+    });
+  });
 }

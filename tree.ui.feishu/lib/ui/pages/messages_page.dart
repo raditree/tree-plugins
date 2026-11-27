@@ -79,7 +79,9 @@ class MessagesPage extends StatelessWidget {
           ),
           const SizedBox(height: 8),
           const HintText(
-            '一轮执行的最终答复会原地更新到「已收到，正在处理…」那条消息上；\n'
+            '绑定会话在 TREE 里的执行都会自动推送到飞书（含桌面端发起、唤醒后继续跑）：\n'
+            '中途正文会单独发一条，最终答复原地更新到最后一张进度卡；\n'
+            '执行中发送 /new 会被拒绝（先 /stop 或等它结束）。\n'
             '超过 6000 字会拆成多条追加。',
           ),
           if (state.saveError.isNotEmpty) ...<Widget>[
