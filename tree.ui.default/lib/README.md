@@ -715,13 +715,13 @@
       同一段文本恒等 ⇒ 可直接当行高缓存的键）；`measureHeight(width, styles)` 用 `TextPainter`
       **预排**（只算不画）算出该宽度下的高度并按 `(指纹, 宽度, 样式键)` 缓存。间距常量（块间距 /
       标题间距 / 引用内边距 / 代码块内边距 / 列表缩进）与渲染**同源**（都在 `MdStyles` 里），
-      实测一致性 ≤ 0.5px。**消费点**：S3（补白布局期一次算定）、S7（行高缓存 + 增量渲染）。
+      实测一致性 ≤ 0.5px。**消费点**：S3（补白布局期一次算定，已落地，TC-SC-02 转绿）、S7（行高缓存 + 增量渲染）。
     - **全套行高标尺 [ui/metrics/row_metrics.dart](ui/metrics/row_metrics.dart)（RENDER M2）**：
       `RowStyle` 是**唯一一份**行排版常量（工具行 / 思考行 / 折叠条 / 系统提示 / 提问块的字号、行高、
       内边距、行间留白），widget 与标尺都引用它；`RowMetrics` 按行类型给高度
       （`text`/`user`/`tool`/`thinking`/`notice`/`ask`/`collapseRun`）与行间留白（`gapOf`，
       `message_list` 的 `Padding(bottom:)` 同源）。一致性用例
-      [test/message_metrics_test.dart](../test/message_metrics_test.dart)：标尺 vs 实测 ≤2px。
+      [test/message_metrics_test.dart](../test/message_metrics_test.dart)：工具/思考/折叠条/系统提示（收起+展开）/提问块（展开+收起+已作答）/agent 正文，**标尺 vs 实测 ≤1px**（非文本控件的高度全部钉成 RowStyle 常量，渲染服从标尺）。
       同一文件里的 `RowExpandStore` 是"可折叠行展开态"的唯一真源（组件与标尺共用）。
 
     **工作区路径可点开**（2026-11-21，[ui/services/file_open_request.dart](ui/services/file_open_request.dart)）：

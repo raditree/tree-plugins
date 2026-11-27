@@ -241,11 +241,19 @@ void main() {
         reason: '第一条消息要被钉在对话页顶部（用户 2026-11-25）');
     expect(panel.bottom - firstTop, greaterThan(200),
         reason: '空白留在下方，不许把内容推到页底');
-    // S3 之后补白落在 ListView 自己的 padding 里（不再缩外框）：视口高度恒定，
-    // 外框仍是满高——这里锁"内容贴顶 + 外框不缩"，而不是旧机制的"外框变矮"。
+    // S3（RENDER M2.1）之后补白落在 ListView 自己的 padding 里（不再缩外框）：
+    // 视口高度恒定、外框仍是满高；这里锁"内容贴顶 + 视口恒定"，而不是旧机制的"外框变矮"。
     expect(tester.getRect(find.byType(ListView)).height,
-        lessThan(panel.height - 100),
-        reason: '列表外框要为"内容不够一屏"缩一段（底部空白）');
+        moreOrLessEquals(panel.height, epsilon: 0.5),
+        reason: '补白在列表内边距里，外框不再为它缩高（视口恒定）');
+    expect(
+      tester
+          .state<ScrollableState>(find.byType(Scrollable).first)
+          .position
+          .maxScrollExtent,
+      moreOrLessEquals(0, epsilon: 0.5),
+      reason: '内容不足一屏 ⇒ 不该能滚（补白把内容顶到顶部）',
+    );
 
     // 再来一条：第一条不位移，第二条长在它**下面**
     slots.add(_text(1));

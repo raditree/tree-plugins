@@ -12,6 +12,7 @@ import '../models/message.dart';
 import '../scroll_damping_service.dart';
 import '../services/message_feed.dart';
 import '../text/markdown/render.dart';
+import '../text/markdown/styles.dart';
 import 'collapsed_run_row.dart';
 import 'hook_notice_card.dart';
 import 'input_style.dart';
@@ -357,11 +358,8 @@ class _MessageListViewState extends State<_MessageListView> {
   /// 行高度实测（消息 id → px）：拖滑块落点估算与"顶部定位"用。
   final Map<String, double> _measuredHeights = <String, double>{};
 
-  /// 列表外框高度（`LayoutBuilder` 每帧写；量"内容够不够一屏"用）。
-  double _outerHeight = 0;
-
-  /// 内容比视口短时，列表下方补的空白高度（钉住顶部、向下长，见 `_updateBottomFill`）。
-  double _bottomFill = 0;
+  /// 行高预测缓存：键 = 消息 id | kind | 内容指纹 | 宽度（已实测的行优先用实测）。
+  final Map<String, double> _predictedRowHeights = <String, double>{};
 
   /// 上一帧的"回到尾部"标记（didUpdateWidget 据此跳底）。
   ///
@@ -459,8 +457,11 @@ class _MessageListViewState extends State<_MessageListView> {
         _controller.jumpTo(target.clamp(pos.minScrollExtent, pos.maxScrollExtent));
       }
     }
-    _measureBuiltHeights();
-    _updateBottomFill();
+    final bool changed = _measureBuiltHeights();
+    if (changed && mounted) {
+      // 实测高度变化 ⇒ 补白预算要按新值重算一次（收敛后不再触发）
+      setState(() {});
+    }
     if (_feed.isEmpty) {
       _builtFirst = -1;
       _builtLast = -1;
@@ -619,50 +620,121 @@ class _MessageListViewState extends State<_MessageListView> {
     return null;
   }
 
-  /// 「内容不够一屏」时补的底部空白：让第一条消息钉在对话页顶部、向下增量。
+  /// 「内容不够一屏」时的底部补白：**布局期一次算定**（SCROLL-FIX S3）。
   ///
-  /// 反向列表的宿命是**内容贴底**——会话里只有一两条消息时，那一条会蹲在
-  /// 对话页最下面（用户 2026-11-25：「第一个消息应该在顶部，向下增量」）。
-  /// 这里只在列表**外面**缩掉一段（不动滚动模型、不动 `pixels`）：
-  /// 补多少 = 外框高 − (实测内容高 + 内边距)，够长时补 0。
-  void _updateBottomFill() {
-    if (!mounted) return;
-    final ScrollPosition? pos =
-        _controller.hasClients ? _controller.position : null;
-    if (pos == null || _feed.isEmpty || _outerHeight <= 0) {
-      _setBottomFill(0);
-      return;
-    }
-    // 能滚 ⇒ 内容一定超过一屏（补空白只会让 maxScrollExtent 变小），直接清零。
-    if (pos.maxScrollExtent > 0.5) {
-      _setBottomFill(0);
-      return;
-    }
-    final RenderSliverList? list = _sliverListFromRenderTree();
-    if (list == null || !list.attached) return;
-    double extent = 0;
-    RenderBox? item = list.firstChild;
-    while (item != null) {
-      final double? at = list.childScrollOffset(item);
-      if (at != null) extent = math.max(extent, at + item.size.height);
-      item = list.childAfter(item);
-    }
-    if (extent <= 0) return;
-    final double pad = _listPadding.vertical;
-    _setBottomFill(math.max(0, _outerHeight - (extent + pad)));
+  /// 反向列表的宿命是内容贴底——会话里只有一两条消息时，那一条会蹲在对话页最下面。
+  /// 这里按"视口高 − 内容高"补一段空白，让第一条消息钉在顶部、往后向下长。
+  ///
+  /// 内容高来自**行高标尺**（[RowMetrics]，已测行优先）：标尺与渲染同源
+  /// （`test/message_metrics_test.dart` 逐类行校准到 ≤1px），所以这一帧就能定，
+  /// 不会出现"先清 0 再重算"的两帧回弹（因素 1-14）。
+  double _bottomFillFor(BoxConstraints constraints) {
+    if (_feed.isEmpty || constraints.maxHeight <= 0) return 0;
+    final double content = _predictContentHeight(
+      constraints.maxWidth - _listPadding.horizontal,
+    );
+    if (content <= 0) return 0;
+    final double fill =
+        constraints.maxHeight - content - _sentinelHeight() -
+        _listPadding.vertical;
+    return fill < 0.5 ? 0 : fill;
   }
 
-  void _setBottomFill(double value) {
-    final double next = value < 0.5 ? 0 : value;
-    if ((next - _bottomFill).abs() < 0.5) return;
-    if (!mounted) return;
-    setState(() => _bottomFill = next);
+  /// 列表末尾那条哨兵（"上滑加载更早的消息"）的高度：它也是一个 item。
+  double _sentinelHeight() {
+    if (_feed.hasOlder) return 40;
+    if (widget.loadingOlder) return 40;
+    return 8;
   }
+
+  /// 窗口内所有行的高度总和（**线性一遍**，折叠组按段处理）。
+  ///
+  /// 每行的取值优先级：**实测**（[_measuredHeights]，渲染过的行）> **标尺预测**
+  /// （缓存键含内容指纹与宽度，见 [_predictedRowHeight]）。短内容场景里所有行都已构建，
+  /// 于是全部走实测 ⇒ 补白是精确的。
+  double _predictContentHeight(double width) {
+    if (width <= 0) return 0;
+    final MdStyles styles = MdStyles.of(
+      context,
+      fontSize: 14,
+      height: 1.55,
+      weight: FontWeight.w500,
+    );
+    double sum = 0;
+    int local = 0;
+    final int count = _feed.rows.length;
+    while (local < count) {
+      if (_groupableAt(local)) {
+        int head = local;
+        while (_groupableAt(head - 1)) {
+          head--;
+        }
+        int tail = local;
+        while (_groupableAt(tail + 1)) {
+          tail++;
+        }
+        if (_isExpandedRun(head, tail)) {
+          for (int i = head; i <= tail; i++) {
+            sum += _predictedRowHeight(i, width, styles) +
+                RowMetrics.gapOf(RowMetrics.kindOf(_feed.rows[i].message));
+          }
+        }
+        // 控制条挂在组尾（与 `_buildItem` 一致）：收起 / 展开都占一行
+        sum += RowMetrics.timelineRowHeight() +
+            RowMetrics.gapOf(RowKind.collapseRun);
+        local = tail + 1;
+        continue;
+      }
+      final ChatMessage message = _feed.rows[local].message;
+      sum += _predictedRowHeight(local, width, styles) +
+          RowMetrics.gapOf(RowMetrics.kindOf(message));
+      // 用户消息底部那条"身份条"（整轮回复的起始标记）也算进内容高——
+      // 但**只在没实测过时**补：身份条属于这一行的 `Column`，实测高度里已经包含它，
+      // 再补一次会重复计 26px（补白因此偏小 ⇒ 内容整体下移）。
+      if (message.isUser && _measuredHeights[message.id] == null) {
+        final ChatMessage? next = _nextVisible(local);
+        if (next != null && !next.isUser) sum += RowStyle.turnHeaderHeight;
+      }
+      local++;
+    }
+    return sum;
+  }
+
+  /// 一行的预测高度（不含行间留白）：实测优先，其次标尺（带缓存）。
+  double _predictedRowHeight(int local, double width, MdStyles styles) {
+    final ChatMessage message = _feed.rows[local].message;
+    final double? measured = _measuredHeights[message.id];
+    if (measured != null && measured > 0.5) {
+      return measured - RowMetrics.gapOf(RowMetrics.kindOf(message));
+    }
+    final String key =
+        '${message.id}|${message.kind}|${message.content.hashCode}|'
+        '${message.answered}|${message.toolRunning}|${width.round()}';
+    final double? hit = _predictedRowHeights[key];
+    if (hit != null) return hit;
+    final RowKind kind = RowMetrics.kindOf(message);
+    final bool expanded = RowExpandStore.instance.isExpanded(
+      message.id,
+      fallback: kind == RowKind.ask && !message.answered,
+    );
+    final double height = RowMetrics.rowHeight(
+      message: message,
+      kind: kind,
+      width: width,
+      styles: styles,
+      expanded: expanded,
+    );
+    if (_predictedRowHeights.length > 4000) _predictedRowHeights.clear();
+    _predictedRowHeights[key] = height;
+    return height;
+  }
+
 
   /// 帧后量已构建行的高度（供落点估算）。
-  void _measureBuiltHeights() {
+  bool _measureBuiltHeights() {
     final RenderSliverList? list = _sliverListFromRenderTree();
-    if (list == null || !list.attached) return;
+    if (list == null || !list.attached) return false;
+    bool changed = false;
     RenderBox? item = list.firstChild;
     while (item != null) {
       final double? at = list.childScrollOffset(item);
@@ -673,12 +745,17 @@ class _MessageListViewState extends State<_MessageListView> {
           final int local = index - _cardCount;
           final ChatMessage? message = _feed.at(local);
           if (message != null && message.id.isNotEmpty) {
+            final double? old = _measuredHeights[message.id];
+            if (old == null || (old - item.size.height).abs() > 0.5) {
+              changed = true;
+            }
             _measuredHeights[message.id] = item.size.height;
           }
         }
       }
       item = list.childAfter(item);
     }
+    return changed;
   }
 
   double _averageHeight() {
@@ -1050,24 +1127,30 @@ class _MessageListViewState extends State<_MessageListView> {
           // 与自绘滑块的几何同屏会互相打架。
           child: ScrollConfiguration(
             behavior: ScrollConfiguration.of(context).copyWith(scrollbars: false),
-            child: LayoutBuilder(
-              builder: (BuildContext context, BoxConstraints constraints) {
-                _outerHeight = constraints.maxHeight;
-                return Padding(
-                  // 内容比视口短时**不贴底**：在列表外面留出这段空白，第一条消息
-                  // 就钉在对话页顶部、往后一条条向下长（用户 2026-11-25）。
-                  padding: EdgeInsets.only(bottom: _bottomFill),
-                  child: ListView.builder(
+            child: ListenableBuilder(
+              // 可折叠行（系统提示 / 提问块）的展开态会改行高 ⇒ 补白要跟着重算
+              listenable: RowExpandStore.instance,
+              builder: (BuildContext context, Widget? child) =>
+                  LayoutBuilder(
+                builder: (BuildContext context, BoxConstraints constraints) {
+                  // **补白在布局期一次算定**（SCROLL-FIX S3）：内容高来自行高标尺
+                  // （已测行优先，见 `_predictContentHeight`），不需要"帧后量 + setState"；
+                  // 补白落在列表自己的内边距里，视口高度逐帧恒定。
+                  final double fill = _bottomFillFor(constraints);
+                  return ListView.builder(
                     key: _listKey,
                     controller: _controller,
                     // **反向布局**：pixels 0 = 最新消息那一端（用户 2026-11-22 拍板路线 2）。
                     reverse: true,
-                    padding: _listPadding,
+                    // 反向列表里 `bottom` 就是视觉下方（leading 侧）
+                    padding: _listPadding.copyWith(
+                      bottom: _listPadding.bottom + fill,
+                    ),
                     itemCount: count,
                     itemBuilder: _buildItem,
-                  ),
-                );
-              },
+                  );
+                },
+              ),
             ),
           ),
         ),

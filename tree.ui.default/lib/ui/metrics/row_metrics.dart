@@ -172,8 +172,10 @@ abstract final class RowMetrics {
 
   /// 用户消息：气泡内边距 + 正文 + 时间行。
   static double userRowHeight(String content, double width, MdStyles styles) {
-    // 气泡横向各 14：正文可用宽度要扣掉
-    final double inner = math.max(0, width - 28);
+    // 用户气泡最宽 = 可用宽度的 93%（见 `_MessageBubble` 的 ConstrainedBox），
+    // 横向内边距各 14：正文可用宽度要按**气泡**算，不能按行宽算。
+    final double bubble = width * 0.93;
+    final double inner = math.max(0, bubble - 28);
     final double body = textRowHeight(content, inner, styles);
     final double time =
         4 + lineHeight(const TextStyle(fontSize: 11, height: 1.3));
