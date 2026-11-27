@@ -1,3 +1,4 @@
+import 'package:flutter/gestures.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 
@@ -8,6 +9,7 @@ import 'package:tree_ui_default/ui/widgets/collapsed_run_row.dart';
 import 'package:tree_ui_default/ui/widgets/markdown_view.dart';
 import 'package:tree_ui_default/ui/widgets/message_list.dart';
 import 'package:tree_ui_default/ui/widgets/thinking_card.dart';
+import 'package:tree_ui_default/ui/widgets/timeline_row.dart';
 import 'package:tree_ui_default/ui/widgets/tool_call_card.dart';
 
 import 'support/message_feed_test_utils.dart';
@@ -109,6 +111,59 @@ void main() {
         .firstOrNull;
     expect(bubble, isNotNull, reason: '用户消息保留一档轻量底色（R-D2）');
     expect(bubble!.border, isNull, reason: '轻底不再配描边');
+  });
+
+  testWidgets('消息没有「复制」键：hover 也不出现（复制走选区）',
+      (WidgetTester tester) async {
+    await pumpList(tester, <ChatMessage?>[text(1, content: '一段正文')]);
+    expect(find.text('复制'), findsNothing);
+    expect(find.byIcon(Icons.copy), findsNothing);
+
+    final TestGesture g =
+        await tester.createGesture(kind: PointerDeviceKind.mouse);
+    await g.addPointer(location: Offset.zero);
+    await tester.pump();
+    await g.moveTo(tester.getCenter(find.byType(MarkdownText)));
+    await tester.pumpAndSettle();
+    expect(find.text('复制'), findsNothing, reason: '复制键已随卡片动作行一起撤掉');
+    expect(find.text('已复制'), findsNothing);
+
+    await g.removePointer();
+    await tester.pumpAndSettle();
+  });
+
+  testWidgets('工具行 / 思考行没有卡片壳：同一个纯文本行组件',
+      (WidgetTester tester) async {
+    await tester.pumpWidget(
+      MaterialApp(
+        theme: AppTheme.light(const Color(0xFF00FF8C)),
+        home: Scaffold(
+          body: ListView(
+            children: <Widget>[
+              ToolCallCard(message: tool(1, 'read')),
+              ThinkingCard(message: thinking(2)),
+            ],
+          ),
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+
+    for (final Type type in <Type>[ToolCallCard, ThinkingCard]) {
+      final Finder row = find.byType(type);
+      expect(
+        find.descendant(of: row, matching: find.byType(Material)),
+        findsNothing,
+        reason: '$type 里不该再有 Material 卡片壳',
+      );
+      expect(
+        find.descendant(of: row, matching: find.byType(InkWell)),
+        findsNothing,
+        reason: '$type 里不该再有 InkWell 卡片壳',
+      );
+    }
+    expect(find.byType(TimelineRow), findsNWidgets(2),
+        reason: '工具行与思考行走同一个纯文本行（无底色块 / 无圆角 / 无横向内边距）');
   });
 
   testWidgets('折叠行文案：类别×n · 思考×n + 行尾 `>`（展开变 `V`）',

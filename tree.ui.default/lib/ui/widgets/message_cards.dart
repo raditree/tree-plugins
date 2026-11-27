@@ -158,18 +158,6 @@ class _MessageBubbleState extends State<_MessageBubble>
   /// 闪烁 Timer 就是这么停不下来、每 500ms 空转重建已收尾气泡的）。
   bool _wasStreaming = false;
 
-  /// 鼠标是否悬停在气泡上（用于显示「复制」键）
-  bool _hoverCopy = false;
-
-  /// 刚复制过：卡片底部那颗键就地变成「已复制」，[Duration] 到点自动复位。
-  ///
-  /// 不走 SnackBar：整屏浮一条提示既盖住正文、又和"复制"这个动作不在同一个
-  /// 视野里（现代做法是**动作键自己反馈**）。
-  bool _copied = false;
-
-  /// 「已复制」的复位计时器（dispose 必须取消，否则测试里会留一个挂着的 Timer）
-  Timer? _copiedTimer;
-
   /// 气泡圆角
   static const double _radius = AppRadius.md;
 
@@ -181,13 +169,6 @@ class _MessageBubbleState extends State<_MessageBubble>
     bottomLeft: Radius.circular(_radius),
     bottomRight: Radius.circular(AppRadius.xs),
   );
-
-  /// 卡片底部动作行的高度：**恒定占位**（悬停进出、流式封口都不改这一格的高度），
-  /// 见 [_buildActionRow]。
-  static const double _actionRowHeight = 26;
-
-  /// 「已复制」保持在键上的时长
-  static const Duration _copiedHold = Duration(milliseconds: 1400);
 
   /// 揭示保底速度（字/秒）：增量再少，正文也至少以这个速率逐帧生长
   static const double _minRevealSpeed = 12;
@@ -328,7 +309,6 @@ class _MessageBubbleState extends State<_MessageBubble>
     widget.message.contentVersion.removeListener(_onContentChanged);
     _stopBlinking();
     _stopReveal();
-    _copiedTimer?.cancel();
     super.dispose();
   }
 
@@ -357,18 +337,13 @@ class _MessageBubbleState extends State<_MessageBubble>
           const SizedBox(height: 4),
           _buildTime(message),
         ],
-        // 复制键落在正文**下方**的动作行里（不再浮在右上角压字）
-        if (!isUser) _buildActionRow(message),
       ],
     );
 
     if (!isUser) {
-      // agent 消息：铺满可用宽度，鼠标悬停只为"复制"键（动作行恒定占位）
-      return MouseRegion(
-        onEnter: (_) => _setHover(true),
-        onExit: (_) => _setHover(false),
-        child: content,
-      );
+      // agent 消息：铺满可用宽度，**没有任何容器装饰**（无卡片底 / 描边 / 投影，
+      // 也没有底部动作行——复制交给选区：Ctrl+C 复制框选内容，见 R-D2）
+      return content;
     }
 
     return LayoutBuilder(
@@ -447,119 +422,6 @@ class _MessageBubbleState extends State<_MessageBubble>
       weight: isUser ? null : FontWeight.w500,
       color: textColor,
     );
-  }
-
-  /// 悬停态：只在真的变了才 setState（鼠标进出很密，整条气泡跟着重建不划算）
-  void _setHover(bool value) {
-    if (_hoverCopy == value) return;
-    setState(() {
-      _hoverCopy = value;
-    });
-  }
-
-  /// 动作行（只有 agent 消息有）
-  ///
-  /// 为什么**恒定占位、只在悬停时填入**：复制键原来浮在正文右上角
-  /// （`Positioned(top: -8, right: -8)`），一出现就压住第一行字，还是块不透明的
-  /// 小铁片——那是这张卡片最"老"的一处（用户 2026-11-21 的截图「这个看上去好老啊」）。
-  /// 挪到正文下方既不挡字，也不改高度：行高恒定，悬停进出、流式封口（这一格
-  /// 从"流式中"变"已封口"）都不会让气泡跳动。
-  Widget _buildActionRow(ChatMessage message) {
-    // 流式输出中不显示复制（内容还在变）
-    final bool show = _hoverCopy && !message.isStreaming;
-    return SizedBox(
-      height: _actionRowHeight,
-      child: Align(
-        alignment: Alignment.centerRight,
-        child: show
-            ? TweenAnimationBuilder<double>(
-                tween: Tween<double>(begin: 0, end: 1),
-                duration: const Duration(milliseconds: 140),
-                curve: Curves.easeOut,
-                builder: (BuildContext context, double t, Widget? child) {
-                  return Opacity(
-                    opacity: t,
-                    child: Transform.scale(
-                      // 从 94% 长到 100%：比纯淡入更像"浮出来"
-                      scale: 0.94 + 0.06 * t,
-                      alignment: Alignment.centerRight,
-                      child: child,
-                    ),
-                  );
-                },
-                child: _buildCopyChip(),
-              )
-            : const SizedBox.shrink(),
-      ),
-    );
-  }
-
-  /// 「复制」键：胶囊 + 半透明底（浅色下一层雾、深色下一层亮），点完就地翻成
-  /// 「已复制」并染主题色——不弹 SnackBar
-  Widget _buildCopyChip() {
-    final ThemeData theme = Theme.of(context);
-    final ColorScheme cs = theme.colorScheme;
-    final bool copied = _copied;
-    final Color foreground = copied ? cs.primary : cs.onSurfaceVariant;
-    final Color background = copied
-        ? cs.primary.withValues(alpha: 0.16)
-        : cs.onSurface.withValues(
-            alpha: theme.brightness == Brightness.dark ? 0.10 : 0.06,
-          );
-    return AnimatedContainer(
-      duration: const Duration(milliseconds: 140),
-      curve: Curves.easeOut,
-      decoration: BoxDecoration(
-        color: background,
-        borderRadius: BorderRadius.circular(AppRadius.pill),
-      ),
-      child: Material(
-        type: MaterialType.transparency,
-        child: InkWell(
-          borderRadius: BorderRadius.circular(AppRadius.pill),
-          onTap: _copyFullText,
-          child: Padding(
-            padding: const EdgeInsets.symmetric(horizontal: 9, vertical: 4),
-            child: Row(
-              mainAxisSize: MainAxisSize.min,
-              children: <Widget>[
-                Icon(
-                  copied ? Icons.check_rounded : Icons.content_copy_rounded,
-                  size: 13,
-                  color: foreground,
-                ),
-                const SizedBox(width: 5),
-                Text(
-                  copied ? '已复制' : '复制',
-                  style: TextStyle(
-                    fontSize: 11,
-                    height: 1.15,
-                    fontWeight: FontWeight.w600,
-                    color: foreground,
-                  ),
-                ),
-              ],
-            ),
-          ),
-        ),
-      ),
-    );
-  }
-
-  /// 复制消息全文（原始 markdown 内容），并把「复制」键就地翻成「已复制」
-  Future<void> _copyFullText() async {
-    await Clipboard.setData(ClipboardData(text: widget.message.content));
-    if (!mounted) return;
-    _copiedTimer?.cancel();
-    setState(() {
-      _copied = true;
-    });
-    _copiedTimer = Timer(_copiedHold, () {
-      if (!mounted) return;
-      setState(() {
-        _copied = false;
-      });
-    });
   }
 
   /// 构建时间戳（小号次要文字，含日期：MM-dd HH:mm，跨年补年份）

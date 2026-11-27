@@ -1,5 +1,4 @@
 import 'package:flutter/material.dart';
-import 'package:flutter/services.dart';
 
 import '../app_radius.dart';
 import '../models/message.dart';
@@ -34,14 +33,6 @@ class HookNoticeCard extends StatefulWidget {
 class _HookNoticeCardState extends State<HookNoticeCard> {
   bool _expanded = false;
 
-  Future<void> _copy() async {
-    await Clipboard.setData(ClipboardData(text: widget.message.content));
-    if (!mounted) return;
-    ScaffoldMessenger.of(context).showSnackBar(
-      const SnackBar(content: Text('已复制全文'), duration: Duration(seconds: 1)),
-    );
-  }
-
   @override
   Widget build(BuildContext context) {
     final ColorScheme cs = Theme.of(context).colorScheme;
@@ -65,7 +56,6 @@ class _HookNoticeCardState extends State<HookNoticeCard> {
                     style: TextStyle(fontSize: 12, color: cs.onSurfaceVariant),
                   ),
                 ),
-                _copyButton(cs),
               ],
             ),
             const SizedBox(height: 6),
@@ -162,7 +152,7 @@ class _HookNoticeCardState extends State<HookNoticeCard> {
           // 展开态：命令全文 + 日志尾部 + task_id/日志路径
           if (_expanded) ...<Widget>[
             const SizedBox(height: 8),
-            _label('命令', cs, trailing: _copyButton(cs)),
+            _label('命令', cs),
             const SizedBox(height: 4),
             _mono(notice.command, cs, maxLines: 6),
             if (notice.tail.trim().isNotEmpty) ...<Widget>[
@@ -191,57 +181,24 @@ class _HookNoticeCardState extends State<HookNoticeCard> {
     );
   }
 
-  /// 卡片外壳（统一边框/圆角/宽度口径，与思考卡片一致：随中栏铺开）。
-  Widget _shell({required Color accent, required Widget child}) => Align(
-    alignment: Alignment.centerLeft,
-    child: Container(
-      constraints: const BoxConstraints(maxWidth: double.infinity),
-      margin: const EdgeInsets.only(bottom: 8),
-      padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 9),
-      decoration: BoxDecoration(
-        color: Theme.of(context).colorScheme.surface,
-        borderRadius: BorderRadius.circular(AppRadius.md),
-        border: Border.all(color: accent.withValues(alpha: 0.35)),
-      ),
-      child: child,
-    ),
+  /// 系统提示块的外框：**不再是一张卡片**（RENDER：无底色、无描边、无圆角），
+  /// 只留与上下文的间距；状态头那一行的图标/色标负责"这是系统说的话"。
+  Widget _shell({required Color accent, required Widget child}) => Padding(
+    padding: const EdgeInsets.only(bottom: 8, top: 2),
+    child: child,
   );
 
-  Widget _label(String text, ColorScheme cs, {Widget? trailing}) => Row(
-    children: <Widget>[
-      Text(
-        text,
-        style: TextStyle(
-          fontSize: 11,
-          fontWeight: FontWeight.w600,
-          color: cs.onSurfaceVariant,
-        ),
-      ),
-      if (trailing != null) ...<Widget>[const Spacer(), trailing],
-    ],
+  Widget _label(String text, ColorScheme cs) => Text(
+    text,
+    style: TextStyle(
+      fontSize: 11,
+      fontWeight: FontWeight.w600,
+      color: cs.onSurfaceVariant,
+    ),
   );
 
   Widget _meta(String text, ColorScheme cs) =>
       Text(text, style: TextStyle(fontSize: 11, color: cs.outline));
-
-  Widget _copyButton(ColorScheme cs) => InkWell(
-    onTap: _copy,
-    borderRadius: BorderRadius.circular(AppRadius.xs),
-    child: Padding(
-      padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
-      child: Row(
-        mainAxisSize: MainAxisSize.min,
-        children: <Widget>[
-          Icon(Icons.copy, size: 12, color: cs.onSurfaceVariant),
-          const SizedBox(width: 4),
-          Text(
-            '复制',
-            style: TextStyle(fontSize: 11, color: cs.onSurfaceVariant),
-          ),
-        ],
-      ),
-    ),
-  );
 
   /// 等宽只读文本块（日志/命令都是机器输出，等宽更好读）。
   Widget _mono(String text, ColorScheme cs, {int maxLines = 0}) => Container(

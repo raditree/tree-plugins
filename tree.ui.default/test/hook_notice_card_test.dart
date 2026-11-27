@@ -125,7 +125,7 @@ void main() {
       expect(find.text('后台任务已取消（退出码 -1）'), findsOneWidget);
     });
 
-    testWidgets('解析不出的系统提示：退化成"原文 + 复制"，信息不丢', (WidgetTester tester) async {
+    testWidgets('解析不出的系统提示：退化成原文，信息不丢', (WidgetTester tester) async {
       await pump(
         tester,
         '模型端点返回 HTTP 400：reasoning_content must be passed back',
@@ -135,7 +135,8 @@ void main() {
         find.textContaining('reasoning_content must be passed back'),
         findsOneWidget,
       );
-      expect(find.text('复制'), findsOneWidget);
+      // RENDER：复制键整个撤掉（正文本身可选中，Ctrl+C 即可）
+      expect(find.text('复制'), findsNothing);
     });
   });
 }

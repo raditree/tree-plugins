@@ -13,6 +13,7 @@ import '../services/subagent_transcript.dart';
 import '../services/tool_change_view.dart';
 import '../services/conversation_view.dart';
 import 'subagent_process_list.dart';
+import 'timeline_row.dart';
 
 /// 一次工具调用的**一行**：图标 + 中文标签 + 关键参数（等宽），行尾给增量 / 转圈 / 箭头。
 ///
@@ -32,7 +33,7 @@ class ToolCallCard extends StatefulWidget {
 }
 
 class _ToolCallCardState extends State<ToolCallCard> {
-  /// 鼠标是否停在这一行上（提亮用；底色由 InkWell 自己画）
+  /// 鼠标是否停在这一行上（图标与行尾标记提亮；整行薄涂由 [TimelineRow] 画）
   bool _hover = false;
 
   @override
@@ -48,94 +49,85 @@ class _ToolCallCardState extends State<ToolCallCard> {
       listenable: DetailSelection.instance,
       builder: (BuildContext context, Widget? child) {
         final bool isSelected = DetailSelection.instance.selectedId == m.id;
-        return MouseRegion(
-          onEnter: (_) => setState(() => _hover = true),
-          onExit: (_) => setState(() => _hover = false),
-          child: Material(
-            color: isSelected
-                ? cs.primary.withValues(alpha: 0.12)
-                : Colors.transparent,
-            borderRadius: BorderRadius.circular(AppRadius.sm),
-            child: InkWell(
-              borderRadius: BorderRadius.circular(AppRadius.sm),
-              hoverColor: cs.primary.withValues(alpha: 0.07),
-              // 点一下选中、再点一下取消（见 DetailSelection.toggle）
-        onTap: () => DetailSelection.instance.toggle(m),
-              child: Padding(
-                padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 4),
-                child: Row(
-                  children: <Widget>[
-                    Icon(
-                      style.icon,
-                      size: 15,
-                      color: _hover || isSelected
-                          ? style.color
-                          : style.color.withValues(alpha: 0.75),
-                    ),
-                    const SizedBox(width: 8),
-                    Text(
-                      toolLabel(m.toolName ?? ''),
-                      style: TextStyle(
-                        fontSize: 12.5,
-                        fontWeight: FontWeight.w600,
-                        color: cs.onSurfaceVariant,
-                      ),
-                    ),
-                    const SizedBox(width: 8),
-                    Expanded(
-                      child: Text(
-                        value,
-                        maxLines: 1,
-                        overflow: TextOverflow.ellipsis,
-                        style: TextStyle(
-                          fontSize: 12.5,
-                          fontFamily: 'Consolas',
-                          fontFamilyFallback: const <String>[
-                            'Cascadia Mono',
-                            'monospace',
-                          ],
-                          color: cs.onSurface,
-                        ),
-                      ),
-                    ),
-                    if (diff != null) ...<Widget>[
-                      const SizedBox(width: 8),
-                      Text(
-                        diff,
-                        style: TextStyle(
-                          fontSize: 11.5,
-                          fontFamily: 'Consolas',
-                          color: cs.tertiary,
-                        ),
-                      ),
-                    ],
-                    const SizedBox(width: 6),
-                    if (running)
-                      SizedBox(
-                        width: 12,
-                        height: 12,
-                        child: CircularProgressIndicator(
-                          strokeWidth: 2,
-                          color: style.color,
-                        ),
-                      )
-                    else
-                      // 行尾标记：`>` = 点开进右栏详情（与折叠组控制条同一口径，
-                      // 纯文本口径下不再用图标箭头）
-                      Text(
-                        '>',
-                        key: ValueKey<String>('tool-row-marker-${m.id}'),
-                        style: TextStyle(
-                          fontSize: 12,
-                          height: 1.1,
-                          fontWeight: FontWeight.w600,
-                          color: _hover || isSelected ? cs.primary : cs.outline,
-                        ),
-                      ),
-                  ],
+        // 纯文本时间线的一行：没有卡片壳（无 Material / 无圆角 / 无横向内边距），
+        // 悬停与选中只是整行一层薄涂，行高恒定。
+        return TimelineRow(
+          selected: isSelected,
+          onHoverChanged: (bool value) {
+            if (_hover != value) setState(() => _hover = value);
+          },
+          // 点一下选中、再点一下取消（见 DetailSelection.toggle）
+          onTap: () => DetailSelection.instance.toggle(m),
+          child: Row(
+            children: <Widget>[
+              Icon(
+                style.icon,
+                size: 15,
+                color: _hover || isSelected
+                    ? style.color
+                    : style.color.withValues(alpha: 0.75),
+              ),
+              const SizedBox(width: 8),
+              Text(
+                toolLabel(m.toolName ?? ''),
+                style: TextStyle(
+                  fontSize: 12.5,
+                  fontWeight: FontWeight.w600,
+                  color: cs.onSurfaceVariant,
                 ),
               ),
-            ),
+              const SizedBox(width: 8),
+              Expanded(
+                child: Text(
+                  value,
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: TextStyle(
+                    fontSize: 12.5,
+                    fontFamily: 'Consolas',
+                    fontFamilyFallback: const <String>[
+                      'Cascadia Mono',
+                      'monospace',
+                    ],
+                    color: cs.onSurface,
+                  ),
+                ),
+              ),
+              if (diff != null) ...<Widget>[
+                const SizedBox(width: 8),
+                Text(
+                  diff,
+                  style: TextStyle(
+                    fontSize: 11.5,
+                    fontFamily: 'Consolas',
+                    color: cs.tertiary,
+                  ),
+                ),
+              ],
+              const SizedBox(width: 6),
+              if (running)
+                SizedBox(
+                  width: 12,
+                  height: 12,
+                  child: CircularProgressIndicator(
+                    strokeWidth: 2,
+                    color: style.color,
+                  ),
+                )
+              else
+                // 行尾标记：`>` = 点开进右栏详情（与折叠组控制条同一口径，
+                // 纯文本口径下不再用图标箭头）
+                Text(
+                  '>',
+                  key: ValueKey<String>('tool-row-marker-${m.id}'),
+                  style: TextStyle(
+                    fontSize: 12,
+                    height: 1.1,
+                    fontWeight: FontWeight.w600,
+                    color: _hover || isSelected ? cs.primary : cs.outline,
+                  ),
+                ),
+            ],
           ),
         );
       },

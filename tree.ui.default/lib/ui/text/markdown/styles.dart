@@ -42,6 +42,11 @@ final class MdStyles {
     required this.headingSpacing,
     required this.listIndent,
     required this.compact,
+    required this.key,
+    required this.quotePadding,
+    required this.dividerSpacing,
+    required this.codePadding,
+    required this.codeLabelTop,
   });
 
   /// 正文
@@ -88,6 +93,24 @@ final class MdStyles {
 
   final bool compact;
 
+  /// 这份样式的**稳定键**（字号/行距/字重/颜色/紧凑），行高标尺的缓存键要用它。
+  final String key;
+
+  /// 引用块的内边距（左竖线 + 内容留白）——渲染与[标尺](metrics.dart)共用。
+  final EdgeInsets quotePadding;
+
+  /// 分隔线上下各留的空（渲染与标尺共用）。
+  final double dividerSpacing;
+
+  /// 代码块正文的内边距（左右 / 上下）——渲染与标尺共用。
+  final EdgeInsets codePadding;
+
+  /// 代码块语言标签上方的留白。
+  final double codeLabelTop;
+
+  /// 等宽字的一行高度（字号 × 行距）：代码块按"行数 × 行高"算，不折行。
+  double get monoLineHeight => (mono.fontSize ?? 12) * (mono.height ?? 1.5);
+
   /// 引用内部：正文整体换成弱化色的同一套样式（懒算，一份样式只会建一次）。
   late final MdStyles onQuote = _tone(quote.color ?? const Color(0xFF000000));
 
@@ -114,6 +137,7 @@ final class MdStyles {
       key,
       () => _build(
         theme,
+        key: key,
         fontSize: fontSize,
         height: height,
         weight: weight,
@@ -148,11 +172,17 @@ final class MdStyles {
       headingSpacing: headingSpacing,
       listIndent: listIndent,
       compact: compact,
+      key: key,
+      quotePadding: quotePadding,
+      dividerSpacing: dividerSpacing,
+      codePadding: codePadding,
+      codeLabelTop: codeLabelTop,
     );
   }
 
   static MdStyles _build(
     ThemeData theme, {
+    required String key,
     required double fontSize,
     required double height,
     required FontWeight? weight,
@@ -230,6 +260,13 @@ final class MdStyles {
       headingSpacing: compact ? 8 : 14,
       listIndent: 20,
       compact: compact,
+      key: key,
+      // 下面四个是**渲染与行高标尺共用**的间距常量：改这里两边一起变，
+      // 标尺不会跟实测漂（`metrics.dart` 直接读它们算高度）。
+      quotePadding: const EdgeInsets.fromLTRB(12, 6, 6, 6),
+      dividerSpacing: 8,
+      codePadding: const EdgeInsets.fromLTRB(12, 5, 12, 8),
+      codeLabelTop: 6,
     );
   }
 

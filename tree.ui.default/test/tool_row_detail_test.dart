@@ -483,16 +483,23 @@ void main() {
 
     testWidgets('选中的那一行有底色（选中态可见）', (WidgetTester tester) async {
       await pumpRowWithDetail(tester, toolMessage());
-      Material materialOf() => tester.widget<Material>(find.descendant(
+      // 纯文本口径下"底色"由行自己的 AnimatedContainer 画（不再有 Material 卡片底）
+      Color? rowColor() {
+        final AnimatedContainer row = tester.widget<AnimatedContainer>(
+          find.descendant(
             of: find.byType(ToolCallCard),
-            matching: find.byType(Material),
-          ));
-      expect(materialOf().color, Colors.transparent);
+            matching: find.byType(AnimatedContainer),
+          ).first,
+        );
+        final Decoration? decoration = row.decoration;
+        return decoration is BoxDecoration ? decoration.color : null;
+      }
+      expect(rowColor(), Colors.transparent);
 
       await tester.tap(find.byType(ToolCallCard));
       await tester.pumpAndSettle();
 
-      expect(materialOf().color, isNot(Colors.transparent));
+      expect(rowColor(), isNot(Colors.transparent));
     });
   });
 

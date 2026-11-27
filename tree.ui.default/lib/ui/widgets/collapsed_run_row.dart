@@ -1,15 +1,16 @@
 import 'package:flutter/material.dart';
 
-import '../app_radius.dart';
+import 'timeline_row.dart';
 
 /// 折叠组的一行控制条（RENDER M1：纯文本口径）。
 ///
 /// 文案（用户 2026-11-26 定稿）：`运行命令×12 · 编辑×8 · 读取×3 · 思考×13 >`
-/// - 工具类别沿用 [toolLabel] 的中文短名，按条数降序保留前 4 类，其余合并成 `等×k`；
+/// - 工具类别沿用 `toolLabel` 的中文短名，按条数降序保留前 4 类，其余合并成 `等×k`；
 /// - **思考不参与类别归并**，固定以 `思考×n` 追加在末尾（R-D5）；
 /// - 行尾 `>` = 可点开、`V` = 已展开（M2 起展开后组员按 `│` 缩进摊在下面）。
 ///
-/// 不画底色块、不画边框：悬停用一行 `hoverColor` 提示"这里可以点"。
+/// 与工具行 / 思考行同一个 [TimelineRow]：不画底色块、不画边框、不画圆角，
+/// 悬停只是一整行薄涂（"这里可以点"）。
 /// 计数由渲染层对 run 内显示行现算（`tool_name` 本来就在显示数据里），零后端成本。
 class CollapsedRunRow extends StatelessWidget {
   const CollapsedRunRow({
@@ -74,43 +75,34 @@ class CollapsedRunRow extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final ColorScheme cs = Theme.of(context).colorScheme;
-    return Material(
-      color: Colors.transparent,
-      borderRadius: BorderRadius.circular(AppRadius.sm),
-      child: InkWell(
-        borderRadius: BorderRadius.circular(AppRadius.sm),
-        hoverColor: cs.primary.withValues(alpha: 0.07),
-        onTap: onTap,
-        child: Padding(
-          padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 4),
-          child: Row(
-            children: <Widget>[
-              Expanded(
-                child: Text(
-                  _text,
-                  maxLines: 1,
-                  overflow: TextOverflow.ellipsis,
-                  style: TextStyle(
-                    fontSize: 12.5,
-                    fontWeight: FontWeight.w600,
-                    color: cs.onSurfaceVariant,
-                  ),
-                ),
+    return TimelineRow(
+      onTap: onTap,
+      child: Row(
+        children: <Widget>[
+          Expanded(
+            child: Text(
+              _text,
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis,
+              style: TextStyle(
+                fontSize: 12.5,
+                fontWeight: FontWeight.w600,
+                color: cs.onSurfaceVariant,
               ),
-              const SizedBox(width: 6),
-              Text(
-                _marker,
-                key: const ValueKey<String>('collapsed-run-marker'),
-                style: TextStyle(
-                  fontSize: 12,
-                  height: 1.1,
-                  fontWeight: FontWeight.w600,
-                  color: expanded ? cs.primary : cs.outline,
-                ),
-              ),
-            ],
+            ),
           ),
-        ),
+          const SizedBox(width: 6),
+          Text(
+            _marker,
+            key: const ValueKey<String>('collapsed-run-marker'),
+            style: TextStyle(
+              fontSize: 12,
+              height: 1.1,
+              fontWeight: FontWeight.w600,
+              color: expanded ? cs.primary : cs.outline,
+            ),
+          ),
+        ],
       ),
     );
   }

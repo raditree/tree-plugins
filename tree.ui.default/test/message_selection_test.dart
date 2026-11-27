@@ -162,44 +162,37 @@ void main() {
     expect(clipboardText, contains('用户消息内容'));
   });
 
-  desktopTest('助手消息：hover 显示「复制」键，点击复制完整原文并就地在键上反馈',
+  desktopTest('消息正文没有「复制」键：复制一律走选区（RENDER R-D2）',
       (WidgetTester tester) async {
     installClipboardMock(tester);
     await tester.pumpWidget(listOf(<ChatMessage>[agentMsg(mdContent)]));
     await tester.pumpAndSettle();
 
-    // 未 hover：键不显示
+    // 未 hover / hover 都不该有复制键：卡片时代的动作行已撤掉
     expect(find.text('复制'), findsNothing);
-
     final TestGesture g = await hoverOn(tester, textWith('第一段').first);
-    expect(find.text('复制'), findsOneWidget, reason: 'hover 后应显示复制键');
+    expect(find.text('复制'), findsNothing, reason: '纯文本口径不再有复制键');
+    expect(find.byIcon(Icons.copy), findsNothing);
 
-    await tester.tap(find.text('复制'));
-    await tester.pump();
-    await tester.pump(const Duration(milliseconds: 100));
-
-    expect(clipboardText, mdContent, reason: '应复制完整 markdown 原文');
-    expect(find.text('已复制'), findsOneWidget,
-        reason: '反馈落在键自己身上（不弹 SnackBar 盖正文）');
-    expect(find.text('复制'), findsNothing, reason: '同一时刻只画一个标签');
-
-    // 1.4s 后自己复位（不断言"永远显示"：键是动作入口，不是状态展示）
-    await tester.pump(const Duration(milliseconds: 1600));
-    expect(find.text('复制'), findsOneWidget, reason: '复位后又能再复制一次');
-    expect(find.text('已复制'), findsNothing);
+    // 复制能力仍在：框选 + Ctrl+C
+    final Rect r = tester.getRect(textWith('第一段').first);
+    await dragSelect(
+        tester, r.topLeft + const Offset(2, 4), r.topLeft + const Offset(140, 4));
+    await pressCtrlC(tester);
+    expect(clipboardText, isNotNull, reason: '拖选后 Ctrl+C 仍能复制');
 
     await g.removePointer();
     await tester.pumpAndSettle();
   });
 
-  desktopTest('流式输出中不显示「复制全文」按钮', (WidgetTester tester) async {
+  desktopTest('流式输出中同样没有「复制」键', (WidgetTester tester) async {
     installClipboardMock(tester);
     await tester
         .pumpWidget(listOf(<ChatMessage>[agentMsg(mdContent, streaming: true)]));
     await tester.pumpAndSettle();
 
     final TestGesture g = await hoverOn(tester, textWith('第一段').first);
-    expect(find.text('复制'), findsNothing, reason: '流式输出中不应显示复制按钮');
+    expect(find.text('复制'), findsNothing);
 
     await g.removePointer();
     await tester.pumpAndSettle();

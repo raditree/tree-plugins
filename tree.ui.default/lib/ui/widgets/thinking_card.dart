@@ -1,9 +1,9 @@
 import 'package:flutter/material.dart';
 
-import '../app_radius.dart';
 import '../models/message.dart';
 import '../services/detail_selection.dart';
 import '../text/markdown/render.dart';
+import 'timeline_row.dart';
 
 /// 一次推理的**一行**：图标 + 「思考」 + 首行摘要。
 ///
@@ -68,77 +68,67 @@ class _ThinkingCardState extends State<ThinkingCard> {
       listenable: DetailSelection.instance,
       builder: (BuildContext context, Widget? child) {
         final bool isSelected = DetailSelection.instance.selectedId == m.id;
-        return MouseRegion(
-          onEnter: (_) => setState(() => _hover = true),
-          onExit: (_) => setState(() => _hover = false),
-          child: Material(
-            color: isSelected
-                ? cs.primary.withValues(alpha: 0.12)
-                : Colors.transparent,
-            borderRadius: BorderRadius.circular(AppRadius.sm),
-            child: InkWell(
-              borderRadius: BorderRadius.circular(AppRadius.sm),
-              hoverColor: cs.primary.withValues(alpha: 0.07),
-              // 与工具行同一口径：点一下选中、再点一下取消
-      onTap: () => DetailSelection.instance.toggle(m),
-              child: Padding(
-                padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 4),
-                child: Row(
-                  children: <Widget>[
-                    Icon(
-                      running ? Icons.psychology : Icons.psychology_outlined,
-                      size: 15,
-                      color: _hover || isSelected
-                          ? cs.tertiary
-                          : cs.tertiary.withValues(alpha: 0.75),
-                    ),
-                    const SizedBox(width: 8),
-                    Text(
-                      running ? '思考中' : '思考',
-                      style: TextStyle(
-                        fontSize: 12.5,
-                        fontWeight: FontWeight.w600,
-                        color: cs.onSurfaceVariant,
-                      ),
-                    ),
-                    const SizedBox(width: 8),
-                    Expanded(
-                      child: Text(
-                        summary,
-                        maxLines: 1,
-                        overflow: TextOverflow.ellipsis,
-                        style: TextStyle(
-                          fontSize: 12.5,
-                          color: cs.onSurfaceVariant,
-                        ),
-                      ),
-                    ),
-                    const SizedBox(width: 6),
-                    if (running)
-                      SizedBox(
-                        width: 12,
-                        height: 12,
-                        child: CircularProgressIndicator(
-                          strokeWidth: 2,
-                          color: cs.tertiary,
-                        ),
-                      )
-                    else
-                      // 行尾标记：`>` = 点开进右栏详情（纯文本口径，不用图标箭头）
-                      Text(
-                        '>',
-                        key: ValueKey<String>('thinking-row-marker-${m.id}'),
-                        style: TextStyle(
-                          fontSize: 12,
-                          height: 1.1,
-                          fontWeight: FontWeight.w600,
-                          color: _hover || isSelected ? cs.primary : cs.outline,
-                        ),
-                      ),
-                  ],
+        // 与工具行同一套纯文本行：无卡片壳、无横向内边距，悬停/选中是整行薄涂
+        return TimelineRow(
+          selected: isSelected,
+          onHoverChanged: (bool value) {
+            if (_hover != value) setState(() => _hover = value);
+          },
+          // 与工具行同一口径：点一下选中、再点一下取消
+          onTap: () => DetailSelection.instance.toggle(m),
+          child: Row(
+            children: <Widget>[
+              Icon(
+                running ? Icons.psychology : Icons.psychology_outlined,
+                size: 15,
+                color: _hover || isSelected
+                    ? cs.tertiary
+                    : cs.tertiary.withValues(alpha: 0.75),
+              ),
+              const SizedBox(width: 8),
+              Text(
+                running ? '思考中' : '思考',
+                style: TextStyle(
+                  fontSize: 12.5,
+                  fontWeight: FontWeight.w600,
+                  color: cs.onSurfaceVariant,
                 ),
               ),
-            ),
+              const SizedBox(width: 8),
+              Expanded(
+                child: Text(
+                  summary,
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: TextStyle(
+                    fontSize: 12.5,
+                    color: cs.onSurfaceVariant,
+                  ),
+                ),
+              ),
+              const SizedBox(width: 6),
+              if (running)
+                SizedBox(
+                  width: 12,
+                  height: 12,
+                  child: CircularProgressIndicator(
+                    strokeWidth: 2,
+                    color: cs.tertiary,
+                  ),
+                )
+              else
+                // 行尾标记：`>` = 点开进右栏详情（纯文本口径，不用图标箭头）
+                Text(
+                  '>',
+                  key: ValueKey<String>('thinking-row-marker-${m.id}'),
+                  style: TextStyle(
+                    fontSize: 12,
+                    height: 1.1,
+                    fontWeight: FontWeight.w600,
+                    color: _hover || isSelected ? cs.primary : cs.outline,
+                  ),
+                ),
+            ],
           ),
         );
       },

@@ -117,7 +117,7 @@ Widget _buildBlock(
 
     case MdQuote(:final List<MdBlock> blocks):
       return Container(
-        padding: const EdgeInsets.fromLTRB(12, 6, 6, 6),
+        padding: styles.quotePadding,
         decoration: BoxDecoration(
           border: Border(
             left: BorderSide(color: styles.quoteLine, width: 3),
@@ -135,7 +135,7 @@ Widget _buildBlock(
 
     case MdDivider():
       return Padding(
-        padding: const EdgeInsets.symmetric(vertical: 8),
+        padding: EdgeInsets.symmetric(vertical: styles.dividerSpacing),
         child: Container(height: 1, color: styles.dividerColor),
       );
   }
@@ -163,6 +163,11 @@ Widget _buildList(
                   width: list.ordered ? 26 : 18,
                   child: Text(
                     list.ordered ? '${list.start + i}.' : '•',
+                    // 标记列很窄（18/26）：「1.」这类宽度贴着边界，不锁单行会折成两行
+                    // （实测 44px 高 = 两行 ⇒ 整行被撑高一倍，标尺也会跟着算错）
+                    maxLines: 1,
+                    softWrap: false,
+                    overflow: TextOverflow.clip,
                     textAlign: TextAlign.right,
                     style: styles.bullet,
                   ),
@@ -298,7 +303,7 @@ class _MdCodeBlockViewState extends State<_MdCodeBlockView> {
         mainAxisSize: MainAxisSize.min,
         children: <Widget>[
           Padding(
-            padding: const EdgeInsets.fromLTRB(12, 6, 12, 0),
+            padding: EdgeInsets.fromLTRB(12, styles.codeLabelTop, 12, 0),
             child: Text(
               label,
               maxLines: 1,
@@ -311,7 +316,7 @@ class _MdCodeBlockViewState extends State<_MdCodeBlockView> {
             child: SingleChildScrollView(
               controller: _hScroll,
               scrollDirection: Axis.horizontal,
-              padding: const EdgeInsets.fromLTRB(12, 5, 12, 8),
+              padding: styles.codePadding,
               child: Text.rich(span),
             ),
           ),

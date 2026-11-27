@@ -228,13 +228,18 @@ void main() {
   ) async {
     final MessageFeed feed = MessageFeed();
     final List<ChatMessage> messages = <ChatMessage>[
-      for (int i = 0; i < 10; i++) scrollTextMessage(i),
-      for (int i = 10; i < 18; i++) scrollToolMessage(i),
-      for (int i = 18; i < 21; i++) scrollTextMessage(i),
+      for (int i = 0; i < 24; i++) scrollTextMessage(i),
+      for (int i = 24; i < 32; i++) scrollToolMessage(i),
+      for (int i = 32; i < 37; i++) scrollTextMessage(i),
     ];
     feed.resetTail(offset: 0, total: messages.length, messages: messages);
     await pumpHarness(tester, feed);
     final ScrollPosition pos = positionOf(tester);
+    // 前提：内容必须真的能滚（RENDER 之后行变矮了，旧夹具 21 行已装得下 ⇒
+    // `jumpTo(180)` 会被夹到 0，锚点落到"内容不足一屏"的补白区，测的就不是
+    // 折叠展开的位移了）
+    expect(pos.maxScrollExtent, greaterThan(200),
+        reason: '测试前提：夹具要撑出一屏以上');
     pos.jumpTo(180);
     await tester.pumpAndSettle();
 
