@@ -10,6 +10,7 @@ import '../app_theme.dart';
 import '../metrics/row_metrics.dart';
 import '../models/message.dart';
 import '../scroll_damping_service.dart';
+import '../scroll_driver.dart';
 import '../services/message_feed.dart';
 import '../text/markdown/render.dart';
 import '../text/markdown/styles.dart';
@@ -246,6 +247,9 @@ class _MessageScrollController extends ScrollController {
   /// 这一帧算好的绝对目标：帧后再核一次（框架自己也做一次 correction 时对齐）。
   double? assertPixels;
 
+  /// 滚轮 / 触控板增量交给目标制推进器（null = 退回原生 `pointerScroll`）。
+  void Function(double delta)? onWheel;
+
   @override
   ScrollPosition createScrollPosition(
     ScrollPhysics physics,
@@ -277,7 +281,14 @@ class _MessageScrollPosition extends ScrollPositionWithSingleContext {
   @override
   void pointerScroll(double delta) {
     final double factor = ScrollDampingService.instance.factor;
-    super.pointerScroll(factor == 1.0 ? delta : delta * factor);
+    final double scaled = factor == 1.0 ? delta : delta * factor;
+    final void Function(double delta)? wheel = controller.onWheel;
+    if (wheel != null) {
+      // 交给目标制推进器：多事件自然合并，掉帧变成"追得更快"而不是跳一级（S4）
+      wheel(scaled);
+      return;
+    }
+    super.pointerScroll(scaled);
   }
 
   @override
@@ -305,8 +316,12 @@ class _MessageScrollPosition extends ScrollPositionWithSingleContext {
   }
 }
 
-class _MessageListViewState extends State<_MessageListView> {
+class _MessageListViewState extends State<_MessageListView>
+    with SingleTickerProviderStateMixin {
   late final _MessageScrollController _controller;
+
+  /// 目标制滚动推进器（S4）：滚轮合并、跳底/定位有过程、收敛即停表。
+  late final ScrollDriver _driver;
 
   /// 是否脱离跟随（阅读历史 / 窗口不在尾部）。
   bool _userDetached = false;
@@ -380,6 +395,9 @@ class _MessageListViewState extends State<_MessageListView> {
   void initState() {
     super.initState();
     _controller = _MessageScrollController();
+    // 目标制滚动推进器（S4）：所有改 `pixels` 的路都经过它
+    _driver = ScrollDriver(vsync: this, controller: _controller);
+    _controller.onWheel = (double delta) => _driver.addTarget(delta);
     _lastJumpStamp = _feed.jumpStamp;
     _feed.following = true;
     // 热重启：把上一世的展开组灌回来，再登记本片的取/灌函数（谁的状态谁提供）。
@@ -428,7 +446,11 @@ class _MessageListViewState extends State<_MessageListView> {
     _feed.following = true;
     WidgetsBinding.instance.addPostFrameCallback((_) {
       if (!mounted || !_controller.hasClients) return;
-      _jumpTo(0);
+      // S4：跳底也有过程（240ms 缓出），不再一帧甩到位
+      _driver.setTarget(
+        _controller.position.minScrollExtent,
+        duration: const Duration(milliseconds: 240),
+      );
     });
   }
 
@@ -829,7 +851,7 @@ class _MessageListViewState extends State<_MessageListView> {
   void _jumpTo(double pixels) {
     if (!_controller.hasClients) return;
     _programmaticJump = true;
-    _controller.jumpTo(pixels);
+    _driver.jumpTo(pixels);
     WidgetsBinding.instance.addPostFrameCallback((_) => _programmaticJump = false);
   }
 
@@ -1057,8 +1079,7 @@ class _MessageListViewState extends State<_MessageListView> {
       Scrollable.ensureVisible(
         ctx,
         alignment: 0.2,
-        duration: const Duration(milliseconds: 300),
-        curve: Curves.easeOut,
+        duration: Duration.zero, // S4：定位一次收敛，不再走 300ms 动画
       );
       setState(() {
         _highlightedId = id;
@@ -1103,6 +1124,7 @@ class _MessageListViewState extends State<_MessageListView> {
 
   @override
   void dispose() {
+    _driver.dispose();
     ExpandedRunsViewState.take = null;
     _highlightTimer?.cancel();
     _coordinate.dispose();
