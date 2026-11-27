@@ -1,12 +1,29 @@
 import 'package:flutter/material.dart';
 
 import '../app_radius.dart';
+import '../metrics/row_metrics.dart';
 import '../models/message.dart';
+import 'timeline_row.dart';
 
-/// 「后台任务（terminal hook）完成」提示的**专用渲染**。
+/// 「系统提示」（`kind == 'notice'`）的渲染：**一行头 + 可展开的子块**（RENDER M2）。
 ///
-/// 为什么单独一张卡片：这类提示是核心注入的"系统发言"（`kind == 'notice'`），
-/// 正文形态固定为：
+/// 目标形态（`docs/message-render-plan.md` §2）：
+/// ```
+/// 系统提示 · 后台任务已完成（退出码 0） V
+/// │ 命令
+/// │ <等宽正文>
+/// │ 日志尾部
+/// │ <日志尾巴>
+/// ```
+///
+/// - **头部是一行纯文本**（[TimelineRow]）：图标 + `系统提示` + 状态 + 行尾 `V`/`>`；
+///   点整行展开 / 收起；
+/// - 子内容挂在 [TimelineIndent] 里（左侧一条竖线），日志与命令用**浅底等宽**块
+///   （R-D2：代码类正文保留浅底 + 等宽，不画边框、不给复制键）；
+/// - 认不出 hook 形态（核心换了文案 / 别的系统提示）时退化成"`系统提示` + 原文"，
+///   信息不丢。
+///
+/// 正文形态（由核心的 `hookNotice()` 决定）：
 /// ```
 /// [terminal hook] 后台命令已结束：<命令>
 /// task_id: <id>｜退出码 0
@@ -14,13 +31,6 @@ import '../models/message.dart';
 /// --- 日志尾部 ---
 /// <日志尾巴，含 hook 写的「结束：退出码 0，耗时 36s」>
 /// ```
-/// 当普通消息渲染就是"一大坨等宽文本"：哪条命令、成功没成功、最后一行说了什么，
-/// 全埋在中间；长命令还会把气泡撑成一屏。这里拆成三层：
-/// **状态头（成功/失败/已取消 + 命令）+ 一行日志摘要**（默认折叠）
-/// **+ 可展开的日志尾部**（要看细节再展开）。
-///
-/// 兼容性：解析不出 hook 形态时（核心换了文案、或别的系统提示用了 `notice`）
-/// 退化成"原文 + 复制"，**不会**丢信息。
 class HookNoticeCard extends StatefulWidget {
   const HookNoticeCard({super.key, required this.message});
 
@@ -31,37 +41,50 @@ class HookNoticeCard extends StatefulWidget {
 }
 
 class _HookNoticeCardState extends State<HookNoticeCard> {
-  bool _expanded = false;
+  /// 展开态放在共享 store（[RowExpandStore]）：标尺也要读它才能算准行高。
+  /// 默认收起（只占一行）：系统提示是"背景信息"，展开才有细节。
+  bool get _expanded => RowExpandStore.instance.isExpanded(widget.message.id);
+
+  /// 等宽正文（命令 / 日志）的样式：与自研 Markdown 的代码块同一口径。
+  static const TextStyle _mono = TextStyle(
+    fontSize: 11.5,
+    height: 1.35,
+    fontFamily: 'Consolas',
+    fontFamilyFallback: <String>[
+      'Cascadia Mono',
+      'Microsoft YaHei',
+      'monospace',
+    ],
+  );
 
   @override
   Widget build(BuildContext context) {
+    // 展开态在共享 store 里：独立使用时也要跟着重画（列表那边另有自己的一层监听）
+    return ListenableBuilder(
+      listenable: RowExpandStore.instance,
+      builder: (BuildContext context, Widget? child) => _build(context),
+    );
+  }
+
+  Widget _build(BuildContext context) {
     final ColorScheme cs = Theme.of(context).colorScheme;
     final HookNotice notice = parseHookNotice(widget.message.content);
 
-    // 解析不出 hook 形态：老实显示原文（带复制），别把信息吃掉
+    // 认不出 hook 形态：一行「系统提示」，展开看原文
     if (!notice.finished) {
-      return _shell(
-        accent: cs.outline,
-        child: Column(
-          crossAxisAlignment: CrossAxisAlignment.start,
-          mainAxisSize: MainAxisSize.min,
-          children: <Widget>[
-            Row(
-              children: <Widget>[
-                Icon(Icons.terminal, size: 14, color: cs.onSurfaceVariant),
-                const SizedBox(width: 6),
-                Expanded(
-                  child: Text(
-                    '系统提示',
-                    style: TextStyle(fontSize: 12, color: cs.onSurfaceVariant),
-                  ),
-                ),
-              ],
-            ),
-            const SizedBox(height: 6),
-            _mono(widget.message.content, cs, maxLines: 12),
-          ],
-        ),
+      return Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        mainAxisSize: MainAxisSize.min,
+        children: <Widget>[
+          _head(
+            icon: Icons.terminal,
+            accent: cs.outline,
+            detail: null,
+            markerKey: 'notice-marker-${widget.message.id}',
+          ),
+          if (_expanded)
+            TimelineIndent(child: _monoBlock(widget.message.content, cs)),
+        ],
       );
     }
 
@@ -75,118 +98,117 @@ class _HookNoticeCardState extends State<HookNoticeCard> {
     final String title = notice.cancelled
         ? '后台任务已取消'
         : (ok ? '后台任务已完成' : '后台任务失败');
+    final String detail =
+        notice.exitCode == null ? title : '$title（退出码 ${notice.exitCode}）';
 
-    return _shell(
-      accent: accent,
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.start,
-        mainAxisSize: MainAxisSize.min,
-        children: <Widget>[
-          // 状态头（点击整行展开/折叠）
-          InkWell(
-            onTap: () => setState(() => _expanded = !_expanded),
-            child: Row(
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      mainAxisSize: MainAxisSize.min,
+      children: <Widget>[
+        _head(
+          icon: icon,
+          accent: accent,
+          detail: detail,
+          markerKey: 'notice-marker-${widget.message.id}',
+        ),
+        if (_expanded)
+          TimelineIndent(
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              mainAxisSize: MainAxisSize.min,
               children: <Widget>[
-                Container(
-                  width: 26,
-                  height: 26,
-                  decoration: BoxDecoration(
-                    color: accent.withValues(alpha: 0.15),
-                    borderRadius: BorderRadius.circular(AppRadius.sm),
+                if (notice.command.isNotEmpty) ...<Widget>[
+                  _label('命令', cs),
+                  const SizedBox(height: 4),
+                  _monoBlock(notice.command, cs),
+                ],
+                if (notice.tail.trim().isNotEmpty) ...<Widget>[
+                  const SizedBox(height: 8),
+                  _label('日志尾部', cs),
+                  const SizedBox(height: 4),
+                  ConstrainedBox(
+                    constraints: const BoxConstraints(maxHeight: 240),
+                    child: SingleChildScrollView(
+                      child: _monoBlock(notice.tail, cs),
+                    ),
                   ),
-                  child: Icon(icon, size: 15, color: accent),
-                ),
-                const SizedBox(width: 10),
-                Expanded(
-                  child: Column(
-                    crossAxisAlignment: CrossAxisAlignment.start,
-                    mainAxisSize: MainAxisSize.min,
+                ],
+                if (notice.taskId.isNotEmpty || notice.logPath.isNotEmpty) ...[
+                  const SizedBox(height: 8),
+                  Wrap(
+                    spacing: 12,
+                    runSpacing: 2,
                     children: <Widget>[
-                      Text(
-                        notice.exitCode == null
-                            ? title
-                            : '$title（退出码 ${notice.exitCode}）',
-                        style: TextStyle(
-                          fontSize: 13,
-                          fontWeight: FontWeight.w600,
-                          color: cs.onSurface,
-                        ),
-                      ),
-                      const SizedBox(height: 2),
-                      Text(
-                        notice.command,
-                        maxLines: 1,
-                        overflow: TextOverflow.ellipsis,
-                        style: TextStyle(
-                          fontSize: 11,
-                          fontFamily: 'monospace',
-                          color: cs.onSurfaceVariant,
-                        ),
-                      ),
+                      if (notice.taskId.isNotEmpty)
+                        _meta('task_id: ${notice.taskId}', cs),
+                      if (notice.logPath.isNotEmpty)
+                        _meta('日志：${notice.logPath}', cs),
                     ],
                   ),
-                ),
-                Icon(
-                  _expanded ? Icons.expand_less : Icons.expand_more,
-                  size: 18,
-                  color: cs.outline,
-                ),
+                ],
               ],
             ),
           ),
-          // 折叠态：只给一行摘要（通常是 hook 写的"结束：退出码 …，耗时 …s"）
-          if (!_expanded)
-            Padding(
-              padding: const EdgeInsets.only(left: 36, top: 6),
+      ],
+    );
+  }
+
+  /// 头部一行：图标 + `系统提示` + 状态 + 行尾 `V`/`>`（整行可点）。
+  Widget _head({
+    required IconData icon,
+    required Color accent,
+    required String? detail,
+    required String markerKey,
+  }) {
+    final ColorScheme cs = Theme.of(context).colorScheme;
+    return TimelineRow(
+      onTap: () => RowExpandStore.instance.set(widget.message.id, !_expanded),
+      child: Row(
+        children: <Widget>[
+          Icon(icon, size: 14, color: accent),
+          const SizedBox(width: 6),
+          Text(
+            '系统提示',
+            style: TextStyle(
+              fontSize: RowStyle.rowFontSize,
+              height: RowStyle.rowHeight,
+              fontWeight: FontWeight.w600,
+              color: cs.onSurfaceVariant,
+            ),
+          ),
+          if (detail != null) ...<Widget>[
+            Text(
+              ' · ',
+              style: TextStyle(fontSize: RowStyle.rowFontSize, color: cs.outline),
+            ),
+            Flexible(
               child: Text(
-                notice.summary,
+                detail,
                 maxLines: 1,
                 overflow: TextOverflow.ellipsis,
                 style: TextStyle(
-                  fontSize: 11,
-                  fontFamily: 'monospace',
-                  color: cs.onSurfaceVariant,
+                  fontSize: RowStyle.rowFontSize,
+                  height: RowStyle.rowHeight,
+                  color: cs.onSurface,
                 ),
               ),
             ),
-          // 展开态：命令全文 + 日志尾部 + task_id/日志路径
-          if (_expanded) ...<Widget>[
-            const SizedBox(height: 8),
-            _label('命令', cs),
-            const SizedBox(height: 4),
-            _mono(notice.command, cs, maxLines: 6),
-            if (notice.tail.trim().isNotEmpty) ...<Widget>[
-              const SizedBox(height: 10),
-              _label('日志尾部', cs),
-              const SizedBox(height: 4),
-              ConstrainedBox(
-                constraints: const BoxConstraints(maxHeight: 240),
-                child: SingleChildScrollView(child: _mono(notice.tail, cs)),
-              ),
-            ],
-            const SizedBox(height: 10),
-            Wrap(
-              spacing: 12,
-              runSpacing: 2,
-              children: <Widget>[
-                if (notice.taskId.isNotEmpty)
-                  _meta('task_id: ${notice.taskId}', cs),
-                if (notice.logPath.isNotEmpty)
-                  _meta('日志：${notice.logPath}', cs),
-              ],
-            ),
           ],
+          const Spacer(),
+          Text(
+            _expanded ? 'V' : '>',
+            key: ValueKey<String>(markerKey),
+            style: TextStyle(
+              fontSize: RowStyle.markerFontSize,
+              height: RowStyle.markerHeight,
+              fontWeight: FontWeight.w600,
+              color: _expanded ? cs.primary : cs.outline,
+            ),
+          ),
         ],
       ),
     );
   }
-
-  /// 系统提示块的外框：**不再是一张卡片**（RENDER：无底色、无描边、无圆角），
-  /// 只留与上下文的间距；状态头那一行的图标/色标负责"这是系统说的话"。
-  Widget _shell({required Color accent, required Widget child}) => Padding(
-    padding: const EdgeInsets.only(bottom: 8, top: 2),
-    child: child,
-  );
 
   Widget _label(String text, ColorScheme cs) => Text(
     text,
@@ -200,23 +222,17 @@ class _HookNoticeCardState extends State<HookNoticeCard> {
   Widget _meta(String text, ColorScheme cs) =>
       Text(text, style: TextStyle(fontSize: 11, color: cs.outline));
 
-  /// 等宽只读文本块（日志/命令都是机器输出，等宽更好读）。
-  Widget _mono(String text, ColorScheme cs, {int maxLines = 0}) => Container(
+  /// 浅底等宽块（命令 / 日志）：R-D2 —— 保留浅底 + 等宽，不画边框、不给复制键；
+  /// 选中交还给外层（`SelectionArea` + `Text`，不新增 `SelectableText`）。
+  Widget _monoBlock(String text, ColorScheme cs) => Container(
     width: double.infinity,
     padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 6),
     decoration: BoxDecoration(
       color: cs.surfaceContainerHighest.withValues(alpha: 0.4),
       borderRadius: BorderRadius.circular(AppRadius.sm),
-      border: Border.all(color: cs.outlineVariant.withValues(alpha: 0.5)),
     ),
-    child: SelectableText(
-      text,
-      maxLines: maxLines > 0 ? maxLines : null,
-      style: const TextStyle(
-        fontSize: 11,
-        fontFamily: 'monospace',
-        height: 1.35,
-      ),
+    child: SelectionArea(
+      child: Text(text, style: _mono.copyWith(color: cs.onSurface)),
     ),
   );
 }

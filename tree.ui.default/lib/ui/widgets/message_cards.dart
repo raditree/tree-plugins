@@ -513,27 +513,37 @@ class _MessageBubbleState extends State<_MessageBubble>
   }
 }
 
-/// 内联提问卡片（AskUserQuestion 的非阻塞展示）
+/// 内联提问块（AskUserQuestion 的非阻塞展示）——RENDER M2 的**树形纯文本**形态。
 ///
-/// 替代全屏遮罩对话框：提问以卡片形式插入消息流，答题者仍可滚动查看
-/// 模型最近输出与右侧信息后再做决策。
+/// 目标形态（`docs/message-render-plan.md` §2）：
+/// ```
+/// 请回答 2 个问题 V
+/// │ 1. 部署到哪台？ V
+/// │ │ ○ A 机
+/// │ │ ● B 机
+/// │ │ 输入：
+/// │ 2. 要不要回滚预案？ V
+/// │ │ 输入：
+/// ```
+/// - **每级都可折**：整体一行头（`请回答 n 个问题` / `已提交你的选择` + `V`/`>`），
+///   题级也是（点题行收起/展开它的选项与输入）；
+/// - 选项是**纯文本行**（`○` 未选 / `●` 已选 + 选项文案），不是按钮卡片；
+/// - **未作答默认展开**（提问要用户动手，藏起来等于不问了）；提交后自动收起成一行。
 ///
-/// **多问题**（用户 2026-10-04）：一次提问可以有 N 道题。
-/// - **单问**保持原行为：点选项 = 立即作答；输入后回车 / 点发送 = 作答。
-/// - **多问**：每题各自点选选项或自由输入，底部「提交全部回答」**一次性**回传
-///   全部答案（未作答的题按空串回传，核心/界面显示为「未作答」），按钮旁标注
-///   还有几题未答。
-class _AskQuestionCard extends StatefulWidget {
+/// **多问题**（用户 2026-10-04）不变：
+/// - **单问**：点选项 = 立即作答；输入后回车 = 作答；
+/// - **多问**：每题点选/自由输入，底部「提交全部回答」一次性回传（未答项传空串）。
+class _AskQuestionBlock extends StatefulWidget {
   final ChatMessage message;
   final void Function(String messageId, List<String> answers)? onAnswer;
 
-  const _AskQuestionCard({required this.message, this.onAnswer});
+  const _AskQuestionBlock({required this.message, this.onAnswer});
 
   @override
-  State<_AskQuestionCard> createState() => _AskQuestionCardState();
+  State<_AskQuestionBlock> createState() => _AskQuestionBlockState();
 }
 
-class _AskQuestionCardState extends State<_AskQuestionCard> {
+class _AskQuestionBlockState extends State<_AskQuestionBlock> {
   /// 每题一个输入框（键 = 题号，从 0 起）。
   final Map<int, TextEditingController> _controllers =
       <int, TextEditingController>{};
@@ -541,10 +551,29 @@ class _AskQuestionCardState extends State<_AskQuestionCard> {
   /// 每题点选的选项（键 = 题号）；自由输入**优先于**点选。
   final Map<int, String> _picked = <int, String>{};
 
+  /// 收起中的题（默认全展开；点题行收起/展开）。
+  final Set<int> _collapsedQuestions = <int>{};
+
+  /// 整体是否展开（共享 store：标尺也要读它才能算准行高）。
+  /// 未作答默认展开（提问要用户动手），已提交后默认收起成一行。
+  bool get _expanded => RowExpandStore.instance.isExpanded(
+    widget.message.id,
+    fallback: !widget.message.answered,
+  );
+
   int get _count => widget.message.questions.length;
 
   TextEditingController _controllerAt(int index) =>
       _controllers.putIfAbsent(index, TextEditingController.new);
+
+  @override
+  void didUpdateWidget(covariant _AskQuestionBlock oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    // 提交成功（answered 翻真）⇒ 收起成一行，别继续占着一屏
+    if (!oldWidget.message.answered && widget.message.answered) {
+      RowExpandStore.instance.set(widget.message.id, false);
+    }
+  }
 
   @override
   void dispose() {
@@ -588,194 +617,274 @@ class _AskQuestionCardState extends State<_AskQuestionCard> {
 
   @override
   Widget build(BuildContext context) {
-    final cs = Theme.of(context).colorScheme;
+    // 展开态在共享 store 里：独立使用时也要跟着重画
+    return ListenableBuilder(
+      listenable: RowExpandStore.instance,
+      builder: (BuildContext context, Widget? child) => _build(context),
+    );
+  }
+
+  Widget _build(BuildContext context) {
+    final ColorScheme cs = Theme.of(context).colorScheme;
     final ChatMessage message = widget.message;
     final bool multi = message.hasMultipleQuestions;
-    final bool enabled = _enabled;
-    return Align(
-      alignment: Alignment.centerLeft,
-      child: Container(
-        width: double.infinity,
-        padding: const EdgeInsets.all(12),
-        decoration: BoxDecoration(
-          color: cs.surface,
-          borderRadius: BorderRadius.circular(AppRadius.md),
-          border: Border.all(color: cs.primary, width: 1),
-        ),
-        child: Column(
-          crossAxisAlignment: CrossAxisAlignment.start,
-          mainAxisSize: MainAxisSize.min,
-          children: <Widget>[
-            Row(
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      mainAxisSize: MainAxisSize.min,
+      children: <Widget>[
+        _head(cs, multi),
+        if (_expanded)
+          TimelineIndent(
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              mainAxisSize: MainAxisSize.min,
               children: <Widget>[
-                Icon(Icons.help_outline, size: 16, color: cs.primary),
-                const SizedBox(width: 6),
-                Text(
-                  message.answered
-                      ? '已提交你的选择'
-                      : multi
-                      ? 'Agent 需要你的输入（共 ${message.questions.length} 题）'
-                      : 'Agent 需要你的输入',
-                  style: TextStyle(
-                    fontSize: 12,
-                    fontWeight: FontWeight.w600,
-                    color: cs.primary,
-                  ),
-                ),
-              ],
-            ),
-            const SizedBox(height: 8),
-            for (int i = 0; i < message.questions.length; i++)
-              _buildQuestion(context, i, multi),
-            if (message.answered &&
-                message.answers.any((String a) => a.trim().isNotEmpty))
-              Padding(
-                padding: const EdgeInsets.only(top: 8),
-                child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: <Widget>[
-                    for (
-                      int i = 0;
-                      i < message.questions.length;
-                      i++
-                    )
-                      Padding(
-                        padding: const EdgeInsets.only(top: 2),
-                        child: Text(
-                          multi
-                              ? '第 ${i + 1} 题：${_answerAt(message, i)}'
-                              : '已回答：${_answerAt(message, i)}',
-                          style: TextStyle(
-                            fontSize: 12,
-                            color: cs.onSurfaceVariant,
-                          ),
+                for (int i = 0; i < message.questions.length; i++)
+                  _question(cs, i, multi),
+                if (multi && !message.answered) ...<Widget>[
+                  const SizedBox(height: 6),
+                  Row(
+                    children: <Widget>[
+                      FilledButton(
+                        onPressed: _enabled ? _submitAll : null,
+                        child: const Text('提交全部回答'),
+                      ),
+                      const SizedBox(width: 10),
+                      Text(
+                        _unansweredCount() == 0
+                            ? '已全部作答'
+                            : '还有 ${_unansweredCount()} 题未作答',
+                        style: TextStyle(
+                          fontSize: 12,
+                          color: cs.onSurfaceVariant,
                         ),
                       ),
-                  ],
-                ),
-              ),
-            if (multi && !message.answered) ...<Widget>[
-              const SizedBox(height: 8),
-              Row(
-                children: <Widget>[
-                  FilledButton(
-                    onPressed: enabled ? _submitAll : null,
-                    child: const Text('提交全部回答'),
-                  ),
-                  const SizedBox(width: 10),
-                  Text(
-                    _unansweredCount() == 0
-                        ? '已全部作答'
-                        : '还有 ${_unansweredCount()} 题未作答',
-                    style: TextStyle(fontSize: 12, color: cs.onSurfaceVariant),
+                    ],
                   ),
                 ],
-              ),
-            ],
+              ],
+            ),
+          ),
+      ],
+    );
+  }
+
+  /// 一行头：`请回答 n 个问题` / `已提交你的选择` + 行尾 `V`/`>`（整行可点）。
+  Widget _head(ColorScheme cs, bool multi) {
+    final ChatMessage message = widget.message;
+    final String title = message.answered
+        ? '已提交你的选择'
+        : '请回答 ${message.questions.length} 个问题';
+    return TimelineRow(
+      onTap: () => RowExpandStore.instance.set(message.id, !_expanded),
+      child: Row(
+        children: <Widget>[
+          Icon(Icons.help_outline, size: 14, color: cs.primary),
+          const SizedBox(width: 6),
+          Text(
+            title,
+            style: TextStyle(
+              fontSize: 12.5,
+              fontWeight: FontWeight.w600,
+              color: cs.primary,
+            ),
+          ),
+          if (!message.answered && multi && !_expanded) ...<Widget>[
+            Text(
+              ' · ',
+              style: TextStyle(fontSize: 12.5, color: cs.outline),
+            ),
+            Text(
+              '还有 ${_unansweredCount()} 题未作答',
+              style: TextStyle(fontSize: 12, color: cs.onSurfaceVariant),
+            ),
           ],
-        ),
+          const Spacer(),
+          Text(
+            _expanded ? 'V' : '>',
+            key: ValueKey<String>('ask-marker-${message.id}'),
+            style: TextStyle(
+              fontSize: RowStyle.markerFontSize,
+              height: RowStyle.markerHeight,
+              fontWeight: FontWeight.w600,
+              color: _expanded ? cs.primary : cs.outline,
+            ),
+          ),
+        ],
       ),
     );
   }
 
-  /// 一道题：题面 + 选项（单问点选即作答，多问点选为选中）+ 自由输入。
-  ///
-  /// 已作答的卡片不再显示输入框（答案在卡片底部逐题列出）。
-  Widget _buildQuestion(BuildContext context, int index, bool multi) {
-    final cs = Theme.of(context).colorScheme;
+  /// 一道题：题行（可折）+ 选项行 + 输入行；已作答时给答案行。
+  Widget _question(ColorScheme cs, int index, bool multi) {
     final ChatMessage message = widget.message;
     final AskQuestionItem item = message.questions[index];
-    final bool enabled = _enabled;
+    final bool answered = message.answered;
+    final bool collapsed = _collapsedQuestions.contains(index);
+    // 单问不加序号（老形态就是"一句话 + 选项"）；多问按题号排
+    final String label = multi ? '${index + 1}. ${item.question}' : item.question;
+
     return Padding(
-      padding: EdgeInsets.only(top: index == 0 ? 0 : 10),
+      padding: EdgeInsets.only(top: index == 0 ? 0 : RowStyle.questionGap),
       child: Column(
-        crossAxisAlignment: CrossAxisAlignment.start,
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        mainAxisSize: MainAxisSize.min,
         children: <Widget>[
-          Text(
-            multi ? '${index + 1}. ${item.question}' : item.question,
-            style: TextStyle(fontSize: 14, color: cs.onSurface, height: 1.4),
-          ),
-          if (item.options.isNotEmpty) ...<Widget>[
-            const SizedBox(height: 8),
-            for (final String option in item.options)
-              Padding(
-                padding: const EdgeInsets.symmetric(vertical: 3),
-                child: SizedBox(
-                  width: double.infinity,
-                  child: OutlinedButton(
-                    onPressed: !enabled
-                        ? null
-                        : () {
-                            if (!multi) {
-                              // 单问：点选项立刻作答（老行为）
-                              _answerSingle(option);
-                              return;
-                            }
-                            setState(() {
-                              if (_picked[index] == option) {
-                                _picked.remove(index);
-                              } else {
-                                _picked[index] = option;
-                              }
-                            });
-                          },
-                    style: OutlinedButton.styleFrom(
-                      alignment: Alignment.centerLeft,
-                      padding: const EdgeInsets.symmetric(
-                        horizontal: 12,
-                        vertical: 10,
-                      ),
-                    ),
-                    child: Row(
-                      children: <Widget>[
-                        Icon(
-                          _isPicked(message, index, option, multi)
-                              ? Icons.check_circle_outline
-                              : Icons.radio_button_unchecked,
-                          size: 16,
-                          color: cs.onSurfaceVariant,
-                        ),
-                        const SizedBox(width: 8),
-                        Expanded(
-                          child: Text(
-                            option,
-                            style: TextStyle(fontSize: 13, color: cs.onSurface),
-                          ),
-                        ),
-                      ],
+          TimelineRow(
+            onTap: answered
+                ? null
+                : () => setState(() {
+                    if (collapsed) {
+                      _collapsedQuestions.remove(index);
+                    } else {
+                      _collapsedQuestions.add(index);
+                    }
+                  }),
+            child: Row(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: <Widget>[
+                Expanded(
+                  child: Text(
+                    label,
+                    style: TextStyle(
+                      fontSize: RowStyle.questionFontSize,
+                      height: RowStyle.questionHeight,
+                      color: cs.onSurface,
                     ),
                   ),
                 ),
-              ),
-          ],
-          if (!message.answered) ...<Widget>[
-            const SizedBox(height: 8),
-            TextField(
-              controller: _controllerAt(index),
-              enabled: enabled,
-              maxLines: 2,
-              minLines: 1,
-              onChanged: (_) => setState(() {}),
-              onSubmitted: (_) =>
-                  multi ? _submitAll() : _submitSingle(index),
-              decoration: InputDecoration(
-                hintText: multi
-                    ? '或直接输入第 ${index + 1} 题的答案…'
-                    : '或直接输入回答…',
-                isDense: true,
-                border: const OutlineInputBorder(),
-                suffixIcon: multi
-                    ? null
-                    : IconButton(
-                        onPressed: enabled ? () => _submitSingle(index) : null,
-                        icon: const Icon(Icons.send, size: 18),
-                        tooltip: '发送',
-                      ),
-              ),
+                if (!answered) ...<Widget>[
+                  const SizedBox(width: 6),
+                  Text(
+                    collapsed ? '>' : 'V',
+                    key: ValueKey<String>('ask-q-marker-${message.id}-$index'),
+                    style: TextStyle(
+                      fontSize: RowStyle.markerFontSize,
+                      height: RowStyle.markerHeight,
+                      fontWeight: FontWeight.w600,
+                      color: cs.outline,
+                    ),
+                  ),
+                ],
+              ],
             ),
+          ),
+          if (!collapsed) ...<Widget>[
+            if (answered)
+              Padding(
+                padding: const EdgeInsets.only(top: 2),
+                child: Text(
+                  '回答：${_answerAt(message, index)}',
+                  key: ValueKey<String>('ask-answer-${message.id}-$index'),
+                  style: TextStyle(
+                    fontSize: 12.5,
+                    color: cs.onSurfaceVariant,
+                  ),
+                ),
+              )
+            else
+              TimelineIndent(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.stretch,
+                  mainAxisSize: MainAxisSize.min,
+                  children: <Widget>[
+                    for (final String option in item.options)
+                      _option(cs, index, option, multi),
+                    if (item.options.isNotEmpty) const SizedBox(height: 2),
+                    _input(cs, index, multi),
+                  ],
+                ),
+              ),
           ],
         ],
       ),
+    );
+  }
+
+  /// 一个选项：纯文本行（`○` / `●`），点选即命中。
+  Widget _option(ColorScheme cs, int index, String option, bool multi) {
+    final ChatMessage message = widget.message;
+    final bool picked = _isPicked(message, index, option, multi);
+    return TimelineRow(
+      padding: const EdgeInsets.symmetric(vertical: RowStyle.optionPadV),
+      onTap: !_enabled
+          ? null
+          : () {
+              if (!multi) {
+                // 单问：点选项立刻作答（老行为）
+                _answerSingle(option);
+                return;
+              }
+              setState(() {
+                if (_picked[index] == option) {
+                  _picked.remove(index);
+                } else {
+                  _picked[index] = option;
+                }
+              });
+            },
+      child: Row(
+        children: <Widget>[
+          Text(
+            picked ? '●' : '○',
+            style: TextStyle(
+              fontSize: 11,
+              height: 1.2,
+              color: picked ? cs.primary : cs.outline,
+            ),
+          ),
+          const SizedBox(width: 7),
+          Expanded(
+            child: Text(
+              option,
+              style: TextStyle(
+                fontSize: RowStyle.optionFontSize,
+                height: RowStyle.optionHeight,
+                color: picked ? cs.primary : cs.onSurface,
+              ),
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+
+  /// 输入行：`输入：` + 无边框输入框（回车 = 提交；单问带发送键）。
+  Widget _input(ColorScheme cs, int index, bool multi) {
+    return Row(
+      children: <Widget>[
+        Text(
+          '输入：',
+          style: TextStyle(fontSize: 12.5, color: cs.onSurfaceVariant),
+        ),
+        Expanded(
+          child: TextField(
+            controller: _controllerAt(index),
+            enabled: _enabled,
+            maxLines: 1,
+            style: const TextStyle(fontSize: 13),
+            onChanged: (_) => setState(() {}),
+            onSubmitted: (_) => multi ? _submitAll() : _submitSingle(index),
+            decoration: kBorderlessInput.copyWith(
+              isDense: true,
+              contentPadding: const EdgeInsets.symmetric(vertical: 6),
+              hintText: multi ? '第 ${index + 1} 题的答案…' : '直接输入回答…',
+              hintStyle: TextStyle(fontSize: 12.5, color: cs.outline),
+              suffixIcon: multi
+                  ? null
+                  : IconButton(
+                      onPressed: _enabled ? () => _submitSingle(index) : null,
+                      icon: const Icon(Icons.send, size: 16),
+                      tooltip: '发送',
+                    ),
+              suffixIconConstraints: const BoxConstraints(
+                minWidth: 28,
+                minHeight: 28,
+              ),
+            ),
+          ),
+        ),
+      ],
     );
   }
 
@@ -798,7 +907,7 @@ class _AskQuestionCardState extends State<_AskQuestionCard> {
     return text.isEmpty ? '（未作答）' : text;
   }
 
-  /// 多问还有几题没答（底部提交按钮旁的提示）。
+  /// 多问还有几题没答（头部与提交键旁的提示）。
   int _unansweredCount() =>
       _collectAnswers().where((String a) => a.isEmpty).length;
 }

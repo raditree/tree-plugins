@@ -1,6 +1,7 @@
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 
+import 'package:tree_ui_default/ui/metrics/row_metrics.dart';
 import 'package:tree_ui_default/ui/models/message.dart';
 import 'package:tree_ui_default/ui/widgets/message_list.dart';
 
@@ -11,6 +12,9 @@ import 'support/message_feed_test_utils.dart';
 ///   **一次性**回传（未作答的题传空串 ⇒ 核心算「未作答」）；
 /// - **单问**：保持老行为——点选项立刻作答、输入后发送。
 void main() {
+  // 展开态是进程内共享的单例（标尺要读它）：每个用例从干净状态开始
+  setUp(RowExpandStore.instance.clear);
+
   ChatMessage askMessage({
     required List<AskQuestionItem> questions,
     List<String> answers = const <String>[],
@@ -63,7 +67,7 @@ void main() {
       askMessage(questions: twoQuestions),
     );
 
-    expect(find.text('Agent 需要你的输入（共 2 题）'), findsOneWidget);
+    expect(find.text('请回答 2 个问题'), findsOneWidget);
     expect(find.text('1. 部署到哪台？'), findsOneWidget);
     expect(find.text('2. 要不要回滚预案？'), findsOneWidget);
     expect(find.text('还有 2 题未作答'), findsOneWidget);
@@ -109,7 +113,7 @@ void main() {
         ],
       ),
     );
-    expect(find.text('Agent 需要你的输入'), findsOneWidget);
+    expect(find.text('请回答 1 个问题'), findsOneWidget);
     expect(find.text('选 A 还是 B？'), findsOneWidget);
     expect(find.text('提交全部回答'), findsNothing, reason: '单问不出现批量提交键');
 
@@ -120,7 +124,8 @@ void main() {
     ]);
   });
 
-  testWidgets('已作答的卡片：逐题列出答案，不再显示输入框', (WidgetTester tester) async {
+  testWidgets('已作答的卡片：收起成一行，点开逐题列出答案、不再显示输入框',
+      (WidgetTester tester) async {
     await pumpCard(
       tester,
       askMessage(
@@ -130,8 +135,12 @@ void main() {
       ),
     );
     expect(find.text('已提交你的选择'), findsOneWidget);
-    expect(find.text('第 1 题：B 机'), findsOneWidget);
-    expect(find.text('第 2 题：（未作答）'), findsOneWidget);
+    expect(find.text('回答：B 机'), findsNothing, reason: '提交后默认收起');
+
+    await tester.tap(find.text('已提交你的选择'));
+    await tester.pumpAndSettle();
+    expect(find.text('回答：B 机'), findsOneWidget);
+    expect(find.text('回答：（未作答）'), findsOneWidget);
     expect(find.byType(TextField), findsNothing);
   });
 }

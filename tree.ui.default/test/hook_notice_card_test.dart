@@ -1,8 +1,10 @@
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 
+import 'package:tree_ui_default/ui/metrics/row_metrics.dart';
 import 'package:tree_ui_default/ui/models/message.dart';
 import 'package:tree_ui_default/ui/widgets/hook_notice_card.dart';
+import 'package:tree_ui_default/ui/widgets/timeline_row.dart';
 
 /// 后台任务（terminal hook）提示的**解析**与**专用渲染**。
 ///
@@ -10,6 +12,9 @@ import 'package:tree_ui_default/ui/widgets/hook_notice_card.dart';
 /// 结果，也锁"默认折叠、点开才看日志尾部"的交互——那正是它从"一坨等宽文本"
 /// 变成可读卡片的关键。
 void main() {
+  // 展开态是进程内共享的单例（标尺要读它）：每个用例从干净状态开始
+  setUp(RowExpandStore.instance.clear);
+
   const String successNotice =
       '[terminal hook] 后台命令已结束：cd packages/tree_core; dart test foo.dart\n'
       'task_id: hook_1790843170049_1｜退出码 0\n'
@@ -85,25 +90,47 @@ void main() {
       );
     }
 
-    testWidgets('成功：状态头 + 一行摘要；日志尾部默认不展开', (WidgetTester tester) async {
+    testWidgets('成功：收起时只有一行头（系统提示 · 状态 + V）', (WidgetTester tester) async {
       await pump(tester, successNotice);
 
+      expect(find.text('系统提示'), findsOneWidget);
       expect(find.text('后台任务已完成（退出码 0）'), findsOneWidget);
       expect(
-        find.text('cd packages/tree_core; dart test foo.dart'),
-        findsOneWidget,
+        tester
+            .widget<Text>(find.byKey(const ValueKey<String>('notice-marker-m1')))
+            .data,
+        '>',
+        reason: '收起态行尾是 `>`',
       );
-      expect(find.text('[terminal hook] 结束：退出码 0，耗时 36s'), findsOneWidget);
-      expect(find.text('日志尾部'), findsNothing, reason: '默认折叠：正文不该占屏');
+      expect(find.text('日志尾部'), findsNothing, reason: '默认收起：正文不该占屏');
       expect(find.textContaining('All tests passed!'), findsNothing);
+      expect(
+        find.text('cd packages/tree_core; dart test foo.dart'),
+        findsNothing,
+        reason: '命令属于展开后的子内容',
+      );
     });
 
-    testWidgets('点击展开：出现命令全文、日志尾部与 task_id/日志路径', (WidgetTester tester) async {
+    testWidgets('点开：子块挂在竖线下——命令全文、日志尾部、task_id/日志路径',
+        (WidgetTester tester) async {
       await pump(tester, successNotice);
 
       await tester.tap(find.text('后台任务已完成（退出码 0）'));
       await tester.pumpAndSettle();
 
+      expect(
+        tester
+            .widget<Text>(find.byKey(const ValueKey<String>('notice-marker-m1')))
+            .data,
+        'V',
+        reason: '展开态行尾是 `V`',
+      );
+      expect(find.byType(TimelineIndent), findsOneWidget, reason: '子块带时间线竖线');
+      expect(find.text('命令'), findsOneWidget);
+      expect(
+        find.text('cd packages/tree_core; dart test foo.dart'),
+        findsOneWidget,
+      );
       expect(find.text('日志尾部'), findsOneWidget);
       expect(find.textContaining('All tests passed!'), findsOneWidget);
       expect(find.text('task_id: hook_1790843170049_1'), findsOneWidget);
@@ -125,12 +152,20 @@ void main() {
       expect(find.text('后台任务已取消（退出码 -1）'), findsOneWidget);
     });
 
-    testWidgets('解析不出的系统提示：退化成原文，信息不丢', (WidgetTester tester) async {
+    testWidgets('解析不出的系统提示：一行头 + 展开看原文，信息不丢', (WidgetTester tester) async {
       await pump(
         tester,
         '模型端点返回 HTTP 400：reasoning_content must be passed back',
       );
       expect(find.text('系统提示'), findsOneWidget);
+      expect(
+        find.textContaining('reasoning_content must be passed back'),
+        findsNothing,
+        reason: '收起态只占一行',
+      );
+
+      await tester.tap(find.text('系统提示'));
+      await tester.pumpAndSettle();
       expect(
         find.textContaining('reasoning_content must be passed back'),
         findsOneWidget,

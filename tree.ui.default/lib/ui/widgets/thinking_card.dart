@@ -1,5 +1,6 @@
 import 'package:flutter/material.dart';
 
+import '../metrics/row_metrics.dart';
 import '../models/message.dart';
 import '../services/detail_selection.dart';
 import '../text/markdown/render.dart';
@@ -80,7 +81,7 @@ class _ThinkingCardState extends State<ThinkingCard> {
             children: <Widget>[
               Icon(
                 running ? Icons.psychology : Icons.psychology_outlined,
-                size: 15,
+                size: RowStyle.rowIconSize,
                 color: _hover || isSelected
                     ? cs.tertiary
                     : cs.tertiary.withValues(alpha: 0.75),
@@ -89,7 +90,8 @@ class _ThinkingCardState extends State<ThinkingCard> {
               Text(
                 running ? '思考中' : '思考',
                 style: TextStyle(
-                  fontSize: 12.5,
+                  fontSize: RowStyle.rowFontSize,
+                  height: RowStyle.rowHeight,
                   fontWeight: FontWeight.w600,
                   color: cs.onSurfaceVariant,
                 ),
@@ -101,7 +103,8 @@ class _ThinkingCardState extends State<ThinkingCard> {
                   maxLines: 1,
                   overflow: TextOverflow.ellipsis,
                   style: TextStyle(
-                    fontSize: 12.5,
+                    fontSize: RowStyle.rowFontSize,
+                    height: RowStyle.rowHeight,
                     color: cs.onSurfaceVariant,
                   ),
                 ),
@@ -122,8 +125,8 @@ class _ThinkingCardState extends State<ThinkingCard> {
                   '>',
                   key: ValueKey<String>('thinking-row-marker-${m.id}'),
                   style: TextStyle(
-                    fontSize: 12,
-                    height: 1.1,
+                    fontSize: RowStyle.markerFontSize,
+                    height: RowStyle.markerHeight,
                     fontWeight: FontWeight.w600,
                     color: _hover || isSelected ? cs.primary : cs.outline,
                   ),

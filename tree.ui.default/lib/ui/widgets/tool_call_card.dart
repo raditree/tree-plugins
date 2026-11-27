@@ -5,6 +5,7 @@ import 'package:flutter/material.dart';
 
 import '../../io/api_service.dart';
 import '../app_radius.dart';
+import '../metrics/row_metrics.dart';
 import '../models/message.dart';
 import '../services/code_highlight.dart';
 import '../services/code_highlight_lines.dart';
@@ -62,7 +63,7 @@ class _ToolCallCardState extends State<ToolCallCard> {
             children: <Widget>[
               Icon(
                 style.icon,
-                size: 15,
+                size: RowStyle.rowIconSize,
                 color: _hover || isSelected
                     ? style.color
                     : style.color.withValues(alpha: 0.75),
@@ -71,7 +72,8 @@ class _ToolCallCardState extends State<ToolCallCard> {
               Text(
                 toolLabel(m.toolName ?? ''),
                 style: TextStyle(
-                  fontSize: 12.5,
+                  fontSize: RowStyle.rowFontSize,
+                  height: RowStyle.rowHeight,
                   fontWeight: FontWeight.w600,
                   color: cs.onSurfaceVariant,
                 ),
@@ -83,7 +85,8 @@ class _ToolCallCardState extends State<ToolCallCard> {
                   maxLines: 1,
                   overflow: TextOverflow.ellipsis,
                   style: TextStyle(
-                    fontSize: 12.5,
+                    fontSize: RowStyle.rowFontSize,
+                    height: RowStyle.rowHeight,
                     fontFamily: 'Consolas',
                     fontFamilyFallback: const <String>[
                       'Cascadia Mono',
@@ -121,8 +124,8 @@ class _ToolCallCardState extends State<ToolCallCard> {
                   '>',
                   key: ValueKey<String>('tool-row-marker-${m.id}'),
                   style: TextStyle(
-                    fontSize: 12,
-                    height: 1.1,
+                    fontSize: RowStyle.markerFontSize,
+                    height: RowStyle.markerHeight,
                     fontWeight: FontWeight.w600,
                     color: _hover || isSelected ? cs.primary : cs.outline,
                   ),

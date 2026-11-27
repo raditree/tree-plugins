@@ -7,14 +7,17 @@ import 'package:flutter/scheduler.dart';
 
 import '../app_radius.dart';
 import '../app_theme.dart';
+import '../metrics/row_metrics.dart';
 import '../models/message.dart';
 import '../scroll_damping_service.dart';
 import '../services/message_feed.dart';
 import '../text/markdown/render.dart';
 import 'collapsed_run_row.dart';
 import 'hook_notice_card.dart';
+import 'input_style.dart';
 import 'message_scrollbar.dart';
 import 'thinking_card.dart';
+import 'timeline_row.dart';
 import 'tool_call_card.dart';
 import 'welcome_mark.dart';
 
@@ -1131,7 +1134,7 @@ class _MessageListViewState extends State<_MessageListView> {
     if (run == null) return card;
     // 展开态里组员挂一条时间线竖线（`│ read docs/x.md >`）：M1 只做视觉缩进，
     // 展开/收起的锚点补偿与旧口径完全一致（`_armAnchor` 量的是组尾更旧侧那一行）。
-    if (!run.collapsed && local != run.tail) return _timelineIndent(card);
+    if (!run.collapsed && local != run.tail) return TimelineIndent(child: card);
     // 控制条在前、组尾的卡片在后 ⇒ 屏上顺序「控制条 → 组尾卡片 → … → 组首卡片」，
     // 展开的高度增量全在控制条**下方**（上方零位移由 `_armAnchor` 保）。
     return Column(
@@ -1148,24 +1151,12 @@ class _MessageListViewState extends State<_MessageListView> {
             onTap: () => _toggleRun(run),
           ),
         ),
-        if (!run.collapsed) _timelineIndent(card),
+        if (!run.collapsed) TimelineIndent(child: card),
       ],
     );
   }
 
   /// 折叠组展开后的组员行：左侧一条竖线 + 缩进（视觉时间线，不是 markdown 引用）。
-  Widget _timelineIndent(Widget child) {
-    final ColorScheme cs = Theme.of(context).colorScheme;
-    return Container(
-      margin: const EdgeInsets.only(left: 9),
-      padding: const EdgeInsets.only(left: 11),
-      decoration: BoxDecoration(
-        border: Border(left: BorderSide(color: cs.outlineVariant, width: 1)),
-      ),
-      child: child,
-    );
-  }
-
   /// 更旧的一端：只有还有更早的历史时才出现（构建到它就说明用户滑到了顶）。
   Widget _buildOlderSentinel() {
     if (!_feed.hasOlder && !widget.loadingOlder) {
@@ -1238,7 +1229,7 @@ class _MessageListViewState extends State<_MessageListView> {
     } else if (message.kind == 'ask_user_question') {
       child = Padding(
         padding: const EdgeInsets.only(bottom: 12),
-        child: _AskQuestionCard(
+        child: _AskQuestionBlock(
           message: message,
           onAnswer: widget.onAskAnswer,
         ),

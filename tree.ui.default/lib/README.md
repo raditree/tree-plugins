@@ -716,6 +716,13 @@
       **预排**（只算不画）算出该宽度下的高度并按 `(指纹, 宽度, 样式键)` 缓存。间距常量（块间距 /
       标题间距 / 引用内边距 / 代码块内边距 / 列表缩进）与渲染**同源**（都在 `MdStyles` 里），
       实测一致性 ≤ 0.5px。**消费点**：S3（补白布局期一次算定）、S7（行高缓存 + 增量渲染）。
+    - **全套行高标尺 [ui/metrics/row_metrics.dart](ui/metrics/row_metrics.dart)（RENDER M2）**：
+      `RowStyle` 是**唯一一份**行排版常量（工具行 / 思考行 / 折叠条 / 系统提示 / 提问块的字号、行高、
+      内边距、行间留白），widget 与标尺都引用它；`RowMetrics` 按行类型给高度
+      （`text`/`user`/`tool`/`thinking`/`notice`/`ask`/`collapseRun`）与行间留白（`gapOf`，
+      `message_list` 的 `Padding(bottom:)` 同源）。一致性用例
+      [test/message_metrics_test.dart](../test/message_metrics_test.dart)：标尺 vs 实测 ≤2px。
+      同一文件里的 `RowExpandStore` 是"可折叠行展开态"的唯一真源（组件与标尺共用）。
 
     **工作区路径可点开**（2026-11-21，[ui/services/file_open_request.dart](ui/services/file_open_request.dart)）：
     路径识别走 `MarkdownView` 的 markdown 内联语法（**不改原文**，`MarkdownBody.data` 仍是用户输入）：
@@ -771,6 +778,11 @@
       保留前 4 类（其余并成 `等×k`），**思考不参与类别归并**、固定以 `思考×n` 追加在末尾（R-D5）；
       行尾 `>` = 可展开、`V` = 已展开；展开后组员挂一条时间线竖线（`│ read docs/x.md >`，视觉缩进，
       不是 markdown 引用），工具 / 思考行自己的行尾也是 `>`（点开进右栏详情，不再用图标箭头）；
+    - **可折叠行的形态**（RENDER M2）：系统提示 = `系统提示 · 状态 V` + 子块（命令 / 日志尾部 /
+      task_id，等宽浅底、无复制键）；提问块 = `请回答 n 个问题 V` + `│ 1. 题面 V` + `│ │ ○/● 选项`
+      + `│ │ 输入：`（未作答默认展开，提交后自动收起成一行；选项是纯文本行不再是按钮卡片）；
+      展开态放在 `RowExpandStore`（[ui/metrics/row_metrics.dart](ui/metrics/row_metrics.dart)）
+      这份进程内单例里——**标尺也要读它**才能算准行高，组件各自再包一层 `ListenableBuilder`；
     - **工作期间底部 5 张豁免折叠**（`kWorkingTailExempt = 5`）：不再只有"正在运行的那一张"可见；
       豁免从尾部往前数工具/思考卡片（临时员工消息不占名额，未加载槽即停），收工后恢复「有就折叠」；
     - **滚动阻尼可调**：设置页「外观 → 滚动阻尼」写 `ui_scroll_damping`（默认 0.8），只对消息列表的

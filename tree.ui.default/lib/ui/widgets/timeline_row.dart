@@ -1,5 +1,7 @@
 import 'package:flutter/material.dart';
 
+import '../metrics/row_metrics.dart';
+
 /// 时间线上的**一行**（工具行 / 思考行 / 折叠控制条共用）——纯文本口径。
 ///
 /// 为什么不再用 `Material + InkWell`：那是**卡片**的壳（Material 抬高一层 +
@@ -18,7 +20,7 @@ class TimelineRow extends StatefulWidget {
     this.onTap,
     this.selected = false,
     this.onHoverChanged,
-    this.padding = const EdgeInsets.symmetric(vertical: 2),
+    this.padding = const EdgeInsets.symmetric(vertical: RowStyle.rowPadV),
   });
 
   final Widget child;
@@ -38,6 +40,48 @@ class TimelineRow extends StatefulWidget {
 
   @override
   State<TimelineRow> createState() => _TimelineRowState();
+}
+
+/// 时间线的**层级缩进**：左边一条竖线 + 一段留白（不是 markdown 引用）。
+///
+/// 三处共用：折叠组展开后的组员、系统提示块的子内容、提问块的题/选项。
+/// `depth` 可以叠（`│ │ 选项` 就是 depth: 2）。
+class TimelineIndent extends StatelessWidget {
+  const TimelineIndent({
+    super.key,
+    required this.child,
+    this.depth = 1,
+    this.color,
+  });
+
+  final Widget child;
+
+  /// 缩进层数（1 = 一条竖线）。
+  final int depth;
+
+  /// 竖线颜色（null = 主题 `outlineVariant`）。
+  final Color? color;
+
+  /// 一条竖线的缩进宽度：竖线贴左 9px，线右侧留 11px。
+  static const double lineLeft = 9;
+  static const double contentLeft = 11;
+
+  @override
+  Widget build(BuildContext context) {
+    final Color line = color ?? Theme.of(context).colorScheme.outlineVariant;
+    Widget out = child;
+    for (int i = 0; i < depth; i++) {
+      out = Container(
+        margin: EdgeInsets.only(left: i == 0 ? lineLeft : 0),
+        padding: const EdgeInsets.only(left: contentLeft),
+        decoration: BoxDecoration(
+          border: Border(left: BorderSide(color: line, width: 1)),
+        ),
+        child: out,
+      );
+    }
+    return out;
+  }
 }
 
 class _TimelineRowState extends State<TimelineRow> {

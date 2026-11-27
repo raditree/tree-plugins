@@ -2,6 +2,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter/rendering.dart';
 import 'package:flutter_test/flutter_test.dart';
 
+import 'package:tree_ui_default/ui/metrics/row_metrics.dart';
 import 'package:tree_ui_default/ui/models/message.dart';
 import 'package:tree_ui_default/ui/services/message_feed.dart';
 import 'package:tree_ui_default/ui/widgets/collapsed_run_row.dart';
@@ -110,6 +111,9 @@ Widget _app(
 }
 
 void main() {
+  // 展开态是进程内共享的单例（标尺要读它）：每个用例从干净状态开始
+  setUp(RowExpandStore.instance.clear);
+
   testWidgets('TC-COLLAPSE-01（D4）：控制条钉住、组员向下展开、上方零位移', (
     WidgetTester tester,
   ) async {
@@ -237,6 +241,8 @@ void main() {
         reason: '第一条消息要被钉在对话页顶部（用户 2026-11-25）');
     expect(panel.bottom - firstTop, greaterThan(200),
         reason: '空白留在下方，不许把内容推到页底');
+    // S3 之后补白落在 ListView 自己的 padding 里（不再缩外框）：视口高度恒定，
+    // 外框仍是满高——这里锁"内容贴顶 + 外框不缩"，而不是旧机制的"外框变矮"。
     expect(tester.getRect(find.byType(ListView)).height,
         lessThan(panel.height - 100),
         reason: '列表外框要为"内容不够一屏"缩一段（底部空白）');
@@ -374,6 +380,12 @@ void main() {
   testWidgets('提问是分隔标志；全局至多展开两个组（超出收最早）', (
     WidgetTester tester,
   ) async {
+    // 提问块现在默认展开（未作答），三组 + 两个提问比默认视口高 ⇒ 给一个更高的
+    // 测试面，保证三组的控制条都在视口里（这条用例测的是分组与展开上限）。
+    tester.view.physicalSize = const Size(800, 1400);
+    tester.view.devicePixelRatio = 1.0;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
     final List<ChatMessage?> slots = <ChatMessage?>[
       _tool(1, 'read'),
       ChatMessage(
@@ -398,19 +410,24 @@ void main() {
     // 提问把两侧工具切成三个 run（各自「有就折叠」）
     expect(find.byType(CollapsedRunRow), findsNWidgets(3));
 
+    int expandedRuns() => tester
+        .widgetList<CollapsedRunRow>(find.byType(CollapsedRunRow))
+        .where((CollapsedRunRow r) => r.expanded)
+        .length;
+
     await tester.tap(find.byKey(const ValueKey<String>('collapsed-run-m1')));
     await tester.pumpAndSettle();
-    expect(find.text('V'), findsOneWidget);
+    expect(expandedRuns(), 1);
 
     // 点开第二组：两个同时展开（用户 2026-11-22：一个不够）
     await tester.tap(find.byKey(const ValueKey<String>('collapsed-run-m3')));
     await tester.pumpAndSettle();
-    expect(find.text('V'), findsNWidgets(2));
+    expect(expandedRuns(), 2);
 
     // 点开第三组：上限两个 ⇒ 最早展开的 m1 自动收起
     await tester.tap(find.byKey(const ValueKey<String>('collapsed-run-m5')));
     await tester.pumpAndSettle();
-    expect(find.text('V'), findsNWidgets(2));
+    expect(expandedRuns(), 2);
     expect(
       find.byKey(const ValueKey<String>('collapsed-run-m1')),
       findsOneWidget,

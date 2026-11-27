@@ -1,5 +1,6 @@
 import 'package:flutter/material.dart';
 
+import '../metrics/row_metrics.dart';
 import 'timeline_row.dart';
 
 /// 折叠组的一行控制条（RENDER M1：纯文本口径）。
@@ -85,7 +86,8 @@ class CollapsedRunRow extends StatelessWidget {
               maxLines: 1,
               overflow: TextOverflow.ellipsis,
               style: TextStyle(
-                fontSize: 12.5,
+                fontSize: RowStyle.rowFontSize,
+                height: RowStyle.rowHeight,
                 fontWeight: FontWeight.w600,
                 color: cs.onSurfaceVariant,
               ),
@@ -96,8 +98,8 @@ class CollapsedRunRow extends StatelessWidget {
             _marker,
             key: const ValueKey<String>('collapsed-run-marker'),
             style: TextStyle(
-              fontSize: 12,
-              height: 1.1,
+              fontSize: RowStyle.markerFontSize,
+              height: RowStyle.markerHeight,
               fontWeight: FontWeight.w600,
               color: expanded ? cs.primary : cs.outline,
             ),
