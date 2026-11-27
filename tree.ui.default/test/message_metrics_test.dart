@@ -7,169 +7,243 @@ import 'package:tree_ui_default/ui/models/message.dart';
 import 'package:tree_ui_default/ui/text/markdown/render.dart';
 import 'package:tree_ui_default/ui/text/markdown/styles.dart';
 import 'package:tree_ui_default/ui/widgets/collapsed_run_row.dart';
-import 'package:tree_ui_default/ui/widgets/hook_notice_card.dart';
 import 'package:tree_ui_default/ui/widgets/message_list.dart';
 import 'package:tree_ui_default/ui/widgets/thinking_card.dart';
 import 'package:tree_ui_default/ui/widgets/tool_call_card.dart';
 
 import 'support/message_feed_test_utils.dart';
 
-/// 中栏**全套行高标尺**（`lib/ui/metrics/row_metrics.dart`）与实际渲染的一致性。
+/// 标尺**逐类行**的校准台：把每一类行的"标尺预测"与"屏幕实测"摆在一起。
 ///
-/// 这是滚动修复（S3：补白改成布局期一次算定）的前提：标尺算出来的高度必须就是
-/// 屏幕上那一行的高度，否则补白会算错、锚点会漂。容差 2px（字体度量的整像素取整）。
+/// 为什么要这一层：文本部分是可精确预测的（`TextPainter`），但行里还有非文本控件
+/// （输入框 / 按钮 / 图标 / 缩进）。它们的高度不由我们决定——除非我们**把尺寸钉成
+/// [RowStyle] 常量并让控件服从常量**。这个文件就是那条纪律的门禁：
+/// 任何一类行的偏差超过 1px，就说明"标尺在猜、渲染在自然排"，S3 的布局期预算不可信。
 void main() {
   const double width = 520;
 
-  Widget host(Widget child) => MaterialApp(
+  setUp(RowExpandStore.instance.clear);
+
+  Widget listOf(List<ChatMessage> messages) => MaterialApp(
     theme: AppTheme.light(const Color(0xFF00FF8C)),
     home: Scaffold(
-      body: Align(
-        alignment: Alignment.topLeft,
-        child: SizedBox(width: width, child: child),
+      body: SizedBox(
+        width: width,
+        height: 900,
+        child: MessageList(feed: feedOf(messages), revision: 1),
       ),
     ),
   );
 
-  ChatMessage tool(String name) => ChatMessage(
-    id: 't1',
-    role: 'agent',
-    content: '',
-    timestamp: DateTime(2026, 11, 27),
-    kind: 'tool',
-    toolName: name,
-    toolArguments: const <String, dynamic>{'file_path': 'docs/a.md'},
+  /// 一行的实测高度（含行间留白，由 `message-row-<id>` 这个 key 取到）。
+  double measuredRow(WidgetTester tester, String id) =>
+      tester.getSize(find.byKey(ValueKey<String>('message-row-$id'))).height;
+
+  MdStyles stylesOf(WidgetTester tester) => MdStyles.of(
+    tester.element(find.byType(MessageList)),
+    fontSize: 14,
+    height: 1.55,
+    weight: FontWeight.w500,
   );
 
-  ChatMessage thinkingMsg() => ChatMessage(
-    id: 'k1',
+  /// 标尺给出的"这一行 + 留白"。
+  double predictedRow(WidgetTester tester, ChatMessage message) {
+    final double inner = width - 32; // 列表左右各 16
+    final RowKind kind = RowMetrics.kindOf(message);
+    final bool expanded = RowExpandStore.instance.isExpanded(
+      message.id,
+      fallback: kind == RowKind.ask && !message.answered,
+    );
+    return RowMetrics.rowHeight(
+          message: message,
+          kind: kind,
+          width: inner,
+          styles: stylesOf(tester),
+          expanded: expanded,
+        ) +
+        RowMetrics.gapOf(kind);
+  }
+
+  ChatMessage ask({
+    required String id,
+    int questions = 2,
+    bool answered = false,
+    List<String> answers = const <String>[],
+    bool withOptions = true,
+  }) => ChatMessage(
+    id: id,
     role: 'agent',
-    content: '先看看 team 的字段，再决定怎么改',
+    content: '第一题？',
     timestamp: DateTime(2026, 11, 27),
-    kind: 'thinking',
+    kind: 'ask_user_question',
+    questions: <AskQuestionItem>[
+      for (int i = 0; i < questions; i++)
+        AskQuestionItem(
+          question: '第 ${i + 1} 个问题：要不要继续？',
+          options: withOptions ? <String>['A 机', 'B 机'] : const <String>[],
+        ),
+    ],
+    answers: answers,
+    answered: answered,
   );
 
-  testWidgets('工具行 / 思考行 / 折叠控制条：标尺 = 实测（单行类）', (WidgetTester tester) async {
+  ChatMessage notice(String id) => ChatMessage(
+    id: id,
+    role: 'agent',
+    content:
+        '[terminal hook] 后台命令已结束：dart test foo.dart\n'
+        'task_id: hook_1｜退出码 0\n'
+        '日志文件：.output/a.log（用 read 查看完整输出）\n'
+        '--- 日志尾部 ---\n'
+        '00:32 +709: All tests passed!\n'
+        '[terminal hook] 结束：退出码 0，耗时 36s',
+    timestamp: DateTime(2026, 11, 27),
+    kind: 'notice',
+  );
+
+  testWidgets('工具行 / 思考行 / 折叠控制条：标尺 = 实测（≤1px）', (WidgetTester tester) async {
     final double expected = RowMetrics.timelineRowHeight();
-
-    await tester.pumpWidget(host(ToolCallCard(message: tool('read'))));
-    await tester.pumpAndSettle();
-    expect(
-      tester.getSize(find.byType(ToolCallCard)).height,
-      moreOrLessEquals(expected, epsilon: 2),
-      reason: '工具行标尺',
-    );
-
-    await tester.pumpWidget(host(ThinkingCard(message: thinkingMsg())));
-    await tester.pumpAndSettle();
-    expect(
-      tester.getSize(find.byType(ThinkingCard)).height,
-      moreOrLessEquals(expected, epsilon: 2),
-      reason: '思考行标尺',
-    );
-
-    await tester.pumpWidget(
-      host(
-        CollapsedRunRow(
-          toolCount: 8,
-          thinkingCount: 3,
-          toolCountsByLabel: const <String, int>{'读取': 3, '编辑': 5},
-          expanded: false,
-          onTap: () {},
-        ),
-      ),
-    );
-    await tester.pumpAndSettle();
-    expect(
-      tester.getSize(find.byType(CollapsedRunRow)).height,
-      moreOrLessEquals(expected, epsilon: 2),
-      reason: '折叠控制条标尺',
-    );
-  });
-
-  testWidgets('系统提示：收起态标尺 = 实测（一行头）', (WidgetTester tester) async {
-    await tester.pumpWidget(
-      host(
-        HookNoticeCard(
-          message: ChatMessage(
-            id: 'n1',
-            role: 'agent',
-            content:
-                '[terminal hook] 后台命令已结束：dart test foo.dart\n'
-                'task_id: hook_1｜退出码 0\n'
-                '日志文件：.output/a.log（用 read 查看完整输出）',
-            timestamp: DateTime(2026, 11, 27),
-            kind: 'notice',
-          ),
-        ),
-      ),
-    );
-    await tester.pumpAndSettle();
-
-    expect(
-      tester.getSize(find.byType(HookNoticeCard)).height,
-      moreOrLessEquals(
-        RowMetrics.noticeRowHeight(
-          width: width,
-          expanded: false,
-          content: '',
-        ),
-        epsilon: 2,
-      ),
-      reason: '系统提示收起 = 一行头',
-    );
-  });
-
-  testWidgets('正文类行：agent 消息 / 用户消息的标尺 = 实测', (WidgetTester tester) async {
-    const String content =
-        '# 标题\n\n第一段正文，带 `行内代码`，长度足够折一到两行。\n\n- 甲\n- 乙\n';
-
     await tester.pumpWidget(
       MaterialApp(
         theme: AppTheme.light(const Color(0xFF00FF8C)),
         home: Scaffold(
-          body: MessageList(
-            feed: feedOf(<ChatMessage?>[
-              ChatMessage(
-                id: 'a1',
-                role: 'agent',
-                content: content,
-                timestamp: DateTime(2026, 11, 27),
-              ),
-            ]),
+          body: SizedBox(
+            width: width,
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: <Widget>[
+                ToolCallCard(
+                  message: ChatMessage(
+                    id: 't1',
+                    role: 'agent',
+                    content: '',
+                    timestamp: DateTime(2026, 11, 27),
+                    kind: 'tool',
+                    toolName: 'read',
+                    toolArguments: const <String, dynamic>{
+                      'file_path': 'docs/a.md',
+                    },
+                  ),
+                ),
+                ThinkingCard(
+                  message: ChatMessage(
+                    id: 'k1',
+                    role: 'agent',
+                    content: '先看看字段',
+                    timestamp: DateTime(2026, 11, 27),
+                    kind: 'thinking',
+                  ),
+                ),
+                CollapsedRunRow(
+                  toolCount: 8,
+                  thinkingCount: 3,
+                  toolCountsByLabel: const <String, int>{'读取': 3, '编辑': 5},
+                  expanded: false,
+                  onTap: () {},
+                ),
+              ],
+            ),
           ),
         ),
       ),
     );
     await tester.pumpAndSettle();
+    for (final Type type in <Type>[ToolCallCard, ThinkingCard, CollapsedRunRow]) {
+      expect(
+        tester.getSize(find.byType(type)).height,
+        moreOrLessEquals(expected, epsilon: 1),
+        reason: '$type 的标尺与实测不一致',
+      );
+    }
+  });
 
-    final BuildContext context = tester.element(find.byType(MarkdownText));
-    final MdStyles styles = MdStyles.of(
-      context,
-      fontSize: 14,
-      height: 1.55,
-      weight: FontWeight.w500,
+  testWidgets('agent 正文：标尺 = 实测（≤1px）', (WidgetTester tester) async {
+    const String content =
+        '# 标题\n\n第一段正文，带 `行内代码`，长度足够折一到两行。\n\n- 甲\n- 乙\n';
+    final ChatMessage message = ChatMessage(
+      id: 'a1',
+      role: 'agent',
+      content: content,
+      timestamp: DateTime(2026, 11, 27),
     );
-    // 列表左右各留 16px（见 message_list 的 _listPadding）
-    final double inner = width - 32;
+    await tester.pumpWidget(listOf(<ChatMessage>[message]));
+    await tester.pumpAndSettle();
     expect(
-      tester.getSize(find.byType(MarkdownText)).height,
-      moreOrLessEquals(
-        RowMetrics.textRowHeight(content, inner, styles),
-        epsilon: 2,
-      ),
-      reason: 'agent 正文标尺',
+      measuredRow(tester, 'a1'),
+      moreOrLessEquals(predictedRow(tester, message), epsilon: 1),
+      reason: 'agent 正文（markdown 预排）标尺',
+    );
+    expect(find.byType(MarkdownText), findsOneWidget);
+  });
+
+  testWidgets('系统提示：收起态与展开态都要准（≤1px）', (WidgetTester tester) async {
+    final ChatMessage message = notice('n1');
+    await tester.pumpWidget(listOf(<ChatMessage>[message]));
+    await tester.pumpAndSettle();
+    expect(
+      measuredRow(tester, 'n1'),
+      moreOrLessEquals(predictedRow(tester, message), epsilon: 1),
+      reason: '系统提示收起态（一行头）标尺',
+    );
+
+    await tester.tap(find.byKey(const ValueKey<String>('notice-marker-n1')));
+    await tester.pumpAndSettle();
+    expect(
+      measuredRow(tester, 'n1'),
+      moreOrLessEquals(predictedRow(tester, message), epsilon: 1),
+      reason: '系统提示展开态（命令 + 日志尾部）标尺',
     );
   });
 
-  testWidgets('行间距只在一处：列表用的 gap 与标尺同源', (WidgetTester tester) async {
+  testWidgets('提问块：收起态与展开态都要准（≤1px）', (WidgetTester tester) async {
+    final ChatMessage message = ask(id: 'q1');
+    await tester.pumpWidget(listOf(<ChatMessage>[message]));
+    await tester.pumpAndSettle();
+    expect(
+      measuredRow(tester, 'q1'),
+      moreOrLessEquals(predictedRow(tester, message), epsilon: 1),
+      reason: '提问块展开态（未作答默认展开：题 + 选项 + 输入 + 提交）标尺',
+    );
+
+    // 收起
+    await tester.tap(find.byKey(const ValueKey<String>('ask-marker-q1')));
+    await tester.pumpAndSettle();
+    expect(
+      measuredRow(tester, 'q1'),
+      moreOrLessEquals(predictedRow(tester, message), epsilon: 1),
+      reason: '提问块收起态（一行头）标尺',
+    );
+  });
+
+  testWidgets('提问块：已作答（逐题答案）也要准（≤1px）', (WidgetTester tester) async {
+    final ChatMessage message = ask(
+      id: 'q2',
+      answered: true,
+      answers: <String>['A 机', ''],
+    );
+    await tester.pumpWidget(listOf(<ChatMessage>[message]));
+    await tester.pumpAndSettle();
+    // 已作答默认收起
+    expect(
+      measuredRow(tester, 'q2'),
+      moreOrLessEquals(predictedRow(tester, message), epsilon: 1),
+      reason: '已作答收起态标尺',
+    );
+    await tester.tap(find.byKey(const ValueKey<String>('ask-marker-q2')));
+    await tester.pumpAndSettle();
+    expect(
+      measuredRow(tester, 'q2'),
+      moreOrLessEquals(predictedRow(tester, message), epsilon: 1),
+      reason: '已作答展开态（逐题答案）标尺',
+    );
+  });
+
+  test('行间距与列表同源', () {
     expect(RowMetrics.gapOf(RowKind.tool), RowStyle.gapTool);
     expect(RowMetrics.gapOf(RowKind.thinking), RowStyle.gapThinking);
     expect(RowMetrics.gapOf(RowKind.notice), RowStyle.gapNotice);
     expect(RowMetrics.gapOf(RowKind.ask), RowStyle.gapAsk);
     expect(RowMetrics.gapOf(RowKind.text), RowStyle.gapText);
     expect(RowMetrics.gapOf(RowKind.user), RowStyle.gapUser);
-    expect(RowMetrics.kindOf(tool('read')), RowKind.tool);
-    expect(RowMetrics.kindOf(thinkingMsg()), RowKind.thinking);
   });
 }

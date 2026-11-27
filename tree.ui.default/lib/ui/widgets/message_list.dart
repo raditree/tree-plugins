@@ -1271,7 +1271,14 @@ class _MessageListViewState extends State<_MessageListView> {
     final GlobalKey key = _itemKeys.putIfAbsent(message.id, GlobalKey.new);
     final bool highlighted = _highlightedId == message.id;
     if (!highlighted) {
-      return KeyedSubtree(key: key, child: child);
+      return KeyedSubtree(
+        key: key,
+        // 测试与标尺校准用：按消息 id 取"这一行的真实高度"（含行间留白）
+        child: KeyedSubtree(
+          key: ValueKey<String>('message-row-${message.id}'),
+          child: child,
+        ),
+      );
     }
     final ColorScheme cs = Theme.of(context).colorScheme;
     return Container(

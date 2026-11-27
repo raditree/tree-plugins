@@ -47,8 +47,8 @@ class _HookNoticeCardState extends State<HookNoticeCard> {
 
   /// 等宽正文（命令 / 日志）的样式：与自研 Markdown 的代码块同一口径。
   static const TextStyle _mono = TextStyle(
-    fontSize: 11.5,
-    height: 1.35,
+    fontSize: RowStyle.monoFontSize,
+    height: RowStyle.monoHeight,
     fontFamily: 'Consolas',
     fontFamilyFallback: <String>[
       'Cascadia Mono',
@@ -119,22 +119,24 @@ class _HookNoticeCardState extends State<HookNoticeCard> {
               children: <Widget>[
                 if (notice.command.isNotEmpty) ...<Widget>[
                   _label('命令', cs),
-                  const SizedBox(height: 4),
+                  const SizedBox(height: RowStyle.labelGap),
                   _monoBlock(notice.command, cs),
                 ],
                 if (notice.tail.trim().isNotEmpty) ...<Widget>[
-                  const SizedBox(height: 8),
+                  const SizedBox(height: RowStyle.blockGap),
                   _label('日志尾部', cs),
-                  const SizedBox(height: 4),
+                  const SizedBox(height: RowStyle.labelGap),
                   ConstrainedBox(
-                    constraints: const BoxConstraints(maxHeight: 240),
+                    constraints: const BoxConstraints(
+                      maxHeight: RowStyle.tailMaxHeight,
+                    ),
                     child: SingleChildScrollView(
                       child: _monoBlock(notice.tail, cs),
                     ),
                   ),
                 ],
                 if (notice.taskId.isNotEmpty || notice.logPath.isNotEmpty) ...[
-                  const SizedBox(height: 8),
+                  const SizedBox(height: RowStyle.blockGap),
                   Wrap(
                     spacing: 12,
                     runSpacing: 2,
@@ -213,20 +215,30 @@ class _HookNoticeCardState extends State<HookNoticeCard> {
   Widget _label(String text, ColorScheme cs) => Text(
     text,
     style: TextStyle(
-      fontSize: 11,
+      fontSize: RowStyle.metaFontSize,
+      height: RowStyle.metaHeight,
       fontWeight: FontWeight.w600,
       color: cs.onSurfaceVariant,
     ),
   );
 
-  Widget _meta(String text, ColorScheme cs) =>
-      Text(text, style: TextStyle(fontSize: 11, color: cs.outline));
+  Widget _meta(String text, ColorScheme cs) => Text(
+    text,
+    style: TextStyle(
+      fontSize: RowStyle.metaFontSize,
+      height: RowStyle.metaHeight,
+      color: cs.outline,
+    ),
+  );
 
   /// 浅底等宽块（命令 / 日志）：R-D2 —— 保留浅底 + 等宽，不画边框、不给复制键；
   /// 选中交还给外层（`SelectionArea` + `Text`，不新增 `SelectableText`）。
   Widget _monoBlock(String text, ColorScheme cs) => Container(
     width: double.infinity,
-    padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 6),
+    padding: const EdgeInsets.symmetric(
+      horizontal: RowStyle.monoPadH,
+      vertical: RowStyle.monoPadV,
+    ),
     decoration: BoxDecoration(
       color: cs.surfaceContainerHighest.withValues(alpha: 0.4),
       borderRadius: BorderRadius.circular(AppRadius.sm),

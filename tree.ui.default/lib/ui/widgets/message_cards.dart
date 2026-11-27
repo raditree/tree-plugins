@@ -645,9 +645,23 @@ class _AskQuestionBlockState extends State<_AskQuestionBlock> {
                   const SizedBox(height: 6),
                   Row(
                     children: <Widget>[
-                      FilledButton(
-                        onPressed: _enabled ? _submitAll : null,
-                        child: const Text('提交全部回答'),
+                      // 按钮高度**钉死**：Material 的 FilledButton 自然高度随
+                      // visualDensity / tapTargetSize 变，不钉住标尺只能猜。
+                      SizedBox(
+                        height: RowStyle.submitButtonHeight,
+                        child: FilledButton(
+                          onPressed: _enabled ? _submitAll : null,
+                          style: FilledButton.styleFrom(
+                            minimumSize: const Size(0, RowStyle.submitButtonHeight),
+                            tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                            padding: const EdgeInsets.symmetric(horizontal: 16),
+                            textStyle: const TextStyle(
+                              fontSize: 13,
+                              height: 1.2,
+                            ),
+                          ),
+                          child: const Text('提交全部回答'),
+                        ),
                       ),
                       const SizedBox(width: 10),
                       Text(
@@ -684,7 +698,8 @@ class _AskQuestionBlockState extends State<_AskQuestionBlock> {
           Text(
             title,
             style: TextStyle(
-              fontSize: 12.5,
+              fontSize: RowStyle.rowFontSize,
+              height: RowStyle.rowHeight,
               fontWeight: FontWeight.w600,
               color: cs.primary,
             ),
@@ -692,11 +707,19 @@ class _AskQuestionBlockState extends State<_AskQuestionBlock> {
           if (!message.answered && multi && !_expanded) ...<Widget>[
             Text(
               ' · ',
-              style: TextStyle(fontSize: 12.5, color: cs.outline),
+              style: TextStyle(
+                fontSize: RowStyle.rowFontSize,
+                height: RowStyle.rowHeight,
+                color: cs.outline,
+              ),
             ),
             Text(
               '还有 ${_unansweredCount()} 题未作答',
-              style: TextStyle(fontSize: 12, color: cs.onSurfaceVariant),
+              style: TextStyle(
+                fontSize: RowStyle.rowFontSize,
+                height: RowStyle.rowHeight,
+                color: cs.onSurfaceVariant,
+              ),
             ),
           ],
           const Spacer(),
@@ -777,7 +800,8 @@ class _AskQuestionBlockState extends State<_AskQuestionBlock> {
                   '回答：${_answerAt(message, index)}',
                   key: ValueKey<String>('ask-answer-${message.id}-$index'),
                   style: TextStyle(
-                    fontSize: 12.5,
+                    fontSize: RowStyle.rowFontSize,
+                    height: RowStyle.rowHeight,
                     color: cs.onSurfaceVariant,
                   ),
                 ),
@@ -828,8 +852,8 @@ class _AskQuestionBlockState extends State<_AskQuestionBlock> {
           Text(
             picked ? '●' : '○',
             style: TextStyle(
-              fontSize: 11,
-              height: 1.2,
+              fontSize: RowStyle.dotFontSize,
+              height: RowStyle.dotHeight,
               color: picked ? cs.primary : cs.outline,
             ),
           ),
@@ -850,41 +874,51 @@ class _AskQuestionBlockState extends State<_AskQuestionBlock> {
   }
 
   /// 输入行：`输入：` + 无边框输入框（回车 = 提交；单问带发送键）。
+  ///
+  /// **高度钉死**（[RowStyle.inputRowHeight]）：Material 的 `TextField` 自然高度由
+  /// 主题密度 / contentPadding 决定，不钉住标尺就只能猜（实测偏小 10px+）。
   Widget _input(ColorScheme cs, int index, bool multi) {
-    return Row(
-      children: <Widget>[
-        Text(
-          '输入：',
-          style: TextStyle(fontSize: 12.5, color: cs.onSurfaceVariant),
-        ),
-        Expanded(
-          child: TextField(
-            controller: _controllerAt(index),
-            enabled: _enabled,
-            maxLines: 1,
-            style: const TextStyle(fontSize: 13),
-            onChanged: (_) => setState(() {}),
-            onSubmitted: (_) => multi ? _submitAll() : _submitSingle(index),
-            decoration: kBorderlessInput.copyWith(
-              isDense: true,
-              contentPadding: const EdgeInsets.symmetric(vertical: 6),
-              hintText: multi ? '第 ${index + 1} 题的答案…' : '直接输入回答…',
-              hintStyle: TextStyle(fontSize: 12.5, color: cs.outline),
-              suffixIcon: multi
-                  ? null
-                  : IconButton(
-                      onPressed: _enabled ? () => _submitSingle(index) : null,
-                      icon: const Icon(Icons.send, size: 16),
-                      tooltip: '发送',
-                    ),
-              suffixIconConstraints: const BoxConstraints(
-                minWidth: 28,
-                minHeight: 28,
+    return SizedBox(
+      height: RowStyle.inputRowHeight,
+      child: Row(
+        children: <Widget>[
+          Text(
+            '输入：',
+            style: TextStyle(
+              fontSize: RowStyle.rowFontSize,
+              height: RowStyle.rowHeight,
+              color: cs.onSurfaceVariant,
+            ),
+          ),
+          Expanded(
+            child: TextField(
+              controller: _controllerAt(index),
+              enabled: _enabled,
+              maxLines: 1,
+              style: const TextStyle(fontSize: 13, height: 1.3),
+              onChanged: (_) => setState(() {}),
+              onSubmitted: (_) => multi ? _submitAll() : _submitSingle(index),
+              decoration: kBorderlessInput.copyWith(
+                isDense: true,
+                contentPadding: EdgeInsets.zero,
+                hintText: multi ? '第 ${index + 1} 题的答案…' : '直接输入回答…',
+                hintStyle: TextStyle(fontSize: 12.5, color: cs.outline),
+                suffixIcon: multi
+                    ? null
+                    : IconButton(
+                        onPressed: _enabled ? () => _submitSingle(index) : null,
+                        icon: const Icon(Icons.send, size: 16),
+                        tooltip: '发送',
+                      ),
+                suffixIconConstraints: const BoxConstraints(
+                  minWidth: 28,
+                  minHeight: 24,
+                ),
               ),
             ),
           ),
-        ),
-      ],
+        ],
+      ),
     );
   }
 

@@ -51,12 +51,18 @@ abstract final class RowStyle {
 
   // ── 元信息 / 等宽块 ──
   static const double metaFontSize = 11;
+  static const double metaHeight = 1.3;
   static const double monoFontSize = 11.5;
   static const double monoHeight = 1.35;
 
   /// 等宽块的内边距（浅底）。
   static const double monoPadH = 8;
   static const double monoPadV = 6;
+
+  /// 系统提示子块之间的间距 / 标签与正文的间距 / 日志尾部限高。
+  static const double blockGap = 8;
+  static const double labelGap = 4;
+  static const double tailMaxHeight = 240;
 
   // ── 提问块 ──
   static const double questionFontSize = 13.5;
@@ -70,11 +76,19 @@ abstract final class RowStyle {
   /// 选项行的纵向内边距（[TimelineRow] 的 padding）。
   static const double optionPadV = 1;
 
+  /// 选项圆点的字号 / 行高。
+  static const double dotFontSize = 11;
+  static const double dotHeight = 1.2;
+
   /// 单行输入框的高度（`TextField` dense + 上下 6 的 contentPadding）。
-  static const double inputRowHeight = 30;
+  static const double inputRowHeight = 32;
 
   /// 「提交全部回答」那一行的高度（`FilledButton` 的 Material3 最小高度 + 上方 6 留白）。
-  static const double submitRowHeight = 46;
+  /// 提交按钮本体高度（FilledButton.styleFrom(minimumSize:) 钉死）
+  static const double submitButtonHeight = 38;
+
+  /// 提交行总高（上方 6 留白 + 按钮）。
+  static const double submitRowHeight = 6 + submitButtonHeight;
 
   // ── 行间留白（列表里每条消息底部的 Padding(bottom:)） ──
   static const double gapTool = 4;
@@ -175,19 +189,44 @@ abstract final class RowMetrics {
   }) {
     final double head = timelineRowHeight();
     if (!expanded) return head;
-    // 展开：一行「命令」标签 + 一块等宽正文（等宽块不折行 ⇒ 行数 × 行高）
-    final int lines = math.max(1, content.split('\n').length);
+    // 展开态与 HookNoticeCard 的子块**逐行对齐**（顺序、间距、限高都取自 RowStyle）
+    final double label = lineHeight(
+      const TextStyle(
+        fontSize: RowStyle.metaFontSize,
+        height: RowStyle.metaHeight,
+      ),
+    );
     final double monoLine = lineHeight(
       const TextStyle(
         fontSize: RowStyle.monoFontSize,
         height: RowStyle.monoHeight,
       ),
     );
-    final double block = RowStyle.monoPadV * 2 + lines * monoLine;
-    final double label = lineHeight(
-      const TextStyle(fontSize: RowStyle.metaFontSize, height: 1.3),
-    );
-    return head + label + 4 + block + 8;
+    double total = head;
+    final List<String> lines = content.split('\n');
+    // 日志尾部 = `--- 日志尾部 ---` 标记之后的那些行（标记行本身不渲染）
+    int tailLines = 0;
+    for (int i = 0; i < lines.length; i++) {
+      final String line = lines[i].trim();
+      if (line.startsWith('---') && line.contains('日志尾部')) {
+        tailLines = lines.length - i - 1;
+        break;
+      }
+    }
+    // 命令块（收起态只剩一行头，展开后是「命令」标签 + 单行命令）
+    total += label + RowStyle.labelGap + (RowStyle.monoPadV * 2 + monoLine);
+    if (tailLines > 0) {
+      final double tail = RowStyle.monoPadV * 2 + tailLines * monoLine;
+      total += RowStyle.blockGap +
+          label +
+          RowStyle.labelGap +
+          math.min(tail, RowStyle.tailMaxHeight);
+    }
+    // task_id / 日志路径那一行 meta
+    if (content.contains('task_id:') || content.contains('日志文件：')) {
+      total += RowStyle.blockGap + label;
+    }
+    return total;
   }
 
   /// 提问块：收起 = 一行头；展开 = 头 + 每题（题行 + 选项 + 输入）+ 提交行。
@@ -199,42 +238,48 @@ abstract final class RowMetrics {
     final double head = timelineRowHeight();
     if (!expanded) return head;
     final bool multi = message.hasMultipleQuestions;
-    final double inner = math.max(0, width - 20);
+    final double inner = math.max(0, width - 20); // 时间线缩进
+    const TextStyle questionStyle = TextStyle(
+      fontSize: RowStyle.questionFontSize,
+      height: RowStyle.questionHeight,
+    );
+    const TextStyle optionStyle = TextStyle(
+      fontSize: RowStyle.optionFontSize,
+      height: RowStyle.optionHeight,
+    );
+    const TextStyle answerStyle = TextStyle(
+      fontSize: RowStyle.rowFontSize,
+      height: RowStyle.rowHeight,
+    );
+    final double markerLine = RowStyle.markerFontSize * RowStyle.markerHeight;
+    final double dotLine = RowStyle.dotFontSize * RowStyle.dotHeight;
     double total = head;
     for (int i = 0; i < message.questions.length; i++) {
       final AskQuestionItem item = message.questions[i];
       if (i > 0) total += RowStyle.questionGap;
       final String label =
           multi ? '${i + 1}. ${item.question}' : item.question;
-      total += textHeight(
-        label,
-        const TextStyle(
-          fontSize: RowStyle.questionFontSize,
-          height: RowStyle.questionHeight,
-        ),
-        inner,
-      );
-      if (!message.answered) {
-        for (final String option in item.options) {
-          total += RowStyle.optionPadV * 2 +
-              textHeight(
-                option,
-                const TextStyle(
-                  fontSize: RowStyle.optionFontSize,
-                  height: RowStyle.optionHeight,
-                ),
-                math.max(0, inner - 18),
-              );
-        }
-        if (item.options.isNotEmpty) total += 2;
-        total += RowStyle.inputRowHeight;
-      } else {
-        total += textHeight(
-          '回答：',
-          const TextStyle(fontSize: 12.5, height: 1.35),
-          inner,
-        );
+      // 题行：TimelineRow（上下各 rowPadV）+ Row(题面 / 行尾标记) 取高者
+      total += RowStyle.rowPadV * 2 +
+          math.max(
+            textHeight(label, questionStyle, math.max(0, inner - 20)),
+            markerLine,
+          );
+      if (message.answered) {
+        // 答案行：Padding(top: 2) + 一行文字
+        total += 2 + textHeight('回答：XX', answerStyle, inner);
+        continue;
       }
+      for (final String option in item.options) {
+        // 选项行：TimelineRow（上下各 optionPadV）+ Row(圆点 / 选项文字) 取高者
+        total += RowStyle.optionPadV * 2 +
+            math.max(
+              dotLine,
+              textHeight(option, optionStyle, math.max(0, inner - 18)),
+            );
+      }
+      if (item.options.isNotEmpty) total += 2; // SizedBox(height: 2)
+      total += RowStyle.inputRowHeight;
     }
     if (multi && !message.answered) total += RowStyle.submitRowHeight;
     return total;
