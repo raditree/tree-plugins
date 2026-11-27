@@ -1301,6 +1301,23 @@ class _MessagePanelState extends State<MessagePanel> {
                 sessionId == _currentSessionId &&
                 anchorMessages.isNotEmpty) {
               setState(() {
+                // 整窗换掉会带走"比这一页**更新**、而这一页里没有"的行：它们可能
+                // 已经收尾（`msg_end` 已封口 / `tool_end` 已结束）因而不算"在途"，
+                // 但仍是用户眼前这一段内容——重锚一页就把它们抹掉是丢内容
+                // （RENDER M1 的行高变化把这条路径踩出来了：正文封口 + 工具结束
+                //  之后紧接着一次前瞻补页，两条收尾帧刚落地的行整段消失）。
+                final int pageNewest =
+                    anchorPage.offset + anchorMessages.length - 1;
+                final Set<String> inPage = <String>{
+                  for (final ChatMessage m in anchorMessages) m.id,
+                };
+                // 旧 → 新（`appendTail` 往最新端插，按这个顺序接回去才是原序）
+                final List<ChatMessage> newerRows = <ChatMessage>[
+                  for (int i = _feed.rows.length - 1; i >= 0; i--)
+                    if (_feed.rows[i].globalIndex > pageNewest &&
+                        !inPage.contains(_feed.rows[i].message.id))
+                      _feed.rows[i].message,
+                ];
                 // resetAround 整窗作废：先把还没封口的在途段摘存，装完页再接回
                 // （与 _clearWindow/_applyTailPage 同一口径，否则正在流式的
                 //  思考/正文/工具卡会被这份"保位"页顶掉）。
@@ -1314,6 +1331,10 @@ class _MessagePanelState extends State<MessagePanel> {
                   anchorMessages.map((ChatMessage m) => m.id),
                 );
                 _restoreInFlight(_windowKey);
+                for (final ChatMessage m in newerRows) {
+                  if (_feed.containsId(m.id)) continue;
+                  _feed.appendTail(m);
+                }
                 _bottomJump = false;
                 _scrollRevision++;
                 _scrollToMessageId = oldestId;

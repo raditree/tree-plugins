@@ -337,66 +337,56 @@ class _MessageBubbleState extends State<_MessageBubble>
     final ChatMessage message = widget.message;
     final bool isUser = message.isUser;
     final ThemeData theme = Theme.of(context);
-    final cs = theme.colorScheme;
-    // 用户气泡改中性块（用户 2026-11-08：消息流一起中性化，绿色只留标志性位置）；
-    // 深浅各一档底色，配 1px 中性边框，不再用主色满色底。
+    // 用户消息保留一档**轻量底色**（R-D2：与 agent 区分），但不再有描边与投影；
+    // agent 消息是纯文本——没有卡片底、没有边框、没有内边距，一整轮任务读下来
+    // 像一条时间线（用户 2026-11-26 拍板取消内容卡片，见 `docs/message-render-plan.md`）。
     final Color userBubbleColor = theme.brightness == Brightness.dark
         ? AppTheme.userBubbleDark
         : AppTheme.userBubbleLight;
+    final Widget content = Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      mainAxisSize: MainAxisSize.min,
+      children: <Widget>[
+        if (message.attachments != null &&
+            message.attachments!.isNotEmpty) ...<Widget>[
+          _buildAttachments(),
+          const SizedBox(height: 6),
+        ],
+        _buildContent(message, isUser),
+        if (isUser) ...<Widget>[
+          const SizedBox(height: 4),
+          _buildTime(message),
+        ],
+        // 复制键落在正文**下方**的动作行里（不再浮在右上角压字）
+        if (!isUser) _buildActionRow(message),
+      ],
+    );
+
+    if (!isUser) {
+      // agent 消息：铺满可用宽度，鼠标悬停只为"复制"键（动作行恒定占位）
+      return MouseRegion(
+        onEnter: (_) => _setHover(true),
+        onExit: (_) => _setHover(false),
+        child: content,
+      );
+    }
+
     return LayoutBuilder(
       builder: (BuildContext context, BoxConstraints constraints) {
         // 气泡最大宽度：只留一小段内边距，不再按 70% 压缩。
         // 中栏被拖窄时（最小 360px）70% 只剩下 ~250px，右侧会空出一大块；
-        // 留 7% 既能撑满可用宽度，又让左右气泡的对齐关系看得出来。
-        final double maxBubbleWidth = constraints.maxWidth * 0.93;
+        // 留 7% 既能撑满可用宽度，又让左右的对齐关系看得出来。
         return Align(
-          alignment: isUser ? Alignment.centerRight : Alignment.centerLeft,
+          alignment: Alignment.centerRight,
           child: ConstrainedBox(
-            constraints: BoxConstraints(
-              maxWidth: maxBubbleWidth,
-              // 模型卡片铺满可用宽度（现代聊天里 assistant 是一整块），
-              // 用户气泡仍按内容收缩、靠右对齐。
-              minWidth: isUser ? 0 : maxBubbleWidth,
-            ),
-            // 悬停范围 = 整张卡片（正文 + 底部动作行）：动作行落在卡片**内部**，
-            // 鼠标从正文挪到「复制」键上的这一段不能判成"离开"，否则键刚出现就消失。
-            child: MouseRegion(
-              onEnter: (_) => _setHover(true),
-              onExit: (_) => _setHover(false),
-              child: Container(
-                padding: isUser
-                    ? const EdgeInsets.symmetric(horizontal: 14, vertical: 10)
-                    : const EdgeInsets.fromLTRB(16, 13, 16, 8),
-                decoration: BoxDecoration(
-                  // 用户气泡：中性抬起底；模型卡片：surface 卡片 + 1px 中性描边。
-                  color: isUser ? userBubbleColor : cs.surface,
-                  borderRadius: isUser
-                      ? _userBubbleRadius
-                      : BorderRadius.circular(_radius),
-                  border: Border.all(color: theme.dividerColor),
-                  // 模型卡片再加一层极浅投影：把卡片从窗口底色上抬起来，
-                  // 不再是一块平铺的灰块（深色黑柔光，浅色压到 5%）。
-                  boxShadow: isUser ? null : _cardShadow(theme),
-                ),
-                child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  mainAxisSize: MainAxisSize.min,
-                  children: <Widget>[
-                    if (message.attachments != null &&
-                        message.attachments!.isNotEmpty) ...<Widget>[
-                      _buildAttachments(),
-                      const SizedBox(height: 6),
-                    ],
-                    _buildContent(message, isUser),
-                    if (isUser) ...<Widget>[
-                      const SizedBox(height: 4),
-                      _buildTime(message),
-                    ],
-                    // 复制键落在正文**下方**的动作行里（不再浮在右上角压字）
-                    if (!isUser) _buildActionRow(message),
-                  ],
-                ),
+            constraints: BoxConstraints(maxWidth: constraints.maxWidth * 0.93),
+            child: Container(
+              padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
+              decoration: BoxDecoration(
+                color: userBubbleColor,
+                borderRadius: _userBubbleRadius,
               ),
+              child: content,
             ),
           ),
         );
@@ -406,8 +396,6 @@ class _MessageBubbleState extends State<_MessageBubble>
 
   /// 构建消息内容（流式时追加闪烁光标）
   Widget _buildContent(ChatMessage message, bool isUser) {
-    // 用户气泡已是中性底（用户 2026-11-08：消息流去绿），文字用正文色；
-    // 模型消息同样用正文色，两者靠气泡 / 卡片区分角色，不再靠主色。
     final Color textColor = Theme.of(context).colorScheme.onSurface;
     final String text = message.content;
     // 流式：只画「已揭示」的那一截，没揭示到的部分在账上等着逐帧放出来
@@ -425,6 +413,8 @@ class _MessageBubbleState extends State<_MessageBubble>
         ),
       );
     }
+    // **流式期间不排 markdown**：增量帧每帧都来，解析+重排版会被钉在到达帧率上
+    // （计划 §4.4：尾块增量留给封口后的定稿渲染）。这里只做逐字揭示的纯文本。
     if (message.isStreaming) {
       return RichText(
         text: TextSpan(
@@ -445,20 +435,18 @@ class _MessageBubbleState extends State<_MessageBubble>
         ),
       );
     }
-    // 用户消息保持纯文本（可选中复制）
-    if (isUser) {
-      return SelectableText(
-        text,
-        style: TextStyle(color: textColor, fontSize: 14, height: 1.4),
-      );
-    }
-    // agent 消息渲染 markdown（模型输出默认 markdown 格式）
-    // - 选择由 MarkdownView 外层的 SelectionArea 负责：**一条消息是一个选区**，
-    //   段落 / 标题 / 代码块 / 表格一次拖到底都能选中（老实现是每块一个
-    //   SelectableText，跨块拖选会在块边界断掉——用户 2026-11-21：
-    //   「同一个 markdown 渲染块被割裂开了」）
-    // - hover 显示「复制」键（整条原文一次复制，见底部动作行）
-    return _buildMarkdownContent(message, textColor);
+    // 定稿正文：自研 Markdown（用户消息同样过一遍——粘贴进来的列表 / 代码也排得开）。
+    // 选区分层：`MarkdownText` 自己包一层 [SelectionArea] ⇒ **一条消息是一个连续
+    // 选区**，段落 / 标题 / 代码块一次拖到底都能选中（不再每块一个 SelectableText）。
+    return MarkdownText(
+      data: text,
+      fontSize: 14,
+      // 正文口径沿用消息流既有基线（w500 / 1.55）：它已被「滚动不跳」的
+      // 极端用例按像素钉住，改字高会动到窗口化懒加载的补偿基线。
+      height: isUser ? 1.45 : 1.55,
+      weight: isUser ? null : FontWeight.w500,
+      color: textColor,
+    );
   }
 
   /// 悬停态：只在真的变了才 setState（鼠标进出很密，整条气泡跟着重建不划算）
@@ -469,35 +457,7 @@ class _MessageBubbleState extends State<_MessageBubble>
     });
   }
 
-  /// 构建 agent 消息的 markdown 内容
-  ///
-  /// 排版与代码块口径统一在 [MarkdownView]：标题层级、表格、引用、代码块
-  /// 语言条 / 复制键 / 着色，以及正文里的工作区路径可点击；`selectable` 默认开着
-  /// ⇒ 整条消息是一个连续选区（跨段落、跨代码块都能一次拖选）。
-  Widget _buildMarkdownContent(ChatMessage message, Color textColor) {
-    return MarkdownView(
-      data: message.content,
-      textColor: textColor,
-      // 正文口径沿用消息流既有基线（w500 / 1.55）：它已被「滚动不跳」的
-      // 极端用例按像素钉住，改字高会动到窗口化懒加载的补偿基线。
-      bodyHeight: 1.55,
-      bodyWeight: FontWeight.w500,
-    );
-  }
-
-  /// 模型卡片的极浅投影：把卡片从窗口底色上抬起来（比加深描边更像"浮一层"）
-  static List<BoxShadow> _cardShadow(ThemeData theme) {
-    final bool dark = theme.brightness == Brightness.dark;
-    return <BoxShadow>[
-      BoxShadow(
-        color: Colors.black.withValues(alpha: dark ? 0.20 : 0.05),
-        blurRadius: 14,
-        offset: const Offset(0, 2),
-      ),
-    ];
-  }
-
-  /// 卡片底部动作行（只有 agent 消息有）
+  /// 动作行（只有 agent 消息有）
   ///
   /// 为什么**恒定占位、只在悬停时填入**：复制键原来浮在正文右上角
   /// （`Positioned(top: -8, right: -8)`），一出现就压住第一行字，还是块不透明的

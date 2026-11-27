@@ -11,9 +11,9 @@ import '../app_theme.dart';
 import '../models/message.dart';
 import '../scroll_damping_service.dart';
 import '../services/message_feed.dart';
+import '../text/markdown/render.dart';
 import 'collapsed_run_row.dart';
 import 'hook_notice_card.dart';
-import 'markdown_view.dart';
 import 'message_scrollbar.dart';
 import 'thinking_card.dart';
 import 'tool_call_card.dart';
@@ -1129,7 +1129,10 @@ class _MessageListViewState extends State<_MessageListView> {
       return const SizedBox.shrink();
     }
     final Widget card = _buildMessageCard(context, local, message);
-    if (run == null || (!run.collapsed && local != run.tail)) return card;
+    if (run == null) return card;
+    // 展开态里组员挂一条时间线竖线（`│ read docs/x.md >`）：M1 只做视觉缩进，
+    // 展开/收起的锚点补偿与旧口径完全一致（`_armAnchor` 量的是组尾更旧侧那一行）。
+    if (!run.collapsed && local != run.tail) return _timelineIndent(card);
     // 控制条在前、组尾的卡片在后 ⇒ 屏上顺序「控制条 → 组尾卡片 → … → 组首卡片」，
     // 展开的高度增量全在控制条**下方**（上方零位移由 `_armAnchor` 保）。
     return Column(
@@ -1146,8 +1149,21 @@ class _MessageListViewState extends State<_MessageListView> {
             onTap: () => _toggleRun(run),
           ),
         ),
-        if (!run.collapsed) card,
+        if (!run.collapsed) _timelineIndent(card),
       ],
+    );
+  }
+
+  /// 折叠组展开后的组员行：左侧一条竖线 + 缩进（视觉时间线，不是 markdown 引用）。
+  Widget _timelineIndent(Widget child) {
+    final ColorScheme cs = Theme.of(context).colorScheme;
+    return Container(
+      margin: const EdgeInsets.only(left: 9),
+      padding: const EdgeInsets.only(left: 11),
+      decoration: BoxDecoration(
+        border: Border(left: BorderSide(color: cs.outlineVariant, width: 1)),
+      ),
+      child: child,
     );
   }
 

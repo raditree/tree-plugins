@@ -158,7 +158,7 @@ void main() {
     );
     expect(collapseRow, findsOneWidget);
     expect(
-      find.textContaining('折叠 8 次工具调用（读取×3 · 搜索×2 · 编辑×2 · 运行命令×1）· 含 1 段思考，点击展开 ›'),
+      find.text('读取×3 · 搜索×2 · 编辑×2 · 运行命令×1 · 思考×1'),
       findsOneWidget,
     );
 
@@ -203,7 +203,7 @@ void main() {
         reason: '组上方第 $i 行位移了：上方必须零位移',
       );
     }
-    expect(find.textContaining('点击收起 ›'), findsOneWidget);
+    expect(find.text('V'), findsOneWidget);
 
     // ③ 收起：所有行回到展开前的位置（同一段内容零漂移）
     await tester.tap(collapseRow);
@@ -220,7 +220,7 @@ void main() {
       lessThan(0.01),
       reason: '收起后控制条也要回到原位',
     );
-    expect(find.textContaining('折叠 8 次工具调用'), findsOneWidget);
+    expect(find.textContaining('读取×3'), findsOneWidget);
   });
 
   testWidgets('内容不足一屏：第一条消息钉在顶部、往下一条条长', (
@@ -290,7 +290,7 @@ void main() {
     await tester.pump();
     await tester.pump(const Duration(milliseconds: 50));
     expect(find.byType(CollapsedRunRow), findsOneWidget);
-    expect(find.textContaining('折叠 1 次工具调用（读取×1）'), findsOneWidget);
+    expect(find.text('读取×1'), findsOneWidget);
   });
 
   testWidgets('纯思考组也折叠（「折叠 m 段思考」）', (WidgetTester tester) async {
@@ -302,7 +302,7 @@ void main() {
     ];
     await tester.pumpWidget(_app(slots));
     await tester.pumpAndSettle();
-    expect(find.textContaining('折叠 2 段思考，点击展开 ›'), findsOneWidget);
+    expect(find.text('思考×2'), findsOneWidget);
 
     await tester.tap(find.byKey(const ValueKey<String>('collapsed-run-m2')));
     await tester.pumpAndSettle();
@@ -361,7 +361,7 @@ void main() {
       ),
     );
     await tester.pumpAndSettle();
-    expect(find.textContaining('点击收起'), findsOneWidget,
+    expect(find.text('V'), findsOneWidget,
         reason: '组首换人不能把展开组判成折叠（否则内容瞬间塌回一行）');
     expect(reported, <MessageRange>[const MessageRange(0, 5)],
         reason: '区间要跟着往左长');
@@ -400,23 +400,23 @@ void main() {
 
     await tester.tap(find.byKey(const ValueKey<String>('collapsed-run-m1')));
     await tester.pumpAndSettle();
-    expect(find.textContaining('点击收起 ›'), findsOneWidget);
+    expect(find.text('V'), findsOneWidget);
 
     // 点开第二组：两个同时展开（用户 2026-11-22：一个不够）
     await tester.tap(find.byKey(const ValueKey<String>('collapsed-run-m3')));
     await tester.pumpAndSettle();
-    expect(find.textContaining('点击收起 ›'), findsNWidgets(2));
+    expect(find.text('V'), findsNWidgets(2));
 
     // 点开第三组：上限两个 ⇒ 最早展开的 m1 自动收起
     await tester.tap(find.byKey(const ValueKey<String>('collapsed-run-m5')));
     await tester.pumpAndSettle();
-    expect(find.textContaining('点击收起 ›'), findsNWidgets(2));
+    expect(find.text('V'), findsNWidgets(2));
     expect(
       find.byKey(const ValueKey<String>('collapsed-run-m1')),
       findsOneWidget,
       reason: 'm1 控制条还在，但文案已回到「点击展开」',
     );
-    expect(find.textContaining('折叠 1 次工具调用'), findsOneWidget);
+    expect(find.text('读取×1'), findsOneWidget);
   });
 
   testWidgets('agent 工作期间底部 5 张工具/思考卡片豁免折叠', (
@@ -431,12 +431,12 @@ void main() {
     await tester.pumpAndSettle();
     // 不工作时：8 张全部进折叠组
     expect(find.byType(CollapsedRunRow), findsOneWidget);
-    expect(find.textContaining('折叠 8 次工具调用'), findsOneWidget);
+    expect(find.text('读取×8'), findsOneWidget);
 
     // 工作中：底部 5 张摊开，剩 3 张折叠
     await tester.pumpWidget(_app(slots, working: true, revision: 2));
     await tester.pumpAndSettle();
-    expect(find.textContaining('折叠 3 次工具调用'), findsOneWidget);
+    expect(find.text('读取×3'), findsOneWidget);
     expect(find.byType(ToolCallCard), findsNWidgets(5));
   });
 }

@@ -1,8 +1,8 @@
 import 'package:flutter/material.dart';
-import 'package:flutter_markdown_plus/flutter_markdown_plus.dart';
 import 'package:flutter_test/flutter_test.dart';
 
 import 'package:tree_ui_default/ui/models/message.dart';
+import 'package:tree_ui_default/ui/text/markdown/render.dart';
 import 'package:tree_ui_default/ui/widgets/thinking_card.dart';
 
 /// 巨型 thinking 的每帧成本封顶测试（分块增量渲染）
@@ -10,7 +10,7 @@ import 'package:tree_ui_default/ui/widgets/thinking_card.dart';
 /// thinking 单段可到 10 万+ 字（实测 102,871），而它不走气泡路径：
 /// 消息流里是一行 ThinkingCard、右栏是 ThinkingDetail。旧实现每来一截增量：
 /// - thinkingSummary 对全文 split + 两遍正则（摘要只显示前 40 字）；
-/// - ThinkingDetail 的 MarkdownBody 拿全量文本做全文重解析 + 重排版。
+/// - ThinkingDetail 的 MarkdownText 拿全量文本做全文重解析 + 重排版。
 /// 现在：摘要只扫头部窗口；详情全量在场，但按 ~6000 字定居成缓存块，
 /// 只有尾块每帧重画。这里钉住窗口口径、定居不变量与「历史一个字不丢」。
 void main() {
@@ -80,8 +80,8 @@ void main() {
     }
 
     List<String> bodies(WidgetTester tester) => tester
-        .widgetList<MarkdownBody>(find.byType(MarkdownBody))
-        .map((MarkdownBody b) => b.data)
+        .widgetList<MarkdownText>(find.byType(MarkdownText))
+        .map((MarkdownText b) => b.data)
         .toList();
 
     ChatMessage thinking(
@@ -155,14 +155,14 @@ void main() {
         streaming: true,
       );
       await pumpDetail(tester, m);
-      final List<MarkdownBody> first = tester
-          .widgetList<MarkdownBody>(find.byType(MarkdownBody))
+      final List<MarkdownText> first = tester
+          .widgetList<MarkdownText>(find.byType(MarkdownText))
           .toList();
       expect(first.length, greaterThan(1));
       m.content += '\n${'x' * ThinkingDetail.blockChars}';
       await pumpDetail(tester, m);
-      final List<MarkdownBody> second = tester
-          .widgetList<MarkdownBody>(find.byType(MarkdownBody))
+      final List<MarkdownText> second = tester
+          .widgetList<MarkdownText>(find.byType(MarkdownText))
           .toList();
       // 前 n-1 块实例同一（Flutter 对同实例短路 ⇒ 零重解析零重排版）；
       // 最后一块可能因「尾块转正」换实例，不在比较口径内。
@@ -224,8 +224,8 @@ void main() {
       m.content += '\n最后一小截';
       m.isStreaming = false;
       await pumpDetail(tester, m);
-      final List<MarkdownBody> sealed = tester
-          .widgetList<MarkdownBody>(find.byType(MarkdownBody))
+      final List<MarkdownText> sealed = tester
+          .widgetList<MarkdownText>(find.byType(MarkdownText))
           .toList();
       expect(
         find.text('思考中…（内容还在追加）'),
@@ -233,15 +233,15 @@ void main() {
         reason: '封口即撤流式横幅',
       );
       await pumpDetail(tester, m);
-      final List<MarkdownBody> again = tester
-          .widgetList<MarkdownBody>(find.byType(MarkdownBody))
+      final List<MarkdownText> again = tester
+          .widgetList<MarkdownText>(find.byType(MarkdownText))
           .toList();
       expect(again.length, sealed.length);
       for (int i = 0; i < again.length; i++) {
         expect(identical(again[i], sealed[i]), isTrue, reason: '第 $i 块被重画了');
       }
       expect(
-        again.map((MarkdownBody b) => b.data).join(''),
+        again.map((MarkdownText b) => b.data).join(''),
         m.content,
         reason: '全量内容都在，历史可读',
       );

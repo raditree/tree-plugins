@@ -3,25 +3,23 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 
-import 'package:tree_ui_default/ui/app_radius.dart';
 import 'package:tree_ui_default/ui/app_theme.dart';
 import 'package:tree_ui_default/ui/models/message.dart';
-import 'package:tree_ui_default/ui/widgets/markdown_view.dart';
+import 'package:tree_ui_default/ui/text/markdown/render.dart';
 import 'package:tree_ui_default/ui/widgets/message_list.dart';
 
 import 'support/message_feed_test_utils.dart';
 
-/// 消息气泡的现代外观口径（用户 2026-11-21 的截图「这个看上去好老啊」）：
-/// 复制键浮在正文右上角、把第一行字压掉，选区又是一整块不透明的高饱和青。
+/// 消息的"轻交互"口径（RENDER M1 之后：纯文本 + 悬停才出现的动作键）。
 ///
-/// 这里锁住四件事：
+/// 这里锁三件事：
 /// 1. 复制键在正文**下方**的动作行里，不与任何正文重叠；
-/// 2. 动作行**恒定占位**：悬停进出、复制反馈都不改气泡高度（消息列表是窗口化
+/// 2. 动作行**恒定占位**：悬停进出、复制反馈都不改这一格的高度（消息列表是窗口化
 ///    懒加载的，一格高度变化会牵动滚动补偿）；
-/// 3. 用户气泡右下角收一档（聊天气泡的收角），模型卡片带一层极浅投影；
-/// 4. 文字选区是**半透明**的主题色薄涂（不吃掉正文，见 theme_neutral_test）。
+/// 3. 流式输出期间不给复制入口。
+///
+/// 卡片底 / 投影 / 描边随"取消卡片"一起没了，形状口径见 `message_render_test.dart`。
 void main() {
-  const Color accent = Color(0xFF00FF8C);
   const String longContent =
       '审完了。后端 / 前端 / 门禁都绿（1031 / 110 / compileall / vue-tsc / build），'
       'L1/L2/L8/L9 的代码、文档、测试都能对得上。\n\n'
@@ -49,7 +47,7 @@ void main() {
   }
 
   Widget listOf(List<ChatMessage> messages) => MaterialApp(
-        theme: AppTheme.light(accent),
+        theme: AppTheme.light(const Color(0xFF00FF8C)),
         home: Scaffold(body: MessageList(feed: feedOf(messages), revision: 0)),
       );
 
@@ -61,26 +59,10 @@ void main() {
         isStreaming: streaming,
       );
 
-  ChatMessage userMsg(String content) => ChatMessage(
-        id: 'u1',
-        role: 'user',
-        content: content,
-        timestamp: DateTime(2026, 11, 21, 14, 30),
-      );
+  /// 正文（agent 消息现在的渲染体）
+  Finder bodyFinder() => find.byType(MarkdownText).first;
 
-  /// 模型卡片 = 唯一带投影的 Container（投影是这一版给卡片加的"抬一层"）；
-  /// 不用"MarkdownView 的祖先"——流式那一格不画 markdown（见 _buildContent）。
-  Finder cardFinder() => find
-      .byWidgetPredicate((Widget w) =>
-          w is Container &&
-          w.decoration is BoxDecoration &&
-          ((w.decoration! as BoxDecoration).boxShadow?.isNotEmpty ?? false))
-      .first;
-
-  BoxDecoration cardDecoration(WidgetTester tester) =>
-      tester.widget<Container>(cardFinder()).decoration! as BoxDecoration;
-
-  /// 鼠标悬停到目标组件上（桌面平台才有 hover）
+  /// 悬停：桌面平台才有 hover
   Future<TestGesture> hoverOn(WidgetTester tester, Finder target) async {
     final TestGesture g =
         await tester.createGesture(kind: PointerDeviceKind.mouse);
@@ -95,10 +77,10 @@ void main() {
     await tester.pumpWidget(listOf(<ChatMessage>[agentMsg(longContent)]));
     await tester.pumpAndSettle();
 
-    final TestGesture g = await hoverOn(tester, cardFinder());
+    final TestGesture g = await hoverOn(tester, bodyFinder());
     expect(find.text('复制'), findsOneWidget, reason: '悬停后键才出现');
 
-    final Rect body = tester.getRect(find.byType(MarkdownView).first);
+    final Rect body = tester.getRect(bodyFinder());
     final Rect chip = tester.getRect(find.text('复制'));
     expect(
       chip.top,
@@ -111,19 +93,21 @@ void main() {
     await tester.pumpAndSettle();
   });
 
-  testWidgets('动作行恒定占位：悬停进出、复制反馈都不改气泡高度',
+  testWidgets('动作行恒定占位：悬停进出、复制反馈都不改这条消息的高度',
       (WidgetTester tester) async {
     installClipboardMock(tester);
     await tester.pumpWidget(listOf(<ChatMessage>[agentMsg(longContent)]));
     await tester.pumpAndSettle();
 
-    final double idle = tester.getSize(cardFinder()).height;
+    // 反向列表里条目贴底布局：消息长高会让正文顶边往上移，所以正文顶边就是
+    // 这条消息高度的探针（不需要再靠"卡片容器"取尺寸）。
+    final double idle = tester.getTopLeft(bodyFinder()).dy;
 
-    final TestGesture g = await hoverOn(tester, cardFinder());
+    final TestGesture g = await hoverOn(tester, bodyFinder());
     expect(
-      tester.getSize(cardFinder()).height,
+      tester.getTopLeft(bodyFinder()).dy,
       idle,
-      reason: '悬停让气泡长高了 ⇒ 消息流会跟着跳（动作行必须常驻占位）',
+      reason: '悬停让消息长高了 ⇒ 消息流会跟着跳（动作行必须常驻占位）',
     );
 
     await tester.tap(find.text('复制'));
@@ -131,7 +115,7 @@ void main() {
     expect(clipboardText, longContent, reason: '复制的是整条 markdown 原文');
     expect(find.text('已复制'), findsOneWidget, reason: '反馈就在键上（不弹 SnackBar）');
     expect(
-      tester.getSize(cardFinder()).height,
+      tester.getTopLeft(bodyFinder()).dy,
       idle,
       reason: '「复制」→「已复制」换了图标与字，但行高不能被撑开',
     );
@@ -143,7 +127,7 @@ void main() {
     await g.removePointer();
     await tester.pumpAndSettle();
     expect(
-      tester.getSize(cardFinder()).height,
+      tester.getTopLeft(bodyFinder()).dy,
       idle,
       reason: '移开鼠标又把高度还回去了 ⇒ 进出不对称',
     );
@@ -155,64 +139,18 @@ void main() {
     );
     await tester.pump();
 
-    final double streaming = tester.getSize(cardFinder()).height;
-    final TestGesture g = await hoverOn(tester, cardFinder());
+    // 流式期间正文是逐字揭示的纯文本（不排 markdown），探针取那段 RichText 的顶边
+    final Finder streamingBody = find.byType(RichText).first;
+    final double idle = tester.getTopLeft(streamingBody).dy;
+    final TestGesture g = await hoverOn(tester, streamingBody);
     expect(find.text('复制'), findsNothing, reason: '内容还在变，不给复制入口');
 
     await g.removePointer();
     await tester.pump();
     expect(
-      tester.getSize(cardFinder()).height,
-      streaming,
+      tester.getTopLeft(streamingBody).dy,
+      idle,
       reason: '悬停进出不该改高度（流式封口也一样：行是常驻的）',
-    );
-  });
-
-  testWidgets('卡片有极浅投影；用户气泡右下角收一档（聊天气泡收角）',
-      (WidgetTester tester) async {
-    await tester.pumpWidget(listOf(<ChatMessage>[
-      userMsg('这是我说的'),
-      agentMsg(longContent),
-    ]));
-    await tester.pumpAndSettle();
-
-    final BoxDecoration card = cardDecoration(tester);
-    expect(card.boxShadow, isNotNull, reason: '模型卡片要有一层投影把卡片抬起来');
-    expect(
-      card.boxShadow!.single.blurRadius,
-      greaterThanOrEqualTo(8),
-      reason: '投影太硬就成了假描边',
-    );
-    expect(
-      card.boxShadow!.single.color.a,
-      lessThan(0.2),
-      reason: '浅色下的投影必须是"几乎看不见的一层"，不能糊成黑边',
-    );
-    expect(
-      card.borderRadius,
-      BorderRadius.circular(AppRadius.md),
-      reason: '模型卡片是整块卡片，四角同档',
-    );
-
-    BoxDecoration? userBubble;
-    for (final Container c
-        in tester.widgetList<Container>(find.byType(Container))) {
-      final Decoration? d = c.decoration;
-      if (d is BoxDecoration && d.color == AppTheme.userBubbleLight) {
-        userBubble = d;
-        break;
-      }
-    }
-    expect(userBubble, isNotNull);
-    expect(
-      userBubble!.borderRadius,
-      const BorderRadius.only(
-        topLeft: Radius.circular(AppRadius.md),
-        topRight: Radius.circular(AppRadius.md),
-        bottomLeft: Radius.circular(AppRadius.md),
-        bottomRight: Radius.circular(AppRadius.xs),
-      ),
-      reason: '用户气泡靠右对齐，右下角收一档才像"说话的气泡"',
     );
   });
 }

@@ -3,7 +3,7 @@ import 'package:flutter/material.dart';
 import '../app_radius.dart';
 import '../models/message.dart';
 import '../services/detail_selection.dart';
-import 'markdown_view.dart';
+import '../text/markdown/render.dart';
 
 /// 一次推理的**一行**：图标 + 「思考」 + 首行摘要。
 ///
@@ -124,10 +124,16 @@ class _ThinkingCardState extends State<ThinkingCard> {
                         ),
                       )
                     else
-                      Icon(
-                        Icons.chevron_right,
-                        size: 14,
-                        color: _hover || isSelected ? cs.primary : cs.outline,
+                      // 行尾标记：`>` = 点开进右栏详情（纯文本口径，不用图标箭头）
+                      Text(
+                        '>',
+                        key: ValueKey<String>('thinking-row-marker-${m.id}'),
+                        style: TextStyle(
+                          fontSize: 12,
+                          height: 1.1,
+                          fontWeight: FontWeight.w600,
+                          color: _hover || isSelected ? cs.primary : cs.outline,
+                        ),
                       ),
                   ],
                 ),
@@ -268,11 +274,11 @@ class _ThinkingDetailState extends State<ThinkingDetail> {
     );
   }
 
-  Widget _markdown(String data, ColorScheme cs) => MarkdownView(
+  Widget _markdown(String data, ColorScheme cs) => MarkdownText(
     data: data,
-    bodyFontSize: 13,
-    bodyHeight: 1.6,
-    textColor: cs.onSurfaceVariant,
+    fontSize: 13,
+    height: 1.6,
+    color: cs.onSurfaceVariant,
     compact: true,
   );
 

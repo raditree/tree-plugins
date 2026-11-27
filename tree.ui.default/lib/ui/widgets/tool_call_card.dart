@@ -120,10 +120,17 @@ class _ToolCallCardState extends State<ToolCallCard> {
                         ),
                       )
                     else
-                      Icon(
-                        Icons.chevron_right,
-                        size: 14,
-                        color: _hover || isSelected ? cs.primary : cs.outline,
+                      // 行尾标记：`>` = 点开进右栏详情（与折叠组控制条同一口径，
+                      // 纯文本口径下不再用图标箭头）
+                      Text(
+                        '>',
+                        key: ValueKey<String>('tool-row-marker-${m.id}'),
+                        style: TextStyle(
+                          fontSize: 12,
+                          height: 1.1,
+                          fontWeight: FontWeight.w600,
+                          color: _hover || isSelected ? cs.primary : cs.outline,
+                        ),
                       ),
                   ],
                 ),

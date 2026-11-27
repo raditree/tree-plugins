@@ -16,7 +16,8 @@ import 'io/core_attachment.dart';
 /// 2026-11-21：Markdown 选择改一棵树（SelectionArea）⇒ 升 `1.0.17`。
 /// 2026-11-22：中栏滚动模型重写（反向列表 + 向上分页 + 锚点保持）⇒ 升 `1.0.18`。
 /// 2026-11-23：用量统计切会话/agent 不再消失；LLM 调用记录移入右栏（分页 + 折线图）⇒ 升 `1.0.19`。
-const String kAppVersion = '1.0.19';
+/// 2026-11-26：RENDER M1——取消内容卡片、中栏改纯文本 + 自研 Markdown 引擎 ⇒ 升 `1.0.20`。
+const String kAppVersion = '1.0.20';
 
 /// 应用构建号（pubspec `version:` 的 `+` 后半段，同一处测试钉住）。
 ///

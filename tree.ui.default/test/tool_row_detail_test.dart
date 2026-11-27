@@ -2,12 +2,12 @@ import 'dart:io';
 
 import 'package:flutter/gestures.dart';
 import 'package:flutter/material.dart';
-import 'package:flutter_markdown_plus/flutter_markdown_plus.dart';
 import 'package:flutter_test/flutter_test.dart';
 
 import 'package:tree_ui_default/ui/app_radius.dart';
 import 'package:tree_ui_default/ui/models/message.dart';
 import 'package:tree_ui_default/ui/services/detail_selection.dart';
+import 'package:tree_ui_default/ui/text/markdown/render.dart';
 import 'package:tree_ui_default/ui/widgets/detail_panel.dart';
 import 'package:tree_ui_default/ui/widgets/thinking_card.dart';
 import 'package:tree_ui_default/ui/widgets/tool_call_card.dart';
@@ -459,11 +459,11 @@ void main() {
       await tester.pumpAndSettle();
 
       expect(find.byType(ThinkingDetail), findsOneWidget);
-      // 完整推理走 markdown：断言 MarkdownBody 拿到的原文，而不是屏幕上被
+      // 完整推理走自研 markdown：断言 MarkdownText 拿到的原文，而不是屏幕上被
       // 折行 / 渲染后的碎片
-      final MarkdownBody body = tester.widget<MarkdownBody>(find.descendant(
+      final MarkdownText body = tester.widget<MarkdownText>(find.descendant(
         of: find.byType(ThinkingDetail),
-        matching: find.byType(MarkdownBody),
+        matching: find.byType(MarkdownText),
       ));
       expect(body.data, '第一段理由\n\n第二段理由（完整内容）');
     });

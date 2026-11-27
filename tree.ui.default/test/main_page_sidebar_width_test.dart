@@ -238,11 +238,13 @@ void main() {
 
     expect(tester.takeException(), isNull);
     // 消息列表左右各留 16px 内边距，气泡再取可用宽度的 93%
-    // 用气泡里的正文宽度间接量：气泡宽 = 正文宽 + 左右各 12px 内边距。
+    // 用气泡里的正文宽度间接量：气泡宽 = 正文宽 + 左右各 14px 内边距（RENDER M1 起
+    // 用户消息正文是 MarkdownText 里的一段 Text，不再是 SelectableText）。
     // 73% 上限时正文只有 ~224px，93% 时 ~304px，250 这条线能明确区分。
-    final double textWidth =
-        tester.getSize(find.byType(SelectableText)).width;
-    final double bubbleWidth = textWidth + 24; // Container 的左右 padding
+    final double textWidth = tester
+        .getSize(find.textContaining('这是一条足够长的用户消息').first)
+        .width;
+    final double bubbleWidth = textWidth + 28; // Container 的左右 padding
     expect(textWidth, greaterThan(250), reason: '旧实现只有 70%%，正文会被压到 ~224');
     expect(bubbleWidth, closeTo(narrow - 32, 60),
         reason: '气泡应基本铺满可用宽度（只留 7%）');

@@ -422,6 +422,85 @@ CodeLanguage languageForPath(String path) {
       return kPlainLanguage;
   }
 }
+/// 围栏代码块的语言标识（```` ```dart ```` 里的 `dart`）→ 词法规则。
+///
+/// 认不出返回 null（= 不着色、沿用纯文本样式）。别名与 [languageForPath] 的扩展名
+/// 口径对齐，另外补上 `bash` / `powershell` / `json` 这类没有"文件后缀"直觉的名字。
+CodeLanguage? codeLanguageForInfo(String? info) {
+  final String raw = info?.trim().toLowerCase() ?? '';
+  if (raw.isEmpty) return null;
+  final String key = raw.split(RegExp(r'[\s{,}]')).first;
+  switch (key) {
+    case 'dart':
+      return kDartLanguage;
+    case 'py':
+    case 'python':
+    case 'python3':
+      return kPythonLanguage;
+    case 'js':
+    case 'javascript':
+    case 'jsx':
+    case 'ts':
+    case 'typescript':
+    case 'tsx':
+      return kJsLanguage;
+    case 'java':
+    case 'kt':
+    case 'kotlin':
+    case 'cs':
+    case 'csharp':
+    case 'swift':
+      return kJavaLikeLanguage;
+    case 'go':
+    case 'golang':
+      return kGoLanguage;
+    case 'rs':
+    case 'rust':
+      return kRustLanguage;
+    case 'c':
+    case 'h':
+    case 'cpp':
+    case 'c++':
+    case 'cc':
+    case 'hpp':
+      return kCLanguage;
+    case 'sh':
+    case 'bash':
+    case 'zsh':
+    case 'shell':
+      return kShellLanguage;
+    case 'ps1':
+    case 'powershell':
+      return kPowerShellLanguage;
+    case 'sql':
+      return kSqlLanguage;
+    case 'json':
+    case 'jsonc':
+      return kJsonLanguage;
+    case 'yaml':
+    case 'yml':
+    case 'toml':
+    case 'ini':
+      return kYamlLanguage;
+    case 'html':
+    case 'xml':
+    case 'svg':
+    case 'vue':
+      return kHtmlLanguage;
+    case 'css':
+    case 'scss':
+    case 'less':
+      return kCssLanguage;
+    case 'bat':
+    case 'cmd':
+    case 'batch':
+      return kBatchLanguage;
+    default:
+      final CodeLanguage byExtension = languageForPath('x.$key');
+      return identical(byExtension, kPlainLanguage) ? null : byExtension;
+  }
+}
+
 /// 单遍词法扫描：返回按位置升序、互不重叠的记号；空隙（空白 / 标点 / 普通标识符）
 /// 不产生记号，由渲染方按基础样式补上。
 ///

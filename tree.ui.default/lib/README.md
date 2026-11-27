@@ -75,16 +75,19 @@
 11. **消息流是一行式：模型消息高亮、工具与思考各占一行，完整内容去右栏「详情」窗**
     （[ui/widgets/tool_call_card.dart](ui/widgets/tool_call_card.dart)、[ui/widgets/thinking_card.dart](ui/widgets/thinking_card.dart)、
     [ui/widgets/detail_panel.dart](ui/widgets/detail_panel.dart)、[ui/services/detail_selection.dart](ui/services/detail_selection.dart)）：
-    模型消息是**现代卡片**（1px 中性描边 + 大圆角 16 + 一层极浅投影 + 顶部身份条：品牌标 / agent 名 / 时间；
-    身份条挂在**整轮回复的起始格**上、一轮只顶一次，正文不再用左侧竖条，卡片铺满可用宽度；
-    每条卡片底部有**动作行**：复制键常驻占位、悬停淡入，点完就地翻成「已复制」再自己复位——
-    不弹 SnackBar，也不再像旧实现那样浮在右上角压住第一行字——用户 2026-11-21：「这个看上去好老啊」），
-    用户消息是**中性气泡**（中性底 `#2D2D2D` / 浅色 `#EEEEEE` + 1px 中性边框 + 圆角 16，右下角收一档到 6：
-    聊天气泡的收角，文字走正文色）；绿色只留在交互态（工具/思考行悬停与选中、发送按钮、聚焦环、
+    模型消息是**纯文本**（RENDER M1，用户 2026-11-26 拍板取消内容卡片：无卡片底 / 描边 / 投影，
+    正文走自研 Markdown 引擎 [ui/text/markdown/](ui/text/markdown/)，见不变量 34；铺满可用宽度），
+    顶部身份条（品牌标 / agent 名 / 时间）挂在**整轮回复的起始格**上、一轮只顶一次，正文不再用左侧竖条；
+    每条消息底部有**动作行**：复制键常驻占位、悬停淡入，点完就地翻成「已复制」再自己复位——
+    不弹 SnackBar，也不再像旧实现那样浮在右上角压住第一行字——用户 2026-11-21：「这个看上去好老啊」；
+    用户消息是**轻量底色气泡**（中性底 `#2D2D2D` / 浅色 `#EEEEEE` + 圆角 16，右下角收一档到 6：
+    聊天气泡的收角，文字走正文色；**不再配 1px 描边**）；绿色只留在交互态（工具/思考行悬停与选中、发送按钮、聚焦环、
     文字选区，见下文「主题中性化」）；
     **选择是一整棵树**（用户 2026-11-21：「同一个 markdown 渲染块被割裂开了」）：
-    [markdown_view.dart](ui/widgets/markdown_view.dart) 不再用 markdown 包自带的
-    `selectable: true`（那是「每块一个 `SelectableText`」，跨块拖选在块边界就断、复制只拿到半截），
+    中栏消息 / 思考详情走自研 `MarkdownText`（每个块都是 `Text` / `Text.rich`，块数固定、跨行框选
+    靠外层一个 `SelectionArea`），[markdown_view.dart](ui/widgets/markdown_view.dart)（文件预览，M1 仍在用）
+    也不再开 markdown 包自带的 `selectable: true`
+    （那是「每块一个 `SelectableText`」，跨块拖选在块边界就断、复制只拿到半截），
     改成 `selectable: false` + 外层一个 `SelectionArea`——段落 / 标题 / 引用 / 表格 / 代码块
     同属一个选区，一次拖到哪选到哪，Ctrl+C 也是整段；代码块因此用 `Text.rich` 而不是自建
     `SelectableText`（自建会在选择树里另立一块）。链接点击不受影响（有真点击用例钉住）。
@@ -685,16 +688,28 @@
     主题层（Card / Dialog / Input / 按钮 / 菜单 / SnackBar / Tooltip / Checkbox / Scrollbar / Chip）只在 `AppTheme` 配一次，
     组件层不得再出现 `BorderRadius.circular(<数字>)`。
 
-34. **Markdown 只有一份渲染口径，正文里的工作区路径可点开**（2026-11-21，
-    [ui/widgets/markdown_view.dart](ui/widgets/markdown_view.dart)、[ui/services/file_open_request.dart](ui/services/file_open_request.dart)）：
-    中栏消息、思考详情、Markdown 文件预览统一走 `MarkdownView`——标题层级 / 段落间距 / 表格 / 引用由共享
-    `MarkdownStyleSheet` 定义，代码块由 `pre` builder 渲染成「语言条 + 复制键 + 按语言着色」的卡片；
-    **消息正文的字号 / 行距 / 字重（14 / 1.55 / w500）保持原基线**——它直接决定消息高度，
-    窗口化懒加载的补偿与滑块几何都以它为基线，改字高要同步复核滚动相关用例。
-    路径识别走 markdown 内联语法（**不改原文**，`MarkdownBody.data` 仍是用户输入）：行内代码里的路径与正文裸路径
-    （至少两段、末段带扩展名；URL / 目录不算）生成 `tree-file:` 链接，相对链接按当前 Markdown 文件所在目录解析；
-    点击 → `FileOpenRequest`（全局请求）→ MainPage 展开右栏「文件」窗 → FilePanel 按 `workspaceId` 认领并在
-    tab 条打开（同一请求只认领一次；作用域不匹配则忽略）。
+34. **Markdown 分两套：中栏消息 / 思考详情走自研引擎，文件预览暂时仍走 `MarkdownView`**
+    （RENDER M1，用户 2026-11-26 拍板"自研 Markdown + 取消卡片"；
+    [ui/text/markdown/](ui/text/markdown/) 的 `ast` / `block_parser` / `inline_parser` / `styles` / `render`）：
+    - **为什么自研**：markdown 包是"每块一个 `SelectableText`"（跨块框选断掉），也让"行内公式塞小字"
+      这类排版无从下手；自研之后每个块都是 `Text` / `Text.rich`，一条消息一个 `SelectionArea`；
+    - **红线**：`build` 里不许全文解析（解析结果按**原文**记忆化，`parseMarkdownMemo` 上限 48 条，
+      `dart:core` 的 `Map` 保插入序做 FIFO 淘汰）；不许新增 `SelectableText`；不许引第三方渲染依赖；
+      代码块 / 表格的横向滚动用 `SingleChildScrollView + Scrollbar`；同一段文本每帧解析出的块数 / 行数必须一致
+      （滚动探针与补白依赖它）；
+    - **首批语法**：围栏代码块（等宽 + 浅底 + 语言标签，**无复制键、无描边**——复制交还给选区与底部动作行）、
+      行内代码、引用、`#`~`######` 标题、无序 / 有序列表（一层嵌套）、`---` 分隔线、段落，
+      以及 `**strong**` / `*em*` / `~~del~~` / `[文本](href)`（M1 只给弱色、不接点击）/ `![alt](src)`（只留 alt）；
+      表格与可点链接是 M4；`$…$` 公式是 M3（**M1 刻意不解析**：先吃掉 `$` 会把 `$HOME` / `$1` 吞掉）；
+    - **文件预览**在 M1 仍用 `flutter_markdown_plus`（那边还要路径点击与表格），M4 切过来之后才删依赖；
+    - 正文口径不变：消息 14 / 1.55 / w500，思考详情 13 / 1.6（紧凑块间距）；**流式期间不排 markdown**
+      （逐字揭示的纯文本，封口后才定稿渲染），巨型思考仍按 6000 字定居分块。
+
+    **工作区路径可点开**（2026-11-21，[ui/services/file_open_request.dart](ui/services/file_open_request.dart)）：
+    路径识别走 `MarkdownView` 的 markdown 内联语法（**不改原文**，`MarkdownBody.data` 仍是用户输入）：
+    行内代码里的路径与正文裸路径（至少两段、末段带扩展名；URL / 目录不算）生成 `tree-file:` 链接，
+    相对链接按当前 Markdown 文件所在目录解析；点击 → `FileOpenRequest`（全局请求）→ MainPage 展开右栏
+    「文件」窗 → FilePanel 按 `workspaceId` 认领并在 tab 条打开（同一请求只认领一次；作用域不匹配则忽略）。
 
 35. **任务栏身份统一：进程启动早期按 `TREE_APP_USER_MODEL_ID` 设置 AUMID**（2026-11-21，
     [io/app_user_model.dart](io/app_user_model.dart)、[main.dart](main.dart)）：
@@ -739,6 +754,11 @@
       不再只有「点击查看详情」；
     - **至多同时展开两个折叠组**（`kMaxExpandedRuns = 2`）：点开第三个时收最早展开的那组；展开组区间
       改成列表上报，面板淘汰时逐个整段钉住；
+    - **折叠行是纯文本口径**（RENDER M1，用户 2026-11-26）：
+      `运行命令×12 · 编辑×8 · 读取×3 · 思考×13 >`——工具类别沿用 `toolLabel` 的中文短名、按条数降序
+      保留前 4 类（其余并成 `等×k`），**思考不参与类别归并**、固定以 `思考×n` 追加在末尾（R-D5）；
+      行尾 `>` = 可展开、`V` = 已展开；展开后组员挂一条时间线竖线（`│ read docs/x.md >`，视觉缩进，
+      不是 markdown 引用），工具 / 思考行自己的行尾也是 `>`（点开进右栏详情，不再用图标箭头）；
     - **工作期间底部 5 张豁免折叠**（`kWorkingTailExempt = 5`）：不再只有"正在运行的那一张"可见；
       豁免从尾部往前数工具/思考卡片（临时员工消息不占名额，未加载槽即停），收工后恢复「有就折叠」；
     - **滚动阻尼可调**：设置页「外观 → 滚动阻尼」写 `ui_scroll_damping`（默认 0.8），只对消息列表的
