@@ -1,11 +1,11 @@
-// 生成中发消息的投递时机（用户 2026-11-28 定稿）：
+// 生成中发消息的投递时机（用户 2026-11-28 两次纠正后的定稿口径）：
 //
-// 「储存的消息算 direct 消息，应在最近一次工具执行结束时插入」——
-// ① 生成中按发送 ⇒ **立即投递**（`inject_mode=direct`，agent 在"一次 API 调用及它
-//    产生的工具调用跑完"的空窗期插进上下文），不进等待槽、不用等整轮结束；
-// ② **唯一例外：上下文压缩中**（`status=compacting`）⇒ 消息先储存（压缩会重写上下文
-//    前缀，此刻投进去可能被吞掉），压缩结束立刻发出；
-// ③ 等待槽里的条目仍可取消（取消后即使压缩结束也不发）。
+// 「储存的消息算 direct 消息，应在最近一次 tool 执行结束时插入」——
+// ① 生成中按发送 ⇒ **先储存**（等发送槽，不投递、不上传附件）；
+// ② agent 广播**空窗期信号**（`agent_status.insert_point`，= 这一次 LLM 调用及它产生
+//    的工具调用已全部跑完、下一跳请求还没发出）⇒ 才把槽里那条真正发出去；
+// ③ 压缩中（`status=compacting`）同样先储存，压缩结束再按上面那条走；
+// ④ 等待槽里的条目可随时取消（取消后即使来了空窗期也不发）。
 //
 // 骨架与 `test/message_panel_window_work_test.dart` 同一套路：真 socket + 假核心
 // （本机 HttpServer，含 WS 升级）+ 摘掉 flutter_test 的 HttpOverrides +
@@ -49,7 +49,7 @@ class _FakeCore {
   Future<void> close() => _http.close(force: true);
 
   /// 推一帧 agent_status（主 agent 自己这一轮的状态，带会话级真值）。
-  void pushAgentStatus({required String status}) {
+  void pushAgentStatus({required String status, bool insertPoint = false}) {
     final bool running = status != 'idle';
     final Map<String, dynamic> frame = <String, dynamic>{
       'type': 'agent_status',
@@ -59,6 +59,7 @@ class _FakeCore {
         'status': status,
         'own_running': running,
         'session_running': running,
+        if (insertPoint) 'insert_point': true,
       },
     };
     for (final WebSocket socket in sockets) {
@@ -180,7 +181,8 @@ void main() {
     await tester.pump(const Duration(seconds: 6));
   }
 
-  testWidgets('生成中按发送：立即投递（direct），不进等待槽', (WidgetTester tester) async {
+  testWidgets('生成中按发送：先进等待槽（不投递）；收到空窗期信号才发出去',
+      (WidgetTester tester) async {
     await tester.pumpWidget(
       MaterialApp(home: Scaffold(body: MessagePanel(selectedAgent: agent()))),
     );
@@ -197,22 +199,37 @@ void main() {
     await flyIO(tester, rounds: 8);
 
     expect(
+      core.messagePosts,
+      isEmpty,
+      reason: '2026-11-28：生成中按发送只储存，不许立刻投递',
+    );
+    expect(
+      find.textContaining('等待发送 · 生成中要说的话'),
+      findsOneWidget,
+      reason: '消息要出现在等待发送槽里',
+    );
+
+    // 空窗期：这一次 API 调用及它的工具调用都跑完了，下一跳还没发出
+    core.pushAgentStatus(status: 'working', insertPoint: true);
+    await flyIO(tester, rounds: 12);
+
+    expect(
       core.messagePosts.length,
       1,
-      reason: '2026-11-28：生成中发消息不再等整轮，直接投递',
+      reason: '空窗期信号到达后才投递（不是等整轮结束）',
     );
     expect(core.messagePosts.single['content'], '生成中要说的话');
     expect(core.messagePosts.single['session_id'], 'session_default');
     expect(
       find.textContaining('等待发送 ·'),
       findsNothing,
-      reason: '不进等待槽',
+      reason: '发出去之后等待槽要清空',
     );
 
     await closePanel(tester);
   });
 
-  testWidgets('压缩中按发送：先进等待槽，压缩结束后立刻发出',
+  testWidgets('压缩中按发送：先进等待槽，压缩结束且到空窗期才发出',
       (WidgetTester tester) async {
     core.state = 'compacting';
     await tester.pumpWidget(
@@ -236,19 +253,26 @@ void main() {
       reason: '消息要出现在等待发送槽里',
     );
 
-    // 压缩结束（这一轮仍在跑）：等待槽马上排空
+    // 压缩结束（这一轮仍在跑）：仍要等空窗期信号，不是一结束就投递
     core.state = 'working';
     core.pushAgentStatus(status: 'working');
-    await flyIO(tester, rounds: 12);
+    await flyIO(tester, rounds: 8);
+    expect(
+      core.messagePosts,
+      isEmpty,
+      reason: '压缩结束≠空窗期：这一轮还在跑，继续等 insert_point',
+    );
 
-    expect(core.messagePosts.length, 1, reason: '压缩结束后立刻发出');
+    core.pushAgentStatus(status: 'working', insertPoint: true);
+    await flyIO(tester, rounds: 12);
+    expect(core.messagePosts.length, 1, reason: '空窗期信号到达后立刻发出');
     expect(core.messagePosts.single['content'], '压缩期间的话');
     expect(find.textContaining('等待发送 ·'), findsNothing);
 
     await closePanel(tester);
   });
 
-  testWidgets('取消键：把消息从等待槽移走，之后压缩结束也不发',
+  testWidgets('取消键：把消息从等待槽移走，之后来了空窗期信号也不发',
       (WidgetTester tester) async {
     core.state = 'compacting';
     await tester.pumpWidget(
@@ -269,7 +293,7 @@ void main() {
     expect(find.textContaining('等待发送 ·'), findsNothing);
 
     core.state = 'working';
-    core.pushAgentStatus(status: 'working');
+    core.pushAgentStatus(status: 'working', insertPoint: true);
     await flyIO(tester, rounds: 10);
     expect(core.messagePosts, isEmpty, reason: '取消掉的消息不该再发出去');
 

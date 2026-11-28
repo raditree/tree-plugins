@@ -1763,6 +1763,19 @@ class _MessagePanelState extends State<MessagePanel> {
       // 临时员工的帧带它自己的标记（agent_id 仍是会话主人）：单独记一份，中栏的
       // 「临时员工视角」据此决定右下角是停止键还是发送键（用户 2026-10-04）。
       final String subagentId = (d['subagent_id'] as String?) ?? '';
+      // **空窗期信号**（`insert_point: true`，用户 2026-11-28）：agent 报告"这一次
+      // LLM 调用及它产生的工具调用已全部跑完、下一跳请求还没发出"。这一帧**只是
+      // 信号**、不改任何状态：收到就把该目标等待槽里最早的一条投递出去（它会在下一跳
+      // 被插进上下文）。漏掉的只会滑到下一个空窗期，不会等到整轮结束。
+      if (subagentId.isEmpty && d['insert_point'] == true) {
+        final String sid = (d['session_id'] as String?) ?? '';
+        if (sid.isNotEmpty) {
+          unawaited(
+            _drainPendingSends(windowAgentId: agentId, windowSessionId: sid),
+          );
+        }
+        return;
+      }
       final bool wasCompacting = _compactingAgents.contains(agentId);
       if (subagentId.isNotEmpty) {
         // **子级帧只动子级那一份**（用户 2026-10-03：「临时成员的运行情况不应影响
@@ -2130,13 +2143,12 @@ class _MessagePanelState extends State<MessagePanel> {
 
   /// 处理发送
   ///
-  /// **2026-11-28 起（用户定稿）**：生成中发的消息**立即投递**（`inject_mode=direct`）——
-  /// agent 会在"一次 LLM API 调用及它产生的工具调用跑完"的空窗期把它插进上下文，
-  /// 既不打断在途调用，也不用等整轮结束。
+  /// **2026-11-28 定稿（用户两次纠正后的口径）**：生成中按发送**不立刻投递**——
+  /// 消息先进等待发送槽，等 agent 广播**空窗期信号**（`agent_status.insert_point`，
+  /// = 这一次 LLM 调用及它产生的工具调用已全部跑完、下一跳请求还没发出）时由
+  /// [_drainPendingSends] 发出去。这样既不打断在途调用，也不用等整轮结束。
   ///
-  /// **唯一例外：目标正在压缩上下文**（`compacting`）。压缩会重写上下文前缀，此刻
-  /// 直接投进去可能被吞掉，所以先收进等待发送槽，压缩结束（`compacting` 消失）时由
-  /// [_drainPendingSends] 立刻发出（用户 2026-11-28：「此时发送的消息也要先储存」）。
+  /// 目标空闲（或从来没有在跑）⇒ 直接发，不必绕一趟槽。
   ///
   /// 返回 `true` = 已受理（直接发出，或已进等待槽）⇒ 输入框清空。
   Future<bool> _handleSend(String text, List<String> filePaths) async {
@@ -2144,9 +2156,12 @@ class _MessagePanelState extends State<MessagePanel> {
     if (agent == null) return false;
     final String sessionId = _currentSessionId;
     final String viewId = _effectiveViewId;
-    // 压缩中：先存着（附件也还没上传，取出修改能原样拿回）
-    if (viewId.isEmpty &&
-        _compactingSessions.contains(sessionStateKey(agent.id, sessionId))) {
+    // 在跑（含压缩中）⇒ 先储存，等空窗期；附件也还没上传，"取出修改"能原样拿回。
+    // 主会话看 `(agent, 会话)` 那一份（压缩也算在跑）；临时员工视角看它自己。
+    final bool targetBusy = viewId.isEmpty
+        ? _viewTargetWorkingFor(agent.id, sessionId)
+        : _workingSubagents.contains(viewId);
+    if (targetBusy) {
       _enqueuePendingSend(
         agent: agent,
         sessionId: sessionId,
@@ -2319,23 +2334,42 @@ class _MessagePanelState extends State<MessagePanel> {
 
   /// 等待槽里的这条消息**现在还不能发**的判据。
   ///
-  /// 2026-11-28 起"在生成"不再是阻塞条件（消息会以 direct 在空窗期注入），只剩两种：
-  /// - 临时员工视角：它还在跑（临时员工没有"空窗期注入"这条通道，仍按老口径等它闲）；
-  /// - 主会话：**正在压缩上下文**（压缩会重写前缀，先进槽，压缩结束立刻发）。
+  /// 主会话：目标还在跑（含压缩中）⇒ 等**空窗期信号**；临时员工视角：它还在跑就等
+  /// （临时员工没有"空窗期注入"这条通道，仍按老口径等它闲）。
+  ///
+  /// 唯一的例外由 [_drainPendingSends] 的 `windowOpenFor` 表达：agent 报了空窗期，
+  /// 这一次就**只**放行那个目标。
   bool _pendingTargetBlocked(PendingSend pending) =>
       pending.viewSubagentId.isNotEmpty
       ? _workingSubagents.contains(pending.viewSubagentId)
-      : _compactingSessions.contains(
-          sessionStateKey(pending.agentId, pending.sessionId),
-        );
+      : _viewTargetWorkingFor(pending.agentId, pending.sessionId);
+
+  /// `(agent, 会话)` 这一侧是否还在跑（压缩中算在跑：压缩会重写上下文前缀，
+  /// 此刻投进去可能被吞掉，见 [markCompacting] 的注释）。
+  bool _viewTargetWorkingFor(String agentId, String sessionId) =>
+      _sessionWorking(agentId, sessionId) ||
+      _compactingSessions.contains(sessionStateKey(agentId, sessionId));
 
   /// 下一条可以发的等待消息：跳过仍被阻塞的目标，但**同一目标只按到达顺序发**
   /// （前一条没发出去之前不许越过它发后一条）。
-  PendingSend? _nextSendablePending() {
+  ///
+  /// [windowAgentId] / [windowSessionId] 非空 = agent 刚报过**这个主会话**的空窗期
+  /// ⇒ 这一次放行它（别的目标照旧按自己的空窗期）。注意与 `PendingSend.targetKey`
+  /// 的拼法分开：那个键是"视图粒度"（含临时员工），空窗期只对主会话成立。
+  PendingSend? _nextSendablePending({
+    String? windowAgentId,
+    String? windowSessionId,
+  }) {
+    bool inWindow(PendingSend pending) =>
+        windowAgentId != null &&
+        windowSessionId != null &&
+        pending.viewSubagentId.isEmpty &&
+        pending.agentId == windowAgentId &&
+        pending.sessionId == windowSessionId;
     final Set<String> blocked = <String>{};
     for (final PendingSend pending in _pendingSends) {
       if (blocked.contains(pending.targetKey)) continue;
-      if (_pendingTargetBlocked(pending)) {
+      if (!inWindow(pending) && _pendingTargetBlocked(pending)) {
         blocked.add(pending.targetKey);
         continue;
       }
@@ -2346,9 +2380,15 @@ class _MessagePanelState extends State<MessagePanel> {
 
   /// 时机到了：把等待槽里最早的一条真正发出去（每次只发一条，保持到达顺序）。
   /// 失败则放回等待槽开头，等下一次时机重试。
-  Future<void> _drainPendingSends() async {
+  Future<void> _drainPendingSends({
+    String? windowAgentId,
+    String? windowSessionId,
+  }) async {
     if (_drainingPendingSends || !mounted) return;
-    final PendingSend? next = _nextSendablePending();
+    final PendingSend? next = _nextSendablePending(
+      windowAgentId: windowAgentId,
+      windowSessionId: windowSessionId,
+    );
     if (next == null) return;
     _drainingPendingSends = true;
     setState(() {

@@ -398,6 +398,35 @@ void main() {
       expect(entry.status, InboxStatus.done);
     });
 
+    test('每次取插入点之前广播空窗期信号（insert_point: true，不改状态）', () async {
+      final Future<Map<String, dynamic>> running = service.acceptMessage(
+        task('一'),
+      );
+      await running;
+      final List<Map<String, dynamic>> signals = hub.frames
+          .where(
+            (Map<String, dynamic> f) =>
+                f['type'] == 'agent_status' &&
+                (f['data'] as Map)['insert_point'] == true,
+          )
+          .toList();
+      expect(
+        signals,
+        isNotEmpty,
+        reason: '引擎每次取插入点（= 本批工具跑完、下一跳还没发出）前都要报一次',
+      );
+      final Map<String, dynamic> data =
+          (signals.first['data'] as Map).cast<String, dynamic>();
+      expect(data['agent_id'], agent.id);
+      expect(data['session_id'], sessionId);
+      expect(
+        data['session_running'],
+        isTrue,
+        reason: '信号只表示"可以投递"，不改状态：这一轮仍在跑',
+      );
+      expect(data['status'], 'working');
+    });
+
     test('工具批中到达的 direct task：下一跳注入，本轮继续（不再另开 loop）', () async {
       engine.toolGate = Completer<void>();
       final Future<Map<String, dynamic>> first = service.acceptMessage(

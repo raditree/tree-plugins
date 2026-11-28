@@ -1639,8 +1639,16 @@ class ConversationService {
       isHardCancelled: () => token.hardCancelled,
       // AC-3 插入点与迭代边界终止：只对**真实 agent 的会话轮**接线；临时员工轮
       // 没有消息机队列（它只走会话串行链），保持老行为。
+      //
+      // 每次取件前先广播一次**空窗期信号**（`insert_point: true`）：这一刻"上一次
+      // LLM 调用及它产生的工具调用"已经全部跑完、下一跳请求还没发出——界面据此把
+      // 等待槽里那条用户消息发出来（用户 2026-11-28：「应该等该次 API 调用完及其
+      // 附带工具调用完成后再发」）。信号只表示"现在可以投递"，不改任何状态。
       pullInputs: subagent == null
-          ? () => _drainPendingInputs(runKey, agent.id, session.sessionId)
+          ? () {
+              _broadcastInsertPoint(agent.id, session.sessionId);
+              return _drainPendingInputs(runKey, agent.id, session.sessionId);
+            }
           : null,
       shouldTerminate: subagent == null
           ? () => token.terminateAfterBatch
@@ -2683,6 +2691,38 @@ class ConversationService {
     } catch (error) {
       log?.call('收件箱台账（cancelled）写入失败：$error');
     }
+  }
+
+  /// 广播一次**空窗期信号**：本批工具已全部跑完、下一跳请求还没发出。
+  ///
+  /// 为什么需要它：用户要求"生成中发的消息**先储存**，等这一次 API 调用及它产生的
+  /// 工具调用跑完再发"（2026-11-28）。界面是客户端，不可能自己算准这个时刻；由引擎
+  /// 每次取插入点之前通知一次，界面收到才把等待槽里那条投递出去。
+  ///
+  /// 形态是 `agent_status` 的**加法键**（`insert_point: true`），不是新帧类型：
+  /// 老界面把它当普通状态帧忽略，不需要版本门禁；本帧**不改**任何状态（`status`
+  /// 只回显该会话当前真值），因此也不会把"停止中"之类的展示项带跑。
+  void _broadcastInsertPoint(String agentId, String sessionId) {
+    final AgentInstance? instance = agentInstances?.existing(agentId);
+    final AgentActivityState state =
+        instance?.stateOfSession(sessionId) ??
+        (isSessionRunning(agentId, sessionId)
+            ? AgentActivityState.working
+            : AgentActivityState.idle);
+    hub.broadcast(<String, dynamic>{
+      'type': WsOutboundType.agentStatus,
+      'data': <String, dynamic>{
+        'agent_id': agentId,
+        'session_id': sessionId,
+        'status': state.wire,
+        'insert_point': true,
+        'own_running': isSessionRunning(agentId, sessionId),
+        'session_running': isSessionRunning(agentId, sessionId),
+        'agent_running': isRunning(agentId),
+        'subagent_running': hasSubagentRunning(agentId),
+        'queue_depth': queueDepth(agentId, sessionId),
+      },
+    });
   }
 
   /// 压缩起止（`CompactionService.stateSink` 的落点）。
