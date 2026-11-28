@@ -134,8 +134,10 @@ bool Win32Window::Create(const std::wstring& title,
   UINT dpi = FlutterDesktopGetDpiForMonitor(monitor);
   double scale_factor = dpi / 96.0;
 
-  HWND window = CreateWindow(
-      window_class, title.c_str(), WS_POPUP | WS_CLIPCHILDREN | WS_CLIPSIBLINGS,
+  HWND window = CreateWindowEx(
+      // 球从出生就该在最上层：置顶交给创建参数，别指望后面某次调用。
+      WS_EX_TOPMOST, window_class, title.c_str(),
+      WS_POPUP | WS_CLIPCHILDREN | WS_CLIPSIBLINGS,
       Scale(origin.x, scale_factor), Scale(origin.y, scale_factor),
       Scale(size.width, scale_factor), Scale(size.height, scale_factor),
       nullptr, nullptr, GetModuleHandle(nullptr), this);
@@ -150,7 +152,16 @@ bool Win32Window::Create(const std::wstring& title,
 }
 
 bool Win32Window::Show() {
-  return ShowWindow(window_handle_, SW_SHOWNORMAL);
+  if (window_handle_ == nullptr) {
+    return false;
+  }
+  ::ShowWindow(window_handle_, SW_SHOWNORMAL);
+  // 再压一道 SWP_SHOWWINDOW：见 main.cpp 的说明 —— 子进程带
+  // STARTF_USESHOWWINDOW = SW_HIDE 时，**第一次** ShowWindow 会忽略参数、按
+  // SW_HIDE 处理，光靠 ShowWindow 可能一辈子显不出来。
+  ::SetWindowPos(window_handle_, HWND_TOP, 0, 0, 0, 0,
+                 SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW);
+  return true;
 }
 
 // static
@@ -300,5 +311,6 @@ void Win32Window::UpdateTheme(HWND const window) {
                           &enable_dark_mode, sizeof(enable_dark_mode));
   }
 }
+
 
 

@@ -34,6 +34,17 @@ class AppState extends ChangeNotifier {
   /// 最近一次保存失败的原因（'' = 正常）。
   String saveError = '';
 
+  /// 启动期"自动上屏"的记录（'' = 一切正常）。
+  ///
+  /// 现场排障用：如果窗口起来时没能显示/置顶，插件会自己补一次并把原因记在这里，
+  /// 配置窗「连接」页会把它显示出来 —— 用户截个图就能说清是哪一种。
+  String bootNote = '';
+
+  void noteBoot(String text) {
+    bootNote = text;
+    notifyListeners();
+  }
+
   /// 最近一次飞书连接错误（'' = 正常）。
   String feishuError = '';
 

@@ -208,7 +208,7 @@ Future<void> main() async {
   // 球才出现，因为那一下正好赶在首帧之后）。
   // 现在反过来：先把球画出来，再去等握手 / 起 sidecar / 装托盘。
   runApp(FloatingBallApp(state: state, shell: shell));
-  _presentAfterFirstFrame();
+  _presentBallSoon(state);
 
   CoreWsSend.send = ws.send;
   ws.onLifecycleFrame = lifecycle.handleFrame;
@@ -238,22 +238,75 @@ Future<void> main() async {
   await tray.install();
 }
 
-/// 首帧画出来之后再 `show()` 一次，并重新压一次置顶。
+/// 球必须"看得见 + 在最上层"：启动后先密后疏地核对，不满足就自己补一次。
 ///
-/// 透明窗口"show 了但还没画"看不出来（见上面 runApp 处的说明）；runner 的
-/// `SetNextFrameCallback → Show()` 才是"有画面"的时刻。这里补一次：即便那一跳
-/// 因为别的原因没生效，球也一定会被看见，而且压在其它窗口之上。
-void _presentAfterFirstFrame() {
+/// 现场（2026-11-28）：本进程由核心 `Process.start` 拉起，窗口建好了、`show()`
+/// 也调过，但用户**等两分钟都看不到球**，在托盘里点一下（走同一条 `show()`）就
+/// 出来了 —— 说明启动期那次 show/置顶在某些环境下不生效（子进程
+/// `STARTF_USESHOWWINDOW = SW_HIDE` 会吞掉第一次 ShowWindow；或别的置顶窗口先
+/// 占了位）。这里不再指望"那一次调用一定成功"，也不等用户去点托盘：核对真实
+/// 状态（`isVisible` / `isAlwaysOnTop`），不满足就补，并把结论写到
+/// [AppState.bootNote]（配置窗「连接」页会显示），下次复现能直接看出是哪种。
+void _presentBallSoon(AppState state) {
+  // 首帧那次也摆一下（透明窗口"show 了但没画"不算）。
   WidgetsBinding.instance.addPostFrameCallback((_) {
-    unawaited(() async {
-      try {
-        await windowManager.setAlwaysOnTop(true);
-        await windowManager.show();
-      } catch (error) {
-        debugPrint('首帧上屏：show 失败（忽略）：$error');
-      }
-    }());
+    unawaited(_presentBall(tag: '首帧', state: state, forceTopmost: true));
   });
+  const List<Duration> early = <Duration>[
+    Duration(milliseconds: 400),
+    Duration(milliseconds: 1200),
+    Duration(seconds: 3),
+    Duration(seconds: 6),
+    Duration(seconds: 10),
+  ];
+  final Stopwatch clock = Stopwatch()..start();
+  unawaited(() async {
+    int index = 0;
+    while (true) {
+      final bool earlyStage = index < early.length;
+      final Duration target = earlyStage
+          ? early[index]
+          : clock.elapsed + const Duration(seconds: 15);
+      final Duration wait = target - clock.elapsed;
+      if (wait > Duration.zero) await Future<void>.delayed(wait);
+      await _presentBall(
+        tag: earlyStage ? '启动期' : '巡检',
+        state: state,
+        // 启动这十秒里**无条件**把置顶压回去（万一被别的置顶窗口盖住了，这时也
+        // 还没人看得见球）；之后只在真的被隐藏 / 丢了置顶时才动手，不去抢 z 序。
+        forceTopmost: earlyStage,
+      );
+      index++;
+    }
+  }());
+}
+
+/// 核对一次"球看得见且置顶"，不满足就补。幂等、可反复调。
+///
+/// 只有**真的没显示**（`isVisible() == false`）才 `show()` —— 那条路径会
+/// `SetForegroundWindow`，不能在用户打字时反复抢焦点；"只是被盖住"就只压置顶。
+Future<void> _presentBall({
+  required String tag,
+  required AppState state,
+  bool forceTopmost = false,
+}) async {
+  try {
+    final bool visible = await windowManager.isVisible();
+    final bool topmost = await windowManager.isAlwaysOnTop();
+    final bool needTopmost = forceTopmost || !topmost;
+    if (visible && !needTopmost) return;
+    debugPrint(
+      '[上屏] $tag：visible=$visible topmost=$topmost → '
+      '${visible ? '压置顶' : '重新 show'}',
+    );
+    if (!visible && !state.bootNote.contains(tag)) {
+      state.noteBoot('$tag：窗口可见=false，已自动重新上屏（可反馈给作者）');
+    }
+    if (needTopmost) await windowManager.setAlwaysOnTop(true);
+    if (!visible) await windowManager.show();
+  } catch (error) {
+    debugPrint('[上屏] $tag：核对/重摆失败（忽略）：$error');
+  }
 }
 
 /// 没有附着信息时的错误窗（开发期 `flutter run` 的常见形态）。
@@ -313,3 +366,4 @@ class _AttachmentErrorApp extends StatelessWidget {
     );
   }
 }
+

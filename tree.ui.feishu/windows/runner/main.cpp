@@ -73,6 +73,18 @@ int APIENTRY wWinMain(_In_ HINSTANCE instance, _In_opt_ HINSTANCE prev,
   }
   window.SetQuitOnClose(true);
 
+  // 建完立刻把窗口摆出来，并且**用 SWP_SHOWWINDOW**（不是 ShowWindow）。
+  // 现场（2026-11-28）：本进程由核心的 `Process.start` 拉起，窗口建好、Dart 侧
+  // 也调了 `show()`，但用户等两分钟都看不到球，托盘里点一下（第二次 show）才
+  // 出现。子进程带 `STARTF_USESHOWWINDOW = SW_HIDE` 时，**第一次 ShowWindow 会
+  // 忽略参数按 SW_HIDE 处理**；而窗口藏着的时候引擎可能根本不出首帧，runner 的
+  // `SetNextFrameCallback → Show()` 就永远等不到 —— 一路死锁到有人手动点托盘。
+  // `SetWindowPos(... SWP_SHOWWINDOW)` 不受那条"首次规则"影响，最稳。
+  if (HWND handle = window.GetHandle()) {
+    ::SetWindowPos(handle, HWND_TOPMOST, 0, 0, 0, 0,
+                   SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW);
+  }
+
   ::MSG msg;
   while (::GetMessage(&msg, nullptr, 0, 0)) {
     ::TranslateMessage(&msg);

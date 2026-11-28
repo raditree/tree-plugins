@@ -158,6 +158,28 @@ class _ConnectionPageState extends State<ConnectionPage> {
               );
             },
           ),
+          // 启动期"上屏自愈"记录（正常情况下不会出现）：让用户一句话说清是哪种
+          // —— 窗口可见=False 说明是被隐藏掉了，置顶=False 说明被别的窗口盖住。
+          if (_state.bootNote.isNotEmpty)
+            InfoCard(
+              child: Row(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: <Widget>[
+                  Icon(
+                    Icons.info_outline,
+                    size: 18,
+                    color: theme.colorScheme.outline,
+                  ),
+                  const SizedBox(width: 8),
+                  Expanded(
+                    child: Text(
+                      '启动自愈：${_state.bootNote}',
+                      style: theme.textTheme.bodySmall,
+                    ),
+                  ),
+                ],
+              ),
+            ),
           const SizedBox(height: 20),
           const SectionTitle('飞书应用'),
           _FeishuStatusCard(state: _state),
