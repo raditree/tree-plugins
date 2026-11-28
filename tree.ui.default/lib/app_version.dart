@@ -27,7 +27,9 @@ import 'io/core_attachment.dart';
 /// `visibleCount` ⇒ 升 `1.0.31`。
 /// 2026-11-28：SCROLL S2/S4 收尾——换字号/改宽度走锚点事务（视口中心那一行零位移）、
 /// TC-SC-06/07/09 判据修正后全绿，`kScrollKnownRed` **清空** ⇒ 升 `1.0.32`。
-const String kAppVersion = '1.0.32';
+/// 2026-11-28：SCROLL S7 第一刀——折叠豁免改按消息 id 记 + 屏幕上已有的不降级
+/// （工具帧抖动根因，新门禁 TC-SC-18）、`_runAt` 加结构缓存 ⇒ 升 `1.0.33`。
+const String kAppVersion = '1.0.33';
 
 /// 应用构建号（pubspec `version:` 的 `+` 后半段，同一处测试钉住）。
 ///

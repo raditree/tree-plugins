@@ -29,6 +29,7 @@
 /// | 15 | 定位一次收敛（无 300ms 动画） | S4 |
 /// | 16 | 行高与渲染成本（p95 ≤8ms） | S7 |
 /// | 17 | 续跑定位不把贴底落成阅读态 | S5 |
+/// | 18 | 工作期插入禁止在屏上折叠行（豁免按 id 记） | S7 |
 library;
 
 import 'package:flutter/material.dart';
@@ -812,6 +813,65 @@ void main() {
 
     expect(pos.pixels, greaterThan(0), reason: '滚动没有真的发生');
     expect(feed.rows.length, rowsBefore, reason: '滚动本身不该改变窗口行数');
+  });
+
+  // -------------------------------------------------------------------------
+  // TC-SC-18 工作期来一张工具卡 ⇒ 屏幕上已有的行**不许被收起来**（因素 1-03）
+  //
+  // 旧实现把豁免记成"最新 N 个**局部下标**"：每来一张工具卡，下标整体平移，
+  // 原来的第 N 张当场折进 run（25px 的行变 0）⇒ 视口底部每来一次工具就抖一下。
+  // 现在按消息 id 记 + **屏幕上已有的不动**（只降级视口外的行）⇒ 屏上零折叠。
+  // -------------------------------------------------------------------------
+  scrollTc('TC-SC-18', ' 工作期来一张工具卡：屏幕上已有的行不许被收起来', (
+    WidgetTester tester,
+  ) async {
+    final MessageFeed feed = MessageFeed();
+    final List<ChatMessage> messages = <ChatMessage>[
+      for (int i = 0; i < 20; i++) scrollTextMessage(i),
+      // 一段连续工具调用（一个 run）：工作期底部 N 张摊开、其余折进控制条
+      for (int i = 20; i < 28; i++) scrollToolMessage(i),
+    ];
+    feed.resetTail(offset: 0, total: messages.length, messages: messages);
+    final GlobalKey<ScrollHarnessState> key =
+        await pumpHarness(tester, feed, working: true);
+
+    /// 现在**单独渲染成卡**的那些工具行（按 id 认，不按数量——数量在"进一张、折一张"
+    /// 时恰好守恒，正是旧实现能骗过计数断言的原因）。
+    Set<String> renderedCards() => <String>{
+          for (int i = 20; i < 29; i++)
+            if (find
+                .byKey(ValueKey<String>('message-row-m$i'))
+                .evaluate()
+                .isNotEmpty)
+              'm$i',
+        };
+
+    final Set<String> cardsBefore = renderedCards();
+    final int runsBefore = find.byType(CollapsedRunRow).evaluate().length;
+    expect(cardsBefore, isNotEmpty, reason: '测试前提：工作期底部几张要摊开');
+    expect(runsBefore, greaterThan(0), reason: '测试前提：更旧那几张要折进控制条');
+
+    // 同一段里再来一张（真实路径：`tool_start` ⇒ appendTail + revision++）
+    feed.appendTail(scrollToolMessage(28));
+    key.currentState!.structuralChange();
+    await tester.pumpAndSettle();
+
+    final Set<String> cardsAfter = renderedCards();
+    final Set<String> lost = <String>{
+      for (final String id in cardsBefore)
+        if (!cardsAfter.contains(id)) id,
+    };
+    expect(
+      lost,
+      isEmpty,
+      reason: '插入把屏幕上已经摊开的卡片收进了控制条（$lost）⇒ 行高在屏上突变'
+          '（因素 1-03）。豁免要按 id 记，且屏幕上已有的不许降级',
+    );
+    expect(
+      find.byType(CollapsedRunRow).evaluate().length,
+      lessThanOrEqualTo(runsBefore),
+      reason: '插入不许新长出一条控制条（那等价于把屏上的行折叠起来）',
+    );
   });
 
   // -------------------------------------------------------------------------

@@ -388,8 +388,16 @@ class _MessageListViewState extends State<_MessageListView>
   /// 上一次报给面板的展开组区间（**全局下标**；去重用）。
   List<MessageRange> _reportedExpandedRuns = const <MessageRange>[];
 
-  /// 工作期间底部豁免折叠的**局部**下标。
-  final Set<int> _workingTailExempt = <int>{};
+  /// 工作期间**豁免折叠**的消息 id（S7：锚在消息 / 整段 run 上，不随插入平移）。
+  ///
+  /// 以前这里是"最新 N 个**局部下标**"：每来一张工具卡，下标整体平移，第 N 张
+  /// 就失去豁免、当场折进 run（25px 的行变 0）⇒ 视口底部每来一次工具就抖一下
+  /// （因素 1-03）。改成按 id 记 + **只增不减 + 离开视口才收**以后，插入不再改变
+  /// 已有行的折叠形态。
+  final Set<String> _workingTailExemptIds = <String>{};
+
+  /// 上一帧的可见区间（局部下标；null = 还没量出来）。豁免降级只动视口**上方**的行。
+  MessageRange? _lastVisibleRange;
 
   /// 行高度实测（消息 id → px）：拖滑块落点估算与"顶部定位"用。
   final Map<String, double> _measuredHeights = <String, double>{};
@@ -439,6 +447,7 @@ class _MessageListViewState extends State<_MessageListView>
     _lastJumpStamp = _feed.jumpStamp;
     if (oldWidget.working != widget.working ||
         oldWidget.revision != widget.revision) {
+      _runCache.clear();
       _rebuildWorkingTailExempt();
       _publishExpandedRuns();
     }
@@ -536,6 +545,8 @@ class _MessageListViewState extends State<_MessageListView>
     _builtLast = -1;
     if (firstLocal < 0 || lastLocal < firstLocal) return;
     _feed.setVisibleFirstLocal(firstLocal);
+    // 记一份可见区间（局部下标）：豁免降级只动视口**上方**的行
+    _lastVisibleRange = MessageRange(firstLocal, lastLocal + 1);
     // **全局下标按升序上报**（first = 最旧可见，last = 最新可见）：
     // 滑块的几何、裁剪的"视口外多留"都按这个口径读。
     final int newestGlobal = _feed.globalOfLocal(firstLocal);
@@ -950,36 +961,94 @@ class _MessageListViewState extends State<_MessageListView>
   // 折叠
   // ---------------------------------------------------------------------------
 
-  /// 这条行能不能进折叠组（已完成工具 / 思考段）。
-  bool _groupableAt(int local) {
+  /// 这一行**原本**能不能进折叠组（已完成工具 / 思考段）——不看豁免。
+  ///
+  /// 算 run 边界必须用它：用带豁免的版本会把"被豁免的整段"当成若干独立行，
+  /// 于是出现"半截 run"，插入一行就换一次边界（因素 1-03 的根）。
+  bool _groupableRaw(int local) {
     final ChatMessage? m = _feed.at(local);
     if (m == null) return false;
     final bool Function(ChatMessage message)? visible = widget.visible;
     if (visible != null && !visible(m)) return false;
-    if (_workingTailExempt.contains(local)) return false;
     if (m.isStreaming) return false;
     if (m.kind == 'thinking') return true;
     if (m.kind == 'tool') return !m.toolRunning;
     return false;
   }
 
-  /// 重新计算"工作期间底部豁免折叠"的局部下标集合。
+  /// 这条行能不能进折叠组：可折叠 **且** 没被"工作期底部豁免"点名。
+  bool _groupableAt(int local) {
+    if (!_groupableRaw(local)) return false;
+    final ChatMessage m = _feed.rows[local].message;
+    return !_workingTailExemptIds.contains(m.id);
+  }
+
+  /// 重算"工作期间底部豁免折叠"的**消息 id 集合**（S7 / 因素 1-03）。
+  ///
+  /// 两条纪律（缺一个就抖）：
+  /// 1. **按 id 记，不按下标**：插入新行不会让"第 N 张"忽然变成"第 N+1 张"；
+  /// 2. **屏幕上已有的不动**：只从视口**上方**（更旧侧）降级——反向列表里那些行
+  ///    在外面折叠/展开，屏上一行都不移动；反过来，在屏幕上折叠一行就是一次可见的
+  ///    行高突变（25px 的行变 0，正是工具帧抖动的根）。
+  ///
+  /// 于是稳态是"最新 N 张 + 屏幕上本来就摊开的那几张"，比 N 略多、但上限由视口高度
+  /// 决定，且**任何一次折叠都发生在屏幕外**。
   void _rebuildWorkingTailExempt() {
-    _workingTailExempt.clear();
-    if (!widget.working) return;
+    if (!widget.working) {
+      _workingTailExemptIds.clear();
+      _runCache.clear();
+      return;
+    }
+    // ① 最新 N 张（工具 / 思考）
+    final Set<String> want = <String>{};
     int need = kWorkingTailExempt;
     for (int i = 0; i < _feed.rows.length && need > 0; i++) {
-      final ChatMessage m = _feed.rows[i].message;
-      final bool Function(ChatMessage message)? visible = widget.visible;
-      if (visible != null && !visible(m)) continue;
-      if (m.kind == 'tool' || m.kind == 'thinking') {
-        _workingTailExempt.add(i);
-        need--;
+      if (!_groupableRaw(i)) continue;
+      final String id = _feed.rows[i].message.id;
+      if (id.isEmpty) continue;
+      if (want.add(id)) need--;
+    }
+    // ② 屏幕上已有的继续豁免（只增不减；降级只发生在视口外）
+    final MessageRange? visible = _lastVisibleRange;
+    for (final String id in _workingTailExemptIds) {
+      final int local = _feed.indexOfId(id);
+      if (local < 0) continue;
+      final bool onScreen = visible == null || visible.contains(local);
+      if (onScreen) want.add(id);
+    }
+    // ③ 视口外的老豁免按预算收：收的是"已经在屏幕外"的行 ⇒ 屏上零位移
+    final int cap = kWorkingTailExempt * 4;
+    if (want.length > cap) {
+      final List<int> order = <int>[
+        for (final String id in want)
+          if (!(visible != null && visible.contains(_feed.indexOfId(id))))
+            _feed.indexOfId(id),
+      ]..sort();
+      for (final int local in order.reversed) {
+        if (want.length <= cap) break;
+        if (local < 0 || local >= _feed.rows.length) continue;
+        want.remove(_feed.rows[local].message.id);
       }
     }
+    _workingTailExemptIds
+      ..clear()
+      ..addAll(want);
+    _runCache.clear();
   }
 
   _RunInfo? _runAt(int local) {
+    if (_runCache.containsKey(local)) return _runCache[local];
+    final _RunInfo? info = _computeRunAt(local);
+    _runCache[local] = info;
+    return info;
+  }
+
+  /// run 结构缓存（S7 / 因素 1-05、1-07）：`_runAt` 每次 build 都要前后扫整段，
+  /// 而一帧里同一段会被问很多次（渲染 + 补白标尺 + 展开区间）。结构变了就整片作废
+  /// （[didUpdateWidget] 的 revision / working 变化、[_toggleRun]、豁免重算）。
+  final Map<int, _RunInfo?> _runCache = <int, _RunInfo?>{};
+
+  _RunInfo? _computeRunAt(int local) {
     if (!_groupableAt(local)) return null;
     int head = local;
     while (_groupableAt(head - 1)) {
@@ -1072,6 +1141,7 @@ class _MessageListViewState extends State<_MessageListView>
         _expandedAnchorIds.removeAt(at);
       }
     });
+    _runCache.clear();
     _publishExpandedRuns();
   }
 
