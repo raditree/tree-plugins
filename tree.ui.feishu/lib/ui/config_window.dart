@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:flutter/material.dart';
 import 'package:window_manager/window_manager.dart';
 
@@ -17,6 +19,10 @@ import 'tree_mark.dart';
 /// 视觉口径（2026-11-25 现代化重做）：与默认 UI 一致的中性底 + 单一强调色，
 /// 圆角 16、分隔线 1px、无重投影；页签从"图标+小字贴边"改成**胶囊导航**
 /// （选中：主色浅底 + 左侧指示条 + 主色图标），内容区留白统一 16/12。
+///
+/// 2026-11-28：面板**不再吃掉整个窗口**——窗口右下角留一颗悬浮球（由
+/// `FloatingBallApp` 叠在最上层，点它收起），所以内容区底部让出 34px；
+/// 标题栏的拖动也换成只拖不"双击最大化"的 [_DragArea]。
 class ConfigWindow extends StatefulWidget {
   const ConfigWindow({
     super.key,
@@ -71,25 +77,30 @@ class _ConfigWindowState extends State<ConfigWindow> {
               _Header(shell: widget.shell, state: widget.state),
               Divider(height: 1, color: scheme.outlineVariant),
               Expanded(
-                child: Row(
-                  crossAxisAlignment: CrossAxisAlignment.stretch,
-                  children: <Widget>[
-                    _Nav(
-                      tabs: _tabs,
-                      index: _index,
-                      onSelect: (int value) => setState(() => _index = value),
-                    ),
-                    VerticalDivider(width: 1, color: scheme.outlineVariant),
-                    Expanded(
-                      child: AnimatedBuilder(
-                        animation: widget.state,
-                        builder: (BuildContext context, _) => IndexedStack(
-                          index: _index,
-                          children: _pages(),
+                // 右下角那一小块留给悬浮球（球叠在面板上，点它收起）：
+                // 内容区让出球的占地，滚到底也不会被球压住。
+                child: Padding(
+                  padding: const EdgeInsets.only(bottom: 34),
+                  child: Row(
+                    crossAxisAlignment: CrossAxisAlignment.stretch,
+                    children: <Widget>[
+                      _Nav(
+                        tabs: _tabs,
+                        index: _index,
+                        onSelect: (int value) => setState(() => _index = value),
+                      ),
+                      VerticalDivider(width: 1, color: scheme.outlineVariant),
+                      Expanded(
+                        child: AnimatedBuilder(
+                          animation: widget.state,
+                          builder: (BuildContext context, _) => IndexedStack(
+                            index: _index,
+                            children: _pages(),
+                          ),
                         ),
                       ),
-                    ),
-                  ],
+                    ],
+                  ),
                 ),
               ),
             ],
@@ -113,7 +124,7 @@ class _Header extends StatelessWidget {
       child: Row(
         children: <Widget>[
           Expanded(
-            child: DragToMoveArea(
+            child: _DragArea(
               child: Padding(
                 padding: const EdgeInsets.only(left: 12),
                 child: Row(
@@ -347,6 +358,26 @@ class _NavItemState extends State<_NavItem> {
           ),
         ),
       ),
+    );
+  }
+}
+
+/// 标题栏拖动：只做"拖窗口"。
+///
+/// 故意不用 `window_manager` 的 `DragToMoveArea`：它顺手给双击挂了
+/// `maximize()`，面板标题栏被双击两下就整屏，窗口右下角（= 悬浮球的位置）
+/// 跟着跑到屏幕角上，收起时球就"换了地方"。这里双击什么也不做。
+class _DragArea extends StatelessWidget {
+  const _DragArea({required this.child});
+
+  final Widget child;
+
+  @override
+  Widget build(BuildContext context) {
+    return GestureDetector(
+      behavior: HitTestBehavior.translucent,
+      onPanStart: (_) => unawaited(windowManager.startDragging()),
+      child: child,
     );
   }
 }

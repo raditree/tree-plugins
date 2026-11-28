@@ -1,5 +1,6 @@
 import 'dart:async';
 import 'dart:io';
+import 'dart:ui' as ui;
 
 import 'package:flutter/material.dart';
 import 'package:path/path.dart' as p;
@@ -106,6 +107,18 @@ Future<void> main() async {
   );
 
   final ShellController shell = ShellController();
+  // 屏幕逻辑尺寸：让配置窗能缩到屏幕里、球永远夹在屏幕内（不知道就不夹）。
+  final ui.FlutterView? view = WidgetsBinding.instance.platformDispatcher
+      .implicitView;
+  final ui.Display? display = view?.display;
+  if (display != null && display.devicePixelRatio > 0) {
+    shell.screen = Size(
+      display.size.width / display.devicePixelRatio,
+      display.size.height / display.devicePixelRatio,
+    );
+  }
+  // 认下原生启动器放好的位置（工作区右下角）：球的位置从此只由它自己决定。
+  await shell.attach();
   final AppState state = AppState(
     store: store,
     api: api,
