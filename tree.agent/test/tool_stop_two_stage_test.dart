@@ -3,9 +3,7 @@ import 'dart:io';
 
 import 'package:test/test.dart';
 import 'package:tree_agent_loop/src/agent/agent_instance.dart';
-import 'package:tree_agent_loop/src/message/inbox_ledger.dart';
 import 'package:tree_agent_loop/src/paths.dart';
-import 'package:tree_agent_loop/src/tool/tool_run_registry.dart';
 
 import 'ported_core.dart';
 
