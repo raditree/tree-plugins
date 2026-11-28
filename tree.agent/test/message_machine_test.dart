@@ -11,6 +11,9 @@ import 'package:tree_agent_loop/src/paths.dart';
 import 'ported_core.dart';
 
 /// 可控引擎：记录每轮输入与"收尾那一刻是否被取消"，可选闸门阻塞首轮。
+///
+/// **模拟真实引擎的插入点**（AC-3 / 2026-11-28 起 direct 消息不再结束本轮）：
+/// 闸门放开后（= 这一跳跑完）取一次 `pullInputs`，把结果记进 [injectedInputs]。
 class _GatedEngine implements AgentEngine {
   final List<String> prompts = <String>[];
   final List<bool> cancelledAtEnd = <bool>[];
@@ -19,6 +22,9 @@ class _GatedEngine implements AgentEngine {
   /// "被取消的是谁"，靠它把结论映射回具体会话。
   final List<String> cancelledSessions = <String>[];
   final List<List<CoreMessageRef>> histories = <List<CoreMessageRef>>[];
+
+  /// 每个 loop 在"这一跳跑完"之后取到的插入点内容（按内容顺序）。
+  final List<List<String>> injectedInputs = <List<String>>[];
 
   /// 非空时，这一轮在产出任何事件之前等它完成（模拟"正在跑"）。
   Completer<void>? gate;
@@ -35,6 +41,12 @@ class _GatedEngine implements AgentEngine {
     histories.add(context.history);
     final Completer<void>? waiting = gates[context.sessionId] ?? gate;
     if (waiting != null) await waiting.future;
+    // 下一跳之前：插入点取件（与 llm_session.dart 的 pullInputs 同一时机）
+    final AgentInputBatch batch =
+        context.pullInputs?.call() ?? const AgentInputBatch();
+    injectedInputs.add(<String>[
+      for (final CoreMessageRef ref in batch.history) ref.content,
+    ]);
     yield AgentText('回复:${context.userContent}');
     cancelledAtEnd.add(isCancelled());
     cancelledSessions.add(context.sessionId);
@@ -383,7 +395,7 @@ void main() {
       expect(secondHistory, contains('中途提示'));
     });
 
-    test('direct 优先、queue 逐条：在途轮次跑完后按序执行', () async {
+    test('在途 direct 走插入点（下一跳注入）；queue 等本轮结束再逐条跑', () async {
       engine.gate = Completer<void>();
       final Future<Map<String, dynamic>> running = service.acceptMessage(
         task(id: 'msg_first', content: '先', createdAt: 100),
@@ -415,8 +427,16 @@ void main() {
         direct2,
       ]);
 
-      expect(engine.prompts, <String>['先', 'D1', 'D2', 'Q1']);
-      expect(engine.cancelledAtEnd, <bool>[false, false, false, false]);
+      // 2026-11-28：在途 direct **不结束本轮**（用户：「只在一次 API 调用及它产生
+      // 的工具调用完成后的空窗期注入」），所以它们出现在首轮的插入点里，顺序即到达顺序。
+      expect(
+        engine.injectedInputs.first,
+        <String>['D1', 'D2'],
+        reason: '在途 direct 在下一跳前注入，顺序不变',
+      );
+      // queue 仍等本轮结束，再单独开一轮
+      expect(engine.prompts, <String>['先', 'Q1']);
+      expect(engine.cancelledAtEnd, <bool>[false, false]);
     });
 
     test('stop 作废排队的 task；tip 已落库不受影响', () async {
@@ -427,7 +447,8 @@ void main() {
       await waitUntil(() => engine.prompts.length == 1, '首轮启动');
 
       final Future<Map<String, dynamic>> queued = service.acceptMessage(
-        task(id: 'msg_doomed', content: '要被作废', createdAt: 101),
+        // 用 queue 表达"排队等本轮结束"的那一类；direct 现在走插入点（见上一条用例）
+        task(id: 'msg_doomed', content: '要被作废', inject: 'queue', createdAt: 101),
       );
       await service.acceptMessage(<String, dynamic>{
         'message_id': 'msg_tip_keep',
@@ -471,9 +492,16 @@ void main() {
       );
       await waitUntil(() => engine.prompts.length == 1, 'A 首轮启动');
 
-      // A 的第一轮还卡着：这条 direct 任务只能排队。
+      // A 的第一轮还卡着：这条 queue 任务只能排队（direct 现在走插入点，
+      // 见「在途 direct 走插入点」用例）。
       final Future<Map<String, dynamic>> secondA = service.acceptMessage(
-        task(id: 'msg_a2', content: 'A 二', session: sessionA, createdAt: 101),
+        task(
+          id: 'msg_a2',
+          content: 'A 二',
+          session: sessionA,
+          inject: 'queue',
+          createdAt: 101,
+        ),
       );
       // B 没有闸门，会立刻跑完——用它证明停止 A 不牵连兄弟会话。
       final Future<Map<String, dynamic>> onlyB = service.acceptMessage(

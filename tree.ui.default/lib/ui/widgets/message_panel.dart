@@ -267,6 +267,19 @@ class _MessagePanelState extends State<MessagePanel> {
   /// 处于 compacting（上下文压缩中）状态的 agent 集合（标题栏显示「压缩中」）
   final Set<String> _compactingAgents = <String>{};
 
+  /// 处于 compacting 的**会话**（`agentId::sessionId`）。
+  ///
+  /// 为什么还要会话级：压缩是会话级的（同一 agent 的另一个会话可能在正常跑）。
+  /// 它是"这时候发的消息要**先储存**"的唯一判据——压缩会重写上下文前缀，此刻直接
+  /// 投进去可能被这次压缩吞掉；压缩一结束就排空（用户 2026-11-28）。
+  final Set<String> _compactingSessions = <String>{};
+
+  /// 已请求停止、但还在收尾的收件目标（`agentId::sessionId`，临时员工用它的 id）。
+  ///
+  /// 用户 2026-11-28：点一次若还有工具在跑 ⇒ 键变红 + 转圈（"停止中"）；再点一次
+  /// 走强制停止。集合在收到 idle / 非 stopping 状态时清掉。
+  final Set<String> _stoppingTargets = <String>{};
+
   /// 本地运行模式是否启用
   bool _localEnabled = false;
 
@@ -395,6 +408,7 @@ class _MessagePanelState extends State<MessagePanel> {
           _workingAgents.clear();
           _workingSessions.clear();
           _compactingAgents.clear();
+          _compactingSessions.clear();
         });
         // 清空只描述「这条连接还没确认过」：立刻用快照补回真值。后端不再在
         // WS 建立时补推 agent_status（领域帧已搬到事件站），少了这一跳，正在
@@ -1754,11 +1768,20 @@ class _MessagePanelState extends State<MessagePanel> {
         // **子级帧只动子级那一份**（用户 2026-10-03：「临时成员的运行情况不应影响
         // 主 agent 运行情况」）：以前它会把会话主人也标成 working ⇒ 主视角无端变成
         // 停止键；子级 idle 又会把主人正在跑的那一轮抹掉。
+        final String sid = (d['session_id'] as String?) ?? '';
         setState(() {
           if (status == 'working' || status == 'compacting') {
             _workingSubagents.add(subagentId);
           } else if (status == 'idle' || status == 'stopping') {
             _workingSubagents.remove(subagentId);
+          }
+          if (sid.isNotEmpty) {
+            final String subKey = sessionStateKey(subagentId, sid);
+            if (status == 'stopping') {
+              _stoppingTargets.add(subKey);
+            } else {
+              _stoppingTargets.remove(subKey);
+            }
           }
         });
         // 它空闲了 ⇒ 等待槽里发给它的消息到了可插入时机
@@ -1785,6 +1808,23 @@ class _MessagePanelState extends State<MessagePanel> {
           ? sessionStateKey(agentId, frameSessionId)
           : '';
       setState(() {
+        if (sessionScoped) {
+          // 压缩是**会话级**的：这一条既驱动顶栏「压缩中」，也决定"这时候发的
+          // 消息先储存"（用户 2026-11-28）。
+          final bool compactingNow = status == 'compacting';
+          if (compactingNow) {
+            _compactingSessions.add(sessionKey);
+          } else {
+            _compactingSessions.remove(sessionKey);
+          }
+          // 两级停止的"停止中"：后端在"已请求停止、但工具还在跑"时发这个值；
+          // 一旦回到 idle / working 就清掉（红键 + 转圈因此不会卡住）。
+          if (status == 'stopping') {
+            _stoppingTargets.add(sessionKey);
+          } else {
+            _stoppingTargets.remove(sessionKey);
+          }
+        }
         if (status == 'compacting') {
           _compactingAgents.add(agentId);
         } else {
@@ -2044,39 +2084,59 @@ class _MessagePanelState extends State<MessagePanel> {
     }
   }
 
-  /// 请求停止当前 agent/会话的进行中任务
+  /// 请求停止当前 agent/会话的进行中任务（**两级**，用户 2026-11-28）
+  ///
+  /// 1. 第一次点：正常取消（本批工具跑完就收）。若此刻还有工具在跑，后端立刻回
+  ///    `status=stopping`，界面把停止键换成"停止中"（红键 + 转圈）——这样点下去
+  ///    不会"看起来没反应"。
+  /// 2. 再点一次：带 `force: true` —— 后端按 `(agent, 会话)` 关掉在途工具
+  ///    （调用立刻收敛、本机进程树被杀），然后照常收尾。**不牵涉临时员工**。
+  ///
+  /// 看临时员工视角时**只停它**（用户 2026-10-04）：收件人用它的 id，`force` 也
+  /// 只命中它自己的运行。
   void _handleStop() {
     final Agent? agent = widget.selectedAgent;
     if (agent == null) return;
-    // 看临时员工视角时**只停它**（用户 2026-10-04：允许用户停止 subagent 的工作）——
-    // agent 级的 stop 会级联停掉它的成员/子树，那不是这里该发生的事。
     final String viewId = _effectiveViewId;
-    // A5 起 WS `stop` 已被核心移除（会回 error 帧）：停下只走委派端点
-    // （tree.agent 承接）。临时员工视角只停它自己（`sub_…` 收件人 cancel
-    // 时不做团队级联），所以收件人用它的 id。带上当前会话 id ⇒ 只停这条
-    // 会话，同 agent 的并行会话（含临时员工视角）不受牵连。
+    final String targetId = viewId.isEmpty ? agent.id : viewId;
+    final String key = sessionStateKey(targetId, _currentSessionId);
+    // 已经在"停止中" ⇒ 这一次是强制停止
+    final bool force = _stoppingTargets.contains(key);
+    if (force) {
+      setState(() => _stoppingTargets.remove(key));
+    }
     unawaited(() async {
       try {
         await ApiService.cancelAgent(
-          viewId.isEmpty ? agent.id : viewId,
+          targetId,
           sessionId: _currentSessionId,
+          force: force,
         );
       } catch (error) {
         _showSnackBar('停止失败：${_errorText(error)}');
       }
     }());
-    // 本地先把它的状态翻成空闲：帧回来之前别让那颗停止键卡在那里
-    if (viewId.isNotEmpty) {
-      setState(() => _workingSubagents.remove(viewId));
+    if (force) {
+      if (viewId.isNotEmpty) {
+        setState(() => _workingSubagents.remove(viewId));
+      }
+      return;
     }
+    // 第一次：先本地记成"停止中"（帧回来之前别让那颗键卡在原地）。
+    // **不**把临时员工标成空闲：那样会把停止键换回发送键，用户就点不到第二次了；
+    // 它真收尾时后端会发 idle，届时这个集合与 working 集合一起清掉。
+    setState(() => _stoppingTargets.add(key));
   }
 
   /// 处理发送
   ///
-  /// **可插入时机**：目标此刻空闲就直接发；还在生成就先收进等待发送槽
-  /// （用户 2026-11-21：「用户发送的消息不立即发，做等待发送槽（等待可插入时机
-  /// 再插入，还给了用于撤销修改的余地）」）。槽里的条目等 agent_status 报空闲
-  /// 时由 [_drainPendingSends] 按到达顺序真正发出去。
+  /// **2026-11-28 起（用户定稿）**：生成中发的消息**立即投递**（`inject_mode=direct`）——
+  /// agent 会在"一次 LLM API 调用及它产生的工具调用跑完"的空窗期把它插进上下文，
+  /// 既不打断在途调用，也不用等整轮结束。
+  ///
+  /// **唯一例外：目标正在压缩上下文**（`compacting`）。压缩会重写上下文前缀，此刻
+  /// 直接投进去可能被吞掉，所以先收进等待发送槽，压缩结束（`compacting` 消失）时由
+  /// [_drainPendingSends] 立刻发出（用户 2026-11-28：「此时发送的消息也要先储存」）。
   ///
   /// 返回 `true` = 已受理（直接发出，或已进等待槽）⇒ 输入框清空。
   Future<bool> _handleSend(String text, List<String> filePaths) async {
@@ -2084,8 +2144,9 @@ class _MessagePanelState extends State<MessagePanel> {
     if (agent == null) return false;
     final String sessionId = _currentSessionId;
     final String viewId = _effectiveViewId;
-    // 生成中不插话：先存着，等这一轮跑完再发（附件也还没上传，取出修改能原样拿回）
-    if (_viewTargetIsWorking(agent.id)) {
+    // 压缩中：先存着（附件也还没上传，取出修改能原样拿回）
+    if (viewId.isEmpty &&
+        _compactingSessions.contains(sessionStateKey(agent.id, sessionId))) {
       _enqueuePendingSend(
         agent: agent,
         sessionId: sessionId,
@@ -2256,19 +2317,25 @@ class _MessagePanelState extends State<MessagePanel> {
     ];
   }
 
-  /// 目标是否还在生成（主视角看**这个会话**自己，临时员工视角看它自己）。
-  bool _pendingTargetWorking(PendingSend pending) =>
+  /// 等待槽里的这条消息**现在还不能发**的判据。
+  ///
+  /// 2026-11-28 起"在生成"不再是阻塞条件（消息会以 direct 在空窗期注入），只剩两种：
+  /// - 临时员工视角：它还在跑（临时员工没有"空窗期注入"这条通道，仍按老口径等它闲）；
+  /// - 主会话：**正在压缩上下文**（压缩会重写前缀，先进槽，压缩结束立刻发）。
+  bool _pendingTargetBlocked(PendingSend pending) =>
       pending.viewSubagentId.isNotEmpty
       ? _workingSubagents.contains(pending.viewSubagentId)
-      : _sessionWorking(pending.agentId, pending.sessionId);
+      : _compactingSessions.contains(
+          sessionStateKey(pending.agentId, pending.sessionId),
+        );
 
-  /// 下一条可以发的等待消息：跳过还在生成的目标，但**同一目标只按到达顺序发**
+  /// 下一条可以发的等待消息：跳过仍被阻塞的目标，但**同一目标只按到达顺序发**
   /// （前一条没发出去之前不许越过它发后一条）。
   PendingSend? _nextSendablePending() {
     final Set<String> blocked = <String>{};
     for (final PendingSend pending in _pendingSends) {
       if (blocked.contains(pending.targetKey)) continue;
-      if (_pendingTargetWorking(pending)) {
+      if (_pendingTargetBlocked(pending)) {
         blocked.add(pending.targetKey);
         continue;
       }
@@ -2277,10 +2344,8 @@ class _MessagePanelState extends State<MessagePanel> {
     return null;
   }
 
-  /// 可插入时机到了：把等待槽里最早的一条真正发出去（每次只发一条）。
-  ///
-  /// 每次只发一条：发出去之后目标马上会进入生成，下一条要等它下一次空闲——
-  /// 这正好保住"一条一轮"的对话节奏。失败则放回等待槽开头，等下一次时机重试。
+  /// 时机到了：把等待槽里最早的一条真正发出去（每次只发一条，保持到达顺序）。
+  /// 失败则放回等待槽开头，等下一次时机重试。
   Future<void> _drainPendingSends() async {
     if (_drainingPendingSends || !mounted) return;
     final PendingSend? next = _nextSendablePending();
@@ -2683,6 +2748,16 @@ class _MessagePanelState extends State<MessagePanel> {
                   // 开始打字就换回发送键）。看临时员工视角时看的是**它自己**的状态：
                   // 停止/发消息都只作用在它身上。
                   busy: _viewTargetIsWorking(agent.id),
+                  // 两级停止（用户 2026-11-28）：已请求停止但还没收尾 ⇒ 键变红 + 转圈，
+                  // 再点一次走强制停止（关掉在途工具）。
+                  stopping: _stoppingTargets.contains(
+                    sessionStateKey(
+                      _effectiveViewId.isEmpty
+                          ? agent.id
+                          : _effectiveViewId,
+                      _currentSessionId,
+                    ),
+                  ),
                   onStop: _handleStop,
                   // 等待发送槽（用户 2026-11-21）：生成中按发送先躺在这里，
                   // 等这一轮跑完再插入；可随时取出修改或取消。
@@ -3324,6 +3399,8 @@ class _MessagePanelState extends State<MessagePanel> {
     final List<dynamic> agents = data['agents'] as List<dynamic>? ?? const [];
     final Set<String> working = <String>{};
     final Set<String> compacting = <String>{};
+    // 压缩也是**会话级**真值：这份集合决定"这时候发的消息先储存"。
+    final Set<String> compactingSessions = <String>{};
     // per-session（2026-11-25）：快照的 `sessions[].own_running` 是每个会话的真值。
     final Set<String> workingSessions = <String>{};
     final Set<String> sessionScopedAgents = <String>{};
@@ -3340,9 +3417,14 @@ class _MessagePanelState extends State<MessagePanel> {
       for (final dynamic s in sessions) {
         if (s is! Map) continue;
         final String sid = (s['session_id'] ?? '').toString();
+        final String sessionState = (s['state'] ?? '').toString();
+        if (sid.isNotEmpty && sessionState == 'compacting') {
+          compactingSessions.add(sessionStateKey(id, sid));
+        }
         final bool sessionRunning = s['session_running'] == true ||
             s['own_running'] == true ||
-            (s['state'] ?? '').toString() == 'working';
+            sessionState == 'working' ||
+            sessionState == 'compacting';
         if (sid.isEmpty) continue;
         sessionScopedAgents.add(id);
         if (sessionRunning) {
@@ -3365,6 +3447,9 @@ class _MessagePanelState extends State<MessagePanel> {
       _compactingAgents
         ..clear()
         ..addAll(compacting);
+      _compactingSessions
+        ..clear()
+        ..addAll(compactingSessions);
     });
     // 快照说有东西在跑 ⇒ 起兜底轮询（都空闲则收掉，不留空转定时器）。
     _ensureWorkingPoll();

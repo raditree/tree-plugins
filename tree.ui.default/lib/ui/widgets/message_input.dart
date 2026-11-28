@@ -241,6 +241,10 @@ class MessageInput extends StatefulWidget {
   /// 点停止键时回调（null = 不显示停止键，照旧只显示发送键）。
   final VoidCallback? onStop;
 
+  /// **停止中**（用户 2026-11-28）：已请求停止、但还有工具在跑。键变红 + 转圈，
+  /// 再点一次走强制停止（后端会关掉在途工具）。
+  final bool stopping;
+
   /// 当前收件目标下**等待发送**的消息（面板持有并决定何时真正发出去）。
   ///
   /// 只画、不发：条目出现在这里时，消息还留在本机（附件也没有上传）。
@@ -262,6 +266,7 @@ class MessageInput extends StatefulWidget {
     this.locked = false,
     this.lockedHint = '',
     this.busy = false,
+    this.stopping = false,
     this.onStop,
     this.pendingSends = const <PendingSend>[],
     this.onCancelPending,
@@ -863,7 +868,10 @@ class _MessageInputState extends State<MessageInput> {
     return canStop
         ? StopButton(
             onPressed: widget.onStop,
-            tooltip: '停止这一轮生成（生成中要发的消息会先进等待发送槽）',
+            stopping: widget.stopping,
+            tooltip: widget.stopping
+                ? '停止中：再点一次强制停止（会终止正在跑的工具）'
+                : '停止这一轮生成（生成中要发的消息会以 direct 在工具跑完的空窗期插入）',
           )
         : _buildSendButton(cs);
   }

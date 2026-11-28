@@ -218,6 +218,38 @@ void main() {
   });
 
   group('手动压缩', () {
+    test('压缩起止向 stateSink 成对上报（含异常路径）', () async {
+      // 用户 2026-11-28：压缩要标「压缩中」，且异常也必须收尾，否则界面永远转圈。
+      addTurn('一');
+      addTurn('二');
+      addTurn('三');
+      final List<bool> events = <bool>[];
+      service.stateSink = (String a, String s, bool compacting) {
+        expect(a, agent.id);
+        expect(s, session.sessionId);
+        events.add(compacting);
+      };
+      final CompactionResult ok = await service.compact(
+        agent.id,
+        session.sessionId,
+      );
+      expect(ok.compressed, isTrue);
+      expect(events, <bool>[true, false], reason: '开始与结束各一次');
+
+      // 异常路径：总结器抛错 ⇒ 仍然要发一次 false
+      events.clear();
+      final CompactionService broken = CompactionService(
+        store: store,
+        settings: settings,
+        summarizer: _FakeSummarizer(error: '总结炸了'),
+        keepRecentUserMessages: 2,
+        keepTailLength: 2,
+        minSummarizeMessages: 1,
+      )..stateSink = (String a, String s, bool compacting) => events.add(compacting);
+      await broken.compact(agent.id, session.sessionId);
+      expect(events, <bool>[true, false]);
+    });
+
     test('总结写回会话 + 水位线推进 + context_size 反映新上下文', () async {
       addTurn('一');
       addTurn('二');

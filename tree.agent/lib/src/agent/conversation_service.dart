@@ -41,10 +41,12 @@ class _RunToken {
 
   bool cancelled = false;
 
-  /// **迭代边界终止**（C1/I1）：有 `direct task` 到达时置真。
+  /// **迭代边界终止**：置真时，引擎在"一次完整响应 + 它的整个工具批"跑完后结束本轮。
   ///
-  /// 引擎只在"一次完整响应 + 它的整个工具批"跑完后询问它；因此工具批永远是原子
-  /// 的，新消息不会让剩余工具被跳过。本轮 loop 结束后，消息机按 direct 优先开新 loop。
+  /// 2026-11-28 起**消息机不再置它**：在途 `direct` 消息（tip 与 task 同一条路）改为
+  /// 走插入点（`_pendingInputs`），在一次 API 调用与它产生的工具调用跑完后的空窗期
+  /// 注入，本轮继续，不再"结束本轮再开新轮"。字段保留：它仍是引擎的通用边界钩子
+  /// （`AgentRunContext.shouldTerminate`），插件/测试仍可用它表达"本批跑完就收"。
   bool terminateAfterBatch = false;
 
   /// **工具层**认的取消：只认真取消（用户 `stop` / 删除 agent / 关服）。
@@ -812,21 +814,38 @@ class ConversationService {
   /// 用户看到的"停止"就是假的。参考实现在 stop 时清空 broker 队列，这里用
   /// **epoch** 表达同一语义：入队时记下代次，stop 时代次 +1，旧代次的任务直接
   /// 丢弃（`droppedQueuedCount` 计数便于测试与排障）。
-  bool cancelAgent(String agentId) => _cancelScoped(agentId, sessionId: '');
+  bool cancelAgent(String agentId, {bool force = false}) =>
+      _cancelScoped(agentId, sessionId: '', force: force);
 
   /// 只停止某 agent 在**指定会话**里的工作；返回是否真有在途任务。
   ///
   /// [sessionId] 为空时退化为 agent 级 [cancelAgent]（兼容没有会话上下文的调用）。
-  bool cancelSession(String agentId, String sessionId) {
-    if (sessionId.isEmpty) return cancelAgent(agentId);
-    return _cancelScoped(agentId, sessionId: sessionId);
+  /// [force] = 用户**再点一次**停止键：除了正常的取消，还按 `(agent, 会话)` 关掉
+  /// 正在跑的工具（走同一个 `ToolRunRegistry.close` ⇒ 立刻收敛 + 本机真杀进程树；
+  /// **只认该 agent 自己的运行**，因此不会牵连临时员工）。
+  bool cancelSession(String agentId, String sessionId, {bool force = false}) {
+    if (sessionId.isEmpty) return cancelAgent(agentId, force: force);
+    return _cancelScoped(agentId, sessionId: sessionId, force: force);
   }
+
+  /// "该 (agent, 会话) 现在有在途工具吗"（登记表在运行时手里，注入进来）。
+  ///
+  /// 只用来决定要不要发 `status=stopping`：工具批是原子的（不打断在途调用），
+  /// 用户点一次停止时如果还有工具在跑，界面要能立刻看到"停止中"。
+  bool Function(String agentId, String sessionId)? hasRunningTools;
+
+  /// 强制停止时**关掉在途工具**（同一个 closer ⇒ 收敛 + 本机杀进程树）。
+  Future<int> Function(String agentId, String sessionId)? closeRunningTools;
 
   /// 停止的统一实现：[sessionId] 为空 = agent 级（全部会话），非空 = 只作用于该会话。
   ///
   /// 会话级时，受影响的是「本 agent + 该会话内召的临时员工（含下级）」在**该会话**
   /// 的运行键；提问、排队 task、代次都按同一组 id / 会话收窄。
-  bool _cancelScoped(String agentId, {required String sessionId}) {
+  bool _cancelScoped(
+    String agentId, {
+    required String sessionId,
+    bool force = false,
+  }) {
     final Set<String> subIds = _subagentIdsOf(agentId, sessionId);
     // 先取消在途提问：等待中的工具会立刻拿到 cancelled 结果，工具循环才能收敛。
     // 会话级只取消该会话（含其内临时员工）的提问，空串 = 全部会话。
@@ -848,6 +867,9 @@ class ConversationService {
         )
         .toList(growable: false);
     if (tokens.isEmpty) return false;
+    // 界面反馈（用户 2026-11-28）：先判"还有工具在跑吗"，再置取消标志——
+    // 有的话立刻发 `status=stopping`（停止键变红 + 转圈），不必等工具跑完。
+    final bool toolsRunning = _anyToolsRunning(tokens);
     for (final _RunToken token in tokens) {
       token.cancelled = true;
       // **硬**取消：在途提问 / 正在跑的工具立刻收尾（工具层只认这一条）
@@ -855,7 +877,46 @@ class ConversationService {
       // 人按的停止：被中止的临时员工**不**向发起者注入结束提示（用户自己会说原因）
       token.userStopped = true;
     }
+    if (toolsRunning) {
+      for (final _RunToken token in tokens) {
+        markStopping(token.agentId, token.sessionId);
+      }
+    }
+    // **强制停止**（再点一次）：关掉在途工具 ⇒ 调用立刻收敛、本机进程树被杀；
+    // 只按 `(agent, 会话)` 精确命中，临时员工的运行不在此列。
+    if (force) {
+      final Future<int> Function(String, String)? closer = closeRunningTools;
+      final Set<String> targets = <String>{
+        for (final _RunToken token in tokens)
+          '${token.agentId}\u0000${token.sessionId}',
+      };
+      if (closer != null) {
+        for (final String target in targets) {
+          final List<String> parts = target.split('\u0000');
+          unawaited(
+            closer(
+              parts.first,
+              parts.length > 1 ? parts[1] : '',
+            ),
+          );
+        }
+      }
+    }
     return true;
+  }
+
+  /// 这批令牌里有没有"还在跑工具"的（按 `(agent, 会话)` 问注入的判据）。
+  bool _anyToolsRunning(List<_RunToken> tokens) {
+    final bool Function(String, String)? probe = hasRunningTools;
+    if (probe == null) return false;
+    for (final _RunToken token in tokens) {
+      try {
+        if (probe(token.agentId, token.sessionId)) return true;
+      } catch (error) {
+        log?.call('工具运行判据异常（已忽略）：$error');
+      }
+    }
+    return false;
   }
 
   /// 令牌是否属于这次停止的目标：本 agent 自己、它当会话主人的临时员工、或
@@ -2318,14 +2379,20 @@ class ConversationService {
     return false;
   }
 
-  /// 消息机的分派：台账 → tip 直接完成 / task 进队列并触发排空。
+  /// 消息机的分派：台账 → 在途 direct 注入 / tip 直接完成 / task 进队列并触发排空。
   ///
-  /// AC-3 起多一条**在途**分支：
-  /// - `working` 时的 `direct tip` 不再立即 done，而是进 [_pendingInputs]，由在途
-  ///   loop 在下一跳之前取走并注入（取走时再标 done）；
-  /// - `working` 时的 `direct task` 置 [token.terminateAfterBatch]，本批跑完后结束
-  ///   loop，随后由排空循环按 direct 优先开新 loop；
-  /// - `queue tip` 仍等本轮结束，但排空时**不产生 LLM 调用**（只把台账收尾）。
+  /// **在途 `direct`（tip 与 task 同一条路）**：进 [_pendingInputs]，由在途 loop 在
+  /// 下一跳请求前取走并注入（取走时再标 done）。语义边界（用户 2026-11-28 定稿）：
+  /// 消息**不打断**任何在途的 LLM 调用与工具调用——它只在"一次 LLM API 调用及其
+  /// 产生的工具调用全部跑完"的那个空窗期插进去（引擎的 `pullInputs` 就长在那）。
+  ///
+  /// 因此这里**不再**给 direct task 置 `terminateAfterBatch`：以前那样会结束本轮、
+  /// 再开一轮，用户看到的就是"消息要等整轮结束才被读"。
+  ///
+  /// 其余口径不变：
+  /// - 没有在途 loop 时的 `tip` 只补上下文（立即收尾台账，不唤醒生成）；
+  /// - `queue tip` 仍等本轮 loop 结束，但排空时**不产生 LLM 调用**（只收尾台账）；
+  /// - 没有在途 loop 的 task 照旧入队并开新 loop。
   Future<void> _submitInbound(
     MessageEnvelope envelope,
     CoreSession session,
@@ -2349,30 +2416,29 @@ class ConversationService {
       }
     }
     final _RunToken? active = _running[key];
+    if (active != null &&
+        envelope.injectMode == InjectMode.direct &&
+        message != null) {
+      // 在途 loop 的下一跳之前注入；此刻**不**标 done（真正注入后再标）。
+      _pendingInputs
+          .putIfAbsent(key, () => <_PendingInput>[])
+          .add(
+            _PendingInput(
+              messageId: envelope.messageId,
+              ref: _toRef(message),
+            ),
+          );
+      onEnqueued?.call();
+      return;
+    }
     if (envelope.isTip) {
+      // 走到这里只剩两种：没有在途 loop（只补上下文 ⇒ 立即收尾台账），
+      // 或 `queue tip`（等本轮结束再收尾）。
       if (active == null) {
-        // 没有在途 loop：tip 只补上下文，下一次生成自然从历史里读到。
         await _markInboxDone(inbox, envelope.messageId);
         onEnqueued?.call();
         return;
       }
-      if (envelope.injectMode == InjectMode.direct && message != null) {
-        // 在途 loop 的下一跳之前注入；此刻**不**标 done（真正注入后再标）。
-        _pendingInputs
-            .putIfAbsent(key, () => <_PendingInput>[])
-            .add(
-              _PendingInput(
-                messageId: envelope.messageId,
-                ref: _toRef(message),
-              ),
-            );
-        onEnqueued?.call();
-        return;
-      }
-      // queue tip：等本轮 loop 结束；排空时只收尾台账，不跑生成。
-    } else if (active != null && envelope.injectMode == InjectMode.direct) {
-      // direct task：本次响应 + 它的整个工具批跑完后结束 loop（C1/I1）。
-      active.terminateAfterBatch = true;
     }
     final _MessageJob job = _MessageJob(
       envelope: envelope,
@@ -2617,6 +2683,68 @@ class ConversationService {
     } catch (error) {
       log?.call('收件箱台账（cancelled）写入失败：$error');
     }
+  }
+
+  /// 压缩起止（`CompactionService.stateSink` 的落点）。
+  ///
+  /// 为什么同时做两件事：
+  /// 1. 改**实例状态** ⇒ `agent.state.list` / 快照里这条会话是 `compacting`
+  ///    （晚订阅者与右栏状态的权威读法）；
+  /// 2. 广播一条 **`agent_status`**（不是只有 `agent.state`）——界面的中栏只认
+  ///    `agent_status`：顶栏「压缩中」、压缩键禁用、以及"压缩期间发的消息先进
+  ///    等待槽"的判据都挂在它上面（用户 2026-11-28）。
+  ///
+  /// 结束时回到**真实**状态：这一轮还在跑就回 `working`，否则 `idle`。
+  void markCompacting(String agentId, String sessionId, bool compacting) {
+    if (sessionId.isEmpty) return;
+    final AgentActivityState next = compacting
+        ? AgentActivityState.compacting
+        : (isSessionRunning(agentId, sessionId)
+              ? AgentActivityState.working
+              : AgentActivityState.idle);
+    _markAgentState(agentId, sessionId, next);
+    _broadcastSessionStatus(agentId, sessionId, next.wire);
+  }
+
+  /// 已请求停止、但还有工具在跑（用户 2026-11-28：「点一次后如还有工具调用则变红
+  /// 并改为转圈」）。
+  ///
+  /// 工具批是**原子**的——停止不打断在途工具调用，所以"停止中"是一个真实存在的
+  /// 中间态，必须让界面看得见。本轮收尾/工具结束后的 idle 由 `_drainMessages`
+  /// 的收尾路径照常发（实例状态因此不会卡在 `stopping`）。
+  void markStopping(String agentId, String sessionId) {
+    if (sessionId.isEmpty) return;
+    _markAgentState(agentId, sessionId, AgentActivityState.stopping);
+    _broadcastSessionStatus(
+      agentId,
+      sessionId,
+      AgentActivityState.stopping.wire,
+    );
+  }
+
+  /// 广播一条**会话级** `agent_status`（`status` = 该会话自己的状态）。
+  ///
+  /// 字段与既有 working/idle 帧同口径（`session_running` / `own_running` /
+  /// `agent_running` / `subagent_running` / `queue_depth`），老消费者不用改。
+  void _broadcastSessionStatus(
+    String agentId,
+    String sessionId,
+    String status,
+  ) {
+    final bool running = isSessionRunning(agentId, sessionId);
+    hub.broadcast(<String, dynamic>{
+      'type': WsOutboundType.agentStatus,
+      'data': <String, dynamic>{
+        'agent_id': agentId,
+        'session_id': sessionId,
+        'status': status,
+        'own_running': running,
+        'session_running': running,
+        'agent_running': isRunning(agentId),
+        'subagent_running': hasSubagentRunning(agentId),
+        'queue_depth': queueDepth(agentId, sessionId),
+      },
+    });
   }
 
   /// 状态机迁移 + `agent.state` 广播（状态没变则不广播；未接线 = no-op）。

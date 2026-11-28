@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:convert';
 
 import '../memory/memory_tool.dart' show kMemoryToolName, memoryToolSpec;
@@ -333,51 +334,113 @@ class StationToolRunner implements ToolRunner {
             sessionId: invocation.sessionId,
           )
         : null;
+    // `terminal` 的同步路径：把登记的句柄带进执行站，执行器据此**真杀进程树**
+    // （右栏「正在执行的 tool」的关闭按钮 → `ToolRunRegistry.close` →
+    // 这个专属落点 → `local.exec.cancel`）。后台 hook 任务自带 task_id 那条口，
+    // 这里不接管（它们由 `TerminalHooks` 自己挂 closeHandler）。
+    final Map<String, dynamic> args = invocation.arguments;
+    final bool cancellableTerminal =
+        running != null &&
+        invocation.name == 'terminal' &&
+        (args['hook'] != true) &&
+        (args['hook_action'] ?? '').toString().trim().isEmpty;
+    if (cancellableTerminal) {
+      running.closeHandler = () => _cancelTerminalRun(running.handle, scope);
+    }
     try {
-      switch (invocation.name) {
-        case 'read':
-          return await _read(invocation, scope);
-        case 'write':
-          return await _write(invocation, scope);
-        case 'edit':
-          return await _edit(invocation, scope);
-        case 'tool_runs':
-          final Future<ToolOutcome> Function(ToolInvocation)? runner =
-              toolRunsRunner;
-          return runner == null
-              ? const ToolOutcome('tool_runs 未接线', isError: true)
-              : await runner(invocation);
-        case SpecTool.name:
-          final Future<ToolOutcome> Function(ToolInvocation)? runner =
-              specRunner;
-          return runner == null
-              ? const ToolOutcome('spec 工具未接线', isError: true)
-              : await runner(invocation);
-        case kMemoryToolName:
-          final Future<ToolOutcome> Function(ToolInvocation)? runner =
-              memoryRunner;
-          return runner == null
-              ? const ToolOutcome('memory 工具未接线', isError: true)
-              : await runner(invocation);
-        case 'handover':
-          final Future<ToolOutcome> Function(ToolInvocation)? runner =
-              handoverRunner;
-          return runner == null
-              ? const ToolOutcome('handover 工具未接线', isError: true)
-              : await runner(invocation);
-        case 'list':
-          return await _list(invocation, scope);
-        case 'grep':
-          return await _grep(invocation, scope);
-        case 'terminal':
-          return await _terminal(invocation, scope);
-        default:
-          return await _contributedTool(invocation, scope);
-      }
+      final Future<ToolOutcome> call = _dispatch(
+        invocation,
+        scope,
+        runId: cancellableTerminal ? running.handle : '',
+      );
+      if (running == null) return await call;
+      // **关闭竞速**：显式关闭 ⇒ 这次调用立刻带说明收敛，不再等命令返回
+      // （`ToolRunRegistry.close` 已经把终止结论写进 closeNote）。
+      // 被放弃的那条 future 始终挂错误处理器，不会变成未捕获异常。
+      unawaited(call.catchError((Object _) => const ToolOutcome('', isError: true)));
+      return await Future.any(<Future<ToolOutcome>>[
+        call,
+        running.closeRequested.then(
+          (String note) =>
+              ToolOutcome(running.closedOutcomeText, isError: true),
+        ),
+      ]);
     } catch (error) {
       return ToolOutcome('工具执行失败：$error', isError: true);
     } finally {
       if (running != null) registry!.finish(running);
+    }
+  }
+
+  /// 一次工具调用的实际分发（登记 / 竞速 / 收尾都在 [run] 里，这里只做分派）。
+  Future<ToolOutcome> _dispatch(
+    ToolInvocation invocation,
+    Map<String, dynamic> scope, {
+    String runId = '',
+  }) async {
+    switch (invocation.name) {
+      case 'read':
+        return await _read(invocation, scope);
+      case 'write':
+        return await _write(invocation, scope);
+      case 'edit':
+        return await _edit(invocation, scope);
+      case 'tool_runs':
+        final Future<ToolOutcome> Function(ToolInvocation)? runner =
+            toolRunsRunner;
+        return runner == null
+            ? const ToolOutcome('tool_runs 未接线', isError: true)
+            : await runner(invocation);
+      case SpecTool.name:
+        final Future<ToolOutcome> Function(ToolInvocation)? runner =
+            specRunner;
+        return runner == null
+            ? const ToolOutcome('spec 工具未接线', isError: true)
+            : await runner(invocation);
+      case kMemoryToolName:
+        final Future<ToolOutcome> Function(ToolInvocation)? runner =
+            memoryRunner;
+        return runner == null
+            ? const ToolOutcome('memory 工具未接线', isError: true)
+            : await runner(invocation);
+      case 'handover':
+        final Future<ToolOutcome> Function(ToolInvocation)? runner =
+            handoverRunner;
+        return runner == null
+            ? const ToolOutcome('handover 工具未接线', isError: true)
+            : await runner(invocation);
+      case 'list':
+        return await _list(invocation, scope);
+      case 'grep':
+        return await _grep(invocation, scope);
+      case 'terminal':
+        return await _terminal(invocation, scope, runId: runId);
+      default:
+        return await _contributedTool(invocation, scope);
+    }
+  }
+
+  /// 按句柄取消一次本机命令（执行站 `local.exec.cancel`）。
+  ///
+  /// 失败一律**如实**变成一句说明：SSH 模式下这条命令会被改写成
+  /// `ssh.exec.cancel`（远端执行站没有这条命令）⇒ 回"远端无法按调用取消"，
+  /// 绝不说成"已经杀掉了"。
+  Future<String> _cancelTerminalRun(
+    String handle,
+    Map<String, dynamic> scope,
+  ) async {
+    try {
+      final Map<String, dynamic> result = await client(
+        'local.exec.cancel',
+        <String, dynamic>{'run_id': handle},
+        scope,
+      );
+      final String text = (result['text'] ?? '').toString().trim();
+      return text.isEmpty ? '已请求终止本机命令（执行站未给说明）' : text;
+    } catch (error) {
+      return '本次调用已收敛，但**终止进程树未成功**：$error'
+          '（远端 SSH 模式没有按调用取消的通道，命令可能仍在跑；'
+          '可用 terminal 复查进程，或用 hook 重新执行）';
     }
   }
 
@@ -656,8 +719,9 @@ class StationToolRunner implements ToolRunner {
 
   Future<ToolOutcome> _terminal(
     ToolInvocation invocation,
-    Map<String, dynamic> scope,
-  ) async {
+    Map<String, dynamic> scope, {
+    String runId = '',
+  }) async {
     final String command =
         (invocation.arguments['command'] ?? '').toString().trim();
     final String hookAction =
@@ -680,6 +744,8 @@ class StationToolRunner implements ToolRunner {
     if (command.isEmpty) return const ToolOutcome('terminal 需要 command', isError: true);
     final Map<String, dynamic> result = await client('local.exec.command', <String, dynamic>{
       'command': command,
+      // 可取消句柄：执行器按它登记进程，`local.exec.cancel` 因此能真杀本机进程树。
+      if (runId.isNotEmpty) 'run_id': runId,
       'timeout_seconds': invocation.arguments['timeout_seconds'] ?? 300,
       if (invocation.arguments['hook'] != null)
         'hook': invocation.arguments['hook'],

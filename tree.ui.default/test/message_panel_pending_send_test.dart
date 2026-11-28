@@ -1,10 +1,11 @@
-// 等待发送槽（用户 2026-11-21）：
-// 「用户发送的消息不立即发，做等待发送槽（等待可插入时机再插入，还给了用于撤销修改
-// 的余地）」。
+// 生成中发消息的投递时机（用户 2026-11-28 定稿）：
 //
-// 这里钉住面板侧的两条行为：
-// ① 目标在生成时按发送 ⇒ **一个请求都不发**，消息进等待槽（输入框照常清空）；
-// ② agent_status 报空闲（可插入时机）⇒ 等待槽里的那条真正发出去（POST 只来一次）。
+// 「储存的消息算 direct 消息，应在最近一次工具执行结束时插入」——
+// ① 生成中按发送 ⇒ **立即投递**（`inject_mode=direct`，agent 在"一次 API 调用及它
+//    产生的工具调用跑完"的空窗期插进上下文），不进等待槽、不用等整轮结束；
+// ② **唯一例外：上下文压缩中**（`status=compacting`）⇒ 消息先储存（压缩会重写上下文
+//    前缀，此刻投进去可能被吞掉），压缩结束立刻发出；
+// ③ 等待槽里的条目仍可取消（取消后即使压缩结束也不发）。
 //
 // 骨架与 `test/message_panel_window_work_test.dart` 同一套路：真 socket + 假核心
 // （本机 HttpServer，含 WS 升级）+ 摘掉 flutter_test 的 HttpOverrides +
@@ -27,8 +28,8 @@ class _FakeCore {
 
   final HttpServer _http;
 
-  /// 运行状态快照 / agent_status 的"是否在生成"真值。
-  bool busy = true;
+  /// 运行状态快照里这条会话的状态真值（`idle` / `working` / `compacting`）。
+  String state = 'working';
 
   /// 收到的发消息请求 body（按到达顺序）。
   final List<Map<String, dynamic>> messagePosts = <Map<String, dynamic>>[];
@@ -47,15 +48,17 @@ class _FakeCore {
 
   Future<void> close() => _http.close(force: true);
 
-  /// 推一帧 agent_status（主 agent 自己这一轮的状态）。
-  void pushAgentStatus({required bool busy}) {
+  /// 推一帧 agent_status（主 agent 自己这一轮的状态，带会话级真值）。
+  void pushAgentStatus({required String status}) {
+    final bool running = status != 'idle';
     final Map<String, dynamic> frame = <String, dynamic>{
       'type': 'agent_status',
       'data': <String, dynamic>{
         'agent_id': 'a1',
         'session_id': 'session_default',
-        'status': busy ? 'working' : 'idle',
-        'own_running': busy,
+        'status': status,
+        'own_running': running,
+        'session_running': running,
       },
     };
     for (final WebSocket socket in sockets) {
@@ -101,11 +104,13 @@ class _FakeCore {
         'agents': <Map<String, dynamic>>[
           <String, dynamic>{
             'agent_id': 'a1',
-            'state': busy ? 'working' : 'idle',
+            'state': state == 'idle' ? 'idle' : 'working',
             'sessions': <Map<String, dynamic>>[
               <String, dynamic>{
                 'session_id': 'session_default',
-                'own_running': busy,
+                'state': state,
+                'own_running': state != 'idle',
+                'session_running': state != 'idle',
               },
             ],
           },
@@ -175,8 +180,7 @@ void main() {
     await tester.pump(const Duration(seconds: 6));
   }
 
-  testWidgets('生成中按发送：进等待槽、不发请求；空闲后才真正发出',
-      (WidgetTester tester) async {
+  testWidgets('生成中按发送：立即投递（direct），不进等待槽', (WidgetTester tester) async {
     await tester.pumpWidget(
       MaterialApp(home: Scaffold(body: MessagePanel(selectedAgent: agent()))),
     );
@@ -190,51 +194,82 @@ void main() {
     await tester.enterText(find.byType(TextField), '生成中要说的话');
     await tester.pump();
     await tester.tap(find.byIcon(Icons.arrow_upward));
-    await flyIO(tester, rounds: 4);
+    await flyIO(tester, rounds: 8);
 
-    expect(core.messagePosts, isEmpty, reason: '生成中不许立刻发出去');
     expect(
-      find.textContaining('等待发送 · 生成中要说的话'),
-      findsOneWidget,
-      reason: '消息要出现在等待发送槽里',
+      core.messagePosts.length,
+      1,
+      reason: '2026-11-28：生成中发消息不再等整轮，直接投递',
     );
-
-    // 可插入时机：这一轮跑完了
-    core.busy = false;
-    core.pushAgentStatus(busy: false);
-    await flyIO(tester, rounds: 12);
-
-    expect(core.messagePosts.length, 1, reason: '空闲后等待槽里的那条要发出去');
     expect(core.messagePosts.single['content'], '生成中要说的话');
     expect(core.messagePosts.single['session_id'], 'session_default');
     expect(
-      find.textContaining('等待发送 · 生成中要说的话'),
+      find.textContaining('等待发送 ·'),
       findsNothing,
-      reason: '发出去之后等待槽要清空',
+      reason: '不进等待槽',
     );
 
     await closePanel(tester);
   });
 
-  testWidgets('取消键：把消息从等待槽移走，之后空闲也不发',
+  testWidgets('压缩中按发送：先进等待槽，压缩结束后立刻发出',
       (WidgetTester tester) async {
+    core.state = 'compacting';
     await tester.pumpWidget(
       MaterialApp(home: Scaffold(body: MessagePanel(selectedAgent: agent()))),
     );
     await flyIO(tester, rounds: 20);
+    // 压缩中也要先让面板知道（帧可能晚于快照）
+    core.pushAgentStatus(status: 'compacting');
+    await flyIO(tester, rounds: 6);
+    expect(find.text('压缩中'), findsWidgets, reason: '顶栏要标「压缩中」');
+
+    await tester.enterText(find.byType(TextField), '压缩期间的话');
+    await tester.pump();
+    await tester.tap(find.byIcon(Icons.arrow_upward));
+    await flyIO(tester, rounds: 6);
+
+    expect(core.messagePosts, isEmpty, reason: '压缩中先储存，不投递');
+    expect(
+      find.textContaining('等待发送 · 压缩期间的话'),
+      findsOneWidget,
+      reason: '消息要出现在等待发送槽里',
+    );
+
+    // 压缩结束（这一轮仍在跑）：等待槽马上排空
+    core.state = 'working';
+    core.pushAgentStatus(status: 'working');
+    await flyIO(tester, rounds: 12);
+
+    expect(core.messagePosts.length, 1, reason: '压缩结束后立刻发出');
+    expect(core.messagePosts.single['content'], '压缩期间的话');
+    expect(find.textContaining('等待发送 ·'), findsNothing);
+
+    await closePanel(tester);
+  });
+
+  testWidgets('取消键：把消息从等待槽移走，之后压缩结束也不发',
+      (WidgetTester tester) async {
+    core.state = 'compacting';
+    await tester.pumpWidget(
+      MaterialApp(home: Scaffold(body: MessagePanel(selectedAgent: agent()))),
+    );
+    await flyIO(tester, rounds: 20);
+    core.pushAgentStatus(status: 'compacting');
+    await flyIO(tester, rounds: 6);
 
     await tester.enterText(find.byType(TextField), '这条不要了');
     await tester.pump();
     await tester.tap(find.byIcon(Icons.arrow_upward));
-    await flyIO(tester, rounds: 4);
+    await flyIO(tester, rounds: 6);
     expect(core.messagePosts, isEmpty);
 
     await tester.tap(find.byTooltip('取消发送'));
     await tester.pump();
     expect(find.textContaining('等待发送 ·'), findsNothing);
 
-    core.busy = false;
-    core.pushAgentStatus(busy: false);
+    core.state = 'working';
+    core.pushAgentStatus(status: 'working');
     await flyIO(tester, rounds: 10);
     expect(core.messagePosts, isEmpty, reason: '取消掉的消息不该再发出去');
 

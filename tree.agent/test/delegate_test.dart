@@ -1659,6 +1659,102 @@ void main() {
       }),
     );
   });
+
+  group('POST /api/agents/{agentId}/messages：正文与附件', () {
+    test(
+      '仅附件、无正文是合法的（2026-11-28）',
+      () => _settleAbortedConnections(() async {
+        // 假端点只吞不回：这条消息会进入一轮"在跑"，但它落库发生在生成之前，
+        // 本用例只断言落库与回包（不需要真模型）。
+        final HttpServer hanging = await _startHangingEndpoint(paths);
+        final FileTreeStore store = FileTreeStore(TreePaths(paths.root));
+        store.putAgent(
+          CoreAgent(
+            id: 'agt',
+            name: '夹具',
+            createdAt: 1,
+            updatedAt: 1,
+            modelId: 'm_hang',
+          ),
+        );
+        await store.flush();
+        await store.close();
+        final AgentRuntime runtime = AgentRuntime.forDataDir(paths.root);
+        try {
+          final Map<String, dynamic> reply = await _call(
+            'POST',
+            '/api/agents/agt/messages',
+            paths,
+            params: <String, String>{'agentId': 'agt'},
+            body: <String, dynamic>{
+              'content': '',
+              'attachments': <Map<String, dynamic>>[
+                <String, dynamic>{
+                  'name': 'a.png',
+                  'path': '.input/20261128/a.png',
+                  'size': 10,
+                  'type': 'png',
+                },
+              ],
+            },
+          );
+          expect(reply['status'], 200, reason: '纯附件消息不能被 400 拦掉');
+          final Map<String, dynamic> body = _bodyOf(reply);
+          expect(body['success'], isTrue);
+          final String sessionId = (body['session_id'] ?? '') as String;
+          expect(sessionId, isNotEmpty);
+
+          // 落库：历史里那条 user 消息带着附件（模型据此才能读到）。
+          // 消息库是异步装载的（conversation.semdb），读之前先 ensure。
+          await runtime.store.ensureMessagesLoaded('agt', sessionId);
+          final List<CoreMessage> messages = runtime.store.sessionMessages(
+            'agt',
+            sessionId,
+          );
+          final CoreMessage user = messages.lastWhere(
+            (CoreMessage m) => m.role == 'user',
+          );
+          expect(user.content, isEmpty);
+          expect(user.attachments, isNotNull);
+          expect(user.attachments!.single['path'], '.input/20261128/a.png');
+        } finally {
+          runtime.cancel('agt');
+          // 强关连接后这一轮才能收尾（假端点永不回包）；给一个有界等待，
+          // 万一仍未收敛也不让用例吊死——tearDown 的 debugCloseAll 兜底。
+          await hanging.close(force: true);
+          try {
+            await runtime
+                .waitIdle()
+                .timeout(const Duration(seconds: 5));
+          } catch (_) {}
+        }
+      }),
+    );
+
+    test('正文与附件都空 ⇒ 400（真的空消息）', () async {
+      final FileTreeStore store = FileTreeStore(TreePaths(paths.root));
+      store.putAgent(
+        CoreAgent(
+          id: 'agt',
+          name: '夹具',
+          createdAt: 1,
+          updatedAt: 1,
+          modelId: 'm1',
+        ),
+      );
+      await store.flush();
+      await store.close();
+      final Map<String, dynamic> reply = await _call(
+        'POST',
+        '/api/agents/agt/messages',
+        paths,
+        params: <String, String>{'agentId': 'agt'},
+        body: <String, dynamic>{'content': '   '},
+      );
+      expect(reply['status'], 400);
+      expect('${_bodyOf(reply)['detail']}', contains('content 不能为空'));
+    });
+  });
 }
 
 ModelMeta _meta({String modelId = 'm1'}) => ModelMeta(

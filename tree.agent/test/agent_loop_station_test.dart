@@ -201,6 +201,9 @@ void main() {
 
     final Map<String, dynamic> queued = await send(<String, dynamic>{
       'target': <String, dynamic>{'agent_id': 'agt'},
+      // queue：等本轮结束的那一类；direct 现在走插入点（不占 queue_depth，
+      // 见 message_machine_test 的「在途 direct 走插入点」）。
+      'inject_mode': 'queue',
       'content': '二',
     });
     expect(queued['queued'], isTrue);

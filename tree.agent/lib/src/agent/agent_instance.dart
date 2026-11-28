@@ -2,14 +2,27 @@ import '../message/inbox_ledger.dart';
 import '../paths.dart';
 
 /// Agent 活动状态（AC-1 骨架；AC-2 起由消息机驱动迁移）。
+///
+/// 四个值都是**会话级真值**的线上字符串（`agent_status` / `agent.state` 的
+/// `status`/`state` 字段）：
+/// - `idle` / `working`：既有两态；
+/// - `compacting`：上下文压缩中（用户 2026-11-28：顶栏要标「压缩中」，压缩期间发的
+///   消息先储存）。压缩发生在轮内，压缩结束要回到**真实**状态（还在跑就回 working）；
+/// - `stopping`：已请求停止、但还有工具在跑（工具批原子的：不打断在途调用）。
+///   客户端据此把停止键换成"停止中"（红键 + 转圈），再点一次走强制停止。
 enum AgentActivityState {
   idle('idle'),
-  working('working');
+  working('working'),
+  compacting('compacting'),
+  stopping('stopping');
 
   const AgentActivityState(this.wire);
 
   /// 广播/落盘字符串。
   final String wire;
+
+  /// 是否算"这个会话还在忙"（聚合与快照口径）。
+  bool get isActive => this != AgentActivityState.idle;
 
   static AgentActivityState? tryParse(Object? raw) {
     final String value = (raw ?? '').toString().trim();
@@ -114,13 +127,16 @@ class AgentInstance {
     _recomputeAggregate();
   }
 
-  /// 聚合口径：任一会话 working ⇒ working；否则 idle。
+  /// 聚合口径：任一会话"还在忙" ⇒ working；否则 idle。
+  ///
+  /// `compacting` / `stopping` 也算忙：否则压缩期间（或停止已请求、工具还在跑时）
+  /// agent 列表会翻成 idle，界面与飞书都会以为这轮结束了。
   void _recomputeAggregate() {
-    final bool anyWorking = _sessionStates.values.any(
-      (AgentActivityState state) => state == AgentActivityState.working,
+    final bool anyActive = _sessionStates.values.any(
+      (AgentActivityState state) => state.isActive,
     );
     _setState(
-      anyWorking ? AgentActivityState.working : AgentActivityState.idle,
+      anyActive ? AgentActivityState.working : AgentActivityState.idle,
     );
   }
 

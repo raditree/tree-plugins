@@ -13,6 +13,7 @@ class StopButton extends StatelessWidget {
     required this.onPressed,
     this.size = 34,
     this.tooltip = '停止这一轮生成（直接发新消息也会中止并另起一轮）',
+    this.stopping = false,
   });
 
   final VoidCallback? onPressed;
@@ -22,13 +23,18 @@ class StopButton extends StatelessWidget {
 
   final String tooltip;
 
+  /// **停止中**（已请求停止、但还有工具在跑；用户 2026-11-28）：
+  /// 键变成红色 + 转圈，再点一次 = 强制停止（关掉在途工具）。
+  final bool stopping;
+
   @override
   Widget build(BuildContext context) {
     final ColorScheme cs = Theme.of(context).colorScheme;
+    final Color background = stopping ? cs.error : cs.primary;
     return Tooltip(
-      message: tooltip,
+      message: stopping ? '停止中：再点一次强制停止（会终止正在跑的工具）' : tooltip,
       child: Material(
-        color: cs.primary,
+        color: background,
         shape: const CircleBorder(),
         child: InkWell(
           customBorder: const CircleBorder(),
@@ -37,14 +43,23 @@ class StopButton extends StatelessWidget {
             width: size,
             height: size,
             child: Center(
-              child: Container(
-                width: size * 0.35,
-                height: size * 0.35,
-                decoration: BoxDecoration(
-                  color: cs.onPrimary,
-                  borderRadius: BorderRadius.circular(size * 0.09),
-                ),
-              ),
+              child: stopping
+                  ? SizedBox(
+                      width: size * 0.52,
+                      height: size * 0.52,
+                      child: CircularProgressIndicator(
+                        strokeWidth: 2,
+                        color: cs.onError,
+                      ),
+                    )
+                  : Container(
+                      width: size * 0.35,
+                      height: size * 0.35,
+                      decoration: BoxDecoration(
+                        color: cs.onPrimary,
+                        borderRadius: BorderRadius.circular(size * 0.09),
+                      ),
+                    ),
             ),
           ),
         ),

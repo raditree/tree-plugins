@@ -235,6 +235,20 @@ class AgentRuntime {
     );
     // 系统提示词快照留档（只读/写盘，不参与请求装配）。
     conversation.promptSnapshots = promptSnapshots;
+    // 压缩起止 → 会话状态（`compacting`）：界面顶栏标「压缩中」，且压缩期间
+    // 用户发的消息先进等待槽（用户 2026-11-28）。放在 conversation 建好之后接线：
+    // 压缩服务在它之前构造，接线物是 late 字段。
+    compaction.stateSink = conversation.markCompacting;
+    // 运行中工具登记表的**会话副作用**：超阈值 warning 落一条 `llm_hidden` 提示
+    // （用户 2026-10-03 定：工具卡住必须"看得见"）。迁仓时这行接线丢过，
+    // 于是 warning 只剩日志、面板以外无人知道——2026-11-28 补回。
+    toolRuns.notice = conversation.sendHiddenNotice;
+    // 两级停止（用户 2026-11-28）：
+    // ① 点一次：若还有工具在跑 ⇒ 立刻发 `status=stopping`（红键 + 转圈）；
+    // ② 再点一次（`force`）：按 `(agent, 会话)` 关掉在途工具 ⇒ 调用立刻收敛、
+    //    本机进程树被杀。判据与关闭都只认**该 agent 自己的**运行 ⇒ 不牵连临时员工。
+    conversation.hasRunningTools = _hasRunningTools;
+    conversation.closeRunningTools = _closeRunningTools;
     teamService = TeamService(
       store: store,
       settings: settings,
@@ -690,7 +704,11 @@ class AgentRuntime {
   /// 收件人是临时员工（`sub_…`）时按会话名册解析归属，只停它（含本会话下级）在
   /// 该会话的轮次——不再因为"真实 agent 名册里查不到"而 404。
   /// agent 不存在返回 null（端点回 404）。
-  Map<String, dynamic>? cancel(String agentId, {String sessionId = ''}) {
+  Map<String, dynamic>? cancel(
+    String agentId, {
+    String sessionId = '',
+    bool force = false,
+  }) {
     // 先判临时员工：它们不在 readAgentRecords 的名册里。
     if (registry.isSubagent(agentId)) {
       CoreSubagent? record = registry.handle(agentId);
@@ -709,7 +727,11 @@ class AgentRuntime {
       }
       if (record == null) return null;
       final String sid = sessionId.isEmpty ? record.sessionId : sessionId;
-      final bool running = conversation.cancelSession(agentId, sid);
+      final bool running = conversation.cancelSession(
+        agentId,
+        sid,
+        force: force,
+      );
       if (!running) {
         hub.broadcast(<String, dynamic>{
           'type': WsOutboundType.agentStatus,
@@ -752,8 +774,8 @@ class AgentRuntime {
     final List<String> idle = <String>[];
     for (final String id in ids) {
       final bool running = sessionId.isEmpty
-          ? conversation.cancelAgent(id)
-          : conversation.cancelSession(id, sessionId);
+          ? conversation.cancelAgent(id, force: force)
+          : conversation.cancelSession(id, sessionId, force: force);
       if (running) {
         cancelled.add(id);
       } else {
@@ -1994,6 +2016,30 @@ class AgentRuntime {
   ///
   /// 两侧的"租约失效 ⇒ 重登记并只重试一次"是同一条判据：只有 `*_lease_unknown`
   /// 才是**确定未执行**、可安全重发的失败；其它失败可能已经写了一半，绝不重放。
+  /// 该 `(agent, 会话)` 是否有在途工具运行（只认**它自己**的运行）。
+  ///
+  /// 临时员工的运行登记的是它自己的 agent id（`sub_…`），因此不会被算进主人的
+  /// 这一问里——两级停止的第 ① 步也因此不会因为"临时员工在跑"而误亮"停止中"。
+  bool _hasRunningTools(String agentId, String sessionId) =>
+      toolRunsOwnedBy(toolRuns, agentId, sessionId).isNotEmpty;
+
+  /// 强制停止的一步：按 `(agent, 会话)` **关掉**在途工具运行。
+  ///
+  /// 走同一个 `ToolRunRegistry.close` ⇒ 与右栏关闭按钮 / `tool.close` 完全一致：
+  /// 先尽力终止进程树（本机），再让在途调用立刻收敛。返回关掉的条数。
+  Future<int> _closeRunningTools(String agentId, String sessionId) async {
+    int closed = 0;
+    for (final ToolRun run in toolRunsOwnedBy(toolRuns, agentId, sessionId)) {
+      try {
+        final ToolCloseOutcome outcome = await toolRuns.close(run.handle);
+        if (outcome.closed) closed++;
+      } catch (error) {
+        stderr.writeln('[tree.agent] 强制停止时关闭工具运行失败（${run.handle}）：$error');
+      }
+    }
+    return closed;
+  }
+
   Future<Map<String, dynamic>> _stationCommand(
     String command,
     Map<String, dynamic> arguments,

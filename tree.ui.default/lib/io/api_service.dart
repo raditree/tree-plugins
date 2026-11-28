@@ -2601,14 +2601,23 @@ class ApiService {
   /// A5 起 WS 上行 `stop` 同样已被核心移除，停止只有这一条通路。
   /// [sessionId] 非空时随请求体带上 `session_id`，表示**只停止该会话**（多会话
   /// 并行下不再误伤同一 agent 的兄弟会话）；为空则保持旧形态，即 agent 级全停。
+  ///
+  /// [force] = 两级停止的第二步（用户 2026-11-28）：照常取消，**并**关掉该
+  /// `(agent, 会话)` 正在跑的工具（调用立刻收敛、本机进程树被杀；不含临时员工）。
+  /// 请求体因此可能只带 `force`（agent 级强制停止）。
   static Future<Map<String, dynamic>> cancelAgent(
     String agentId, {
     String sessionId = '',
+    bool force = false,
   }) async {
     final String sid = sessionId.trim();
+    final Map<String, dynamic> body = <String, dynamic>{
+      if (sid.isNotEmpty) 'session_id': sid,
+      if (force) 'force': true,
+    };
     return _postJson(
       ApiPaths.agentCancel.replaceFirst('{agentId}', agentId),
-      body: sid.isEmpty ? null : <String, dynamic>{'session_id': sid},
+      body: body.isEmpty ? null : body,
     );
   }
 

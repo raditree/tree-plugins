@@ -29,17 +29,49 @@ void main() {
       );
     });
 
-    test('逐字形态：标题、逐行路径、读取提示', () {
+    test('逐字形态：标题 + 逐条路径；纯文本类只给"用 read 读"', () {
       expect(
         attachmentsPromptSuffix(<Map<String, dynamic>>[
-          <String, dynamic>{'path': '.input/a.png'},
-          <String, dynamic>{'path': '.input/b.pdf'},
+          <String, dynamic>{'path': '.input/a.txt'},
+          <String, dynamic>{'path': '.input/b.md'},
         ]),
         '\n\n[用户上传的附件（已保存到工作空间，路径相对工作空间根）]\n'
-        '- .input/a.png\n'
-        '- .input/b.pdf\n'
+        '- .input/a.txt\n'
+        '- .input/b.md\n'
         '需要时用 read 等文件工具按上述相对路径读取。',
       );
+    });
+
+    test('图片：标类型 + 说明"已随消息送达，看不到再用 read"（2026-11-28）', () {
+      final String text = attachmentsPromptSuffix(<Map<String, dynamic>>[
+        <String, dynamic>{'path': '.input/a.png', 'type': 'png'},
+      ]);
+      expect(text, contains('- .input/a.png（图片）'));
+      expect(text, contains('已作为图像内容随本条消息一起送达'));
+      expect(text, contains('不要只凭文件名就说"无法查看"'));
+      expect(text, isNot(contains('视频 / 音频 / 文档')));
+    });
+
+    test('混合（图 + 视频）：逐条标签 + 两类策略都在', () {
+      // 真实现场（2026-11-28）：3 张图 + 1 个 mp4 ⇒ agent 直接回"无法查看"。
+      final String text = attachmentsPromptSuffix(<Map<String, dynamic>>[
+        <String, dynamic>{'path': '.input/a.png', 'type': 'png'},
+        <String, dynamic>{'path': '.input/b.png', 'type': 'png'},
+        <String, dynamic>{'path': '.input/c.png', 'type': 'png'},
+        <String, dynamic>{'path': '.input/d.mp4', 'type': 'mp4'},
+      ]);
+      expect(text, contains('- .input/a.png（图片）'));
+      expect(text, contains('- .input/d.mp4（视频，不能解析画面）'));
+      expect(text, contains('已作为图像内容随本条消息一起送达'));
+      expect(text, contains('这里没有解析它们的链路'));
+      expect('（视频'.allMatches(text).length, 1);
+    });
+
+    test('类型标签：音频 / 文档 / 未知扩展名', () {
+      expect(attachmentKindLabel('mp3'), contains('音频'));
+      expect(attachmentKindLabel('pdf'), contains('文档'));
+      expect(attachmentKindLabel('pptx'), contains('文档'));
+      expect(attachmentKindLabel('txt'), isEmpty);
     });
   });
 

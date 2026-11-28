@@ -30,6 +30,9 @@ const List<String> kLocalWorkspaceCommands = <String>[
   'local.file.writeBytes',
   'local.file.rename',
   'local.exec.command',
+  // 取消一次正在跑的本机命令（`{run_id}`）：与 `local.exec.command` 的可选键
+  // `run_id` 配对，让 agent 的「正在执行的 tool → 关闭」真的能停掉进程树。
+  'local.exec.cancel',
 ];
 
 /// 租约未登记 / 插件重启过：调用方应重新 `local.lease.register` 再重试一次。
@@ -131,6 +134,14 @@ class LocalExecutor {
   final Map<String, _LocalLease> _leases = <String, _LocalLease>{};
   int _hookSeq = 0;
 
+  /// 可由 `local.exec.cancel` 取消的执行（`run_id` → 进程或 hook 任务）。
+  ///
+  /// 为什么要这张表：agent 侧只拿得到"这次工具调用"的句柄，进程句柄在本插件内部
+  /// （同步执行 / 软超时 hook 两条路径）。没有它，"关闭正在执行的 terminal"只能
+  /// 让调用方停止等待，**命令照旧跑完**（用户 2026-11-28 报的就是这一条）。
+  /// 表是纯内存的，插件重启即清空；句柄失效一律如实回 `cancelled:false`。
+  final Map<String, _RunningExec> _runs = <String, _RunningExec>{};
+
   /// 已登记的租约数（诊断 / 自检）。
   int get leaseCount => _leases.length;
 
@@ -162,6 +173,8 @@ class LocalExecutor {
         return _rename(root, arguments);
       case 'local.exec.command':
         return _terminal(root, arguments);
+      case 'local.exec.cancel':
+        return _cancelExec(arguments);
       default:
         throw ExecutorError(
           '本机执行器不支持命令：$command',
@@ -706,6 +719,9 @@ class LocalExecutor {
     Map<String, dynamic> args,
   ) async {
     final String command = (args['command'] ?? '').toString().trim();
+    // 调用方（agent 的工具层）给的可取消句柄：给了就登记，`local.exec.cancel`
+    // 因此能按这次调用精确杀进程树；不给 = 与改动前逐字一致（不可取消）。
+    final String runId = (args['run_id'] ?? '').toString().trim();
     final String hookAction =
         (args['hook_action'] ?? '').toString().trim().toLowerCase();
     if (hookAction.isNotEmpty) {
@@ -732,7 +748,16 @@ class LocalExecutor {
       if (command.isEmpty) {
         throw ExecutorError('command 不能为空', code: LocalCodes.invalidArguments);
       }
-      return _startHook(root, command);
+      final Map<String, dynamic> started = await _startHook(root, command);
+      final _HookTask? task = _hooks[(started['task_id'] ?? '').toString()];
+      if (task != null) {
+        _trackRun(
+          runId,
+          _RunningExec(runId: runId, command: command, hook: task),
+        );
+        unawaited(task.exitCode!.whenComplete(() => _untrackRun(runId)));
+      }
+      return started;
     }
     if (command.isEmpty) {
       throw ExecutorError(
@@ -746,12 +771,17 @@ class LocalExecutor {
       final Map<String, dynamic> started = await _startHook(root, command);
       final String taskId = (started['task_id'] ?? '').toString();
       final _HookTask task = _hooks[taskId]!;
+      _trackRun(
+        runId,
+        _RunningExec(runId: runId, command: command, hook: task),
+      );
       try {
         final int code = await task.exitCode!.timeout(
           Duration(seconds: softTimeout),
         );
         final String output = await task.readLog();
         _hooks.remove(taskId);
+        _untrackRun(runId);
         return <String, dynamic>{
           'text': <String>[
             '退出码 $code',
@@ -762,6 +792,8 @@ class LocalExecutor {
           'exit_code': code,
         };
       } on TimeoutException {
+        // 转后台：这次调用的"可取消句柄"到此结束（后台任务走 task_id 那条口）。
+        _untrackRun(runId);
         return <String, dynamic>{
           'text':
               '[terminal] 命令超过软超时 ${softTimeout}s，未终止；已转后台。\ntask_id: $taskId\n日志：${task.logRelative}（用 read 查看，或 hook_action=status + task_id 查询）',
@@ -779,22 +811,30 @@ class LocalExecutor {
       workingDirectory: root,
       runInShell: false,
     );
+    _trackRun(
+      runId,
+      _RunningExec(runId: runId, command: command, process: process),
+    );
     // 子进程 stdin 立刻关掉：任何"等输入"的命令（Read-Host / pause / git 凭据）
     // 都会立刻拿到 EOF 报错，而不是静默挂到软超时（`date` 这类 cmd 内建命令同理）。
     await process.stdin.close();
     final Future<List<int>> stdout = _collectBytes(process.stdout);
     final Future<List<int>> stderr = _collectBytes(process.stderr);
     int code;
-    if (timeout > 0) {
-      code = await process.exitCode.timeout(
-        Duration(seconds: timeout),
-        onTimeout: () {
-          process.kill();
-          return -1;
-        },
-      );
-    } else {
-      code = await process.exitCode;
+    try {
+      if (timeout > 0) {
+        code = await process.exitCode.timeout(
+          Duration(seconds: timeout),
+          onTimeout: () {
+            process.kill();
+            return -1;
+          },
+        );
+      } else {
+        code = await process.exitCode;
+      }
+    } finally {
+      _untrackRun(runId);
     }
     final String out = PlatformTextDecoder.decodeToString(await stdout);
     final String err = PlatformTextDecoder.decodeToString(await stderr);
@@ -806,6 +846,48 @@ class LocalExecutor {
       'text': text,
       'is_error': code != 0,
       'exit_code': code,
+    };
+  }
+
+  /// 登记 / 注销"可被 `local.exec.cancel` 取消"的执行（`run_id` 空 = 不登记）。
+  void _trackRun(String runId, _RunningExec exec) {
+    if (runId.isEmpty) return;
+    _runs[runId] = exec;
+  }
+
+  void _untrackRun(String runId) {
+    if (runId.isEmpty) return;
+    _runs.remove(runId);
+  }
+
+  /// `local.exec.cancel {run_id}`：按调用句柄终止本机进程树（**不杀远端**）。
+  ///
+  /// 与 `hook_action=cancel` 的分工：那条按**后台任务 id**，这条按**一次工具调用**
+  /// （agent 的工具层只知道后者）。句柄失效（已结束 / 插件重启过）⇒ `cancelled:false`
+  /// + 可读原因，不假装杀成功。
+  Future<Map<String, dynamic>> _cancelExec(Map<String, dynamic> args) async {
+    final String runId = (args['run_id'] ?? '').toString().trim();
+    if (runId.isEmpty) {
+      throw ExecutorError(
+        'local.exec.cancel 需要 run_id',
+        code: LocalCodes.invalidArguments,
+      );
+    }
+    final _RunningExec? exec = _runs.remove(runId);
+    if (exec == null) {
+      return <String, dynamic>{
+        'text':
+            '句柄失效（$runId）：这次执行已经结束，或本执行器重启过。'
+            '它可能仍在系统里跑——请用 terminal 复查进程（tasklist / ps）。',
+        'cancelled': false,
+      };
+    }
+    final String note = await exec.kill();
+    return <String, dynamic>{
+      'text': note,
+      'cancelled': true,
+      'pid': exec.pid,
+      'command': exec.command,
     };
   }
 
@@ -856,6 +938,75 @@ class LocalExecutor {
   }
 
 }
+
+/// 一次可由 `local.exec.cancel` 取消的本机执行（同步进程 / 软超时 hook 任务）。
+///
+/// 两条路径的进程都由本插件持有：同步路径是 `Process.start` 的返回值，软超时路径
+/// 包在 [_HookTask] 里。取消一律**先尽力杀进程树**（Windows `taskkill /T /F`，
+/// 其它平台 `SIGTERM`），再如实回报一句可读说明——不假装"已经停了"。
+class _RunningExec {
+  _RunningExec({
+    required this.runId,
+    required this.command,
+    this.process,
+    this.hook,
+  });
+
+  /// 调用方（agent 工具层）给的句柄（= 工具运行登记表的 `handle`）。
+  final String runId;
+
+  /// 命令原文（回报里带上，便于人核对杀的是哪条）。
+  final String command;
+
+  /// 同步执行路径的进程（与 [hook] 二选一）。
+  final Process? process;
+
+  /// 软超时 / 后台 hook 路径的任务（与 [process] 二选一）。
+  final _HookTask? hook;
+
+  int get pid => process?.pid ?? hook!.process.pid;
+
+  bool get running => process != null || (hook?.running ?? false);
+
+  /// 终止进程树并回一句可读说明（成功与失败都如实）。
+  Future<String> kill() async {
+    final Process? direct = process;
+    if (direct != null) {
+      if (Platform.isWindows) {
+        try {
+          final ProcessResult result = await Process.run('taskkill', <String>[
+            '/PID',
+            direct.pid.toString(),
+            '/T',
+            '/F',
+          ]);
+          final String out =
+              '${result.stdout}${result.stderr}'.trim();
+          return '已终止本机进程树（pid=${direct.pid}，taskkill exit=${result.exitCode}）'
+              '${out.isEmpty ? '' : '：$out'}';
+        } catch (error) {
+          return '终止本机进程树失败（pid=${direct.pid}）：$error';
+        }
+      }
+      final bool ok = direct.kill(ProcessSignal.sigterm);
+      return ok
+          ? '已向本机进程发送 SIGTERM（pid=${direct.pid}）'
+          : '向本机进程发送 SIGTERM 失败（pid=${direct.pid}，可能已退出）';
+    }
+    final _HookTask? task = hook;
+    if (task == null) return '没有可终止的进程句柄（命令可能仍在跑）';
+    if (!task.running) {
+      return '该任务已结束（exit_code=${task.code?.toString() ?? '未知'}），无需终止';
+    }
+    try {
+      await task.cancel();
+      return '已请求终止本机后台任务（task_id=${task.id}，pid=${task.process.pid}）';
+    } catch (error) {
+      return '终止本机后台任务失败（task_id=${task.id}）：$error';
+    }
+  }
+}
+
 class _HookTask {
   _HookTask({
     required this.id,

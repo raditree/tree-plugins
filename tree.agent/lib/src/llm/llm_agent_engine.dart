@@ -338,7 +338,7 @@ class LlmAgentEngine implements AgentEngine {
       // 上传拿 file_id，拿不到就内联 base64；没开视觉 ⇒ 传 null，会话会替工具
       // 如实说一句「没能作为图像送进本模型」。
       imagesFor: (config.ifVision && visionResolver != null)
-          ? (String path) => _visionParts(
+          ? (String path) async => (await _visionParts(
               visionResolver,
               config,
               context.agentId,
@@ -348,7 +348,7 @@ class LlmAgentEngine implements AgentEngine {
                   'name': path.replaceAll('\\', '/').split('/').last,
                 },
               ],
-            )
+            )).parts
           : null,
       // 「运行中的 LLM 请求」登记（沉默才登记；关闭即取消这一跳）。
       llmRequestRegistrar: llmRequestRegistrar,
@@ -428,15 +428,19 @@ class LlmAgentEngine implements AgentEngine {
         }
         continue;
       }
-      final String content = ref.isUser
+      final String baseContent = ref.isUser
           ? '${ref.content}${attachmentsPromptSuffix(ref.attachments)}'
           : ref.content;
-      if (content.trim().isEmpty) continue;
-      final List<LlmContentPart> parts = ref.isUser
+      if (baseContent.trim().isEmpty) continue;
+      final VisionPartsOutcome visionParts = ref.isUser
           ? await _visionParts(vision, config, context.agentId, ref.attachments)
-          : const <LlmContentPart>[];
+          : const VisionPartsOutcome();
       out.add(
-        LlmMessage(role: LlmRole.user, content: content, contentParts: parts),
+        LlmMessage(
+          role: LlmRole.user,
+          content: '$baseContent${visionFailureNote(visionParts.failed)}',
+          contentParts: visionParts.parts,
+        ),
       );
     }
     return out;
@@ -872,20 +876,24 @@ class LlmAgentEngine implements AgentEngine {
       // 用户上传的附件：路径必须写进提示词（附件已由前端上传到工作空间），否则
       // 模型对"用户发了图/文件"这件事一无所知 —— 只有 UI 气泡上的一张卡片。
       // 附件说明段与压缩估算共用同一个纯函数，两处口径逐字一致。
-      final String content = ref.isUser
+      final String baseContent = ref.isUser
           ? '${ref.content}${attachmentsPromptSuffix(ref.attachments)}'
           : ref.content;
       // 空内容跳过：**只有附件、没有正文**的消息不能算空——它带着附件路径，
       // 整条丢掉等于用户什么都没发（修复前的行为）。
-      if (content.trim().isEmpty) return;
+      if (baseContent.trim().isEmpty) return;
       // 图像附件的**像素**：`if_vision` 打开时先在端点上传拿到 file_id，再把
       // 引用作为内容块挂在同一条 user 消息上（模型才真的"看得见"图）。解析失败
-      // 只是少一个块——正文里的路径说明段还在，模型仍知道去哪读。
-      final List<LlmContentPart> parts = ref.isUser
+      // 只是少一个块——正文里补一句可核对的说明（否则模型只会说"我看不到图"）。
+      final VisionPartsOutcome visionParts = ref.isUser
           ? await _visionParts(vision, config, context.agentId, ref.attachments)
-          : const <LlmContentPart>[];
+          : const VisionPartsOutcome();
       out.add(
-        LlmMessage(role: LlmRole.user, content: content, contentParts: parts),
+        LlmMessage(
+          role: LlmRole.user,
+          content: '$baseContent${visionFailureNote(visionParts.failed)}',
+          contentParts: visionParts.parts,
+        ),
       );
     }
 
@@ -1187,17 +1195,20 @@ class LlmAgentEngine implements AgentEngine {
   /// - 上传走不通 ⇒ `{"type":"image_url","image_url":{"url":"data:…;base64,…"}}`
   ///   （回退，形状依据见 [LlmContentPart.imageUrl]）。
   /// 解析不出来（读不到字节 / 超限 / 非图片）就少一个块——正文里的路径说明段还在，
-  /// 模型仍知道去哪读，**本轮绝不因此失败**。
-  Future<List<LlmContentPart>> _visionParts(
+  /// 模型仍知道去哪读，**本轮绝不因此失败**；解析失败的**文件名**另外交回
+  /// （[VisionPartsOutcome.failed]），由调用方给模型一句可核对的说明（见
+  /// [visionFailureNote]）——否则模型只会含糊地说"我这边看不到图"。
+  Future<VisionPartsOutcome> _visionParts(
     VisionFileResolver? vision,
     CoreModelConfig config,
     String agentId,
     List<Map<String, dynamic>>? attachments,
   ) async {
     if (vision == null || attachments == null || attachments.isEmpty) {
-      return const <LlmContentPart>[];
+      return const VisionPartsOutcome();
     }
     final List<LlmContentPart> parts = <LlmContentPart>[];
+    final List<String> failed = <String>[];
     for (final Map<String, dynamic> attachment in attachments) {
       if (!isVisionImageAttachment(attachment)) continue;
       final VisionImageRef? image = await vision.resolve(
@@ -1205,13 +1216,40 @@ class LlmAgentEngine implements AgentEngine {
         agentId: agentId,
         attachment: attachment,
       );
-      if (image == null || image.isEmpty) continue;
+      if (image == null || image.isEmpty) {
+        final String path = (attachment['path'] ?? '').toString().trim();
+        if (path.isNotEmpty) failed.add(path);
+        continue;
+      }
       parts.add(
         image.isFile
             ? LlmContentPart.file(image.fileId)
             : LlmContentPart.imageUrl(image.dataUrl),
       );
     }
-    return parts;
+    return VisionPartsOutcome(parts: parts, failed: failed);
   }
+
+  /// 图像没能作为像素送达时给模型的**可核对说明**（空串 = 没有失败，拼接时跳过）。
+  ///
+  /// 为什么必须说：模型手里只有路径清单时，最常见的反应是"我这边无法查看图片"——
+  /// 既不核对、也不尝试 read（用户 2026-11-28 现场）。这句话把事实与下一步写死。
+  static String visionFailureNote(List<String> failed) {
+    if (failed.isEmpty) return '';
+    return '\n\n（提示：图像 ${failed.join('、')} 没能作为像素送进本模型'
+        '——视觉未开启 / 端点不支持 / 超过内联上限。可以用 read 带上 '
+        'offset / length 按字节取，但**不要**因此对用户断言"所有附件都看不到"；'
+        '如实说明哪张看不到、为什么。）';
+  }
+}
+
+/// `_visionParts` 的产物：内容块 + 没能送达的图像路径（给模型一句可核对说明）。
+class VisionPartsOutcome {
+  const VisionPartsOutcome({
+    this.parts = const <LlmContentPart>[],
+    this.failed = const <String>[],
+  });
+
+  final List<LlmContentPart> parts;
+  final List<String> failed;
 }

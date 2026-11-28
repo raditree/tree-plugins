@@ -939,7 +939,13 @@ Future<Map<String, dynamic>> _dispatchDelegate(
     final String agentId = _str(params['agentId']);
     final Map<String, dynamic> body = _bodyOf(envelope);
     final String content = _str(body['content']);
-    if (content.isEmpty) {
+    final List<dynamic> attachments = body['attachments'] is List<dynamic>
+        ? body['attachments'] as List<dynamic>
+        : const <dynamic>[];
+    // **仅附件、无正文是合法的**（用户 2026-11-28）：现代对话产品都支持"只发文件"，
+    // 建模侧也有那条路（附件段拼进 user 消息，压缩估算共用同一份）。只有两者都空
+    // 才是真的空消息。
+    if (content.trim().isEmpty && attachments.isEmpty) {
       return _jsonReply(400, <String, dynamic>{'detail': 'content 不能为空'});
     }
     final Map<String, dynamic>? result =
@@ -947,9 +953,7 @@ Future<Map<String, dynamic>> _dispatchDelegate(
           agentId: agentId,
           content: content,
           sessionId: _str(body['session_id']),
-          attachments: body['attachments'] is List<dynamic>
-              ? body['attachments'] as List<dynamic>
-              : null,
+          attachments: attachments.isEmpty ? null : attachments,
         );
     if (result == null) {
       return _jsonReply(404, <String, dynamic>{'detail': '未知 agent：$agentId'});
@@ -961,8 +965,16 @@ Future<Map<String, dynamic>> _dispatchDelegate(
   if (method == 'POST' && _matches(cancelPattern, path)) {
     final String agentId = _str(params['agentId']);
     final Map<String, dynamic> body = _bodyOf(envelope);
+    // `force: true` = 用户**再点一次**停止键（两级停止的第 ② 步）：除正常取消外，
+    // 还要关掉该 (agent, 会话) 正在跑的工具（收敛 + 本机真杀进程树）。可选键，
+    // 老前端不带 ⇒ 行为与改动前逐字一致。
+    final bool force = body['force'] == true;
     final Map<String, dynamic>? summary = AgentRuntime.forDataDir(paths.root)
-        .cancel(agentId, sessionId: _str(body['session_id']));
+        .cancel(
+          agentId,
+          sessionId: _str(body['session_id']),
+          force: force,
+        );
     if (summary == null) {
       return _jsonReply(404, <String, dynamic>{'detail': '未知 agent：$agentId'});
     }

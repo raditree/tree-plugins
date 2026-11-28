@@ -89,7 +89,10 @@ class ToolRun {
   /// 为什么要它：后台 hook 任务没有"本机同步执行的进程句柄"，它的终止要走
   /// `TerminalHooks.cancel`（本机杀进程树 / 远端尽力 kill）；用全局 `terminate`
   /// 只会得到一句"未拿到本机进程句柄"。返回可读说明（成功与失败都如实）。
-  final Future<String> Function()? closeHandler;
+  ///
+  /// **可写**：工具层在 `start()` 之后才知道这次调用能不能真杀（例如 `terminal`
+  /// 的同步路径要把登记的句柄带进执行站），所以句柄生成后才能挂上专属落点。
+  Future<String> Function()? closeHandler;
 
   /// 超阈值 warning 是否已发（**每次运行只发一次**）。
   bool warned = false;
@@ -324,6 +327,27 @@ class ToolCloseOutcome {
     'elapsed_ms': elapsedMs,
     'note': note,
   };
+}
+
+/// 按 `(agent, 会话)` 挑出**该归属自己的**运行（强制停止的过滤口径，纯函数）。
+///
+/// 两个用途都靠它，且口径必须只有一份：
+/// - 两级停止的第 ① 步：判"还有工具在跑吗"（决定要不要发 `status=stopping`）；
+/// - 第 ② 步：把它们的句柄交给 [ToolRunRegistry.close]（收敛 + 本机真杀）。
+///
+/// **只认 `run.agentId == agentId`**：临时员工的工具运行登记的是它自己的 id
+/// （`sub_…`），所以主人的强制停止天然不牵连它们（用户 2026-11-28 明确要求）。
+/// `sessionId` 为空 = agent 级（全部会话）。
+List<ToolRun> toolRunsOwnedBy(
+  ToolRunRegistry registry,
+  String agentId,
+  String sessionId,
+) {
+  final String sid = sessionId.trim();
+  return <ToolRun>[
+    for (final ToolRun run in registry.list())
+      if (run.agentId == agentId && (sid.isEmpty || run.sessionId == sid)) run,
+  ];
 }
 
 /// **运行中工具登记表**（内存）：核心侧"工具卡住"的四层可见 + 两个干预点的地基。

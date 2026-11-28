@@ -196,6 +196,16 @@ class CompactionService {
   /// 是否具备压缩能力（内置总结器或插件中转点任一生效）。
   bool get canCompact => summarizer != null || relayHook != null;
 
+  /// 压缩**起止**的落点（`true` = 开始，`false` = 结束；异常也一定会收到 `false`）。
+  ///
+  /// 接线方（运行时）把它落到会话状态：`AgentActivityState.compacting` ⇒
+  /// `agent_status`/`agent.state` 带上 `compacting`，界面顶栏显示「压缩中」，
+  /// 且压缩期间用户发的消息先进等待槽（用户 2026-11-28）。
+  ///
+  /// 为什么是**可写字段**：压缩服务与运行时在构造期互不可见，与 [relayHook] /
+  /// [usageLog] 同一个接线范式；未接线 = 行为与改动前逐字一致（只是不发状态）。
+  void Function(String agentId, String sessionId, bool compacting)? stateSink;
+
   /// 保留最近多少条用户消息原文。
   final int keepRecentUserMessages;
 
@@ -333,6 +343,9 @@ class CompactionService {
     // **先占位、再 await**：防双击的判据必须在第一个 await 之前成立（否则两次
     // 并发调用会双双通过闸门，慢总结被跑两遍）。
     _compacting.add(_key(agentId, session.sessionId));
+    // 状态帧（用户 2026-11-28）：压缩可能耗时几十秒，界面要能标「压缩中」。
+    // 先发再等：`stateSink` 的实现必须是**同步**的广播（不 await 任何东西）。
+    _emitState(agentId, session.sessionId, true);
     try {
       // 手动压缩可能落在一个"本进程还没打开过"的会话上（REST 冷启动）：消息库是
       // 异步装载的（`conversation.semdb`），不先装载就会把 6 条读成 0 条 —— 内置
@@ -341,6 +354,19 @@ class CompactionService {
       return await _compact(agent, session);
     } finally {
       _compacting.remove(_key(agentId, session.sessionId));
+      // 异常路径也必须收尾：否则界面会永久停在「压缩中」。
+      _emitState(agentId, session.sessionId, false);
+    }
+  }
+
+  /// 把压缩起止交给 [stateSink]（未接线 / 落点抛异常都不影响压缩本身）。
+  void _emitState(String agentId, String sessionId, bool compacting) {
+    final void Function(String, String, bool)? sink = stateSink;
+    if (sink == null) return;
+    try {
+      sink(agentId, sessionId, compacting);
+    } catch (error) {
+      log?.call('压缩状态落点异常（已忽略）：$error');
     }
   }
 

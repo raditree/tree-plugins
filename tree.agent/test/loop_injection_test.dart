@@ -297,7 +297,7 @@ void main() {
     });
   });
 
-  group('消息机 × loop：tip 下一跳注入 / direct task 边界终止', () {
+  group('消息机 × loop：在途 direct 下一跳注入（tip 与 task 同一条路）', () {
     late Directory temp;
     late AgentInstanceRegistry registry;
     late MemoryStore store;
@@ -398,7 +398,7 @@ void main() {
       expect(entry.status, InboxStatus.done);
     });
 
-    test('工具批中到达的 direct task：本批跑完终止，随后单独开新 loop', () async {
+    test('工具批中到达的 direct task：下一跳注入，本轮继续（不再另开 loop）', () async {
       engine.toolGate = Completer<void>();
       final Future<Map<String, dynamic>> first = service.acceptMessage(
         task('一'),
@@ -408,12 +408,23 @@ void main() {
       final Future<Map<String, dynamic>> second = service.acceptMessage(
         task('二'),
       );
+      // 确定性：等它真的进了插入点再放开闸门（否则测的是竞速，不是语义）。
+      await waitUntil(
+        () =>
+            (service.suspendSnapshot()['pending_inputs'] as List<dynamic>)
+                .isNotEmpty,
+        'direct task 进了插入点',
+      );
       engine.toolGate!.complete();
       await Future.wait(<Future<Map<String, dynamic>>>[first, second]);
 
-      expect(engine.runs, 2, reason: 'direct task 在边界后单独开新 loop');
-      expect(engine.runInputs, <String>['一', '二']);
-      expect(engine.hopInputs.first, isEmpty, reason: 'task 不注入旧 loop');
+      expect(engine.runs, 1, reason: '2026-11-28：direct 不结束本轮');
+      expect(engine.runInputs, <String>['一']);
+      expect(
+        engine.hopInputs.first,
+        contains('二'),
+        reason: '在一次 API 调用与它的工具批跑完后的空窗期注入',
+      );
     });
   });
 }
