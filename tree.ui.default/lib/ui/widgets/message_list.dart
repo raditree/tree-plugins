@@ -318,6 +318,32 @@ class _MessageScrollPosition extends ScrollPositionWithSingleContext {
   }
 }
 
+/// 列表子项 delegate：把"整窗高度"的估算交给**行高标尺**（S6）。
+///
+/// 默认 `SliverChildBuilderDelegate` 用"已构建行的均值"外推未构建部分；真实会话实测
+/// 外推值 ≈ 928k 而实际内容 ≈ 41k（差 20 倍，被少数巨型 thinking 行带偏），
+/// 于是"滚到底卡在 1/5 / 往下滚不动 / 拇指到顶丢数据"。
+class _EstimatedExtentDelegate extends SliverChildBuilderDelegate {
+  _EstimatedExtentDelegate({
+    required Widget? Function(BuildContext, int) builder,
+    required int? childCount,
+    required this.estimate,
+  }) : super(builder, childCount: childCount);
+
+  /// 现算的整窗高度（含内边距/补白/哨兵）。
+  final double Function() estimate;
+
+  @override
+  double? estimateMaxScrollOffset(
+    int firstIndex,
+    int lastIndex,
+    double leadingScrollOffset,
+    double trailingScrollOffset,
+  ) => estimate();
+
+  @override
+  bool shouldRebuild(covariant _EstimatedExtentDelegate oldDelegate) => true;
+}
 class _MessageListViewState extends State<_MessageListView>
     with SingleTickerProviderStateMixin {
   late final _MessageScrollController _controller;
@@ -820,6 +846,18 @@ class _MessageListViewState extends State<_MessageListView>
       _scheduleCoordinateFlush();
       return false;
     }
+    // **推进器自己在跑**（跳底 / 定位 / 滚轮追赶）时，这段位移不是用户上滚：
+    // 以前这里会把动画中的位移判成"用户脱离跟随"，于是"回到底部"的动画走到一半
+    // 就被自己的判定掐断（真机症状：点回到底部停在约 1/5 处）。
+    if (_driver.isRunning) {
+      _scheduleCoordinateFlush();
+      return false;
+    }
+    // 用户真拖动：推进器立刻认输，绝不和用户抢。
+    if (notification is ScrollStartNotification &&
+        notification.dragDetails != null) {
+      _driver.stop();
+    }
     if (notification is! ScrollUpdateNotification) return false;
     _scheduleCoordinateFlush();
     if (!_programmaticJump) _cancelSeekCorrection();
@@ -1161,17 +1199,29 @@ class _MessageListViewState extends State<_MessageListView>
                   // （已测行优先，见 `_predictContentHeight`），不需要"帧后量 + setState"；
                   // 补白落在列表自己的内边距里，视口高度逐帧恒定。
                   final double fill = _bottomFillFor(constraints);
-                  return ListView.builder(
+                  // S6：把"整窗高度"的估算交给**标尺**（而不是 SliverList 用已构建行
+                  // 的均值外推）。真实会话实测：均值外推给出的 `maxScrollExtent`
+                  // ≈ 928k，实际内容 ≈ 41k（差 20 倍）——"滚到底卡在 1/5 / 往下滚不动 /
+                  // 拇指到顶丢数据"都是从这里派生的。
+                  return ListView.custom(
                     key: _listKey,
                     controller: _controller,
-                    // **反向布局**：pixels 0 = 最新消息那一端（用户 2026-11-22 拍板路线 2）。
                     reverse: true,
-                    // 反向列表里 `bottom` 就是视觉下方（leading 侧）
                     padding: _listPadding.copyWith(
                       bottom: _listPadding.bottom + fill,
                     ),
-                    itemCount: count,
-                    itemBuilder: _buildItem,
+                    childrenDelegate: _EstimatedExtentDelegate(
+                      builder: _buildItem,
+                      childCount: count,
+                      // 每次被问都现算（标尺带缓存，成本很低）
+                      estimate: () =>
+                          _predictContentHeight(
+                            constraints.maxWidth - _listPadding.horizontal,
+                          ) +
+                          _listPadding.vertical +
+                          fill +
+                          _sentinelHeight(),
+                    ),
                   );
                 },
               ),

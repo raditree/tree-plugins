@@ -215,8 +215,11 @@ void main() {
     await tester.pumpWidget(host(feed));
     await tester.pumpAndSettle();
     final ScrollPosition pos = posOf(tester);
-    // 滚到中间，让控制条与它上方的行都在视口里
-    pos.jumpTo(pos.maxScrollExtent / 2);
+    // 用滚轮走进中段（估算已交给标尺，max 不再是天文数字；仍用滚轮更像真机）
+    for (int i = 0; i < 20; i++) {
+      pos.pointerScroll(24);
+      await tester.pump(const Duration(milliseconds: 16));
+    }
     await tester.pumpAndSettle();
 
     final Finder run = find.byType(CollapsedRunRow).first;
