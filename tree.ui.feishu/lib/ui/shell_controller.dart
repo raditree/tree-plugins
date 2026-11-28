@@ -132,6 +132,9 @@ class ShellController extends ChangeNotifier {
     final Rect actual = await windowManager.getBounds();
     if ((actual.right - target.right).abs() < 0.5 &&
         (actual.bottom - target.bottom).abs() < 0.5) {
+      // 位置已经对了，只补一次置顶（改几何时 z 序/置顶状态在个别环境会被刷掉，
+      // 球一旦掉到普通窗口下面，用户看到的就是"球不见了"）。
+      await windowManager.setAlwaysOnTop(true);
       return;
     }
     await windowManager.setBounds(
@@ -142,6 +145,7 @@ class ShellController extends ChangeNotifier {
         actual.height,
       ),
     );
+    await windowManager.setAlwaysOnTop(true);
   }
 
   /// 展开：球不动，窗口按球的右下角向左上长大。

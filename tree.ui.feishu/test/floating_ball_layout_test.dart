@@ -98,4 +98,29 @@ void main() {
     await tester.pump();
     expect(shell.mode, ShellMode.ball);
   });
+
+  testWidgets('手抖几像素仍算点击（不会被当成拖窗口）', (WidgetTester tester) async {
+    addTearDown(() => tester.binding.setSurfaceSize(null));
+    final ShellController shell = ShellController(applyWindow: false);
+    shell.syncBallFromWindow(const Rect.fromLTWH(1800, 1000, 56, 56));
+
+    await tester.binding.setSurfaceSize(ShellController.ballSize);
+    await tester.pumpWidget(
+      FloatingBallApp(state: buildState(), shell: shell),
+    );
+    await tester.pump();
+
+    // 真实现场：鼠标是精确指针，1~5px 的抖动以前会被 pan 抢走 → 既不开也不关，
+    // 还顺手把窗口拖歪几像素（"每开/关一次球就往右挪"）。这里锁住新口径。
+    final TestGesture gesture = await tester.startGesture(
+      tester.getCenter(find.byType(FloatingBall)),
+    );
+    await gesture.moveBy(const Offset(4, 1));
+    await tester.pump();
+    await gesture.up();
+    await tester.pump();
+    await tester.pump();
+
+    expect(shell.mode, ShellMode.config);
+  });
 }

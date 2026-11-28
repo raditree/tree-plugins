@@ -1,5 +1,6 @@
 import 'dart:async';
 
+import 'package:flutter/gestures.dart';
 import 'package:flutter/material.dart';
 import 'package:window_manager/window_manager.dart';
 
@@ -194,6 +195,39 @@ class _FloatingBallState extends State<FloatingBall>
     if (mounted) setState(() {});
   }
 
+  /// 按下点（窗口内坐标）与"这一下已经被判定为拖动"的标记。
+  ///
+  /// 为什么不用 `GestureDetector` 的 `onTap` + `onPanStart`：鼠标是**精确指针**，
+  /// Flutter 的起拖阈值只有 1px —— 手一抖 2px，pan 就把 tap 从手势竞技场里挤掉：
+  /// 于是"点一下"既没开也没关，还顺手把窗口拖歪几像素（现场就是"每开/关一次
+  /// 球往右挪一点"）。这里改成自己判：位移 < [_dragSlop] 一律当点击，超过才交给
+  /// 系统去拖窗口。
+  Offset? _downAt;
+  bool _dragging = false;
+
+  static const double _dragSlop = 6;
+
+  void _onPointerDown(PointerDownEvent event) {
+    _downAt = event.position;
+    _dragging = false;
+  }
+
+  void _onPointerMove(PointerMoveEvent event) {
+    final Offset? down = _downAt;
+    if (down == null || _dragging) return;
+    // 起拖前窗口没动过，比较的就是真实位移。
+    if ((event.position - down).distance < _dragSlop) return;
+    _dragging = true;
+    unawaited(windowManager.startDragging());
+  }
+
+  void _onPointerUp(PointerUpEvent event) {
+    final bool dragged = _dragging;
+    _downAt = null;
+    if (dragged) return;
+    unawaited(widget.shell.toggle());
+  }
+
   @override
   Widget build(BuildContext context) {
     final ColorScheme scheme = Theme.of(context).colorScheme;
@@ -202,15 +236,19 @@ class _FloatingBallState extends State<FloatingBall>
       cursor: SystemMouseCursors.click,
       onEnter: (_) => setState(() => _hovering = true),
       onExit: (_) => setState(() => _hovering = false),
-      child: GestureDetector(
+      child: Listener(
         behavior: HitTestBehavior.opaque,
-        // 单击 = 展开 / 收起：页面开着时球仍在右下角，所以同一个位置就能关。
-        onTap: () => unawaited(widget.shell.toggle()),
-        // 拖动窗口：系统 HTCAPTION 拖动（有 18px 起拖阈值，点一下不会误拖）。
-        onPanStart: (_) => unawaited(windowManager.startDragging()),
+        onPointerDown: _onPointerDown,
+        onPointerMove: _onPointerMove,
+        onPointerUp: _onPointerUp,
+        onPointerCancel: (_) {
+          _downAt = null;
+          _dragging = false;
+        },
         child: Semantics(
           button: true,
           label: expanded ? '收起飞书配置窗' : '展开飞书配置窗',
+          onTap: () => unawaited(widget.shell.toggle()),
           child: SizedBox(
             // 定尺寸：窗口无论被谁改大，圆珠也只在右下角这个 56×56 里画。
             width: ShellController.ballSize.width,
@@ -353,3 +391,4 @@ class _FloatingBallState extends State<FloatingBall>
     );
   }
 }
+

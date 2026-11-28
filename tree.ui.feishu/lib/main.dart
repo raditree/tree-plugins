@@ -147,28 +147,7 @@ Future<void> main() async {
     shell: shell,
     sidecar: sidecar,
   );
-  CoreWsSend.send = ws.send;
-  ws.onLifecycleFrame = lifecycle.handleFrame;
-  if (helloWithLifecycle == null) {
-    lifecycle.completeReady();
-  } else {
-    // 连不上核心时也要放行（界面照常起，离线提示自己会说）：建连失败是一个
-    // **确定事件**，用它收尾"等 resume"，而不是再起一个定时器。
-    ws.connectError.addListener(() {
-      if (ws.connectError.value != null) lifecycle.completeReady();
-    });
-    // 旧核心兼容：`plugin.resume` 是后加的能力，装机版核心可能根本不推这条帧
-    // （连接正常但永远等不到）。给它一个很短的兜底，避免整个界面卡在 runApp
-    // 之前——支持该帧的核心会在 hello 处理时当场推回，走不到这里。
-    unawaited(
-      lifecycle.ready.timeout(const Duration(seconds: 2), onTimeout: () {
-        debugPrint('生命周期握手：未收到 plugin.resume，按冷启动继续启动界面');
-        lifecycle.completeReady();
-      }),
-    );
-  }
-  ws.start();
-  await lifecycle.ready;
+  // ── 状态接线（runApp 之前必须就位，页面/球都从这里取数据） ─────────
   state.bindings = bindingStore;
   state.sidecar = sidecar;
   state.remote = remote;
@@ -193,8 +172,6 @@ Future<void> main() async {
       }
     }
   };
-  remote.start();
-  unawaited(sidecar.start());
 
   lock.onActivate = () async {
     await shell.expand();
@@ -205,6 +182,7 @@ Future<void> main() async {
   tray.onShowBall = () async {
     await shell.collapse();
     await windowManager.show();
+    await windowManager.setAlwaysOnTop(true);
   };
   tray.onOpenConfig = () async {
     await shell.expand();
@@ -220,9 +198,62 @@ Future<void> main() async {
     await windowManager.destroy();
     exit(0);
   };
-  await tray.install();
 
+  // ── 界面先上屏（2026-11-28 修"球一开始看不见"） ──────────────────
+  //
+  // 顺序是本条的根因：窗口在 `waitUntilReadyToShow` 的回调里就 `show()` 了，但那
+  // 时还没有任何内容，**全透明的窗口看起来就是"什么都没有"**；而下面要等生命
+  // 周期握手（旧核心没有 `plugin.resume`，最坏 2s）、起 sidecar、装托盘，全都
+  // 排在 `runApp` 之前 —— 于是这几秒里用户找不到球（现场：在托盘里点一下之后
+  // 球才出现，因为那一下正好赶在首帧之后）。
+  // 现在反过来：先把球画出来，再去等握手 / 起 sidecar / 装托盘。
   runApp(FloatingBallApp(state: state, shell: shell));
+  _presentAfterFirstFrame();
+
+  CoreWsSend.send = ws.send;
+  ws.onLifecycleFrame = lifecycle.handleFrame;
+  if (helloWithLifecycle == null) {
+    lifecycle.completeReady();
+  } else {
+    // 连不上核心时也要放行（界面照常起，离线提示自己会说）：建连失败是一个
+    // **确定事件**，用它收尾"等 resume"，而不是再起一个定时器。
+    ws.connectError.addListener(() {
+      if (ws.connectError.value != null) lifecycle.completeReady();
+    });
+    // 旧核心兼容：`plugin.resume` 是后加的能力，装机版核心可能根本不推这条帧
+    // （连接正常但永远等不到）。给它一个很短的兜底，避免整条启动流程卡在握手
+    // 上——支持该帧的核心会在 hello 处理时当场推回，走不到这里。
+    unawaited(
+      lifecycle.ready.timeout(const Duration(seconds: 2), onTimeout: () {
+        debugPrint('生命周期握手：未收到 plugin.resume，按冷启动继续启动界面');
+        lifecycle.completeReady();
+      }),
+    );
+  }
+  ws.start();
+  await lifecycle.ready;
+
+  remote.start();
+  unawaited(sidecar.start());
+  await tray.install();
+}
+
+/// 首帧画出来之后再 `show()` 一次，并重新压一次置顶。
+///
+/// 透明窗口"show 了但还没画"看不出来（见上面 runApp 处的说明）；runner 的
+/// `SetNextFrameCallback → Show()` 才是"有画面"的时刻。这里补一次：即便那一跳
+/// 因为别的原因没生效，球也一定会被看见，而且压在其它窗口之上。
+void _presentAfterFirstFrame() {
+  WidgetsBinding.instance.addPostFrameCallback((_) {
+    unawaited(() async {
+      try {
+        await windowManager.setAlwaysOnTop(true);
+        await windowManager.show();
+      } catch (error) {
+        debugPrint('首帧上屏：show 失败（忽略）：$error');
+      }
+    }());
+  });
 }
 
 /// 没有附着信息时的错误窗（开发期 `flutter run` 的常见形态）。
