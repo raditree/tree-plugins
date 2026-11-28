@@ -173,7 +173,7 @@ class _ConnectionPageState extends State<ConnectionPage> {
                   const SizedBox(width: 8),
                   Expanded(
                     child: Text(
-                      '启动自愈：${_state.bootNote}',
+                      '上屏自检：${_state.bootNote}',
                       style: theme.textTheme.bodySmall,
                     ),
                   ),
@@ -360,3 +360,4 @@ class _FeishuStatusCard extends StatelessWidget {
     );
   }
 }
+

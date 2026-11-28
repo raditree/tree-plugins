@@ -1,8 +1,10 @@
 import 'dart:async';
 import 'dart:io';
+import 'dart:typed_data';
 import 'dart:ui' as ui;
 
 import 'package:flutter/material.dart';
+import 'package:flutter/rendering.dart';
 import 'package:path/path.dart' as p;
 import 'package:window_manager/window_manager.dart';
 
@@ -207,7 +209,12 @@ Future<void> main() async {
   // 排在 `runApp` 之前 —— 于是这几秒里用户找不到球（现场：在托盘里点一下之后
   // 球才出现，因为那一下正好赶在首帧之后）。
   // 现在反过来：先把球画出来，再去等握手 / 起 sidecar / 装托盘。
-  runApp(FloatingBallApp(state: state, shell: shell));
+  runApp(
+    RepaintBoundary(
+      key: _rootKey,
+      child: FloatingBallApp(state: state, shell: shell),
+    ),
+  );
   _presentBallSoon(state);
 
   CoreWsSend.send = ws.send;
@@ -238,19 +245,29 @@ Future<void> main() async {
   await tray.install();
 }
 
-/// 球必须"看得见 + 在最上层"：启动后先密后疏地核对，不满足就自己补一次。
+/// 球必须"看得见 + 在最上层"，而且**要有画面**：启动后核对并主动补。
 ///
-/// 现场（2026-11-28）：本进程由核心 `Process.start` 拉起，窗口建好了、`show()`
-/// 也调过，但用户**等两分钟都看不到球**，在托盘里点一下（走同一条 `show()`）就
-/// 出来了 —— 说明启动期那次 show/置顶在某些环境下不生效（子进程
-/// `STARTF_USESHOWWINDOW = SW_HIDE` 会吞掉第一次 ShowWindow；或别的置顶窗口先
-/// 占了位）。这里不再指望"那一次调用一定成功"，也不等用户去点托盘：核对真实
-/// 状态（`isVisible` / `isAlwaysOnTop`），不满足就补，并把结论写到
-/// [AppState.bootNote]（配置窗「连接」页会显示），下次复现能直接看出是哪种。
+/// 现场（2026-11-28，两轮都没治好）：本进程由核心 `Process.start` 拉起，窗口建好、
+/// `show()` 也调过，但用户等两分钟都看不到球；托盘点一下（走 `expand()` →
+/// `setBounds()` 改窗口尺寸）就出来了。0.2.5 的"可见/置顶"自检**一次都没触发**
+/// （用户截图里「连接」页没有自愈那行），说明从程序角度看窗口一直"可见 + 置顶"——
+/// 那就是**内容没被系统合成**：窗口的透明背景是靠 `SetWindowCompositionAttribute`
+/// 那套未文档化的 accent policy 做的（window_manager 的 `setBackgroundColor`），
+/// 它在某些 Windows 版本上会让窗口在**下一次尺寸变化之前**一直不合成内容。
+///
+/// 因此这里做两件事：
+/// 1. **踢一脚**：把窗口尺寸 +1px 再改回来（= 用户手动点托盘时发生的事），并在
+///    首帧后重下一次透明背景 —— 强制 DWM 重建合成面；
+/// 2. **自检**：把根节点自己画成图数像素（`画面=NNNNpx`）+ 报窗口状态，结论写进
+///    [AppState.bootNote]，配置窗「连接」页会显示 —— 一眼能分辨"内容没画"（≈0px）
+///    还是"画了但系统没合成"（正常像素却看不见）。
 void _presentBallSoon(AppState state) {
   // 首帧那次也摆一下（透明窗口"show 了但没画"不算）。
   WidgetsBinding.instance.addPostFrameCallback((_) {
-    unawaited(_presentBall(tag: '首帧', state: state, forceTopmost: true));
+    unawaited(() async {
+      await _presentBall(tag: '首帧', state: state, forceTopmost: true);
+      await _kickComposite();
+    }());
   });
   const List<Duration> early = <Duration>[
     Duration(milliseconds: 400),
@@ -276,6 +293,14 @@ void _presentBallSoon(AppState state) {
         // 还没人看得见球）；之后只在真的被隐藏 / 丢了置顶时才动手，不去抢 z 序。
         forceTopmost: earlyStage,
       );
+      if (earlyStage) {
+        // 前几脚都踢：慢机器上首帧可能晚到，多给几次机会。
+        await _kickComposite();
+      }
+      if (index == 3) {
+        // 3s 时做一次画面自检（这时该画的都画完了）。
+        await _selfCheckPaint(state);
+      }
       index++;
     }
   }());
@@ -299,13 +324,92 @@ Future<void> _presentBall({
       '[上屏] $tag：visible=$visible topmost=$topmost → '
       '${visible ? '压置顶' : '重新 show'}',
     );
-    if (!visible && !state.bootNote.contains(tag)) {
-      state.noteBoot('$tag：窗口可见=false，已自动重新上屏（可反馈给作者）');
-    }
     if (needTopmost) await windowManager.setAlwaysOnTop(true);
-    if (!visible) await windowManager.show();
+    if (!visible) {
+      await windowManager.show();
+      // 重下一次透明背景：accent policy 在"先设后 show"的某些版本上会让窗口
+      // 一直不合成内容，重下一遍能把它刷新过来。
+      await windowManager.setBackgroundColor(Colors.transparent);
+    }
   } catch (error) {
     debugPrint('[上屏] $tag：核对/重摆失败（忽略）：$error');
+  }
+}
+
+/// 强制 DWM 重建这个窗口的合成面。
+///
+/// 用户手动点托盘时发生的就是"改窗口尺寸"，那一下之后球才出现 —— 这条"踢一脚"
+/// 复刻它，但不需要人动手。做法：**先向左上长大 64px 再改回原样**（球画在窗口
+/// 右下角，长大只往左上走，所以球在屏幕上一步都不动），并把透明背景重下一次
+/// （accent policy 重设一次会刷新合成状态）。合计 ~100ms，肉眼几乎看不出来。
+Future<void> _kickComposite() async {
+  try {
+    final Rect bounds = await windowManager.getBounds();
+    await windowManager.setBounds(
+      Rect.fromLTWH(
+        bounds.left,
+        bounds.top,
+        bounds.width + 64,
+        bounds.height + 64,
+      ),
+    );
+    await windowManager.setBackgroundColor(Colors.transparent);
+    await Future<void>.delayed(const Duration(milliseconds: 100));
+    await windowManager.setBounds(bounds);
+    _kickCount++;
+  } catch (error) {
+    debugPrint('[上屏] 强制重合成失败（忽略）：$error');
+  }
+}
+
+/// 根节点（自检时把它画成图数像素）。
+final GlobalKey _rootKey = GlobalKey();
+
+/// 强制重合成踢了几脚（自检里报出来）。
+int _kickCount = 0;
+
+/// 画面自检：把根节点画成图数"非透明像素"，连同窗口状态写进「连接」页。
+///
+/// 56×56 的球正常有 ~2000~3000 个非透明像素；≈0 说明**内容根本没画**，
+/// 正常却不是 56×56 说明窗口尺寸不对，正常却看不见则是**系统没合成**。
+Future<void> _selfCheckPaint(AppState state) async {
+  try {
+    final bool visible = await windowManager.isVisible();
+    final bool topmost = await windowManager.isAlwaysOnTop();
+    final Rect bounds = await windowManager.getBounds();
+    int painted = -1;
+    int imageWidth = 0;
+    int imageHeight = 0;
+    final RenderObject? object = _rootKey.currentContext?.findRenderObject();
+    if (object is RenderRepaintBoundary) {
+      final ui.Image image = await object.toImage();
+      imageWidth = image.width;
+      imageHeight = image.height;
+      final ByteData? bytes = await image.toByteData(
+        format: ui.ImageByteFormat.rawRgba,
+      );
+      image.dispose();
+      if (bytes != null) {
+        painted = 0;
+        for (int i = 3; i < bytes.lengthInBytes; i += 4) {
+          if (bytes.getUint8(i) > 8) painted++;
+        }
+      }
+    }
+    final String paintText = painted < 0
+        ? '读不到'
+        : '$painted px / $imageWidth x $imageHeight';
+    final String note =
+        '可见=${visible ? 'Y' : 'N'} 置顶=${topmost ? 'Y' : 'N'} '
+        '画面=$paintText '
+        '窗口=(${bounds.left.round()},${bounds.top.round()}) '
+        '${bounds.width.round()}x${bounds.height.round()} '
+        '踢脚=$_kickCount次';
+    debugPrint('[上屏自检] $note');
+    state.noteBoot(note);
+  } catch (error) {
+    debugPrint('[上屏自检] 失败：$error');
+    state.noteBoot('自检失败：$error');
   }
 }
 
