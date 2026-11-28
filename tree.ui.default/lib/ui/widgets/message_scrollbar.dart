@@ -445,6 +445,10 @@ class _MessageScrollbarState extends State<MessageScrollbar> {
       total: _total,
       firstVisible: _first,
       lastVisible: _last,
+      // 反解与绘制**同源**（S6 / 因素 5-01）：拇指是按 `visibleCount` 画的，
+      // 反解不传它就会差 `total/(total-visible)` 倍 ⇒ 一抓拇指就被自己报出去的
+      // 下标甩走（折叠组让 rendered < span 时差得最多）。
+      visibleCount: _rendered,
       top: top,
     );
     _lastSeekIndex = index;

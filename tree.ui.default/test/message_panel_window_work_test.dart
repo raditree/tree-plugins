@@ -4,7 +4,8 @@
 //    `before=` 单链补拉（滑到哪加载哪）；
 // ② 向上补页只追加在窗口末尾 ⇒ 视口像素与可见锚点零位移（不再有
 //    padAboveStamp / contentShiftStamp 那套补偿）；
-// ③ 页与本地窗口接不上（下标漂移）⇒ 先 at= 保位自愈、仍失败才重载末尾页；空页 ⇒ 记一笔不再空转；
+// ③ 页与本地窗口接不上（下标漂移）⇒ **保留窗口 + 最旧端缺口占位 + 退避重试**，
+//    不整窗重载、不跳底；空页 ⇒ 记一笔不再空转；
 // ④ 热重启 / 兜底轮询要让运行态与末尾页按落库真值重对齐。
 //
 // 面板是静态 ApiService 直连核心的：这里起一个**假核心**（本机 HttpServer，含 WS 升级），
@@ -364,7 +365,7 @@ void main() {
     await closePanel(tester);
   });
 
-  testWidgets('补页接不上（下标漂移）⇒ 先 at= 保位自愈，仍接不上才重载末尾页',
+  testWidgets('补页接不上（下标漂移）⇒ 保留窗口 + 缺口占位，不整窗重载、不跳底',
       (WidgetTester tester) async {
     core.total = 12000;
     await pumpPanel(tester, rounds: 24);
@@ -375,8 +376,7 @@ void main() {
         reason: '首屏窗口落在末尾一段内（随后按"视口外多留一页"裁过旧侧）');
 
     // 所有"更早段"（一页 51 条那种）都少回一条 ⇒ offset + 条数 != 本地最旧下标
-    // ⇒ appendOlder 失败（首屏那种 200 条的请求不受影响；at= 重锚页同样被削，
-    // 用来验证"自愈只做一次"后退回重载末尾页）
+    // ⇒ appendOlder 失败（首屏那种 200 条的请求不受影响）
     core.idsFor = (int start, int count) => count < kInitialDisplayRows
         ? <String>[for (int i = 0; i < count - 1; i++) 'm${start + i}']
         : null;
@@ -393,32 +393,47 @@ void main() {
         !q.contains('before=') &&
         !q.contains('from=') &&
         !q.contains('at=');
-    int tailQueries() =>
-        core.queries.where(isTailQuery).length;
-    int atQueries() =>
-        core.queries.where((String q) => q.contains('at=')).length;
+    int tailQueries() => core.queries.where(isTailQuery).length;
 
     final int mark = core.queries.length;
     final int tailBefore = tailQueries();
-    // 2026-11-25 热修 H3：连续性失败**先保位**（at= 重锚 + 按 id 落回视口），
-    // 不再一把甩回底部；保位后仍接不上（`_olderAnchorHealed` 一次性）才重载末尾页。
-    await until(tester, () => atQueries() > 0);
-    expect(atQueries(), greaterThan(0),
-        reason: '接不上 ⇒ 第一步是 at= 保位自愈');
-    await until(tester, () => tailQueries() > tailBefore);
-    final int atIdx = core.queries.indexWhere(
-        (String q) => q.contains('at='), mark);
-    final int tailIdx = core.queries.indexWhere(isTailQuery, mark);
-    expect(atIdx, greaterThanOrEqualTo(mark));
-    expect(tailIdx, greaterThan(atIdx),
-        reason: '顺序：先保位重锚，再退到重载末尾一段');
-    await until(tester, () => feed.newestIndex == core.total - 1);
-    // 重载之后：窗口回到末尾一页（随后按"视口外多留一页"裁掉旧侧）
-    expect(feed.newestIndex, core.total - 1);
-    expect(feed.rows.length, lessThanOrEqualTo(kInitialDisplayRows));
-    expect(feed.oldestIndex, greaterThanOrEqualTo(tailStart));
+    final int newestBefore = feed.newestIndex;
+    final int oldestBefore = feed.oldestIndex;
+    final double pixelsBefore = pos.pixels;
 
+    // S6（因素 2-01）：接不上 ⇒ **保留窗口**，只在最旧端记一笔缺口。
+    // （旧实现先 at= 保位自愈、再失败就重载末尾页 ⇒ 正读到历史的人被甩回底部。）
+    await until(tester, () => feed.hasGap);
+    expect(feed.hasGap, isTrue, reason: '接不上 ⇒ 记一笔缺口（列表据此画占位行）');
+    // 请求收尾（`_loadingOlder` 落回 false）之后占位行才从"正在重试"变回可点
+    await until(tester, () => !listOf(tester).loadingOlder);
+    // 模型口径：窗口一行都没动、没跳底、没重载末尾页
+    expect(feed.newestIndex, newestBefore, reason: '失败不许改动窗口');
+    expect(feed.oldestIndex, oldestBefore, reason: '失败不许改动窗口');
+    expect(pos.pixels, closeTo(pixelsBefore, 0.5), reason: '失败不许跳底');
+    expect(tailQueries(), tailBefore, reason: '失败不许整窗重载末尾页');
+    expect(
+      core.queries.where((String q) => q.contains('at=')),
+      isEmpty,
+      reason: '不再走 at= 一次性自愈（它会换掉整个窗口）',
+    );
+    expect(core.queries.length, greaterThan(mark));
+
+    // 占位行就画在列表最旧端：把视口送回最旧端看一眼
+    pos.jumpTo(pos.maxScrollExtent);
+    await tester.pump();
+    expect(find.textContaining('更早的消息'), findsOneWidget,
+        reason: '缺口占位要画在列表最旧端');
+
+    // 服务端修好 ⇒ 退避重试（1s）自己接上，占位消失、窗口向前长出去
     core.idsFor = null;
+    final int rowsBeforeRetry = feed.rows.length;
+    await tester.pump(const Duration(seconds: 1));
+    await until(tester, () => !feed.hasGap);
+    expect(feed.hasGap, isFalse, reason: '退避重试成功后缺口要清掉');
+    expect(feed.rows.length, greaterThan(rowsBeforeRetry),
+        reason: '这一页真的接上了（窗口向前长出去）');
+
     core.closeGate();
     await closePanel(tester);
   });

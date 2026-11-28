@@ -22,7 +22,10 @@ import 'io/core_attachment.dart';
 /// 2026-11-28：SCROLL S5——跟随语义 token 化（删 `bottomJump` / `_programmaticJump` /
 /// `_userDetached` 三个跨帧布尔，`following` 改成位置推导量；定位到已可见的行不再
 /// 移动视口）⇒ 升 `1.0.30`。
-const String kAppVersion = '1.0.30';
+/// 2026-11-28：SCROLL S6——新行下标紧贴窗口最新端、补页失败改"缺口占位 + 退避重试"
+/// （不再整窗重载）、补页判据换像素、`exhausted` 由 `has_more` 决定、滑块反解补
+/// `visibleCount` ⇒ 升 `1.0.31`。
+const String kAppVersion = '1.0.31';
 
 /// 应用构建号（pubspec `version:` 的 `+` 后半段，同一处测试钉住）。
 ///

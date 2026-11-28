@@ -500,46 +500,73 @@ void main() {
   // -------------------------------------------------------------------------
   // TC-SC-11 滑块：绘制与反解必须严格互逆（折叠组让 rendered < span）
   // -------------------------------------------------------------------------
-  scrollTc('TC-SC-11', ' 滑块绘制与反解同源：反解拇指顶端必须回到同一个下标', (
+  scrollTc('TC-SC-11', ' 滑块绘制与反解同源：拇指没动，报出去的下标就不许变', (
     WidgetTester tester,
   ) async {
-    const double track = 400;
+    // 折叠组把 13 行压成 6 行画在屏上（`rendered` 与 `span` 不同 ⇒ 两条几何最容易分家）。
     const int total = 3000;
     const int firstVisible = 1200;
     const int lastVisible = 1212;
-    // 折叠组把 13 行压成 6 行画在屏上（`_thumb` 传的就是它）。
     const int rendered = 6;
-
     final ScrollbarThumb thumb = messageScrollbarThumb(
-      track: track,
+      track: 400,
       total: total,
       firstVisible: firstVisible,
       lastVisible: lastVisible,
       visibleCount: rendered,
-    );
-    final int invertedInverse = messageScrollbarIndexAt(
-      track: track,
-      total: total,
-      firstVisible: firstVisible,
-      lastVisible: lastVisible,
-      top: thumb.top,
-      visibleCount: rendered,
-    );
-    expect(invertedInverse, firstVisible, reason: '测试前提：带 visibleCount 时严格互逆');
-
-    // `_seek` 的口径：反解时**不传** visibleCount（因素 5-01）。
-    final int invertedSeek = messageScrollbarIndexAt(
-      track: track,
-      total: total,
-      firstVisible: firstVisible,
-      lastVisible: lastVisible,
-      top: thumb.top,
     );
     expect(
-      invertedSeek,
+      messageScrollbarIndexAt(
+        track: 400,
+        total: total,
+        firstVisible: firstVisible,
+        lastVisible: lastVisible,
+        visibleCount: rendered,
+        top: thumb.top,
+      ),
       firstVisible,
-      reason: '拇指没动、反解出的下标却变了 ${firstVisible - invertedSeek} 行 ⇒ 拖滑块时内容窜',
+      reason: '测试前提：同一份几何输入下严格互逆',
     );
+
+    // 真正钉住的是**组件**：拇指画在哪、反解就用哪套几何。
+    // 点在拇指正中 ⇒ 抓取偏移 = 半个拇指 ⇒ 反解出的顶端正好是 `thumb.top`。
+    final ValueNotifier<MessageWindowCoordinate> coordinate =
+        ValueNotifier<MessageWindowCoordinate>(
+      const MessageWindowCoordinate(
+        first: firstVisible,
+        last: lastVisible,
+        total: total,
+        rendered: rendered,
+      ),
+    );
+    final List<int> seeks = <int>[];
+    await tester.pumpWidget(
+      MaterialApp(
+        home: Scaffold(
+          body: Align(
+            alignment: Alignment.centerRight,
+            child: SizedBox(
+              width: 14,
+              height: 400,
+              child: MessageScrollbar(
+                coordinate: coordinate,
+                onSeek: seeks.add,
+              ),
+            ),
+          ),
+        ),
+      ),
+    );
+    await tester.tapAt(tester.getTopLeft(find.byType(MessageScrollbar)) +
+        Offset(7, thumb.top + thumb.length / 2));
+    await tester.pump();
+    expect(
+      seeks.single,
+      firstVisible,
+      reason: '拇指没动、反解出的下标却变了 ${firstVisible - seeks.single} 行 ⇒ 拖滑块时内容窜'
+          '（因素 5-01：绘制按 rendered 画、反解却按 span 算）',
+    );
+    coordinate.dispose();
   });
 
   // -------------------------------------------------------------------------
@@ -636,9 +663,13 @@ void main() {
     ];
     // 服务端已落库 13 条、UI 只收到 10 条（漏帧 / 只在末尾页出现的系统消息）。
     feed.resetTail(offset: 0, total: 13, messages: messages);
-    feed.observeViewportAtOrigin(true);
 
+    // `following` 是位置推导量：窗口最新端 9 < total-1 = 12 ⇒ 本来就不算贴尾
+    // （3 条更新的消息确实还没进来），新消息先缓冲；视口回到底部时合并。
     feed.appendTail(scrollTextMessage(99));
+    expect(feed.bufferedCount, 1, reason: '测试前提：窗口没贴住会话末尾 ⇒ 先进缓冲');
+    feed.observeViewportAtOrigin(true);
+    feed.mergeBuffered();
 
     expect(
       feed.newestIndex,
@@ -649,6 +680,7 @@ void main() {
     );
     expect(feed.localOfGlobal(10), 0, reason: '窗口最新一条必须能被映射回来');
     expect(feed.localOfGlobal(0), 10, reason: '窗口最旧一条必须能被映射回来');
+    expect(feed.total, 13, reason: '滑块分母仍是服务端的 13');
   });
 
   // -------------------------------------------------------------------------

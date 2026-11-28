@@ -107,11 +107,14 @@ class _MessagePanelState extends State<MessagePanel> {
   /// 更旧的一页正在路上（末尾哨兵的"加载中"与防重入）。
   bool _loadingOlder = false;
 
-  /// 本轮补页是否已经做过一次 **at= 保位自愈**（见 [_loadOlder] 的连续性失败分支）。
+  /// 补页连续失败了几次（退避重试的指数；成功即清零）。
+  int _olderFailures = 0;
+
+  /// 补页失败的**退避重试**（null = 没有排着的重试）。
   ///
-  /// 一次性：连续失败说明服务端下标本身就对不上，再重锚也只是原地打转 ⇒ 退到
-  /// 重载末尾页（确定路径）。成功补页 / 整窗作废时复位。
-  bool _olderAnchorHealed = false;
+  /// 失败不再整窗重载（S6 / 因素 2-01）：保留窗口、在缺口处画占位，按
+  /// 1s→2s→4s→8s→16s→30s 再试一次；成功或整窗作废时取消。
+  Timer? _olderRetry;
 
   /// 最近一次视口的**最旧**可见全局下标（-1 = 还没量出来；旧侧裁剪的基准）。
   int _visibleOldest = -1;
@@ -840,7 +843,9 @@ class _MessagePanelState extends State<MessagePanel> {
     _historyError = '';
     _replayGuard.clear();
     _loadingOlder = false;
-    _olderAnchorHealed = false;
+    _olderFailures = 0;
+    _olderRetry?.cancel();
+    _olderRetry = null;
     _visibleOldest = -1;
     // 临时员工的**落盘复查记账**同样是会话粒度：整表作废后重新进视角要能再拉一次
     // （跨会话不保留是硬不变量，别的会话的复查结果不该接着用）。
@@ -1067,7 +1072,11 @@ class _MessagePanelState extends State<MessagePanel> {
         offset: page.offset,
         total: page.total,
         messages: tail,
+        hasMore: page.hasMore,
       );
+      _olderFailures = 0;
+      _olderRetry?.cancel();
+      _olderRetry = null;
       // 这份末尾页现在就在窗口里：记账，供"并发预取 + 会话列表随后选中同一会话"时
       // 免掉第二次拉取（见 [_loadHistory]）；窗口归属一并记下（_captureInFlight 用）
       _tailApplied = '${agent.id}::$sessionId';
@@ -1228,23 +1237,18 @@ class _MessagePanelState extends State<MessagePanel> {
     if (_historyLoading) return;
     _visibleOldest = first;
     _scheduleTrim();
-    // **前瞻补页**（2026-11-25 真机症状「滚到一半没法继续滚」）：旧触发点只有
-    // 末尾哨兵进入视口 = 零前瞻，页大小 51 还要经服务端字节预算截短，网络一来回
-    // 用户已经撞上 Clamping 物理的墙。这里在"视口最旧可见行离已加载最旧行不足
-    // 一页"时就提前请求，哨兵触发保留作兜底（[_loadingOlder] 天然防重入）。
-    // 阈值取**严格小于**一页：[_trimFeed] 稳态恰好留"视口 + 一页"（距离 == 半径），
-    // 用 `<=` 会让贴底的每个坐标帧都白启一轮补页（2026-11-25 测试暴露）。
-    if (_feed.hasOlder &&
-        !_loadingOlder &&
-        first - _feed.oldestIndex < kMessageWindowRadius) {
-      unawaited(_loadOlder());
-    }
+    // 「该补页了」的判据**不在这里**（S6 / D3-A）：只有列表知道视口里还剩多少像素，
+    // 它按"更旧侧可滚余量 <1.5 屏"请求补页（`MessageList._considerPrefetchOlder`）。
+    // 这里只做坐标记账与旧侧裁剪——同一件事不留两套判据。
   }
 
   /// 更旧的一页（`before=` 单链，用户 2026-11-22 路线 2）。
   ///
-  /// 只有在**末尾哨兵进入视口**时才会被调用（列表侧触发），因此天然是"滑到哪
-  /// 加载哪"，不需要任何"缺口"计算。连续性校验失败 ⇒ 退到 [_reloadTail] 自愈。
+  /// 触发点两个：列表的**像素预取**（可滚余量 <1.5 屏，主）与末尾哨兵（兜底）。
+  ///
+  /// 失败**不整窗重载、不跳底**（S6 / 因素 2-01）：保留当前窗口，在最旧端记一笔
+  /// 缺口 ⇒ 列表画一行"缺页占位"，这里按退避重试。旧实现接不上时先 `at=` 自愈、
+  /// 再失败就 `_reloadTail()` —— 那会把正读到历史深处的用户一把甩回底部。
   Future<void> _loadOlder() async {
     final Agent? agent = widget.selectedAgent;
     if (agent == null || _historyLoading || _loadingOlder) return;
@@ -1271,92 +1275,43 @@ class _MessagePanelState extends State<MessagePanel> {
         offset: page.offset,
         total: page.total,
         messages: messages,
+        hasMore: page.hasMore,
       );
       if (!ok) {
-        // 页与本地窗口接不上（下标漂移）：先**保位自愈**一次（2026-11-25 真机
-        // 症状「跳动」：直接重载末尾页会把正在往上读的用户一把甩回底部）——
-        // 按当前最旧那条重锚一页、视口按 id 落回原处；这条也失败才退回重载末尾页。
-        // 自愈只做一次（`_olderAnchorHealed`）：反复失败 = 服务端下标对不上，
-        // 再重锚只是 at= 请求空转。
-        final String oldestId = _feed.rows.isEmpty ? '' : _feed.rows.last.message.id;
-        if (oldestId.isNotEmpty && !_olderAnchorHealed) {
-          try {
-            final HistoryPage anchorPage =
-                await ApiService.getConversationHistoryPage(
-              agent.id,
-              sessionId: sessionId,
-              atId: oldestId,
-              limit: _historyPageSize,
-            );
-            final List<ChatMessage> anchorMessages = anchorPage.messages
-                .map(ChatMessage.fromJson)
-                .toList(growable: false);
-            if (mounted &&
-                epoch == _windowEpoch &&
-                sessionId == _currentSessionId &&
-                anchorMessages.isNotEmpty) {
-              setState(() {
-                // 整窗换掉会带走"比这一页**更新**、而这一页里没有"的行：它们可能
-                // 已经收尾（`msg_end` 已封口 / `tool_end` 已结束）因而不算"在途"，
-                // 但仍是用户眼前这一段内容——重锚一页就把它们抹掉是丢内容
-                // （RENDER M1 的行高变化把这条路径踩出来了：正文封口 + 工具结束
-                //  之后紧接着一次前瞻补页，两条收尾帧刚落地的行整段消失）。
-                final int pageNewest =
-                    anchorPage.offset + anchorMessages.length - 1;
-                final Set<String> inPage = <String>{
-                  for (final ChatMessage m in anchorMessages) m.id,
-                };
-                // 旧 → 新（`appendTail` 往最新端插，按这个顺序接回去才是原序）
-                final List<ChatMessage> newerRows = <ChatMessage>[
-                  for (int i = _feed.rows.length - 1; i >= 0; i--)
-                    if (_feed.rows[i].globalIndex > pageNewest &&
-                        !inPage.contains(_feed.rows[i].message.id))
-                      _feed.rows[i].message,
-                ];
-                // resetAround 整窗作废：先把还没封口的在途段摘存，装完页再接回
-                // （与 _clearWindow/_applyTailPage 同一口径，否则正在流式的
-                //  思考/正文/工具卡会被这份"保位"页顶掉）。
-                _captureInFlight();
-                _feed.resetAround(
-                  offset: anchorPage.offset,
-                  total: anchorPage.total,
-                  messages: anchorMessages,
-                );
-                _replayGuard.sealAll(
-                  anchorMessages.map((ChatMessage m) => m.id),
-                );
-                _restoreInFlight(_windowKey);
-                for (final ChatMessage m in newerRows) {
-                  if (_feed.containsId(m.id)) continue;
-                  _feed.appendTail(m);
-                }
-                          _scrollRevision++;
-                _scrollToMessageId = oldestId;
-                _scrollToRevision++;
-              });
-              _olderAnchorHealed = true;
-              SubagentTranscript.instance.sync(_feed.loadedList);
-              return;
-            }
-          } catch (_) {
-            // 落到底部重载（确定性路径）
-          }
-        }
-        unawaited(_reloadTail());
+        _noteOlderGap();
         return;
       }
+      _olderFailures = 0;
+      _olderRetry?.cancel();
+      _olderRetry = null;
       _replayGuard.sealAll(messages.map((ChatMessage m) => m.id));
-      _olderAnchorHealed = false;
       setState(() {
-          _scrollRevision++;
+        _scrollRevision++;
       });
       SubagentTranscript.instance.sync(_feed.loadedList);
     } catch (_) {
-      // 补页失败：占位没有、哨兵还在，用户再滑一下会重试
+      if (mounted && epoch == _windowEpoch) _noteOlderGap();
     } finally {
       _loadingOlder = false;
       if (mounted) setState(() {});
     }
+  }
+
+  /// 补页失败：**保留窗口**，只记缺口 + 排一次退避重试（不重载、不跳底）。
+  void _noteOlderGap() {
+    _feed.markGap();
+    _olderFailures++;
+    _olderRetry?.cancel();
+    int delay = 1000;
+    for (int i = 1; i < _olderFailures && delay < 30000; i++) {
+      delay *= 2;
+    }
+    if (delay > 30000) delay = 30000;
+    _olderRetry = Timer(Duration(milliseconds: delay), () {
+      if (!mounted || !_feed.hasGap) return;
+      unawaited(_loadOlder());
+    });
+    if (mounted) setState(() {});
   }
 
   /// 滑块拖到**窗口外**的全局下标：用 `from=` 取目标那一页，重锚后再按 id 定位。
@@ -1388,6 +1343,7 @@ class _MessagePanelState extends State<MessagePanel> {
           offset: page.offset,
           total: page.total,
           messages: messages,
+          hasMore: page.hasMore,
         );
         _replayGuard.sealAll(messages.map((ChatMessage m) => m.id));
           _scrollRevision++;
@@ -1467,6 +1423,7 @@ class _MessagePanelState extends State<MessagePanel> {
             offset: page.offset,
             total: page.total,
             messages: messages,
+            hasMore: page.hasMore,
           );
           _replayGuard.sealAll(messages.map((ChatMessage m) => m.id));
               _scrollRevision++;
@@ -2588,6 +2545,8 @@ class _MessagePanelState extends State<MessagePanel> {
     _runningStateRetry = null;
     _workingPoll?.cancel();
     _workingPoll = null;
+    _olderRetry?.cancel();
+    _olderRetry = null;
     _webSocket.disconnect();
     super.dispose();
   }

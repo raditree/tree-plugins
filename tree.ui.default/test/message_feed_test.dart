@@ -181,6 +181,59 @@ void main() {
       expect(feed.oldestIndex, 0);
       expect(feed.exhausted, isTrue);
     });
+
+    test('exhausted 以服务端 has_more 为准（S6：不再靠"空页"猜）', () {
+      final MessageFeed feed = feedOf(pageOf(160, 40), offset: 160, total: 200);
+      expect(feed.exhausted, isFalse);
+      // 老服务端预算截短：这一页只回了 10 条、还在中段，但服务端说没有更早的了
+      expect(
+        feed.appendOlder(
+          offset: 150,
+          total: 200,
+          messages: pageOf(150, 10),
+          hasMore: false,
+        ),
+        isTrue,
+      );
+      expect(feed.exhausted, isTrue, reason: 'has_more=false 就是到头了');
+      expect(feed.hasOlder, isFalse);
+    });
+
+    test('has_more=true 时不因"这一页很短"提前认定到头', () {
+      final MessageFeed feed = feedOf(pageOf(160, 40), offset: 160, total: 200);
+      expect(
+        feed.appendOlder(
+          offset: 155,
+          total: 200,
+          messages: pageOf(155, 5),
+          hasMore: true,
+        ),
+        isTrue,
+      );
+      expect(feed.exhausted, isFalse);
+      expect(feed.hasOlder, isTrue);
+    });
+
+    test('缺口（markGap / clearGap）：失败的页不许改动窗口，接上就清掉', () {
+      final MessageFeed feed = feedOf(pageOf(160, 40), offset: 160, total: 200);
+      expect(feed.hasGap, isFalse);
+      // 接不上：一行都不改（调用方保留窗口、只记缺口）
+      expect(
+        feed.appendOlder(offset: 128, total: 200, messages: pageOf(128, 20)),
+        isFalse,
+      );
+      expect(feed.oldestIndex, 160);
+      expect(feed.hasGap, isFalse, reason: '窗口没动过，缺口由调用方记');
+      feed.markGap();
+      expect(feed.hasGap, isTrue);
+      expect(feed.gapAt, 160, reason: '缺口默认记在窗口最旧端');
+      // 重新接上：缺口自动清掉
+      expect(
+        feed.appendOlder(offset: 109, total: 200, messages: pageOf(109, 51)),
+        isTrue,
+      );
+      expect(feed.hasGap, isFalse);
+    });
   });
 
   group('阅读期冻结（appendChunk / setVisibleFirstLocal）', () {

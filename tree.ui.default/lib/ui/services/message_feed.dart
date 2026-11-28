@@ -241,8 +241,27 @@ class MessageFeed {
     return before != following;
   }
 
-  /// 更旧的方向已经到底（全局下标 0 已加载 / 服务端说没有了）。
+  /// 更旧的方向已经到底（服务端 `has_more=false` / 全局下标 0 已加载）。
   bool exhausted = false;
+
+  /// 缺口所在的全局下标（`-1` = 没有缺口）。
+  ///
+  /// 补页接不上时**保留窗口**、只在这里记一笔：列表在最旧端画一行"缺页占位"，
+  /// 面板按退避重试。以前失败是一次性 `at=` 自愈、再失败就**整窗重载末尾页**
+  /// （用户正读到的地方被一把甩回底部，因素 2-01）——那条路已删除。
+  int _gapAt = -1;
+
+  /// 最旧端有一页没接上（缺口占位要画出来）。
+  bool get hasGap => _gapAt >= 0;
+
+  /// 缺口的位置（全局下标；没有缺口时是 [oldestIndex]）。
+  int get gapAt => _gapAt >= 0 ? _gapAt : oldestIndex;
+
+  /// 记一笔缺口（[at] 缺省 = 窗口最旧端）。
+  void markGap([int? at]) => _gapAt = at ?? oldestIndex;
+
+  /// 缺口补上了。
+  void clearGap() => _gapAt = -1;
 
   /// 整窗重置的次数（列表据此把视口跳回底部）。
   int resetStamp = 0;
@@ -304,8 +323,12 @@ class MessageFeed {
   /// 窗口最新端之后的下一个全局下标（缓冲按它顺延）。
   int get _baseGlobal => _rows.isEmpty ? 0 : _rows.first.globalIndex + 1;
 
-  int get _nextGlobal =>
-      math.max(_serverTotal, _baseGlobal) + _buffered.length;
+  /// 新行该拿的全局下标：**紧贴窗口最新端**，不看服务端 total（S6，因素 1-02）。
+  ///
+  /// 以前是 `max(serverTotal, base)`：服务端 total 领先窗口时（漏帧 / 只在末尾页
+  /// 出现的系统消息）就给新行一个**跳格**的下标，窗口中间留出空洞 ⇒
+  /// `localOfGlobal` / 滑块 / 定位 / 裁剪的映射整段偏（TC-SC-14）。
+  int get _nextGlobal => _baseGlobal + _buffered.length;
 
   FeedRow? rowAt(int localIndex) =>
       localIndex >= 0 && localIndex < _rows.length ? _rows[localIndex] : null;
@@ -348,10 +371,14 @@ class MessageFeed {
   }
 
   /// 末尾页落地：窗口换成这一页（首屏 / 回到底部 / 重载末尾共用）。
+  ///
+  /// [hasMore] = 服务端 `has_more`：**有它就以它为准**判"更旧的方向到头了"，
+  /// 没有才退回"空页 / 下标 0"的推断（S6：`exhausted` 不再靠猜）。
   void resetTail({
     required int offset,
     required int total,
     required List<ChatMessage> messages,
+    bool? hasMore,
   }) {
     clear();
     _serverTotal = total;
@@ -361,7 +388,9 @@ class MessageFeed {
         globalIndex: offset + i,
       ));
     }
-    exhausted = messages.isEmpty || offset <= 0;
+    exhausted = hasMore != null
+        ? !hasMore
+        : (messages.isEmpty || offset <= 0);
     jumpStamp++;
   }
 
@@ -370,6 +399,7 @@ class MessageFeed {
     required int offset,
     required int total,
     required List<ChatMessage> messages,
+    bool? hasMore,
   }) {
     clear();
     _serverTotal = total;
@@ -379,7 +409,9 @@ class MessageFeed {
         globalIndex: offset + i,
       ));
     }
-    exhausted = messages.isEmpty || offset <= 0;
+    exhausted = hasMore != null
+        ? !hasMore
+        : (messages.isEmpty || offset <= 0);
   }
 
   /// 末尾追加一条新消息（实时帧）。
@@ -395,13 +427,18 @@ class MessageFeed {
     _insertNewest(row);
   }
 
-  /// 向上补页：成功与否由连续性校验决定（失败 = 调用方整窗重载自愈）。
+  /// 向上补页：成功与否由连续性校验决定。
   ///
-  /// [offset] 是这一页第一条的全局下标，[messages] 按**最旧在前**。
+  /// 失败 = **一行都不改**（调用方保留窗口、在最旧端记一笔缺口并退避重试；
+  /// 不再整窗重载）。
+  ///
+  /// [offset] 是这一页第一条的全局下标，[messages] 按**最旧在前**；
+  /// [hasMore] 是服务端 `has_more`（有它就以它为准，S6）。
   bool appendOlder({
     required int offset,
     required int total,
     required List<ChatMessage> messages,
+    bool? hasMore,
   }) {
     _serverTotal = math.max(_serverTotal, total);
     if (messages.isEmpty) {
@@ -418,7 +455,12 @@ class MessageFeed {
       _rows.add(row);
       if (row.message.id.isNotEmpty) _byId[row.message.id] = row;
     }
-    if (oldestIndex <= 0) exhausted = true;
+    clearGap();
+    if (oldestIndex <= 0) {
+      exhausted = true;
+    } else if (hasMore != null) {
+      exhausted = !hasMore;
+    }
     return true;
   }
 

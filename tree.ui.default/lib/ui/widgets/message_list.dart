@@ -209,6 +209,13 @@ const int kMaxExpandedRuns = 2;
 /// agent 工作期间，底部**这么多张**工具/思考卡片豁免折叠。
 const int kWorkingTailExempt = 5;
 
+/// 向上预取的像素门槛：视口**更旧侧**还剩不到这么多屏就请求下一页（S6 / D3-A）。
+///
+/// 判据是"原因量"（视口里还能往上滚多少），不是 `maxScrollExtent`（那是外推值，
+/// 见计划 §5 红线 4）。哨兵触发保留作兜底：哨兵只在 cacheExtent 内才构建，
+/// 等它出现时用户已经撞上 Clamping 的墙了（因素 1-15 / 2-06）。
+const double kOlderPrefetchScreens = 1.5;
+
 /// 列表内边距（下拉时留白；首/末各 12 也计入"内容够不够一屏"的实测里）。
 const EdgeInsets _listPadding = EdgeInsets.only(
   left: 16,
@@ -554,6 +561,11 @@ class _MessageListViewState extends State<_MessageListView>
       _coordinate.value = next;
       widget.onWindowChanged?.call(first, last, visible?.rendered ?? 0);
     }
+    // 按像素判一次预取（S6 / D3-A：可滚余量 < 1.5 屏就补下一页）
+    _considerPrefetchOlder(
+      lastLocal,
+      pos?.viewportDimension ?? 0,
+    );
     _pumpSeekCorrection();
   }
 
@@ -687,13 +699,77 @@ class _MessageListViewState extends State<_MessageListView>
 
   /// 列表末尾那条哨兵（"上滑加载更早的消息"）的高度：它也是一个 item。
   double _sentinelHeight() {
+    if (_feed.hasGap) return 40;
     if (_feed.hasOlder) return 40;
     if (widget.loadingOlder) return 40;
     return 8;
   }
 
-  /// 窗口内所有行的高度总和（**线性一遍**，折叠组按段处理）。
+  /// 视口**更旧侧**（局部下标比 [lastVisibleLocal] 更大那一段）还剩多少像素可滚。
   ///
+  /// 从最旧端**反向**累加，够 [cap] 就停 ⇒ 常见情形只走十几行（不是每次扫全窗）。
+  /// 折叠组与 [_predictContentHeight] 同一套口径（收起 = 组尾那一格控制条，
+  /// 组员零高度），两处改动要同步。
+  double _predictOlderRemainder(int lastVisibleLocal, double width, double cap) {
+    if (width <= 0 || cap <= 0) return 0;
+    final MdStyles styles = MdStyles.of(
+      context,
+      fontSize: 14,
+      height: 1.55,
+      weight: FontWeight.w500,
+    );
+    double sum = 0;
+    int i = _feed.rows.length - 1;
+    while (i > lastVisibleLocal && sum < cap) {
+      if (_groupableAt(i)) {
+        // 反向扫时先碰到的是**组尾**（时间上最旧那条）——控制条就挂在它上面
+        int head = i;
+        while (_groupableAt(head - 1)) {
+          head--;
+        }
+        if (_isExpandedRun(head, i)) {
+          for (int j = i; j > lastVisibleLocal; j--) {
+            final ChatMessage m = _feed.rows[j].message;
+            sum += _predictedRowHeight(j, width, styles) +
+                RowMetrics.gapOf(RowMetrics.kindOf(m));
+            if (sum >= cap) break;
+          }
+        }
+        sum += RowMetrics.timelineRowHeight() +
+            RowMetrics.gapOf(RowKind.collapseRun);
+        i = head - 1;
+        continue;
+      }
+      final ChatMessage m = _feed.rows[i].message;
+      sum += _predictedRowHeight(i, width, styles) +
+          RowMetrics.gapOf(RowMetrics.kindOf(m));
+      i--;
+    }
+    return sum;
+  }
+
+  /// 帧后判一次"该不该预取更旧的一页"（像素口径，S6 / D3-A）。
+  ///
+  /// 只在**真的快滚不动**时请求：更旧侧剩下的可滚高度不足 [kOlderPrefetchScreens] 屏。
+  /// 请求走面板的 `_loadOlder`（它自带 `_loadingOlder` 防重入 + 失败退避）。
+  void _considerPrefetchOlder(int lastVisibleLocal, double viewport) {
+    final VoidCallback? request = widget.onNeedOlder;
+    if (request == null) return;
+    if (!_feed.hasOlder || widget.loadingOlder || _feed.hasGap) return;
+    if (viewport <= 0) return;
+    final RenderSliverList? list = _sliverListFromRenderTree();
+    if (list == null || !list.attached) return;
+    final double cap = viewport * kOlderPrefetchScreens;
+    final double remaining = _predictOlderRemainder(
+      lastVisibleLocal,
+      list.constraints.crossAxisExtent,
+      cap,
+    );
+    if (remaining >= cap) return;
+    request();
+  }
+
+  /// 窗口内所有行的高度总和（**线性一遍**，折叠组按段处理）。
   /// 每行的取值优先级：**实测**（[_measuredHeights]，渲染过的行）> **标尺预测**
   /// （缓存键含内容指纹与宽度，见 [_predictedRowHeight]）。短内容场景里所有行都已构建，
   /// 于是全部走实测 ⇒ 补白是精确的。
@@ -1320,6 +1396,9 @@ class _MessageListViewState extends State<_MessageListView>
   /// 折叠组展开后的组员行：左侧一条竖线 + 缩进（视觉时间线，不是 markdown 引用）。
   /// 更旧的一端：只有还有更早的历史时才出现（构建到它就说明用户滑到了顶）。
   Widget _buildOlderSentinel() {
+    // 缺口占位（S6）：上一页**没接上**时钉在最旧端——保留窗口、不重载、不跳底，
+    // 点一下立刻重试（面板侧另有退避重试，见 `_loadOlder`）。
+    if (_feed.hasGap) return _buildGapPlaceholder(context);
     if (!_feed.hasOlder && !widget.loadingOlder) {
       return const SizedBox(height: 8);
     }
@@ -1343,9 +1422,44 @@ class _MessageListViewState extends State<_MessageListView>
     );
   }
 
+  /// 缺口占位：更旧的一页没接上（S6 / 因素 2-01）。
+  ///
+  /// 它与"上滑加载更早的消息"占同一格（列表最旧端），但语义是**失败可重试**：
+  /// 以前这里会整窗重载末尾页——用户正读着的地方被一把甩回底部。
+  Widget _buildGapPlaceholder(BuildContext context) {
+    final ColorScheme cs = Theme.of(context).colorScheme;
+    final bool retrying = widget.loadingOlder;
+    return Padding(
+      padding: const EdgeInsets.symmetric(vertical: 8),
+      child: Center(
+        child: InkWell(
+          borderRadius: BorderRadius.circular(AppRadius.sm),
+          onTap: retrying ? null : () => widget.onNeedOlder?.call(),
+          child: Padding(
+            padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
+            child: Row(
+              mainAxisSize: MainAxisSize.min,
+              children: <Widget>[
+                Icon(
+                  retrying ? Icons.sync : Icons.error_outline,
+                  size: 14,
+                  color: cs.onSurfaceVariant,
+                ),
+                const SizedBox(width: 6),
+                Text(
+                  retrying ? '正在重试更早的消息…' : '更早的消息没接上 · 点这里重试',
+                  style: TextStyle(fontSize: 11, color: cs.onSurfaceVariant),
+                ),
+              ],
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+
   /// 往上（**时间上更新**：局部下标更小）找最近一条进主消息流的消息。
-  ChatMessage? _nextVisible(int local) {
-    final bool Function(ChatMessage message)? visible = widget.visible;
+  ChatMessage? _nextVisible(int local) {    final bool Function(ChatMessage message)? visible = widget.visible;
     for (int i = local - 1; i >= 0; i--) {
       final ChatMessage next = _feed.rows[i].message;
       if (visible != null && !visible(next)) continue;
