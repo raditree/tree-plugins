@@ -29,7 +29,10 @@ import 'io/core_attachment.dart';
 /// TC-SC-06/07/09 判据修正后全绿，`kScrollKnownRed` **清空** ⇒ 升 `1.0.32`。
 /// 2026-11-28：SCROLL S7 第一刀——折叠豁免改按消息 id 记 + 屏幕上已有的不降级
 /// （工具帧抖动根因，新门禁 TC-SC-18）、`_runAt` 加结构缓存 ⇒ 升 `1.0.33`。
-const String kAppVersion = '1.0.33';
+/// 2026-11-28：SCROLL S7 第二刀——**高度账本失效**（缓存键漏展开态/字号、
+/// 展开一行不触发重排 ⇒ `maxScrollExtent` 停在旧值，"滚到某处就差一点点上不去"；
+/// 新门禁 TC-SC-19）⇒ 升 `1.0.34`。
+const String kAppVersion = '1.0.34';
 
 /// 应用构建号（pubspec `version:` 的 `+` 后半段，同一处测试钉住）。
 ///

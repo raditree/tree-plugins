@@ -436,6 +436,8 @@ class _MessageListViewState extends State<_MessageListView>
         ..addAll(expanded.where((String id) => id.isNotEmpty));
     }
     ExpandedRunsViewState.take = () => List<String>.of(_expandedAnchorIds);
+    // 展开态是**行高**的输入：一变就把高度账作废（见 `_onExpandStoreChanged`）
+    RowExpandStore.instance.addListener(_onExpandStoreChanged);
     _rebuildWorkingTailExempt();
     _scheduleCoordinateFlush();
   }
@@ -833,22 +835,29 @@ class _MessageListViewState extends State<_MessageListView>
   }
 
   /// 一行的预测高度（不含行间留白）：实测优先，其次标尺（带缓存）。
+  ///
+  /// **缓存键必须把"影响行高的一切"都算进去**（S7 / 用户 2026-11-28「滚到某处就
+  /// 差一点点上不去」的根因）：`RowMetrics.rowHeight` 依赖展开态、字号缩放与宽度，
+  /// 少一个键就会在**未构建行**（只能靠账本估）上返回陈旧的小值 ⇒ 整窗高度被低估
+  /// ⇒ `maxScrollExtent` 偏小 ⇒ 滚到那一带就上不去（且位置固定、跨包不变）。
   double _predictedRowHeight(int local, double width, MdStyles styles) {
     final ChatMessage message = _feed.rows[local].message;
     final double? measured = _measuredHeights[message.id];
     if (measured != null && measured > 0.5) {
       return measured - RowMetrics.gapOf(RowMetrics.kindOf(message));
     }
-    final String key =
-        '${message.id}|${message.kind}|${message.content.hashCode}|'
-        '${message.answered}|${message.toolRunning}|${width.round()}';
-    final double? hit = _predictedRowHeights[key];
-    if (hit != null) return hit;
     final RowKind kind = RowMetrics.kindOf(message);
     final bool expanded = RowExpandStore.instance.isExpanded(
       message.id,
       fallback: kind == RowKind.ask && !message.answered,
     );
+    final int textScale = (MediaQuery.textScalerOf(context).scale(1) * 100).round();
+    final String key =
+        '${message.id}|${message.kind}|${message.content.hashCode}|'
+        '${message.answered}|${message.toolRunning}|${width.round()}|'
+        '${expanded ? 1 : 0}|$textScale';
+    final double? hit = _predictedRowHeights[key];
+    if (hit != null) return hit;
     final double height = RowMetrics.rowHeight(
       message: message,
       kind: kind,
@@ -859,6 +868,24 @@ class _MessageListViewState extends State<_MessageListView>
     if (_predictedRowHeights.length > 4000) _predictedRowHeights.clear();
     _predictedRowHeights[key] = height;
     return height;
+  }
+
+  /// 展开态一变，两本高度账都作废，并要求**重排一次**（S7）。
+  ///
+  /// 两件事缺一不可：
+  /// 1. 清账：只清 `_predictedRowHeights` 不够——某行**收起时**被实测过的话，
+  ///    `_measuredHeights` 里那份小值会一直压住标尺；
+  /// 2. **重排**：滚动的"可滚范围"（`maxScrollExtent`）是**布局期**由
+  ///    `estimateMaxScrollOffset` 算出来的，而重建 widget 并不会重排 ⇒ 展开一行后
+  ///    可滚范围还是旧的小值，用户滚到那一带就"差一点点上不去"（用户 2026-11-28）。
+  void _onExpandStoreChanged() {
+    _predictedRowHeights.clear();
+    _measuredHeights.clear();
+    if (mounted) setState(() {});
+    // **要标到 sliver 上**：标外层 box 只会让它自己重排，viewport/sliver 的约束没变
+    // 就不会重跑 `estimateMaxScrollOffset`（可滚范围仍是旧值）。
+    _sliverListFromRenderTree()?.markNeedsLayout();
+    _scheduleCoordinateFlush();
   }
 
 
@@ -1142,6 +1169,9 @@ class _MessageListViewState extends State<_MessageListView>
       }
     });
     _runCache.clear();
+    // 组展开/收起同理：可滚范围要按新行高重算（子项有增删，通常已经会重排；
+    // 这里再明确要一次，免得"组在视口外、还没构建"时沿用旧范围）
+    _sliverListFromRenderTree()?.markNeedsLayout();
     _publishExpandedRuns();
   }
 
@@ -1199,6 +1229,9 @@ class _MessageListViewState extends State<_MessageListView>
     final bool changed = (lastWidth - width).abs() > 0.01 ||
         (lastScale - textScale).abs() > 0.001;
     if (!changed) return;
+    // 尺寸变了 ⇒ 旧实测值（按旧宽度/旧字号量的）与新标尺都不能再用
+    _measuredHeights.clear();
+    _predictedRowHeights.clear();
     _armViewportEdgeAnchor();
   }
 
@@ -1403,6 +1436,7 @@ class _MessageListViewState extends State<_MessageListView>
   @override
   void dispose() {
     _driver.dispose();
+    RowExpandStore.instance.removeListener(_onExpandStoreChanged);
     ExpandedRunsViewState.take = null;
     _highlightTimer?.cancel();
     _coordinate.dispose();

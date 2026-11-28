@@ -40,6 +40,8 @@ import 'package:tree_ui_default/ui/services/message_feed.dart';
 import 'package:tree_ui_default/ui/widgets/collapsed_run_row.dart';
 import 'package:tree_ui_default/ui/widgets/message_scrollbar.dart';
 
+import 'package:tree_ui_default/ui/metrics/row_metrics.dart';
+
 import 'scroll_probe.dart';
 
 void main() {
@@ -872,6 +874,63 @@ void main() {
       lessThanOrEqualTo(runsBefore),
       reason: '插入不许新长出一条控制条（那等价于把屏上的行折叠起来）',
     );
+  });
+
+  // -------------------------------------------------------------------------
+  // TC-SC-19 展开态 / 字号变化必须改变内容高度估算（高度账本不许漏键）
+  //
+  // 现场症状（用户 2026-11-28）：「每次滚动到这个位置都会卡住，就只差一点点」——
+  // 一处固定位置、跨多个包不变。根因是**高度账本漏键**：`_predictedRowHeights` 的
+  // 缓存键里没有 `expanded`（也没有字号），而 `RowMetrics.rowHeight` 的结果依赖它们。
+  // 一旦某条可展开的行滚出构建范围（未构建行只能靠账本），账本就一直用它「收起」
+  // 时算的小值 ⇒ 整窗高度被低估 ⇒ `maxScrollExtent` 偏小 ⇒ 滚到那一带就上不去。
+  // -------------------------------------------------------------------------
+  scrollTc('TC-SC-19', ' 展开态变化必须改变内容高度（估算不许漏 expanded）', (
+    WidgetTester tester,
+  ) async {
+    RowExpandStore.instance.clear();
+    final MessageFeed feed = MessageFeed();
+    final List<ChatMessage> messages = <ChatMessage>[
+      // 最旧端放一条可展开的系统提示：视口在最新端 ⇒ 它**不会被构建**，
+      // 高度只能由账本估出来（正是用户现场那个"上不去"的位置）
+      ChatMessage(
+        id: 'n1',
+        role: 'agent',
+        kind: 'notice',
+        content: '命令：flutter test test/scroll_invariants_test.dart\n'
+            '日志：全绿\n'
+            'task_id: x1234567890abcdef',
+        timestamp: DateTime(2026, 1, 1, 10),
+      ),
+      for (int i = 0; i < 60; i++) scrollTextMessage(i),
+    ];
+    feed.resetTail(offset: 0, total: messages.length, messages: messages);
+    RowExpandStore.instance.set('n1', false);
+    await pumpHarness(tester, feed);
+    final ScrollPosition pos = positionOf(tester);
+    final double collapsed = pos.maxScrollExtent;
+
+    RowExpandStore.instance.set('n1', true);
+    await tester.pumpAndSettle();
+    final double expanded = pos.maxScrollExtent;
+
+    expect(
+      expanded - collapsed,
+      greaterThan(6),
+      reason: '把一条系统提示从收起改成展开，内容高度居然没变'
+          '（收起 max=${collapsed.toStringAsFixed(1)} / 展开 max=${expanded.toStringAsFixed(1)}）'
+          ' ⇒ 高度账本漏了 expanded 键，整窗高度被低估、滚到那一带就上不去',
+    );
+
+    // 反面：滚到最旧端时，那一条必须真的能完整看到（用户说的"就差一点点"）
+    pos.jumpTo(pos.maxScrollExtent);
+    await tester.pumpAndSettle();
+    expect(
+      find.textContaining('命令：flutter test'),
+      findsWidgets,
+      reason: '滚到最旧端后最上面那条仍进不了视口 ⇒ 内容够不着（估算偏小）',
+    );
+    RowExpandStore.instance.clear();
   });
 
   // -------------------------------------------------------------------------
