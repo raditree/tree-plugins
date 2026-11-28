@@ -232,10 +232,9 @@ double _measureBlock(MdBlock block, MdStyles styles, double width,
       final int lines = code.isEmpty ? 1 : '\n'.allMatches(code).length + 1;
       // 代码块不折行（横向滚动），高度 = 标签行 + 行数 × 等宽行高 + 内边距
       // 标签行高按"整像素向上取整"算：Text 的行高会落成整数像素（实测 13.2 → 14）
-      final double label = styles.codeLabelTop +
-          ((styles.codeLabel.fontSize ?? 11) *
-                  (styles.codeLabel.height ?? 1.2))
-              .ceilToDouble();
+      // 标签行高度与渲染同源（`MdStyles.codeLabelRowHeight`，含右侧复制键）；
+      // 以前按字号×行高估算，加复制键后就会漂。
+      final double label = styles.codeLabelTop + styles.codeLabelRowHeight;
       return label +
           styles.codePadding.vertical +
           lines * styles.monoLineHeight;

@@ -1339,12 +1339,17 @@ class _MessageListViewState extends State<_MessageListView>
         child: _AskQuestionBlock(
           message: message,
           onAnswer: widget.onAskAnswer,
+          // 展开/收起前布防锚点：反向列表里 item 变高会往上顶，补 pixels 才是向下展开
+          onWillToggle: () => _armAnchor(local),
         ),
       );
     } else if (message.kind == 'notice') {
       child = Padding(
         padding: const EdgeInsets.only(bottom: 8),
-        child: HookNoticeCard(message: message),
+        child: HookNoticeCard(
+          message: message,
+          onWillToggle: () => _armAnchor(local),
+        ),
       );
     } else {
       child = Padding(

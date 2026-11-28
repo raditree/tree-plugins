@@ -263,8 +263,9 @@ void main() {
     await tester.pumpAndSettle();
 
     expect(find.text('Dart'), findsOneWidget, reason: '围栏语言标签还在');
-    expect(find.text('复制'), findsNothing, reason: '复制键随卡片一起去掉（R-D2）');
-    expect(find.byIcon(Icons.copy), findsNothing);
+    // R-D2 反转（用户 2026-11-28）：代码块的「复制」键加回来了
+    expect(find.text('复制'), findsOneWidget, reason: '代码块带复制键');
+    expect(find.byIcon(Icons.copy), findsOneWidget);
 
     final Text code = tester.widget<Text>(
       find.textContaining('void main').first,

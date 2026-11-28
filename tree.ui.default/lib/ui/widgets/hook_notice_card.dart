@@ -32,9 +32,13 @@ import 'timeline_row.dart';
 /// <日志尾巴，含 hook 写的「结束：退出码 0，耗时 36s」>
 /// ```
 class HookNoticeCard extends StatefulWidget {
-  const HookNoticeCard({super.key, required this.message});
+  const HookNoticeCard({super.key, required this.message, this.onWillToggle});
 
   final ChatMessage message;
+
+  /// 展开/收起**之前**的回调：消息列表用它布防锚点补偿，
+  /// 让"就地展开"的内容向**下**长（上方零位移），而不是在反向列表里往上顶。
+  final VoidCallback? onWillToggle;
 
   @override
   State<HookNoticeCard> createState() => _HookNoticeCardState();
@@ -164,7 +168,12 @@ class _HookNoticeCardState extends State<HookNoticeCard> {
   }) {
     final ColorScheme cs = Theme.of(context).colorScheme;
     return TimelineRow(
-      onTap: () => RowExpandStore.instance.set(widget.message.id, !_expanded),
+      onTap: () {
+        // 先布防锚点（消息列表把"这一行更旧侧那一行"的位置记下来），
+        // 再改展开态：布局期按实测增量补 pixels ⇒ 内容向**下**长、上方零位移。
+        widget.onWillToggle?.call();
+        RowExpandStore.instance.set(widget.message.id, !_expanded);
+      },
       child: Row(
         children: <Widget>[
           Icon(icon, size: 14, color: accent),

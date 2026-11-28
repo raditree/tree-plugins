@@ -16,7 +16,10 @@
 library;
 
 import 'package:flutter/gestures.dart';
+import 'dart:async';
+
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 
 import '../../services/code_highlight.dart';
 import '../../services/editor_settings.dart';
@@ -627,8 +630,23 @@ class _MdCodeBlockViewState extends State<_MdCodeBlockView> {
   /// 代码块自己的横向滚动（不吃中栏纵向手势；不挂原生滚动条）。
   final ScrollController _hScroll = ScrollController();
 
+  /// 刚复制过：按钮就地翻成「已复制」，1.2s 后自己复位（用户 2026-11-28 要求加回）。
+  bool _copied = false;
+  Timer? _copiedTimer;
+
+  Future<void> _copy() async {
+    await Clipboard.setData(ClipboardData(text: widget.block.code));
+    if (!mounted) return;
+    setState(() => _copied = true);
+    _copiedTimer?.cancel();
+    _copiedTimer = Timer(const Duration(milliseconds: 1200), () {
+      if (mounted) setState(() => _copied = false);
+    });
+  }
+
   @override
   void dispose() {
+    _copiedTimer?.cancel();
     _hScroll.dispose();
     super.dispose();
   }
@@ -661,12 +679,48 @@ class _MdCodeBlockViewState extends State<_MdCodeBlockView> {
         mainAxisSize: MainAxisSize.min,
         children: <Widget>[
           Padding(
-            padding: EdgeInsets.fromLTRB(12, styles.codeLabelTop, 12, 0),
-            child: Text(
-              label,
-              maxLines: 1,
-              overflow: TextOverflow.ellipsis,
-              style: styles.codeLabel,
+            padding: EdgeInsets.fromLTRB(12, styles.codeLabelTop, 6, 0),
+            child: SizedBox(
+              height: styles.codeLabelRowHeight,
+              child: Row(
+              children: <Widget>[
+                Expanded(
+                  child: Text(
+                    label,
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: styles.codeLabel,
+                  ),
+                ),
+                // 「复制」键（用户 2026-11-28 要求加回）：点完就地翻「已复制」，
+                // 不弹 SnackBar；代码块本身仍可框选，两条路并存。
+                InkWell(
+                  borderRadius: BorderRadius.circular(4),
+                  onTap: _copy,
+                  child: Padding(
+                    padding: const EdgeInsets.symmetric(
+                      horizontal: 6,
+                      vertical: 2,
+                    ),
+                    child: Row(
+                      mainAxisSize: MainAxisSize.min,
+                      children: <Widget>[
+                        Icon(
+                          _copied ? Icons.check : Icons.copy,
+                          size: 12,
+                          color: styles.codeLabel.color,
+                        ),
+                        const SizedBox(width: 4),
+                        Text(
+                          _copied ? '已复制' : '复制',
+                          style: styles.codeLabel,
+                        ),
+                      ],
+                    ),
+                  ),
+                ),
+                ],
+              ),
             ),
           ),
           Scrollbar(

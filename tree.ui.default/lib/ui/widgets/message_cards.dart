@@ -158,18 +158,6 @@ class _MessageBubbleState extends State<_MessageBubble>
   /// 闪烁 Timer 就是这么停不下来、每 500ms 空转重建已收尾气泡的）。
   bool _wasStreaming = false;
 
-  /// 气泡圆角
-  static const double _radius = AppRadius.md;
-
-  /// 用户气泡的圆角：右下角收一档（指着发送者，聊天里最常见的收角方式），
-  /// 其余三面沿用容器档。
-  static const BorderRadius _userBubbleRadius = BorderRadius.only(
-    topLeft: Radius.circular(_radius),
-    topRight: Radius.circular(_radius),
-    bottomLeft: Radius.circular(_radius),
-    bottomRight: Radius.circular(AppRadius.xs),
-  );
-
   /// 揭示保底速度（字/秒）：增量再少，正文也至少以这个速率逐帧生长
   static const double _minRevealSpeed = 12;
 
@@ -346,26 +334,16 @@ class _MessageBubbleState extends State<_MessageBubble>
       return content;
     }
 
-    return LayoutBuilder(
-      builder: (BuildContext context, BoxConstraints constraints) {
-        // 气泡最大宽度：只留一小段内边距，不再按 70% 压缩。
-        // 中栏被拖窄时（最小 360px）70% 只剩下 ~250px，右侧会空出一大块；
-        // 留 7% 既能撑满可用宽度，又让左右的对齐关系看得出来。
-        return Align(
-          alignment: Alignment.centerRight,
-          child: ConstrainedBox(
-            constraints: BoxConstraints(maxWidth: constraints.maxWidth * 0.93),
-            child: Container(
-              padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
-              decoration: BoxDecoration(
-                color: userBubbleColor,
-                borderRadius: _userBubbleRadius,
-              ),
-              child: content,
-            ),
-          ),
-        );
-      },
+    // 用户输入 = 时间线里的一段（用户 2026-11-28：「实际上现在的用户输入还是卡片」）：
+    // **左对齐、铺满可用宽度**，只保留一档轻量底色区分角色；
+    // 不再右对齐气泡卡片（那是卡片时代的形状）。
+    return Container(
+      padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
+      decoration: BoxDecoration(
+        color: userBubbleColor,
+        borderRadius: BorderRadius.circular(AppRadius.sm),
+      ),
+      child: content,
     );
   }
 
@@ -537,7 +515,15 @@ class _AskQuestionBlock extends StatefulWidget {
   final ChatMessage message;
   final void Function(String messageId, List<String> answers)? onAnswer;
 
-  const _AskQuestionBlock({required this.message, this.onAnswer});
+  /// 展开/收起**之前**的回调：消息列表用它布防锚点补偿，
+  /// 让展开的内容向**下**长（反向列表里 item 变高会往上顶）。
+  final VoidCallback? onWillToggle;
+
+  const _AskQuestionBlock({
+    required this.message,
+    this.onAnswer,
+    this.onWillToggle,
+  });
 
   @override
   State<_AskQuestionBlock> createState() => _AskQuestionBlockState();
@@ -690,7 +676,10 @@ class _AskQuestionBlockState extends State<_AskQuestionBlock> {
         ? '已提交你的选择'
         : '请回答 ${message.questions.length} 个问题';
     return TimelineRow(
-      onTap: () => RowExpandStore.instance.set(message.id, !_expanded),
+      onTap: () {
+        widget.onWillToggle?.call();
+        RowExpandStore.instance.set(message.id, !_expanded);
+      },
       child: Row(
         children: <Widget>[
           Icon(Icons.help_outline, size: 14, color: cs.primary),

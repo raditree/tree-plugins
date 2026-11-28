@@ -47,6 +47,7 @@ final class MdStyles {
     required this.dividerSpacing,
     required this.codePadding,
     required this.codeLabelTop,
+    required this.codeLabelRowHeight,
     required this.tableHeader,
     required this.tableHeaderBackground,
     required this.tableBorder,
@@ -111,6 +112,10 @@ final class MdStyles {
 
   /// 代码块语言标签上方的留白。
   final double codeLabelTop;
+
+  /// 代码块**标签行**的高度（含右侧复制键）：渲染用它包 `SizedBox`、`MdMetrics`
+  /// 也用它算高度——否则加了复制键之后标尺会跟实测漂。
+  final double codeLabelRowHeight;
 
   /// 表格表头文字（正文同一档字号，字重 w600）。
   final TextStyle tableHeader;
@@ -209,6 +214,7 @@ final class MdStyles {
       dividerSpacing: dividerSpacing,
       codePadding: codePadding,
       codeLabelTop: codeLabelTop,
+      codeLabelRowHeight: codeLabelRowHeight,
       // 表格：引用内也要能看清表格，所以表头文字跟着换色；底色/边框是中性色，原样保留
       tableHeader: recolor(tableHeader),
       tableHeaderBackground: tableHeaderBackground,
@@ -304,6 +310,7 @@ final class MdStyles {
       dividerSpacing: 8,
       codePadding: const EdgeInsets.fromLTRB(12, 5, 12, 8),
       codeLabelTop: 6,
+      codeLabelRowHeight: 22,
       // 表格（RENDER M4）：表头一档浅底 + w600，1px outlineVariant 网格，
       // 单元格 10/6 内边距。三个都是**渲染与标尺共用**的常量。
       tableHeader: text(fontSize, fontWeight: FontWeight.w600),
