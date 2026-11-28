@@ -287,10 +287,10 @@ void main() {
       '[REAL-05] factor=$factor 位移=${travel.toStringAsFixed(1)}px '
       '单帧最大=${report.maxStep.toStringAsFixed(1)}px '
       '连续占比=${(report.continuousRatio * 100).toStringAsFixed(0)}% '
-      '>8px 台阶=${report.stairs.where((ScrollStep s) => s.step.abs() > 8).length}',
+      '>8px 台阶=${report.stairs.length}',
     );
     expect(
-      report.stairs.where((ScrollStep s) => s.step.abs() > 8),
+      report.stairs,
       isEmpty,
       reason: 'factor=$factor 出现 >8px 台阶（滚轮应该有过渡）',
     );

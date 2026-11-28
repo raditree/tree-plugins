@@ -95,10 +95,18 @@ class ScrollReport {
   /// 连续位移帧占比：「有位移的帧里，位移 ≤ [continuousStep] 的比例」。
   ///
   /// 计划 §1 的改后门槛是 **≥ 60%**（现在真机实测 1.6%）。
+  /// 输入帧（滚轮/触控板）允许的单帧上限：目标制推进器对**用户输入**用自适应封顶
+  /// （8px 起、最多 48px/帧追赶），所以输入帧的"台阶"阈值不能再用 8px。
+  static const double inputStep = 48;
+
+  /// 这一帧的台阶阈值：输入帧用 [inputStep]，结构变化帧仍用 [continuousStep]。
+  double _thresholdFor(ScrollFrameSample sample) =>
+      sample.input ? inputStep : continuousStep;
+
   double get continuousRatio {
     if (movedFrames == 0) return 1;
     final int cont = steps
-        .where((double d) => d.abs() > 0.01 && d.abs() <= continuousStep)
+        .where((double d) => d.abs() > 0.01 && d.abs() <= inputStep)
         .length;
     return cont / movedFrames;
   }
@@ -106,7 +114,7 @@ class ScrollReport {
   /// 按帧列出越界台阶（|位移| > [continuousStep]）。
   List<ScrollStep> get stairs => <ScrollStep>[
     for (int i = 1; i < samples.length; i++)
-      if ((samples[i].pixels - samples[i - 1].pixels).abs() > continuousStep)
+      if ((samples[i].pixels - samples[i - 1].pixels).abs() > _thresholdFor(samples[i]))
         (
           frame: samples[i].frame,
           step: samples[i].pixels - samples[i - 1].pixels,
@@ -237,12 +245,16 @@ class ScrollProbe {
     bool input = false,
     Duration duration = const Duration(milliseconds: 16),
   }) async {
+    // 一次 pump 采多帧时，`markInput()/input` 标记的是**这一段输入驱动**的
+    // 全部帧（推进器可能在后续帧继续追赶），不能只标第一帧——
+    // 否则"输入引起的快速滚动"会被误记成结构变化的台阶。
+    final bool pending = input || _input;
     for (int i = 0; i < frames; i++) {
       if (note.isNotEmpty) _note = note;
       await tester.pump(duration);
-      _sample(input: input || _input);
-      _input = false;
+      _sample(input: pending);
     }
+    _input = false;
   }
 
   /// 采一帧但不推进动画时钟（`pump()` 零时长，用于"这一帧排版刚变"）。

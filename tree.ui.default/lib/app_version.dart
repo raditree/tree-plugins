@@ -19,7 +19,7 @@ import 'io/core_attachment.dart';
 /// 2026-11-26：RENDER M1——取消内容卡片、中栏改纯文本 + 自研 Markdown 引擎 ⇒ 升 `1.0.20`。
 /// 2026-11-27：RENDER M1.1 验收修订——纯文本行统一（撤卡片壳）、「复制」键全撤、内部计算标尺 ⇒ 升 `1.0.21`。
 /// 2026-11-27：RENDER M2——提问块 / 系统提示的折叠形态 + 全套行高标尺 ⇒ 升 `1.0.22`。
-const String kAppVersion = '1.0.26';
+const String kAppVersion = '1.0.27';
 
 /// 应用构建号（pubspec `version:` 的 `+` 后半段，同一处测试钉住）。
 ///

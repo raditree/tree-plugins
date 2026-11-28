@@ -1,3 +1,5 @@
+import 'dart:math' as math;
+
 import 'package:flutter/scheduler.dart';
 import 'package:flutter/widgets.dart';
 
@@ -155,8 +157,15 @@ class ScrollDriver {
     double next = _start + span * eased;
     // 单帧位移封顶：滚轮连发时目标可能一次拉很远，一帧走太多就是"台阶"
     final double? cap = _maxStep;
-    if (cap != null && (next - pos.pixels).abs() > cap) {
-      next = pos.pixels + cap * (next - pos.pixels).sign;
+    if (cap != null) {
+      // **自适应封顶**（用户 2026-11-28 拍板）：轻滚保持 8px/帧的顺滑；
+      // 连发时欠账变大，就按欠账的一半放大追赶（最多 48px/帧），
+      // 既不会"滚一格等半天"，也让阻尼系数（0.8 vs 1.5）在位移总量上真的可感。
+      final double backlog = (target - pos.pixels).abs();
+      final double allowed = math.max(cap, math.min(backlog * 0.5, 48));
+      if ((next - pos.pixels).abs() > allowed) {
+        next = pos.pixels + allowed * (next - pos.pixels).sign;
+      }
     }
     final bool done = t >= 1 || (target - next).abs() < 0.5;
     final double clamped = next.clamp(
