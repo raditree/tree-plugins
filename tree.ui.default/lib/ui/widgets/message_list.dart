@@ -1075,9 +1075,7 @@ class _MessageListViewState extends State<_MessageListView>
     _publishExpandedRuns();
   }
 
-  /// 布防：记下"控制条（挂在组尾那一格）**更旧侧**第一行"的当前位置。
-  ///
-  /// 控制条本身在组尾卡片**前面**，它的屏上顶边 = 组尾那一格的顶边；组尾那一格的
+  /// 布防：记下"控制条（挂在组尾那一格）**更旧侧**第一行"的当前位置。 控制条本身在组尾卡片**前面**，它的屏上顶边 = 组尾那一格的顶边；组尾那一格的
   /// `layoutOffset` 又只随"它下面的组员"变化，所以量**它更旧侧那一行**（下标
   /// `tail + 1`）的偏移增量最稳：那一行的增量 = 整组高度增量 = 控制条以下长出来的
   /// 全部高度，补偿掉就等价于"控制条钉住、上方零位移"。
@@ -1101,6 +1099,96 @@ class _MessageListViewState extends State<_MessageListView>
     _controller.resolveAnchorDelta = () {
       final double? now = _childOffset(renderIndex);
       return now == null ? null : now - oldOffset;
+    };
+  }
+
+  /// 上一次布局的几何指纹（宽度 / 字号缩放）：变了下一次布局就要布防锚点。
+  ///
+  /// 只用于**比较**，不参与任何位置计算（红线 3 的"跨帧布尔"指的是意图标记，
+  /// 这里是几何量的记忆）。
+  double? _lastLayoutWidth;
+  double? _lastTextScale;
+
+  /// 布局几何变了（换字号 / 拖分栏改宽度）⇒ 布防：把**视口首个可见行**钉住。
+  ///
+  /// 为什么需要：行高全都变了，`pixels` 保持原值就等于"读到别的消息"（TC-SC-06/07）。
+  /// 与 [_armAnchor] 用的是**同一套锚点事务**：布局期量到锚点行的偏移增量
+  /// （= 它更旧侧所有行高度的变化量），`applyContentDimensions` 里把 `pixels`
+  /// 挪同样多 ⇒ 锚点行的屏上位置不动。
+  void _armAnchorIfGeometryChanged(
+    BuildContext context,
+    BoxConstraints constraints,
+  ) {
+    final double width = constraints.maxWidth;
+    final double textScale = MediaQuery.textScalerOf(context).scale(1);
+    final double? lastWidth = _lastLayoutWidth;
+    final double? lastScale = _lastTextScale;
+    _lastLayoutWidth = width;
+    _lastTextScale = textScale;
+    if (lastWidth == null || lastScale == null) return;
+    final bool changed = (lastWidth - width).abs() > 0.01 ||
+        (lastScale - textScale).abs() > 0.001;
+    if (!changed) return;
+    _armViewportEdgeAnchor();
+  }
+
+  /// 把**视口边沿那一行**钉住（几何变化用；与 [_armAnchor] 同一套事务）。
+  ///
+  /// 口径（只有一行能原地不动，所以必须先选"哪一行说了算"）：
+  /// - **贴底**（`pixels ≈ 0`）：钉**最新那一行**——用户看着尾巴，换字号/改宽度不该把他
+  ///   从尾巴上甩走，内容应当朝上方长；
+  /// - **阅读态**：钉**视口垂直中心那一行**（"视线所在行"）。为什么不是最顶上那一行：
+  ///   重排后行更高、同样 cacheExtent 只能盖住更少的行，最顶那一行的**更旧侧邻居**
+  ///   往往没被构建 ⇒ 它的远边量不到，补偿就成了猜。中心行上下都有邻居，量得准，
+  ///   而且这才是眼睛实际停在的位置。
+  ///
+  /// 补偿量必须是**目标行的远边**（`s + h`，即它更旧侧那一行的起点）：反向列表里
+  /// 第 k 格的屏上位置是 `pixels + V - s_k - h_k`，只有 `Δpixels = Δs_{k+1}` 才让它
+  /// 原地不动（锚 `s_k` 会漏掉它自己长高的那一段）。
+  void _armViewportEdgeAnchor() {
+    if (!_controller.hasClients) return;
+    final RenderSliverList? list = _sliverListFromRenderTree();
+    if (list == null || !list.attached) return;
+    final double leading = list.constraints.scrollOffset;
+    final double trailing = leading + list.constraints.remainingPaintExtent;
+    final bool atTail = _controller.position.pixels <= 0.5;
+    final double middle = leading + (trailing - leading) * 0.5;
+    int? edgeIndex;
+    double? edgeFarEdge;
+    RenderBox? item = list.firstChild;
+    while (item != null) {
+      final ParentData? data = item.parentData;
+      final double? at = list.childScrollOffset(item);
+      if (data is SliverMultiBoxAdaptorParentData &&
+          data.index != null &&
+          at != null) {
+        final double height = item.size.height;
+        final bool visible =
+            height > 0.5 && at < trailing - 0.01 && at + height > leading + 0.01;
+        if (visible) {
+          if (atTail) {
+            // 贴底：留下**最下面**那一格（下标最小），循环一遍即定
+            edgeIndex ??= data.index;
+            edgeFarEdge ??= at + height;
+          } else if (at <= middle && at + height > middle) {
+            // 阅读态：视口垂直中心那一格（完整可见、上下都有邻居）
+            edgeIndex = data.index;
+            edgeFarEdge = at + height;
+          }
+        }
+      }
+      item = list.childAfter(item);
+    }
+    if (edgeIndex == null || edgeFarEdge == null) return;
+    final int index = edgeIndex;
+    final double base = _controller.position.pixels;
+    _controller.anchorBasePixels = base;
+    _controller.resolveAnchorDelta = () {
+      // 目标 = 这一格远边的新位置（= 更旧侧那一行的起点）。
+      // **不能**在布局期读子项 `.size`（框架断言），所以只认"邻居已构建"这一条路；
+      // 量不到就放弃本次补偿，绝不用猜的数字去挪视口。
+      final double? next = _childOffset(index + 1);
+      return next == null ? null : next - edgeFarEdge!;
     };
   }
 
@@ -1275,6 +1363,11 @@ class _MessageListViewState extends State<_MessageListView>
               builder: (BuildContext context, Widget? child) =>
                   LayoutBuilder(
                 builder: (BuildContext context, BoxConstraints constraints) {
+                  // **几何变了就布防锚点**（TC-SC-06/07）：换字号 / 拖分栏改宽度会让
+                  // 每一行的行高都变，视口若只按 `pixels` 保持，读到的就是别的消息。
+                  // 布防在**布局前**（这里）完成，校正由 `applyContentDimensions`
+                  // 在同一帧里用实测增量收口——与折叠展开是同一套锚点事务。
+                  _armAnchorIfGeometryChanged(context, constraints);
                   // **补白在布局期一次算定**（SCROLL-FIX S3）：内容高来自行高标尺
                   // （已测行优先，见 `_predictContentHeight`），不需要"帧后量 + setState"；
                   // 补白落在列表自己的内边距里，视口高度逐帧恒定。

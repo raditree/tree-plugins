@@ -25,7 +25,9 @@ import 'io/core_attachment.dart';
 /// 2026-11-28：SCROLL S6——新行下标紧贴窗口最新端、补页失败改"缺口占位 + 退避重试"
 /// （不再整窗重载）、补页判据换像素、`exhausted` 由 `has_more` 决定、滑块反解补
 /// `visibleCount` ⇒ 升 `1.0.31`。
-const String kAppVersion = '1.0.31';
+/// 2026-11-28：SCROLL S2/S4 收尾——换字号/改宽度走锚点事务（视口中心那一行零位移）、
+/// TC-SC-06/07/09 判据修正后全绿，`kScrollKnownRed` **清空** ⇒ 升 `1.0.32`。
+const String kAppVersion = '1.0.32';
 
 /// 应用构建号（pubspec `version:` 的 `+` 后半段，同一处测试钉住）。
 ///

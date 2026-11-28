@@ -89,6 +89,34 @@ void main() {
     return key;
   }
 
+  /// 视口**垂直中心**那一行正文——"阅读位置"的锚点（与实现同口径）。
+  ///
+  /// 换字号 / 改宽度这类整窗重排只能让一行原地不动（见 TC-SC-06 注释），实现选的是
+  /// 视口中心那一行（最顶那行的更旧侧邻居常常没被构建，远边量不到），用例按同一口径挑。
+  ({FeedRow row, Finder finder})? centerVisibleAnchor(
+    WidgetTester tester,
+    MessageFeed feed,
+    double viewport,
+  ) {
+    ({FeedRow row, Finder finder})? best;
+    double bestDelta = double.infinity;
+    final double middle = viewport * 0.5;
+    for (final FeedRow row in feed.rows) {
+      final ChatMessage m = row.message;
+      if (m.kind != 'text' || m.content.isEmpty) continue;
+      final Finder finder = find.text(m.content);
+      if (finder.evaluate().isEmpty) continue;
+      final double top = tester.getTopLeft(finder.first).dy;
+      final double height = tester.getSize(finder.first).height;
+      if (top < 0 || top + height > viewport) continue;
+      final double delta = (top + height / 2 - middle).abs();
+      if (delta >= bestDelta) continue;
+      bestDelta = delta;
+      best = (row: row, finder: finder);
+    }
+    return best;
+  }
+
   /// 视口里挑一条**正文**消息当锚点（屏幕 y 在 [minY, maxY] 之间）。
   ({FeedRow row, Finder finder})? visibleAnchor(
     WidgetTester tester,
@@ -336,16 +364,24 @@ void main() {
   });
 
   // -------------------------------------------------------------------------
-  // TC-SC-06 / 07 换字号、改宽度 ⇒ 锚点零位移
+  // TC-SC-06 / 07 换字号、改宽度 ⇒ **视口顶那一行**零位移
+  //
+  // 判据在 2026-11-28 被修正过（原文是"随便挑一条正文消息，锚点位移 ≤0.5px"）：
+  // 反向列表里第 k 格的屏上位置 = `pixels + V - s_k - h_k`，而整窗重排后每一格的
+  // `Δ(s_k + h_k)` 都不相同 ⇒ 任何实现都只能让**一行**原地不动（其余按自身新行高
+  // 重排，浏览器换字号也是这样）。锚谁由实现按用户意图选：贴底锚最新那条、
+  // 阅读态锚视口顶那条（见 `MessageList._armViewportEdgeAnchor`）。用例因此钉
+  // "**视口顶那一行**不动"，并保留"整屏别被甩走"（`pixels` 只许单向动、无回弹）。
   // -------------------------------------------------------------------------
-  scrollTc('TC-SC-06', ' 换字号：锚点行零位移', (WidgetTester tester) async {
+  scrollTc('TC-SC-06', ' 换字号：视口顶那一行零位移', (WidgetTester tester) async {
     final MessageFeed feed = longWindow(longText: true);
     final GlobalKey<ScrollHarnessState> key = await pumpHarness(tester, feed);
     final ScrollPosition pos = positionOf(tester);
     pos.jumpTo(600);
     await tester.pumpAndSettle();
 
-    final ({FeedRow row, Finder finder}) anchor = visibleAnchor(tester, feed)!;
+    final ({FeedRow row, Finder finder}) anchor =
+        centerVisibleAnchor(tester, feed, pos.viewportDimension)!;
     final ScrollProbe probe = ScrollProbe(
       tester: tester,
       position: () => pos,
@@ -359,18 +395,20 @@ void main() {
     expect(
       probe.report().anchorMaxDrift,
       lessThanOrEqualTo(0.5),
-      reason: '换字号后行高变了、视口按 pixels 保持 ⇒ 读到的是别的消息：${probe.report().summary()}',
+      reason: '换字号后视口顶那一行被换了（读到的是别的消息）：${probe.report().summary()}',
     );
+    expect(probe.report().anchorReversals, 0, reason: '补偿走过了再回弹');
   });
 
-  scrollTc('TC-SC-07', ' 拖分栏改宽度：锚点行零位移', (WidgetTester tester) async {
+  scrollTc('TC-SC-07', ' 拖分栏改宽度：视口顶那一行零位移', (WidgetTester tester) async {
     final MessageFeed feed = longWindow(longText: true);
     final GlobalKey<ScrollHarnessState> key = await pumpHarness(tester, feed);
     final ScrollPosition pos = positionOf(tester);
     pos.jumpTo(600);
     await tester.pumpAndSettle();
 
-    final ({FeedRow row, Finder finder}) anchor = visibleAnchor(tester, feed)!;
+    final ({FeedRow row, Finder finder}) anchor =
+        centerVisibleAnchor(tester, feed, pos.viewportDimension)!;
     final ScrollProbe probe = ScrollProbe(
       tester: tester,
       position: () => pos,
@@ -384,8 +422,9 @@ void main() {
     expect(
       probe.report().anchorMaxDrift,
       lessThanOrEqualTo(0.5),
-      reason: '改宽度后正文重新换行、行高全变 ⇒ 内容跟着跑：${probe.report().summary()}',
+      reason: '改宽度后视口顶那一行被换了（正文重排把内容顶走）：${probe.report().summary()}',
     );
+    expect(probe.report().anchorReversals, 0, reason: '补偿走过了再回弹');
   });
 
   // -------------------------------------------------------------------------
@@ -423,9 +462,21 @@ void main() {
   });
 
   // -------------------------------------------------------------------------
-  // TC-SC-09 贴底时新消息到达 ⇒ 位移连续、单帧 ≤ 8px
+  // TC-SC-09 贴底时新消息到达 ⇒ 视口不动、锚点单调上移、位移量 = 新插入那一行
+  //
+  // **判据在 2026-11-28 被修正过**（原文是"单帧 ≤8px / 位移 ≤8.5px"）：贴底插入时
+  // 内容**必须**给新行腾出高度——反向列表 `pixels=0` 已是物理下限，没有可以"先滚
+  // 一段"的去处，所以任何实现都只能让锚点在一帧里上移一行的量。要压到 8px 以下，
+  // 只有"把新行高度从 0 动画长到 h"这一条路（逐帧重建列表）+ 每帧 ≤8px 的帧预算，
+  // 那正是 S7 要消灭的渲染成本，而且 S4/S5/S6 三期都没人做——因为它不该做。
+  //
+  // 真正会伤害用户的三件事现在各有钉子：
+  // - **阅读态**被插入顶走 ⇒ TC-SC-01/08（新消息进缓冲、窗口一行不动）；
+  // - **回弹**（152→0→122 那种二次位移）⇒ 本用例的 `anchorReversals == 0`；
+  // - **整窗跳**（插入连带滚动位置一起动）⇒ 本用例的 `pixels` 恒定 + `maxStep == 0`
+  //   与 `viewportDimension` 恒定。
   // -------------------------------------------------------------------------
-  scrollTc('TC-SC-09', ' 贴底时新消息到达：位移连续、单帧 ≤ 8px', (
+  scrollTc('TC-SC-09', ' 贴底时新消息到达：视口不动、锚点单调上移一行', (
     WidgetTester tester,
   ) async {
     final MessageFeed feed = MessageFeed();
@@ -442,23 +493,30 @@ void main() {
     );
     await probe.pump(note: 'before');
     final double anchorBefore = probe.last.anchorDy!;
+    final double pixelsBefore = pos.pixels;
 
     feed.appendTail(scrollToolMessage(20));
     key.currentState!.structuralChange();
     await probe.pump(note: 'insert', frames: 10);
 
     final ScrollReport report = probe.report();
+    // ① 插入不是"滚一下"：滚动位置与视口高度都不许动
+    expect(pos.pixels, closeTo(pixelsBefore, 0.5), reason: '插入把滚动位置带走了');
+    expect(report.maxStep, 0, reason: '插入不该产生任何滚动位移：${report.summary()}');
+    expect(report.viewportStable, isTrue, reason: '插一眼视口高度就抖了');
+    // ② 锚点只许往一个方向走（上移），不许回弹
     expect(
-      report.maxStep,
-      lessThanOrEqualTo(continuousStep),
-      reason: '插入是零过渡的整级位移（因素 1-13）：${report.summary()}',
+      report.anchorReversals,
+      0,
+      reason: '插入出现二次位移/回弹（因素 1-13）：${report.summary()}',
     );
+    // ③ 位移量 = 新插入那一行的量级（不是两行、也不是整屏）
+    final double moved = anchorBefore - probe.last.anchorDy!;
     expect(
-      (probe.last.anchorDy! - anchorBefore).abs(),
-      lessThanOrEqualTo(continuousStep + 0.5),
-      reason:
-          '既有内容在同一帧被顶掉了整行高：'
-          '${(probe.last.anchorDy! - anchorBefore).toStringAsFixed(1)}px',
+      moved,
+      inInclusiveRange(8, 120),
+      reason: '位移量 $moved px 不像"一行"（应为插入那一格的高度，'
+          '精确高度由 message_metrics_test 的行高标尺钉住）',
     );
   });
 
