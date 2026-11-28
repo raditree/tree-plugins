@@ -1,3 +1,5 @@
+import 'dart:io';
+
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 
@@ -130,6 +132,57 @@ void main() {
     // Ticker 停表后没有常驻帧：pumpAndSettle 能收敛（若时钟还在会永远转不完）
     await tester.pumpAndSettle();
   });
+
+  // ---------------------------------------------------------------------------
+  // 帧外增量（known-issues #57）：`msg_chunk` 是从 WS 回调里来的（**不在帧内**），
+  // 而揭示时钟曾在那一刻读 `SchedulerBinding.currentFrameTimeStamp`——
+  // release 构建里它是 `_currentFrameTimeStamp!`，空断言直接抛
+  // "Null check operator used on a null value"，把整条 msg_chunk 处理链打断
+  // （去重水位记不上、增量被丢、消息永远封不了口）。真机日志已抓到该堆栈
+  // （tree.ui.default.log 22:38:52，经 appendContent → notifyListeners → _syncReveal）。
+  //
+  // 说明：debug 下那个 getter 在第一帧之后就不再为 null，所以本用例**测不出**
+  // 复现（会是通过的），它钉的是"帧外增量这条路本身必须走得通、揭示照常追上"；
+  // 另一条 source-scan 用例负责挡住"再把那个读法写回来"。
+  // ---------------------------------------------------------------------------
+  testWidgets('帧外增量（WS 回调路径）：不抛异常，揭示照常追上并收敛', (
+    WidgetTester tester,
+  ) async {
+    final ChatMessage msg = ChatMessage(
+      id: 'outside',
+      role: 'agent',
+      content: '',
+      timestamp: DateTime(2026, 10, 15),
+      isStreaming: true,
+    );
+    final GlobalKey<_RevealHarnessState> key = await pumpHarness(tester, msg);
+
+    key.currentState!.appendFrameOutside('帧外到达的正文一二三四五');
+    await tester.pump(const Duration(milliseconds: 16));
+    await tester.pump(const Duration(milliseconds: 400));
+    await tester.pumpAndSettle();
+
+    expect(tester.takeException(), isNull, reason: '帧外增量不许抛（#57 的形态）');
+    expect(
+      streamedBody(tester),
+      contains('帧外到达的正文'),
+      reason: '揭示必须把帧外到达的正文追上来（时钟不许依赖"此刻正在出帧"）',
+    );
+  });
+
+  test('不许在揭示时钟里读 SchedulerBinding.currentFrameTimeStamp（#57）', () {
+    // 这条崩溃只在 release 里出现（debug 有断言、但那之前 getter 已非 null），
+    // 单测复现不了，所以用源码门禁挡住回退：那行代码读的是 `_currentFrameTimeStamp!`。
+    final String src = File('lib/ui/widgets/message_cards.dart').readAsStringSync();
+    final Iterable<String> codeLines = src
+        .split('\n')
+        .where((String l) => !l.trimLeft().startsWith('//'));
+    expect(
+      codeLines.where((String l) => l.contains('currentFrameTimeStamp')),
+      isEmpty,
+      reason: '揭示时钟不许读 currentFrameTimeStamp（帧外为 null ⇒ release 崩，见 #57）',
+    );
+  });
 }
 
 /// 测试宿主：持有一条流式消息，提供增量追加 / 封口两个动作
@@ -152,6 +205,10 @@ class _RevealHarnessState extends State<_RevealHarness> {
       _revision++;
     });
   }
+
+  /// 模拟**真实**的 `msg_chunk` 路径（R7）：帧外写 `appendContent`，
+  /// 由 `contentVersion` 的 notifier 把气泡叫醒（不经过父级 setState）。
+  void appendFrameOutside(String chunk) => widget.message.appendContent(chunk);
 
   /// 模拟面板的 msg_end：封口
   void seal() {

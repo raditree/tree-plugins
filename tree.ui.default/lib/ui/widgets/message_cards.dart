@@ -245,10 +245,13 @@ class _MessageBubbleState extends State<_MessageBubble>
       return;
     }
     if (_revealed < widget.message.content.length) {
-      // 基准直接取当前帧时间戳：时钟是-build 期间被增量帧叫醒的，下一拍
-      // 就能正常推进，不浪费一拍“只记基准”的空帧
-      final Duration frame = SchedulerBinding.instance.currentFrameTimeStamp;
-      _lastElapsed = frame;
+      // **不许在这里读 `SchedulerBinding.currentFrameTimeStamp`**（known-issues #57）：
+      // R7 之后增量帧是从 WS 回调里来的（**帧外**），而这个 getter 在 release 构建里
+      // 就是 `_currentFrameTimeStamp!` ⇒ 每次都抛 "Null check operator used on a null
+      // value"，把 `msg_chunk` 的整条处理链打断（去重水位都记不上，增量被丢、消息
+      // 永远封不了口 ⇒ 用户"滚到某处就卡住"）。基准交给 ticker 首拍自己建立
+      // （`_onTick` 里 `last == Duration.zero` 那一支），代价只是最多空转两帧。
+      _lastElapsed = Duration.zero;
       _ticker = createTicker(_onTick)..start();
     }
   }
@@ -263,8 +266,12 @@ class _MessageBubbleState extends State<_MessageBubble>
   void _onTick(Duration elapsed) {
     final Duration last = _lastElapsed;
     _lastElapsed = elapsed;
-    if (last == Duration.zero) return; // 第一拍只建立基准
-    final double dt = (elapsed - last).inMicroseconds / 1e6;
+    // 首拍：ticker 的 `elapsed` 从 0 起算，**它自己就是基准**——直接拿它当 dt
+    // （老实现拿 `currentFrameTimeStamp` 当基准，两者等价，但那个 getter 在帧外
+    // 为 null，见 #57）；只有 elapsed 恰为 0 时才真的空转一拍。
+    final double dt = last == Duration.zero
+        ? elapsed.inMicroseconds / 1e6
+        : (elapsed - last).inMicroseconds / 1e6;
     if (dt <= 0) return;
     final int total = widget.message.content.length;
     final int before = _revealed.toInt();
