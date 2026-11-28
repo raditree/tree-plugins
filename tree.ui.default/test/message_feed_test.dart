@@ -74,7 +74,7 @@ void main() {
 
     test('阅读：新消息进缓冲，窗口最新端与 total 分开', () {
       final MessageFeed feed = feedOf(pageOf(0, 3), total: 3);
-      feed.following = false;
+      feed.observeViewportAtOrigin(false);
       feed.appendTail(msg('m3'));
       expect(feed.newestIndex, 2, reason: '窗口里的最新一条没变');
       expect(feed.bufferedCount, 1);
@@ -85,7 +85,7 @@ void main() {
 
     test('mergeBuffered：一次合并回来、贴回尾部并请求跳底', () {
       final MessageFeed feed = feedOf(pageOf(0, 3), total: 3);
-      feed.following = false;
+      feed.observeViewportAtOrigin(false);
       feed.appendTail(msg('m3'));
       feed.appendTail(msg('m4'));
       final int stamp = feed.jumpStamp;
@@ -93,13 +93,17 @@ void main() {
       expect(feed.bufferedCount, 0);
       expect(feed.newestIndex, 4);
       expect(feed.atTail, isTrue);
+      // S5：`following` 是"视口在原点 && 窗口贴尾"的推导量，合并不写它；
+      // 列表把视口送回原点后再观测一次才为真（同一份状态机，不留残留意图）。
+      expect(feed.following, isFalse, reason: '视口还在阅读位置');
+      expect(feed.observeViewportAtOrigin(true), isTrue, reason: '跟随状态确实变了');
       expect(feed.following, isTrue);
       expect(feed.jumpStamp, stamp + 1);
     });
 
     test('atTailIgnoringBuffer：缓冲非空仍判贴尾（滚回底部该合并，2026-11-25 热修 H4）', () {
       final MessageFeed feed = feedOf(pageOf(0, 3), total: 3);
-      feed.following = false;
+      feed.observeViewportAtOrigin(false);
       feed.appendTail(msg('m3'));
       feed.appendTail(msg('m4'));
       expect(feed.atTail, isFalse, reason: '旧判据在缓冲非空时恒假 ⇒ 贴底不合并');
@@ -196,7 +200,7 @@ void main() {
           msg('m4', content: ''),
         ],
       );
-      feed.following = false;
+      feed.observeViewportAtOrigin(false);
       feed.setVisibleFirstLocal(2); // 视口 [2..]
       // 局部 0/1 在视口下方：冻结
       expect(feed.appendChunk('m4', 'A'), isTrue);
@@ -215,12 +219,16 @@ void main() {
 
     test('回到底部时 pending 清空、缓冲合并（同帧不画中间态）', () {
       final MessageFeed feed = feedOf(<ChatMessage?>[msg('a', content: '')]);
-      feed.following = false;
+      feed.observeViewportAtOrigin(false);
       feed.setVisibleFirstLocal(1);
       feed.appendChunk('a', 'x');
       expect(feed.byId('a')!.content, '');
       feed.mergeBuffered();
       expect(feed.byId('a')!.content, '');
+      // `following` 是位置推导量：合并自己不写它，列表把视口送回原点后才为真
+      // （S5：以前 `mergeBuffered` 顺手把 following 置 true，那是第二套状态机）。
+      feed.observeViewportAtOrigin(true);
+      expect(feed.following, isTrue);
       feed.appendChunk('a', 'y');
       expect(feed.byId('a')!.content, 'y', reason: '回到尾部后不再冻结');
     });
@@ -241,7 +249,7 @@ void main() {
       expect(aNotified, 1);
       expect(bNotified, 0, reason: '只有被写正文的那条该收到通知');
       // pending 合并进视口时同样走 appendContent（局部 1=a 在视口下方 ⇒ 冻结）
-      feed.following = false;
+      feed.observeViewportAtOrigin(false);
       feed.setVisibleFirstLocal(2);
       feed.appendChunk('a', '好');
       expect(a.content, '你', reason: '冻结期不落正文');

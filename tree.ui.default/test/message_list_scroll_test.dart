@@ -294,7 +294,6 @@ class _HarnessState extends State<_Harness> {
   final List<ChatMessage> _messages = <ChatMessage>[];
 
   int revision = 0;
-  bool bottomJump = false;
   String? _locateId;
   int _locateRevision = 0;
   int _live = 0;
@@ -378,7 +377,6 @@ class _HarnessState extends State<_Harness> {
         ..addAll(pageOf(0, 40, textPrefix: '消息内容'));
       feed.resetTail(offset: 0, total: total, messages: _messages);
       revision++;
-      bottomJump = true;
     });
   }
 
@@ -396,7 +394,6 @@ class _HarnessState extends State<_Harness> {
       _messages.add(message);
       feed.appendTail(message);
       revision++;
-      bottomJump = false;
     });
   }
 
@@ -404,15 +401,15 @@ class _HarnessState extends State<_Harness> {
   void touch() {
     setState(() {
       revision++;
-      bottomJump = false;
     });
   }
 
   /// 模拟历史整批重载（切会话 / 切 agent）
   void reload() {
     setState(() {
+      // 历史整批重载 = 跳回最新端（面板用同一个一次性 token）
+      feed.requestJumpToNewest();
       revision++;
-      bottomJump = true;
     });
   }
 
@@ -446,7 +443,6 @@ class _HarnessState extends State<_Harness> {
           revision: revision,
           scrollToMessageId: _locateId,
           scrollToRevision: _locateRevision,
-          bottomJump: bottomJump,
           onNeedOlder: () => olderRequests++,
           // 只记账：真面板会按这个区间做旧侧裁剪
           onWindowChanged: (int first, int last, int drawn) {

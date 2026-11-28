@@ -219,8 +219,27 @@ class MessageFeed {
   /// 视口里第一条的**局部**下标（-1 = 还没量出来）。冻结判据用它。
   int _visibleFirstLocal = -1;
 
-  /// 当前是否跟随（贴底）。由列表在滚动通知里维护。
-  bool following = true;
+  /// 视口是否停在**滚动原点**（`pixels <= 0.5`）。
+  ///
+  /// 反向列表里原点 = 窗口自己的最新端。这个值由列表**按位置报告**
+  /// （[observeViewportAtOrigin]），模型自己不猜像素。
+  bool _viewportAtOrigin = true;
+
+  /// 是否跟随（贴底）。**只读推导量，不是状态**（S5）。
+  ///
+  /// `视口在原点 && 窗口贴住会话最新端（忽略尾巴缓冲）`——两个观测量一乘，
+  /// 没有任何"上一帧留下的意图"：定位到中段（窗口不在尾部）时 pixels=0 也不算跟随，
+  /// 贴底时哪怕刚做完一次程序化跳转也算跟随（因素 1-01/2-11/4-02）。
+  bool get following => _viewportAtOrigin && atTailIgnoringBuffer;
+
+  /// 列表把"视口是不是停在原点"报过来（只写观测，不写意图）。
+  ///
+  /// 返回 true = [following] **变了**（调用方据此重建按钮显隐；变真时先合并尾巴缓冲）。
+  bool observeViewportAtOrigin(bool value) {
+    final bool before = following;
+    _viewportAtOrigin = value;
+    return before != following;
+  }
 
   /// 更旧的方向已经到底（全局下标 0 已加载 / 服务端说没有了）。
   bool exhausted = false;
@@ -228,8 +247,14 @@ class MessageFeed {
   /// 整窗重置的次数（列表据此把视口跳回底部）。
   int resetStamp = 0;
 
-  /// 请求"回到底部"的次数（合并缓冲 / 重载末尾后递增）。
+  /// 请求"回到底部"的次数（一次性 token：列表看到它变了就跳一次，不残留）。
   int jumpStamp = 0;
+
+  /// 请列表把视口放回最新端（换视角 / 重载失败兜底这类"没有新窗口"的跳底）。
+  ///
+  /// 与 `resetAround`（定位重锚）刻意分开：那个**不许**跳底，否则刚换完目标页
+  /// 就会被拽回最新端。
+  void requestJumpToNewest() => jumpStamp++;
 
   /// 已渲染行（**最新在前**）。
   List<FeedRow> get rows => _rows;
@@ -316,7 +341,8 @@ class MessageFeed {
     _pendingChunks.clear();
     _serverTotal = 0;
     _visibleFirstLocal = -1;
-    following = true;
+    // 新窗口的视口还没量过：先认为它在原点，列表下一帧就会报真值。
+    _viewportAtOrigin = true;
     exhausted = false;
     resetStamp++;
   }
@@ -336,7 +362,6 @@ class MessageFeed {
       ));
     }
     exhausted = messages.isEmpty || offset <= 0;
-    following = true;
     jumpStamp++;
   }
 
@@ -355,7 +380,6 @@ class MessageFeed {
       ));
     }
     exhausted = messages.isEmpty || offset <= 0;
-    following = false;
   }
 
   /// 末尾追加一条新消息（实时帧）。
@@ -458,6 +482,9 @@ class MessageFeed {
   }
 
   /// 回到尾部：合并缓冲（返回合并了几条；>0 时列表要跳回底部）。
+  ///
+  /// 这里**不写 `following`**：它是推导量，合并本身不移动视口——列表把视口送回
+  /// 原点后再由 [observeViewportAtOrigin] 自然算出"跟随"。
   int mergeBuffered() {
     _pendingChunks.clear();
     final int merged = _buffered.length;
@@ -465,7 +492,6 @@ class MessageFeed {
       _rows.insertAll(0, _buffered);
       _buffered.clear();
     }
-    following = true;
     if (merged > 0) jumpStamp++;
     return merged;
   }

@@ -77,10 +77,6 @@ class MessageList extends StatelessWidget {
   /// 结构版本号：窗口发生结构性变化（放置 / 追加 / 合并 / 重载）时递增。
   final int revision;
 
-  /// 本次 revision 变化是否以「无动画直达底部」方式响应（历史重载 / 切会话 /
-  /// 回到底部）。流式追加传 false。
-  final bool bottomJump;
-
   /// 内联提问卡片的选择回调（参数为消息 id 与**逐题答案**）。
   final void Function(String messageId, List<String> answers)? onAskAnswer;
 
@@ -127,7 +123,6 @@ class MessageList extends StatelessWidget {
     required this.feed,
     this.visible,
     this.revision = 0,
-    this.bottomJump = false,
     this.onAskAnswer,
     this.scrollToMessageId,
     this.scrollToRevision = 0,
@@ -149,7 +144,6 @@ class MessageList extends StatelessWidget {
       feed: feed,
       visible: visible,
       revision: revision,
-      bottomJump: bottomJump,
       onAskAnswer: onAskAnswer,
       scrollToMessageId: scrollToMessageId,
       scrollToRevision: scrollToRevision,
@@ -172,7 +166,6 @@ class _MessageListView extends StatefulWidget {
   final MessageFeed feed;
   final bool Function(ChatMessage message)? visible;
   final int revision;
-  final bool bottomJump;
   final void Function(String messageId, List<String> answers)? onAskAnswer;
   final String? scrollToMessageId;
   final int scrollToRevision;
@@ -191,7 +184,6 @@ class _MessageListView extends StatefulWidget {
     required this.feed,
     this.visible,
     this.revision = 0,
-    this.bottomJump = false,
     this.onAskAnswer,
     this.scrollToMessageId,
     this.scrollToRevision = 0,
@@ -351,9 +343,6 @@ class _MessageListViewState extends State<_MessageListView>
   /// 目标制滚动推进器（S4）：滚轮合并、跳底/定位有过程、收敛即停表。
   late final ScrollDriver _driver;
 
-  /// 是否脱离跟随（阅读历史 / 窗口不在尾部）。
-  bool _userDetached = false;
-
   /// 消息 id → GlobalKey（定位目标可寻址）
   final Map<String, GlobalKey> _itemKeys = <String, GlobalKey>{};
 
@@ -376,9 +365,6 @@ class _MessageListViewState extends State<_MessageListView>
 
   /// 这一帧已经安排过帧后刷新（同帧去重）。
   bool _flushScheduled = false;
-
-  /// 正在做"我们自己发起的跳转"（滚动通知里据此区分用户滚动）。
-  bool _programmaticJump = false;
 
   /// 正在做的落点校正（null = 没有）。用户一动就丢掉，绝不和用户抢。
   MessageSeekCorrection? _seekCorrection;
@@ -427,7 +413,6 @@ class _MessageListViewState extends State<_MessageListView>
     _driver = ScrollDriver(vsync: this, controller: _controller);
     _controller.onWheel = (double delta) => _driver.addTarget(delta);
     _lastJumpStamp = _feed.jumpStamp;
-    _feed.following = true;
     // 热重启：把上一世的展开组灌回来，再登记本片的取/灌函数（谁的状态谁提供）。
     final List<String> expanded = ExpandedRunsViewState.restored;
     if (expanded.isNotEmpty) {
@@ -450,10 +435,10 @@ class _MessageListViewState extends State<_MessageListView>
       _rebuildWorkingTailExempt();
       _publishExpandedRuns();
     }
-    if (jumped ||
-        (oldWidget.revision != widget.revision && widget.bottomJump)) {
-      _scheduleJumpToBottom();
-    }
+    // 只有 `jumpStamp` 触发跳底：它是一次性 token（`resetTail` / 合并缓冲 /
+    // `requestJumpToNewest` 各自递增一次，这里消费掉就不再残留）。
+    // S5：`bottomJump` 这个"跨帧布尔"已删除——结构变化本身**不移动视口**。
+    if (jumped) _scheduleJumpToBottom();
     if (oldWidget.revision != widget.revision) {
       _scheduleCoordinateFlush();
       _pruneItemKeys();
@@ -469,9 +454,11 @@ class _MessageListViewState extends State<_MessageListView>
   }
 
   /// 新一份窗口落地 / 缓冲合并：把视口放回最新端（`pixels = 0`）。
+  ///
+  /// 只做"移动视口"一件事：`following` 是位置推导量，视口落到原点后它自己就为真
+  /// （以前这里还要顺手把 `_userDetached` / `feed.following` 写回，那是第二套状态机
+  /// ⇒ 因素 1-01）。
   void _scheduleJumpToBottom() {
-    _userDetached = false;
-    _feed.following = true;
     WidgetsBinding.instance.addPostFrameCallback((_) {
       if (!mounted || !_controller.hasClients) return;
       // S4：跳底也有过程（240ms 缓出），不再一帧甩到位
@@ -506,6 +493,14 @@ class _MessageListViewState extends State<_MessageListView>
       if ((pos.pixels - target).abs() > 0.5) {
         _controller.jumpTo(target.clamp(pos.minScrollExtent, pos.maxScrollExtent));
       }
+    }
+    // **跟随的唯一来源**（S5）：每帧把"视口是不是在原点"报给模型，`following`
+    // 由它和"窗口是否贴尾"两个观测量乘出来——没有第二个状态机，也没有残留意图。
+    if (pos != null && _feed.observeViewportAtOrigin(pos.pixels <= 0.5)) {
+      // 刚回到尾部：缓冲里的新消息一次合并回来（同 frame 不画中间态）
+      if (_feed.following && _feed.bufferedCount > 0) _feed.mergeBuffered();
+      // 「回到底部」按钮的显隐跟着跟随状态走
+      setState(() {});
     }
     final bool changed = _measureBuiltHeights();
     if (changed && mounted) {
@@ -860,39 +855,19 @@ class _MessageListViewState extends State<_MessageListView>
     }
     if (notification is! ScrollUpdateNotification) return false;
     _scheduleCoordinateFlush();
-    if (!_programmaticJump) _cancelSeekCorrection();
-    if (_programmaticJump) return false;
-    final ScrollMetrics m = notification.metrics;
-    // 贴底判据**不看尾巴缓冲**：缓冲里的只是还没合并回来的新消息，滚到底就该
-    // 合并并恢复跟随（用 atTail 会永远判不贴底，2026-11-25 真机报告）；
-    // 定位到中段（窗口不在尾部）时 newestIndex < total-1，pixels=0 也不算贴底。
-    final bool atBottom = m.pixels <= 1 && _feed.atTailIgnoringBuffer;
-    _setUserDetached(!atBottom);
+    // 用户一动就把落点校正丢掉（绝不和用户抢）；跟随状态不在这里写——
+    // S5：由 [_flushCoordinate] 按位置推导（`_programmaticJump` 已删除）。
+    _cancelSeekCorrection();
     return false;
   }
 
-  void _setUserDetached(bool value) {
-    _feed.following = !value;
-    if (_userDetached == value) return;
-    if (!value) {
-      // 回到尾部：缓冲里的新消息一次合并回来（同 frame 不画中间态）
-      final int merged = _feed.mergeBuffered();
-      if (merged > 0) {
-        setState(() {});
-        _scheduleJumpToBottom();
-      }
-    }
-    setState(() {
-      _userDetached = value;
-    });
-  }
-
-  /// 我们自己发起的跳转：置标记，让滚动通知别把它当成"用户上滚"。
+  /// 我们自己发起的跳转（滑块 / 定位 / 重锚）：一次到位，不留任何标记。
+  ///
+  /// 以前要置 `_programmaticJump` 让滚动通知别把这次位移当成"用户上滚"——
+  /// 跟随改成位置推导之后不需要了：跳到原点就是跟随，跳到中段就是阅读态。
   void _jumpTo(double pixels) {
     if (!_controller.hasClients) return;
-    _programmaticJump = true;
     _driver.jumpTo(pixels);
-    WidgetsBinding.instance.addPostFrameCallback((_) => _programmaticJump = false);
   }
 
   // ---------------------------------------------------------------------------
@@ -1116,24 +1091,17 @@ class _MessageListViewState extends State<_MessageListView>
     final GlobalKey? key = _itemKeys[id];
     final BuildContext? ctx = key?.currentContext;
     if (ctx != null) {
-      Scrollable.ensureVisible(
-        ctx,
-        alignment: 0.2,
-        duration: Duration.zero, // S4：定位一次收敛，不再走 300ms 动画
-      );
-      setState(() {
-        _highlightedId = id;
-        _userDetached = true;
-        _feed.following = false;
-      });
-      _highlightTimer?.cancel();
-      _highlightTimer = Timer(const Duration(seconds: 2), () {
-        if (mounted) {
-          setState(() {
-            _highlightedId = null;
-          });
-        }
-      });
+      // **已经在视口里就只高亮，绝不移动视口**（因素 2-11）：贴底时把最新那条
+      // "定位"到视口 20% 处会顺手把跟随落成阅读态，之后新消息全进缓冲、界面
+      // 不再更新。定位的语义是"让人看见它"，不是"把它挪到某个高度"。
+      if (!_isLocalFullyVisible(local + _cardCount)) {
+        Scrollable.ensureVisible(
+          ctx,
+          alignment: 0.2,
+          duration: Duration.zero, // S4：定位一次收敛，不再走 300ms 动画
+        );
+      }
+      _highlightMessage(id);
       return;
     }
     if (_scrollRetries >= 2 || !_controller.hasClients) return;
@@ -1149,9 +1117,45 @@ class _MessageListViewState extends State<_MessageListView>
     });
   }
 
+  /// 这一格（渲染下标）是否**完整**落在视口里（帧后口径，与 `_visibleLocalRangeFromRenderTree` 同源）。
+  ///
+  /// 定位用它决定"要不要滚"：已经在视口里就不许动视口（因素 2-11）。
+  bool _isLocalFullyVisible(int renderIndex) {
+    final RenderSliverList? list = _sliverListFromRenderTree();
+    if (list == null || !list.attached) return false;
+    final double top = list.constraints.scrollOffset;
+    final double bottom = top + list.constraints.remainingPaintExtent;
+    RenderBox? item = list.firstChild;
+    while (item != null) {
+      final ParentData? data = item.parentData;
+      if (data is SliverMultiBoxAdaptorParentData && data.index == renderIndex) {
+        final double? at = list.childScrollOffset(item);
+        if (at == null) return false;
+        final double height = item.size.height;
+        return at >= top - 0.5 && at + height <= bottom + 0.5;
+      }
+      item = list.childAfter(item);
+    }
+    return false;
+  }
+
+  /// 高亮一条消息 2 秒（**只改视觉，不碰滚动位置**）。
+  void _highlightMessage(String id) {
+    _highlightTimer?.cancel();
+    setState(() {
+      _highlightedId = id;
+    });
+    _highlightTimer = Timer(const Duration(seconds: 2), () {
+      if (mounted) {
+        setState(() {
+          _highlightedId = null;
+        });
+      }
+    });
+  }
+
   /// 清掉已经不在窗口里的 GlobalKey（只增不减的话是一份隐性内存）。
-  void _pruneItemKeys() {
-    if (_itemKeys.length <= _itemKeysLimit) return;
+  void _pruneItemKeys() {    if (_itemKeys.length <= _itemKeysLimit) return;
     final Set<String> alive = <String>{
       for (final FeedRow row in _feed.rows) row.message.id,
     };
@@ -1240,15 +1244,15 @@ class _MessageListViewState extends State<_MessageListView>
             onSeekSettled: _beginSeekCorrection,
           ),
         ),
-        // 「回到底部」：脱离跟随或尾巴被冻结时显示。
+        // 「回到底部」：脱离跟随或尾巴被冻结时显示（跟随 = 位置推导，见 `MessageFeed.following`）。
         Positioned(
           right: 24,
           bottom: 16,
           child: AnimatedOpacity(
-            opacity: _userDetached || _feed.bufferedCount > 0 ? 1 : 0,
+            opacity: !_feed.following || _feed.bufferedCount > 0 ? 1 : 0,
             duration: const Duration(milliseconds: 150),
             child: IgnorePointer(
-              ignoring: !(_userDetached || _feed.bufferedCount > 0),
+              ignoring: _feed.following && _feed.bufferedCount == 0,
               child: _buildScrollToBottomButton(context),
             ),
           ),
@@ -1528,14 +1532,15 @@ class _MessageListViewState extends State<_MessageListView>
   /// （落点确定）；否则把缓冲合并回来并跳回最新端。
   void _scrollToBottomFromButton() {
     if (_feed.bufferedCount > 0 || _feed.atTail) {
+      // 合并把新行插回最新端（反向列表 = 视口下方），视口要靠跳底送回原点；
+      // `following` 由下一次 [_flushCoordinate] 按位置算出来，这里不写。
       _feed.mergeBuffered();
-      _setUserDetached(false);
+      setState(() {});
       _scheduleJumpToBottom();
       return;
     }
     final VoidCallback? reload = widget.onReloadTail;
     if (reload != null) {
-      _setUserDetached(false);
       reload();
       return;
     }

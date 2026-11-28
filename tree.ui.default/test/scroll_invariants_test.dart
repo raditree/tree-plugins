@@ -144,9 +144,14 @@ void main() {
   });
 
   // -------------------------------------------------------------------------
-  // TC-SC-01 阅读态（pixels>0）插入一张工具卡 ⇒ 锚点行位移 ≤ 0.5px
+  // TC-SC-01 阅读态（pixels>0）来了新消息 ⇒ 不进窗口、锚点零位移
+  //
+  // 原口径是「人为把 following 置真后插一张工具卡」——S5 之后 `following` 是
+  // **位置推导量**（视口在原点 && 窗口贴尾），再也无法在阅读态被写成真：那个
+  // "误判为真"的入口本身已经被删掉了。用例因此改成钉**新契约**（同一条因素
+  // 4-05 的另一面）：阅读态下的新消息必须进缓冲、窗口一行不改、视口与锚点零位移。
   // -------------------------------------------------------------------------
-  scrollTc('TC-SC-01', ' 阅读态插入一张工具卡：锚点行位移 ≤ 0.5px', (
+  scrollTc('TC-SC-01', ' 阅读态来了新消息：进缓冲、锚点行位移 ≤ 0.5px', (
     WidgetTester tester,
   ) async {
     final MessageFeed feed = longWindow();
@@ -162,13 +167,20 @@ void main() {
       anchorFinder: anchor.finder,
     );
     await probe.pump(note: 'before');
+    final int rowsBefore = feed.rows.length;
 
-    // 真实路径：`following` 被误判为真（因素 1-01）时，新卡片直接插进窗口。
-    feed.following = true;
+    // 阅读态（窗口不在尾部 + 视口在 600px）来了新消息：进缓冲，窗口不动。
     feed.appendTail(scrollToolMessage(feed.total));
     key.currentState!.structuralChange();
     await probe.pump(note: 'insert', frames: 6);
 
+    expect(
+      feed.bufferedCount,
+      1,
+      reason: '阅读态的新消息不许直接插进窗口（会顶走正在读的那一段）',
+    );
+    expect(feed.rows.length, rowsBefore, reason: '窗口一行都不该动');
+    expect(pos.pixels, closeTo(600, 0.5), reason: '视口被移动了');
     expect(
       probe.report().anchorMaxDrift,
       lessThanOrEqualTo(0.5),
@@ -396,14 +408,16 @@ void main() {
     );
     await probe.pump(note: 'before');
 
-    // 因素 4-05 的真实形态：面板 revision++ 带着残留的 bottomJump。
-    key.currentState!.bump(jump: true);
+    // 因素 4-05 的真实形态：面板 revision++ 带来的结构重建。
+    // S5 之前这里还带着残留的 `bottomJump`（跨帧布尔）⇒ 视口被拽回底部；
+    // 现在结构变化**只重建、不动视口**（跳底只认一次性 token）。
+    key.currentState!.bump();
     await probe.pump(note: 'revision', frames: 8);
 
     expect(
       pos.pixels,
       closeTo(300, 0.5),
-      reason: '用户上滚 300px 被拽回底部（sticky bottomJump）：${probe.report().summary()}',
+      reason: '用户上滚 300px 被拽回底部（sticky 跳底意图）：${probe.report().summary()}',
     );
     expect(probe.report().anchorMaxDrift, lessThanOrEqualTo(0.5));
   });
@@ -622,7 +636,7 @@ void main() {
     ];
     // 服务端已落库 13 条、UI 只收到 10 条（漏帧 / 只在末尾页出现的系统消息）。
     feed.resetTail(offset: 0, total: 13, messages: messages);
-    feed.following = true;
+    feed.observeViewportAtOrigin(true);
 
     feed.appendTail(scrollTextMessage(99));
 

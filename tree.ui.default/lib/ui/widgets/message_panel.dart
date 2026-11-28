@@ -183,11 +183,6 @@ class _MessagePanelState extends State<MessagePanel> {
   /// 生命周期广播里 UI 只关心这个插件（`tree.agent` 承载 agent 事件站）。
   static const String _agentPluginId = 'tree.agent';
 
-  /// 消息列表滚动模式标志：历史整批重载时置 true（MessageList 无动画直达
-  /// 底部、迭代校正确保超长会话真正落底）；流式追加/增量更新时置 false
-  /// （平滑滚动跟随）。
-  bool _bottomJump = false;
-
   /// **首屏/切换期间**末尾页还在路上（窗口里还没有内容）。
   ///
   /// 期间**不许**渲染空态（`你好，欢迎使用 Tree`）——空态只在"确实加载完且真的没有
@@ -1085,14 +1080,14 @@ class _MessagePanelState extends State<MessagePanel> {
       _replayGuard.sealAll(tail.map((ChatMessage m) => m.id));
       // 在途段接回窗口（切走时摘下的流式思考/正文/工具卡，见 _captureInFlight）
       _restoreInFlight('${agent.id}::$sessionId');
-      // 历史整批重建：驱动 MessageList 无动画直达底部（避免下滑动画）
-      _bottomJump = true;
+      // 历史整批重建 = 跳到最新端（`resetTail` 已经递增了一次跳底 token，
+      // 这里只负责让列表重建）。
       _scrollRevision++;
       // 临时员工的"过程分栏"跟着补全（合并语义：被淘汰的老过程也留着）
       SubagentTranscript.instance.sync(_feed.loadedList);
     });
     // 热重启恢复（计划 §4.5-3）：末尾页落地后按锚点走一次既有 `at=` 定位。
-    // 不带高亮动画、不贴底（`_locateMessage` 自己会把 `_bottomJump` 置 false）。
+    // 不带高亮动画、不贴底（目标已在视口里时**不移动视口**，见 MessageList）。
     final String anchor = _pendingRestoreAnchor;
     _pendingRestoreAnchor = '';
     if (anchor.isNotEmpty) {
@@ -1217,7 +1212,7 @@ class _MessagePanelState extends State<MessagePanel> {
       // 拉不到也让列表退回"贴底"：总比把用户按在一个不动的地方强
       if (!mounted) return;
       setState(() {
-        _bottomJump = true;
+        _feed.requestJumpToNewest();
         _scrollRevision++;
       });
     }
@@ -1335,8 +1330,7 @@ class _MessagePanelState extends State<MessagePanel> {
                   if (_feed.containsId(m.id)) continue;
                   _feed.appendTail(m);
                 }
-                _bottomJump = false;
-                _scrollRevision++;
+                          _scrollRevision++;
                 _scrollToMessageId = oldestId;
                 _scrollToRevision++;
               });
@@ -1354,8 +1348,7 @@ class _MessagePanelState extends State<MessagePanel> {
       _replayGuard.sealAll(messages.map((ChatMessage m) => m.id));
       _olderAnchorHealed = false;
       setState(() {
-        _bottomJump = false;
-        _scrollRevision++;
+          _scrollRevision++;
       });
       SubagentTranscript.instance.sync(_feed.loadedList);
     } catch (_) {
@@ -1397,8 +1390,7 @@ class _MessagePanelState extends State<MessagePanel> {
           messages: messages,
         );
         _replayGuard.sealAll(messages.map((ChatMessage m) => m.id));
-        _bottomJump = false;
-        _scrollRevision++;
+          _scrollRevision++;
         if (targetId.isNotEmpty) {
           _scrollToMessageId = targetId;
           _scrollToRevision++;
@@ -1477,8 +1469,7 @@ class _MessagePanelState extends State<MessagePanel> {
             messages: messages,
           );
           _replayGuard.sealAll(messages.map((ChatMessage m) => m.id));
-          _bottomJump = false;
-          _scrollRevision++;
+              _scrollRevision++;
         });
         SubagentTranscript.instance.sync(_feed.loadedList);
       } catch (e) {
@@ -1623,8 +1614,7 @@ class _MessagePanelState extends State<MessagePanel> {
         _feed.appendTail(message);
         _scrollRevision++;
         // 流式新增：平滑滚动跟随（历史整批重载才走直达底部）
-        _bottomJump = false;
-      });
+        });
     } else if (type == 'msg_chunk') {
       final String id = (data['id'] as String?) ?? '';
       // 在途段被摘在缓冲里（用户切去了别的 agent/会话）：id 全局唯一，按 id 直达，
@@ -1703,8 +1693,7 @@ class _MessagePanelState extends State<MessagePanel> {
           target.isStreaming = false;
           target.usage = usage;
           _scrollRevision++;
-          _bottomJump = false;
-          if (usage != null) {
+              if (usage != null) {
             _recordUsage(data, usage);
           }
         });
@@ -1764,8 +1753,7 @@ class _MessagePanelState extends State<MessagePanel> {
       setState(() {
         _feed.appendTail(toolMsg);
         _scrollRevision++;
-        _bottomJump = false;
-      });
+        });
       // 工具开始执行 ⇒ 核心登记表多了一条：右栏「正在执行的 tool」页要重拉。
       // 不能只在 tool_end 通知：卡住的工具**永远等不到** tool_end（那正是要看的场景）。
       WorkspaceRefreshService.instance.notifyWorkspaceChanged(
@@ -1914,8 +1902,7 @@ class _MessagePanelState extends State<MessagePanel> {
       setState(() {
         _feed.appendTail(message);
         _scrollRevision++;
-        _bottomJump = false;
-      });
+        });
     } else if (type == 'session_created') {
       // 接收方会话保障（Task 7.2）：后端为接收 agent 新建会话后即时入列
       _handleSessionCreated(data);
@@ -2053,7 +2040,6 @@ class _MessagePanelState extends State<MessagePanel> {
         ),
       );
       _scrollRevision++;
-      _bottomJump = false;
     });
     // 通知右栏「问题回复」页即时出现新问题
     QuestionUpdateService.instance.notifyChanged();
@@ -2256,8 +2242,7 @@ class _MessagePanelState extends State<MessagePanel> {
       setState(() {
         _feed.appendTail(userMessage);
         _scrollRevision++;
-        _bottomJump = false;
-        // 发送首条消息后锁定运行模式（后端会话自此绑定该模式的工具执行位置）
+          // 发送首条消息后锁定运行模式（后端会话自此绑定该模式的工具执行位置）
         _modeLocked = true;
       });
     }
@@ -2697,7 +2682,6 @@ class _MessagePanelState extends State<MessagePanel> {
                         onAskAnswer: _handleAskAnswer,
                         scrollToMessageId: _scrollToMessageId,
                         scrollToRevision: _scrollToRevision,
-                        bottomJump: _bottomJump,
                       );
                     },
                   ),
@@ -3289,9 +3273,9 @@ class _MessagePanelState extends State<MessagePanel> {
     if (subagentId == _viewSubagentId) return;
     setState(() {
       _viewSubagentId = subagentId;
-      // 换视角 = 换一份消息：滚动位置与"跳到最新"按新视角重来
+      // 换视角 = 换一份消息：滚动位置与"跳到最新"按新视角重来（一次性跳底 token）
+      _feed.requestJumpToNewest();
       _scrollRevision++;
-      _bottomJump = true;
     });
     if (subagentId.isNotEmpty) {
       unawaited(_replaySubagentTranscript(subagentId));
@@ -3520,8 +3504,7 @@ class _MessagePanelState extends State<MessagePanel> {
         _feed.replacePersisted(total: page.total, messages: tail);
         // 落库历史是终稿：封口，避免重播的 start/chunk 再长出重复卡片。
         _replayGuard.sealAll(tail.map((ChatMessage m) => m.id));
-        _bottomJump = false;
-        _scrollRevision++;
+          _scrollRevision++;
       });
       SubagentTranscript.instance.sync(_feed.loadedList);
     } catch (e) {

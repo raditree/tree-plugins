@@ -301,12 +301,14 @@ class ScrollProbe {
 /// **只许减不许增**（计划 §5 补丁红线 6）：转绿了要把它删掉（删了一行，
 /// [scrollTc] 就会对同一条用例改成硬断言）；新增红必须写明期号。
 const Set<String> kScrollKnownRed = <String>{
-  'TC-SC-01', // S2/S3：阅读态插入的锚点补偿（现在整级位移）
+  // TC-SC-01 已转绿（S5：`following` 改成位置推导量后，阅读态不再可能"误判为真"
+  // ⇒ 新消息进缓冲、窗口与视口都不动），按门禁口径删除；用例改成钉新契约。
   // TC-SC-02 已转绿（RENDER M2.1：行高标尺校准到 ≤1px 之后，补白改成布局期一次算定
   // ⇒ 视口恒定 + 锚点不再两帧回弹），按门禁口径从清单删除 —— 只许减不许增。
   'TC-SC-06', // S2：换字号没有锚点补偿（因素 3-05）
   'TC-SC-07', // S2：改宽度没有锚点补偿（因素 6-04）
-  'TC-SC-08', // S5：sticky bottomJump 把上滚的视口拽回底部（因素 4-05）
+  // TC-SC-08 已转绿（S5：`bottomJump` 这个跨帧布尔已删，结构变化不再把视口拽回底部；
+  // 跳底只认一次性 token），按门禁口径删除。
   'TC-SC-09', // S4：贴底插入零过渡（因素 1-13）
   // TC-SC-10 已转绿（S4：滚轮合并 + 8px/帧封顶 + 首拍哨兵修正），从清单删除。
   'TC-SC-11', // S4：滑块绘制与反解不同源（因素 5-01）
@@ -314,7 +316,8 @@ const Set<String> kScrollKnownRed = <String>{
   // 按门禁口径从清单删除 —— 只许减不许增。
   'TC-SC-14', // S6：total 领先时新行下标跳格（因素 1-02）
   // TC-SC-15 已转绿（S4：定位一次收敛），从清单删除。
-  'TC-SC-17', // S5：定位/续跑把贴底语义落成阅读态（因素 2-11）
+  // TC-SC-17 已转绿（S5：定位到**已可见**的行不再移动视口 ⇒ 贴底语义不被落成
+  // 阅读态），按门禁口径删除。
 };
 
 /// 跑一条滚动 TC。
@@ -384,7 +387,6 @@ class ScrollHarness extends StatefulWidget {
 
 class ScrollHarnessState extends State<ScrollHarness> {
   int revision = 0;
-  bool bottomJump = false;
   String? locateId;
   int locateRevision = 0;
 
@@ -398,9 +400,20 @@ class ScrollHarnessState extends State<ScrollHarness> {
 
   MessageFeed get feed => widget.feed;
 
-  void bump({bool jump = false}) {
+  /// 一次结构变化（窗口放置 / 追加 / 合并 / 重载 / 裁剪后重建）。
+  ///
+  /// **不再带 `bottomJump`**（S5 删掉了那个跨帧布尔）：结构变化本身不移动视口，
+  /// 要跳底就显式递增一次性 token（[jumpToNewest]）。
+  void bump() {
     setState(() {
-      bottomJump = jump;
+      revision++;
+    });
+  }
+
+  /// 显式请求"回到底部"（面板换视角 / 重载失败兜底走的是同一条路）。
+  void jumpToNewest() {
+    setState(() {
+      feed.requestJumpToNewest();
       revision++;
     });
   }
@@ -427,7 +440,6 @@ class ScrollHarnessState extends State<ScrollHarness> {
     final Widget list = MessageList(
       feed: feed,
       revision: revision,
-      bottomJump: bottomJump,
       scrollToMessageId: locateId,
       scrollToRevision: locateRevision,
       working: working,
