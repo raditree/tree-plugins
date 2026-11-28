@@ -40,7 +40,9 @@ ToolSpec memoryToolSpec() => ToolSpec(
       description:
           '跨会话长期记忆：`in` 写入（一点一条）/ `recall` 检索（缺省 lexical，可含归档）/ '
           '`forget` 移入归档 / `archive` `restore` 切换状态 / `overview` 读会话摘要。'
-          '写入前先 recall 查是否已有相关记忆，避免重复。',
+          '写入前先 recall 查是否已有相关记忆，避免重复。'
+          '`recall` 每条结果以 `id:<记忆id>` 开头——`forget` / `archive` / `restore` '
+          '要的 id 就取这一串，不要自己编。',
       parameters: <String, dynamic>{
         'type': 'object',
         'properties': <String, dynamic>{
@@ -77,7 +79,10 @@ ToolSpec memoryToolSpec() => ToolSpec(
             'items': <String, dynamic>{'type': 'string'},
             'description': 'recall 时按 tag 过滤（命中任一即可）',
           },
-          'id': <String, dynamic>{'type': 'string', 'description': 'forget/archive/restore 的目标'},
+          'id': <String, dynamic>{
+            'type': 'string',
+            'description': 'forget/archive/restore 的目标（取自 recall 结果行首的 `id:`）',
+          },
           'reason': <String, dynamic>{
             'type': 'string',
             'description': 'forget 的原因（写入归档留痕，便于回溯）',
@@ -262,8 +267,12 @@ Future<String> _recall(
   final StringBuffer out =
       StringBuffer('匹配「$query」的记忆（${hits.length} 条，$mode）：\n');
   for (final ({MemoryRecord r, double rank}) h in hits.take(topK)) {
-    out.writeln('- [${h.r.level.name}] ${h.r.title}：${_clip(h.r.content)}'
-        '（rank ${h.rank.toStringAsFixed(2)}）');
+    // **必须带 id**：`forget` / `archive` / `restore` 只认 id，而这是模型唯一能
+    // 看到既有记忆 id 的地方（`in` 只回当轮新写入的那条）。缺 id ⇒ 链路断在这里。
+    final String archived =
+        h.r.status == MemoryStatus.archived ? '（已归档）' : '';
+    out.writeln('- id:${h.r.id} [${h.r.level.name}] ${h.r.title}：'
+        '${_clip(h.r.content)}（rank ${h.rank.toStringAsFixed(2)}）$archived');
   }
   return out.toString().trimRight();
 }

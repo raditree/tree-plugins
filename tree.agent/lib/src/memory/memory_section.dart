@@ -6,6 +6,7 @@
 /// - **L1**：按 score 取 TOP `topNL1`（默认 10）。
 /// - **L2**：按 score 取 TOP `topNL2`（默认 10）。
 /// - 每段为空则不出现；整段为空返回空串（不注入空标题）。
+/// - 每条行首带记忆 id：模型 `forget` / `archive` / `restore` 的 id 从这里取。
 /// - token 估算走 `util/tokens.dart` 的统一口径（D9）。
 ///
 /// 纯函数 + 注入时钟：可用假数据单测，不触网/不依赖真实时间。
@@ -181,13 +182,18 @@ String memorySectionOfPrompt(String prompt) {
   return prompt.substring(start).trim();
 }
 
-/// 一条记忆压成单行注入文本：`[tag] title — content`（content 截断防超长条目）。
+/// 一条记忆压成单行注入文本：`<id> [tag] title — content`（content 截断防超长条目）。
+///
+/// 为什么行首带 id：模型从这里看到既有记忆，而 `forget` / `archive` / `restore`
+/// 只认 id。不带 id 的话模型只能再猜一次 recall 的 query 去换 id，链路容易断。
 String _oneLine(MemoryRecord r) {
   final String tags = r.tag.isEmpty ? '' : '[${r.tag.join('/')}] ';
   final String content = r.content.replaceAll(RegExp(r'\s+'), ' ').trim();
   final String clipped =
       content.length <= 200 ? content : '${content.substring(0, 200)}…';
   final String title = r.title.trim();
-  if (title.isEmpty) return '$tags$clipped';
-  return clipped.isEmpty ? '$tags$title' : '$tags$title — $clipped';
+  final String body = title.isEmpty
+      ? clipped
+      : (clipped.isEmpty ? title : '$title — $clipped');
+  return '${r.id} $tags$body'.trim();
 }

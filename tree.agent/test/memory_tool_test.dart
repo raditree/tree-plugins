@@ -56,6 +56,9 @@ void main() {
         'query': '深色',
       });
       expect(recalled, contains('深色主题'));
+      // 回归钉子：recall 必须给出 id，否则 forget/archive/restore 无从下手。
+      final String id = (await db.readAll()).first.id;
+      expect(recalled, contains('id:$id'));
     });
 
     test('in 写入当前模型向量；recall 有查询向量时走混合检索', () async {
@@ -144,6 +147,34 @@ void main() {
         'include_archive': true,
       });
       expect(archived, contains('临时'));
+    });
+
+    test('recall 输出的 id 能直接用于 archive / restore（链路闭环）', () async {
+      await run(<String, dynamic>{
+        'action': 'in',
+        'title': '闭环',
+        'content': '闭环内容 abc',
+        'tag': <String>['x'],
+      });
+      // 模型视角：手里只有 recall 的文本，id 只能从这里解析出来。
+      final String recalled = await run(<String, dynamic>{
+        'action': 'recall',
+        'query': '闭环',
+      });
+      final RegExpMatch? match = RegExp(r'id:(\S+)').firstMatch(recalled);
+      expect(match, isNotNull, reason: 'recall 必须回 id，否则后续操作无法定位');
+      final String id = match!.group(1)!;
+
+      expect(
+        await run(<String, dynamic>{'action': 'archive', 'id': id}),
+        contains('已归档'),
+      );
+      expect((await db.readAll()).isEmpty, isTrue);
+      expect(
+        await run(<String, dynamic>{'action': 'restore', 'id': id}),
+        contains('已恢复'),
+      );
+      expect((await db.readAll()).length, 1);
     });
 
     test('restore 按 id 恢复归档', () async {
@@ -274,9 +305,15 @@ void main() {
       expect(section, contains('长期记忆（L0'));
       expect(section, contains('共享记忆（L1'));
       expect(section, contains('会话记忆（L2'));
+      // 行首是记忆 id（_oneLine 的契约），按行计数避免 id/title 重复计入。
+      List<String> linesWith(String needle) => section
+          .split('\n')
+          .where((String l) => l.startsWith('- ') && l.contains(needle))
+          .toList();
       // L1/L2 各最多 10 条
-      expect('L1_'.allMatches(section).length, 10);
-      expect('L2_'.allMatches(section).length, 10);
+      expect(linesWith('L1_').length, 10);
+      expect(linesWith('L2_').length, 10);
+      expect(linesWith('L0a').single, startsWith('- L0a '), reason: '注入行首带 id');
     });
 
     test('L0 预算裁剪：超 4k token 从低分丢，高分保留', () {
@@ -300,8 +337,11 @@ void main() {
       );
       expect(section, contains('L0_99'), reason: '最高分必须保留');
       expect(section, isNot(contains('L0_0')), reason: '最低分被裁');
-      // 保留条数应显著少于 100（预算生效）。
-      final int kept = 'L0_'.allMatches(section).length;
+      // 保留条数应显著少于 100（预算生效）。按行计数：每行 id 与 title 都是 `L0_x`。
+      final int kept = section
+          .split('\n')
+          .where((String l) => l.startsWith('- ') && l.contains('L0_'))
+          .length;
       expect(kept, lessThan(100));
       expect(kept, greaterThan(0));
     });

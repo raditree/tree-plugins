@@ -22,8 +22,8 @@
 | `memory_db.dart` | `MemoryDb`（CRUD / version 自增 / 归档保留原层级 / config）+ `MemoryDbRegistry`（每 agent 一库的句柄缓存） |
 | `memory_migrator.dart` | `MemoryMigrator`：旧 `.self/memory.md` 按 `##` 章节导入 + 幂等标记 + legacy 系统提示词备份 |
 | `memory_delegate.dart` | 9 条 REST 委派 handler（M2）：列表 / 增删改 / 混合检索（M6）/ 配置 / 管道状态 / **快照查看器（M4，只读）** |
-| `memory_tool.dart` | `memory` 模型工具（M4/M6）：`in` / `recall`（level、tags、归档、混合检索）/ `forget`（带 reason）/ `archive` / `restore` / `overview`；写入时生成当前模型向量 |
-| `memory_section.dart` | 系统提示词「记忆」段（M4，D1/D9）：L0 预算裁剪 + L1/L2 TOP N；`splitPromptSections` / `memorySectionOfPrompt` 供快照查看器 |
+| `memory_tool.dart` | `memory` 模型工具（M4/M6）：`in` / `recall`（level、tags、归档、混合检索；**每条结果行首带 `id:`**）/ `forget`（带 reason）/ `archive` / `restore` / `overview`；写入时生成当前模型向量 |
+| `memory_section.dart` | 系统提示词「记忆」段（M4，D1/D9）：L0 预算裁剪 + L1/L2 TOP N；**每条行首带记忆 id**（模型据此 `forget`/`archive`/`restore`）；`splitPromptSections` / `memorySectionOfPrompt` 供快照查看器 |
 | `memory_vectors.dart` | 相似度与排序工具（M3/M6）：余弦 / Jaccard / tag 重叠（D8 判据单一真源）+ 混合检索排序 |
 | `memory_pipeline_types.dart` | 管道注入契约（M3）：`MemoryLlm` / `MemoryEmbedder` / `PipelineMessage` / `PipelineTickResult` |
 | `l3_summarizer.dart` | L3 滚动摘要（M3，新 `llm.call` 纯文本路径，D5） |

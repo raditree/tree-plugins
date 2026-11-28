@@ -9,7 +9,7 @@ void main() {
         '## Spec 索引（任务型规范）\n\n- `general-task` 简单任务\n\n'
         '## 已选 Spec 全文（本会话挂的 hook）\n\n### Spec: x\n正文\n\n'
         '## 记忆（本次快照，按 score 排序）\n\n'
-        '### 长期记忆（L0，显式）\n- [preference] 深色主题 — 用户偏好深色\n';
+        '### 长期记忆（L0，显式）\n- mem_1 [preference] 深色主题 — 用户偏好深色\n';
 
     test('每个分段都带 source', () {
       final List<Map<String, dynamic>> sections = splitPromptSections(prompt);
