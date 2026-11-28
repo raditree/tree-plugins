@@ -102,9 +102,16 @@ class ShellController extends ChangeNotifier {
   }
 
   /// 启动时认下现成的窗口位置（原生启动器已经把它放到工作区右下角）。
+  ///
+  /// 顺手做一次**自愈**：万一启动位置真的落在屏幕外（DPI 换算、多屏、系统改了
+  /// 缩放都可能），把球夹回屏幕内 —— 现场那条"找不到悬浮球"就是这么丢的。
   Future<void> attach() async {
     if (!applyWindow) return;
     syncBallFromWindow(await windowManager.getBounds());
+    final Rect clamped = clampBall(_ballRect);
+    if (clamped == _ballRect) return;
+    _ballRect = clamped;
+    await _applyWindowBounds(clamped);
   }
 
   Future<Rect> _windowBoundsOrBall() async {
@@ -112,6 +119,29 @@ class ShellController extends ChangeNotifier {
     final Rect window = await windowManager.getBounds();
     syncBallFromWindow(window);
     return _ballRect;
+  }
+
+  /// 把窗口摆成 [target]，并保证**右下角**落在 target 的右下角。
+  ///
+  /// 最后一步是自愈：系统未必肯给这么大（Windows 的"最小跟踪尺寸"给宽度一个
+  /// 下限，且它是**保左上角、往右下长**），那右下角就会一轮一轮往右漂——现场
+  /// "每开/关一次球就往右挪"正是这么来的。设完读回真实矩形，右/下不齐就把
+  /// 左上角回推一次；球按窗口右下角画，位置照样对。
+  Future<void> _applyWindowBounds(Rect target) async {
+    await windowManager.setBounds(target);
+    final Rect actual = await windowManager.getBounds();
+    if ((actual.right - target.right).abs() < 0.5 &&
+        (actual.bottom - target.bottom).abs() < 0.5) {
+      return;
+    }
+    await windowManager.setBounds(
+      Rect.fromLTWH(
+        target.right - actual.width,
+        target.bottom - actual.height,
+        actual.width,
+        actual.height,
+      ),
+    );
   }
 
   /// 展开：球不动，窗口按球的右下角向左上长大。
@@ -122,7 +152,7 @@ class ShellController extends ChangeNotifier {
       if (applyWindow) {
         final Rect ball = await _windowBoundsOrBall();
         // 先改窗口尺寸，再切界面：面板不会先被挤进 56×56 那一帧里。
-        await windowManager.setBounds(configRectFor(ball, screen));
+        await _applyWindowBounds(configRectFor(ball, screen));
         await windowManager.show();
         await windowManager.focus();
       }
@@ -141,7 +171,7 @@ class ShellController extends ChangeNotifier {
       final Rect ball = await _windowBoundsOrBall();
       _mode = ShellMode.ball;
       notifyListeners();
-      if (applyWindow) await windowManager.setBounds(ball);
+      if (applyWindow) await _applyWindowBounds(ball);
     } finally {
       _switching = false;
     }

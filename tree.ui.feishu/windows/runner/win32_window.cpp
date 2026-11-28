@@ -135,7 +135,7 @@ bool Win32Window::Create(const std::wstring& title,
   double scale_factor = dpi / 96.0;
 
   HWND window = CreateWindow(
-      window_class, title.c_str(), WS_OVERLAPPEDWINDOW,
+      window_class, title.c_str(), WS_POPUP | WS_CLIPCHILDREN | WS_CLIPSIBLINGS,
       Scale(origin.x, scale_factor), Scale(origin.y, scale_factor),
       Scale(size.width, scale_factor), Scale(size.height, scale_factor),
       nullptr, nullptr, GetModuleHandle(nullptr), this);
@@ -195,6 +195,20 @@ Win32Window::MessageHandler(HWND hwnd,
       SetWindowPos(hwnd, nullptr, newRectSize->left, newRectSize->top, newWidth,
                    newHeight, SWP_NOZORDER | SWP_NOACTIVATE);
 
+      return 0;
+    }
+
+    case WM_GETMINMAXINFO: {
+      // 悬浮球窗口只有 56×56，而 Windows 默认的"最小跟踪尺寸"
+      // （SM_CXMINTRACK，96dpi 下是 136px）会把窗口撑宽；而且撑宽时是**保左边
+      // 不动**的 —— SetWindowPos 想把宽度缩回 56 时，右边缘反而往右长。窗口
+      // 右下角就是悬浮球的位置（见 ShellController 的不变式），于是现场表现为：
+      // ① 启动后球整颗落在屏幕右边缘之外（"找不到悬浮球"）；
+      // ② 每开/关一次配置窗，球就往右挪 80px，几轮之后彻底跑出屏幕。
+      // 放开这个下限，56×56 的无边框窗口才能真的成立。
+      auto* info = reinterpret_cast<MINMAXINFO*>(lparam);
+      info->ptMinTrackSize.x = 1;
+      info->ptMinTrackSize.y = 1;
       return 0;
     }
     case WM_SIZE: {
@@ -286,3 +300,5 @@ void Win32Window::UpdateTheme(HWND const window) {
                           &enable_dark_mode, sizeof(enable_dark_mode));
   }
 }
+
+

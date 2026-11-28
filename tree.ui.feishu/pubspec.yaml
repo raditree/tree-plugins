@@ -4,7 +4,7 @@ description: 飞书远程控制 UI 插件（悬浮球 + 配置窗；只依赖 da
 publish_to: 'none'
 
 # 插件版本（独立于核心版本；plugin.json 里的 version 与本文件 `+` 之前的部分保持一致）
-version: 0.2.2+1
+version: 0.2.3+1
 
 environment:
   sdk: ^3.13.0
@@ -31,3 +31,4 @@ flutter:
   uses-material-design: true
   assets:
     - assets/tray_icon.ico
+
