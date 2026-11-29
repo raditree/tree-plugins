@@ -604,14 +604,17 @@ class ApiService {
   /// 调用 `GET /api/conversations/{agent_id}?session_id=xxx`，返回
   /// `{"agent_id": "...", "session_id": "...", "messages": [...]}`。
   /// [sessionId] 缺省为默认会话；传 `"all"` 时返回该 agent 全部会话的消息。
+  /// [mainOnly] 见 [getConversationHistoryPage]（主消息流口径）。
   /// 网络异常或核心进程返回错误时抛出中文异常。
   static Future<List<Map<String, dynamic>>> getConversationHistory(
     String agentId, {
     String sessionId = 'session_default',
+    bool mainOnly = false,
   }) async {
     final HistoryPage page = await getConversationHistoryPage(
       agentId,
       sessionId: sessionId,
+      mainOnly: mainOnly,
     );
     return page.messages;
   }
@@ -625,6 +628,11 @@ class ApiService {
   /// 用户滑到哪就按全局下标补哪一段）；
   /// [atId] 非空时取**含这条消息**的那一段（定位一条早已被窗口淘汰的消息）。
   ///
+  /// [mainOnly] = **主消息流口径**：只回主 agent 自己的行（服务端排掉
+  /// `subagent_id` 非空的临时员工行），且 `total` / `offset` / `has_more` 与
+  /// `at` / `from` / `before` 全在该行集上算。中栏必须带它——窗口要求**连续**
+  /// 全局下标，客户端丢行会留洞（见 `docs/subagent-out-of-main-feed-plan.md`）。
+  ///
   /// 响应里的 [HistoryPage.offset] = 这一页第一条的全局下标（窗口据此放置）。
   static Future<HistoryPage> getConversationHistoryPage(
     String agentId, {
@@ -633,6 +641,7 @@ class ApiService {
     String beforeId = '',
     int? from,
     String atId = '',
+    bool mainOnly = false,
   }) async {
     final Map<String, dynamic> data = await _getJson(
       '/api/conversations/$agentId',
@@ -642,6 +651,7 @@ class ApiService {
         if (beforeId.isNotEmpty) 'before': beforeId,
         if (from != null) 'from': '$from',
         if (atId.isNotEmpty) 'at': atId,
+        if (mainOnly) 'view': 'main',
       },
     );
     final List<dynamic> messages = data['messages'] as List<dynamic>? ?? [];
@@ -665,14 +675,19 @@ class ApiService {
   /// 全是真的消息时，列表跳到末尾要从下标 0 顺序布局到落点（见
   /// [kInitialDisplayRows] 的说明，现场 7,578 条会话打开即 AppHang），更早的行
   /// 留给向上分页（`before=` 单链）。
+  ///
+  /// [mainOnly] 见 [getConversationHistoryPage]：首屏拼页的每一发都必须同口径，
+  /// 否则 `offset`/`total` 会混着两套行集。
   static Future<HistoryPage> getConversationDisplayRows(
     String agentId, {
     String sessionId = 'session_default',
+    bool mainOnly = false,
   }) async {
     final HistoryPage tail = await getConversationHistoryPage(
       agentId,
       sessionId: sessionId,
       limit: kInitialDisplayRows,
+      mainOnly: mainOnly,
     );
     List<Map<String, dynamic>> rows = List<Map<String, dynamic>>.of(
       tail.messages,
@@ -686,6 +701,7 @@ class ApiService {
         sessionId: sessionId,
         beforeId: oldestId,
         limit: kInitialDisplayRows,
+        mainOnly: mainOnly,
       );
       // 空页 / 起点不前进 = 服务端没有更早的内容，停（防死循环）
       if (older.messages.isEmpty || older.offset >= start) break;

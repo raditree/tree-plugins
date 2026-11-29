@@ -978,6 +978,37 @@ class _MessagePanelState extends State<MessagePanel> {
     );
   }
 
+  /// 主消息流的**唯一**取页口（分页四种寻址都走它）。
+  ///
+  /// 为什么必须收口：主消息流固定 `view=main`（服务端排掉临时员工行），`total` /
+  /// `offset` / `has_more` 与页面内容因此同源。任何一处漏带 `view` 就变成两套行集，
+  /// 滑块分母与页面下标会互相矛盾（`docs/subagent-out-of-main-feed-plan.md` §8 R1）。
+  static Future<HistoryPage> _fetchPage({
+    required String agentId,
+    required String sessionId,
+    int limit = 0,
+    String beforeId = '',
+    int? from,
+    String atId = '',
+  }) =>
+      ApiService.getConversationHistoryPage(
+        agentId,
+        sessionId: sessionId,
+        limit: limit,
+        beforeId: beforeId,
+        from: from,
+        atId: atId,
+        mainOnly: true,
+      );
+
+  /// 末尾一段（首屏 / 重对齐）：同口径 `view=main`，见 [_fetchPage]。
+  static Future<HistoryPage> _fetchTail(String agentId, String sessionId) =>
+      ApiService.getConversationDisplayRows(
+        agentId,
+        sessionId: sessionId,
+        mainOnly: true,
+      );
+
   /// 从后端拉取当前 agent/会话的**显示行末尾段**，作为窗口的起点。
   ///
   /// 显示/详细两分（规格 §3.1.4）：列表端点回的是轻量显示行（preview + 小字段），
@@ -985,6 +1016,11 @@ class _MessagePanelState extends State<MessagePanel> {
   /// 顺序布局几千条真消息，主线程被占死）；更早段由窗口机制按**全局下标**补拉
   /// （见 [_onWindowChanged]），离得远的再淘汰回占位槽（[_evictFarSlots]）。
   /// 详细数据**不随列表回**，点卡片时按 id 即查详情端点（见 [DetailSelection.toggle]）。
+  ///
+  /// **取页只有一个出口**（[`_fetchPage`] / [`_fetchTail`]）：主消息流固定带
+  /// `view=main`，服务端因此只回主 agent 自己的行（临时员工行进不了窗口，折叠组
+  /// 不会被"看不见的行"切碎）。各处自己拼 query 就会漏带一处 ⇒ `total` 与页面
+  /// 内容不同源，滑块/定位整段偏（`docs/subagent-out-of-main-feed-plan.md` R1）。
   Future<void> _loadHistory({String? sessionId}) async {
     final Agent? agent = widget.selectedAgent;
     if (agent == null) return;
@@ -1001,10 +1037,7 @@ class _MessagePanelState extends State<MessagePanel> {
     if (_tailApplied == key && _feed.isNotEmpty) return;
     _tailInFlight = (key: key, epoch: epoch);
     try {
-      final HistoryPage page = await ApiService.getConversationDisplayRows(
-        agent.id,
-        sessionId: sid,
-      );
+      final HistoryPage page = await _fetchTail(agent.id, sid);
       if (!mounted) return;
       // 窗口可能在等待期间被整表作废（切 agent / 切会话）：只认同一代 + 同一个 agent
       if (epoch != _windowEpoch) return;
@@ -1219,10 +1252,7 @@ class _MessagePanelState extends State<MessagePanel> {
     final String sessionId = _currentSessionId;
     final int epoch = _windowEpoch;
     try {
-      final HistoryPage page = await ApiService.getConversationDisplayRows(
-        agent.id,
-        sessionId: sessionId,
-      );
+      final HistoryPage page = await _fetchTail(agent.id, sessionId);
       if (!mounted || epoch != _windowEpoch) return;
       if (sessionId != _currentSessionId) return;
       _applyTailPage(
@@ -1274,8 +1304,8 @@ class _MessagePanelState extends State<MessagePanel> {
     _loadingOlder = true;
     if (mounted) setState(() {});
     try {
-      final HistoryPage page = await ApiService.getConversationHistoryPage(
-        agent.id,
+      final HistoryPage page = await _fetchPage(
+        agentId: agent.id,
         sessionId: sessionId,
         beforeId: beforeId,
         limit: _historyPageSize,
@@ -1338,8 +1368,8 @@ class _MessagePanelState extends State<MessagePanel> {
     final String sessionId = _currentSessionId;
     final int epoch = _windowEpoch;
     try {
-      final HistoryPage page = await ApiService.getConversationHistoryPage(
-        agent.id,
+      final HistoryPage page = await _fetchPage(
+        agentId: agent.id,
         sessionId: sessionId,
         from: global,
         limit: _historyPageSize,
@@ -1419,8 +1449,8 @@ class _MessagePanelState extends State<MessagePanel> {
     final int epoch = _windowEpoch;
     if (!_feed.containsId(id)) {
       try {
-        final HistoryPage page = await ApiService.getConversationHistoryPage(
-          agent.id,
+        final HistoryPage page = await _fetchPage(
+          agentId: agent.id,
           sessionId: sessionId,
           atId: id,
           limit: _historyPageSize,
@@ -2723,10 +2753,14 @@ class _MessagePanelState extends State<MessagePanel> {
                         // 但这不是"没有消息"——列表据此渲染静态骨架而不是欢迎空态
                         // （用户 2026-10-03 症状 1）。
                         loading: _historyLoading,
-                        // 临时员工的消息**不进主消息流**（用户 2026-10-04）：零高度行，
-                        // 它们按 subagent_id 收在 SubagentTranscript 里，在"那次
-                        // subagent 工具调用的详情页"看。
-                        visible: (ChatMessage m) => !m.isSubagentMessage,
+                        // 临时员工的消息**不进主消息流**（用户 2026-10-04）：这一条
+                        // 现在由**数据面**保证——本面板所有取页都带 `view=main`
+                        // （见 [_fetchPage]），窗口里根本没有带 `subagent_id` 的行，
+                        // 它们按 subagent_id 收在 [SubagentTranscript] 里，在那次
+                        // subagent 工具调用的详情页/它的视角里看。
+                        // 于是列表不再需要 `visible` 谓词（2026-11-29 起退役）：
+                        // 零高度行既看不见、又会把折叠组切碎（见
+                        // docs/subagent-out-of-main-feed-plan.md）。
                         revision: _scrollRevision,
                         // 滑到哪加载哪（哨兵进视口 ⇒ 下一发 before= 页）
                         onNeedOlder: _loadOlder,
@@ -3569,10 +3603,7 @@ class _MessagePanelState extends State<MessagePanel> {
     final int epoch = _windowEpoch;
     _tailReconciling = true;
     try {
-      final HistoryPage page = await ApiService.getConversationDisplayRows(
-        agent.id,
-        sessionId: sid,
-      );
+      final HistoryPage page = await _fetchTail(agent.id, sid);
       if (!mounted) return;
       // 拉取期间换了 agent / 会话 / 窗口被作废 ⇒ 这一份已经属于别人，丢掉
       if (epoch != _windowEpoch) return;

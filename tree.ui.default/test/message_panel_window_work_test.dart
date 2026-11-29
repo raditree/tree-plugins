@@ -269,6 +269,31 @@ void main() {
     await closePanel(tester);
   });
 
+  testWidgets('主消息流每一发取页都带 view=main（漏一处就混口径）',
+      (WidgetTester tester) async {
+    // 数据面过滤（docs/subagent-out-of-main-feed-plan.md §3.3）：主面板所有页面
+    // 请求必须同口径——只要有一处回的是"全部行"，`total` 与页面下标就分属两套
+    // 行集，滑块分母、`from=` 重锚、`at=` 定位全部会偏（R1）。
+    await pumpPanel(tester);
+    expect(core.queries, isNotEmpty);
+    for (final String q in core.queries) {
+      expect(q, contains('view=main'), reason: '取页没带 view=main：$q');
+    }
+
+    // 再触发一次向上补页（before= 单链），仍必须同口径
+    final ScrollPosition pos = positionOf(tester);
+    pos.jumpTo(pos.maxScrollExtent);
+    await tester.pump();
+    await flyIO(tester, rounds: 6);
+    expect(beforeQueries(), isNotEmpty, reason: '这一发要真的补页才谈得上一致');
+    for (final String q in core.queries) {
+      expect(q, contains('view=main'), reason: '取页没带 view=main：$q');
+    }
+
+    core.closeGate();
+    await closePanel(tester);
+  });
+
   testWidgets('向上补页：视口像素与最旧一条的屏幕位置零位移', (WidgetTester tester) async {
     core.total = 12000;
     await pumpPanel(tester, rounds: 24);
