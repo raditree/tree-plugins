@@ -114,6 +114,62 @@ class AgentSummary {
   }
 }
 
+/// `GET /api/agents/{id}/sessions` 里的一条会话（选择器只需要这几个字段）。
+class AgentSessionSummary {
+  const AgentSessionSummary({
+    required this.id,
+    required this.title,
+    required this.updatedAt,
+    required this.messageCount,
+  });
+
+  final String id;
+  final String title;
+
+  /// 最近更新时间（毫秒时间戳；0 = 核心没给）。
+  final int updatedAt;
+  final int messageCount;
+
+  static List<AgentSessionSummary> listFromSessions(Map<String, dynamic> body) {
+    final Object? raw = body['sessions'];
+    if (raw is! List) return const <AgentSessionSummary>[];
+    final List<AgentSessionSummary> out = <AgentSessionSummary>[];
+    for (final Object? item in raw) {
+      if (item is! Map) continue;
+      final Map<String, dynamic> session = item.map(
+        (Object? k, Object? v) => MapEntry(k.toString(), v),
+      );
+      final String id = '${session['session_id'] ?? ''}'.trim();
+      if (id.isEmpty) continue;
+      out.add(
+        AgentSessionSummary(
+          id: id,
+          title: '${session['title'] ?? ''}'.trim(),
+          updatedAt: _timeOf(session['updated_at']),
+          messageCount: (session['message_count'] as num?)?.toInt() ?? 0,
+        ),
+      );
+    }
+    // 核心已按 updated_at 降序；这里再排一次，避免别的插件/旧核心给别的顺序
+    // （「最近 10 个」这个口径不能靠上游心情）。
+    out.sort(
+      (AgentSessionSummary a, AgentSessionSummary b) =>
+          b.updatedAt.compareTo(a.updatedAt),
+    );
+    return out;
+  }
+
+  static int _timeOf(Object? value) {
+    if (value is num) return value.toInt();
+    if (value is String && value.isNotEmpty) {
+      final int? asInt = int.tryParse(value.trim());
+      if (asInt != null) return asInt;
+      return DateTime.tryParse(value)?.millisecondsSinceEpoch ?? 0;
+    }
+    return 0;
+  }
+}
+
 /// 对核心的 REST 封装（`Authorization: Bearer <一次性 token>`）。
 class CoreApi implements AgentGateway {
   CoreApi({
@@ -166,6 +222,15 @@ class CoreApi implements AgentGateway {
   Future<List<AgentSummary>> agents() async {
     final Map<String, dynamic> body = await _getJson('/api/agents');
     return AgentSummary.listFromAgents(body);
+  }
+
+  /// 某个 agent 的会话列表（只读；核心按 `updated_at` 降序）。
+  @override
+  Future<List<AgentSessionSummary>> sessions(String agentId) async {
+    final Map<String, dynamic> body = await _getJson(
+      '/api/agents/${Uri.encodeComponent(agentId)}/sessions',
+    );
+    return AgentSessionSummary.listFromSessions(body);
   }
 
   /// 新建会话，返回 `session_id`。

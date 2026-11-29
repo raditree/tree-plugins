@@ -157,6 +157,12 @@ Future<void> main() async {
   sidecar.onMessage = (SidecarMessage message) {
     unawaited(remote.onMessage(message));
   };
+  // 卡片按钮 / 表单提交：同一套鉴权与串行队列（见 RemoteService.onCardAction）。
+  // 飞书后台若没把「回调订阅方式」设成长连接、或没加 `card.action.trigger`，
+  // 这里就永远收不到回调——表现是点按钮没反应（客户端会提示配置错误）。
+  sidecar.onCardAction = (SidecarCardAction action) {
+    unawaited(remote.onCardAction(action));
+  };
   // sidecar 每次（含自动重启）就绪后，用已保存的凭据重连飞书。
   // 只有**插件进程首次**就绪时才做"上次遗留轮次"的收尾：sidecar 自身重启时
   // 内存里的轮次还活着，不能误报中断。

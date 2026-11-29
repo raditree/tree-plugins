@@ -15,6 +15,8 @@ const (
 	cmdDisconnect    = "disconnect"
 	cmdSend          = "send"
 	cmdUpdate        = "update"
+	cmdSendCard      = "send_card"
+	cmdUpdateCard    = "update_card"
 	cmdRegisterStart = "register_start"
 	cmdRegisterStop  = "register_stop"
 	cmdShutdown      = "shutdown"
@@ -23,16 +25,20 @@ const (
 // 单条飞书文本消息的安全上限（飞书硬限制 150 KB；留 10 KB 余量）。
 const maxTextBytes = 140 * 1024
 
+// maxCardBytes 是卡片 JSON 的安全上限（飞书卡片消息上限 30 KB）。
+const maxCardBytes = 28 * 1024
+
 // request 是一行上行 JSON。字段刻意扁平：插件侧写起来简单，未知字段忽略。
 type request struct {
-	ID        string `json:"id"`
-	Cmd       string `json:"cmd"`
-	AppID     string `json:"app_id"`
-	AppSecret string `json:"app_secret"`
-	ChatID    string `json:"chat_id"`
-	MessageID string `json:"message_id"`
-	Text      string `json:"text"`
-	Card      bool   `json:"card"`
+	ID        string         `json:"id"`
+	Cmd       string         `json:"cmd"`
+	AppID     string         `json:"app_id"`
+	AppSecret string         `json:"app_secret"`
+	ChatID    string         `json:"chat_id"`
+	MessageID string         `json:"message_id"`
+	Text      string         `json:"text"`
+	Card      bool           `json:"card"`
+	CardJSON  map[string]any `json:"card_json"`
 }
 
 // ackOK / ackError 是回执帧。

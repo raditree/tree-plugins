@@ -12,6 +12,7 @@ import (
 	lark "github.com/larksuite/oapi-sdk-go/v3"
 	larkcore "github.com/larksuite/oapi-sdk-go/v3/core"
 	"github.com/larksuite/oapi-sdk-go/v3/event/dispatcher"
+	"github.com/larksuite/oapi-sdk-go/v3/event/dispatcher/callback"
 	larkim "github.com/larksuite/oapi-sdk-go/v3/service/im/v1"
 	larkws "github.com/larksuite/oapi-sdk-go/v3/ws"
 
@@ -74,6 +75,12 @@ func (b *bot) handle(req request) {
 		b.reply(req.ID, map[string]any{"message_id": id}, err, "send_failed")
 	case cmdUpdate:
 		err := b.updateText(req.MessageID, req.Text)
+		b.reply(req.ID, nil, err, "update_failed")
+	case cmdSendCard:
+		id, err := b.sendCard(req.ChatID, req.CardJSON)
+		b.reply(req.ID, map[string]any{"message_id": id}, err, "send_failed")
+	case cmdUpdateCard:
+		err := b.updateCard(req.MessageID, req.CardJSON)
 		b.reply(req.ID, nil, err, "update_failed")
 	case cmdRegisterStart:
 		b.startRegistration()
@@ -156,6 +163,14 @@ func (b *bot) connect(appID, appSecret string) error {
 		OnP2MessageReceiveV1(func(_ context.Context, event *larkim.P2MessageReceiveV1) error {
 			b.onMessage(event)
 			return nil
+		}).
+		// 卡片按钮 / 表单提交（`card.action.trigger`）。
+		//
+		// 走长连接才收得到：开发者后台「事件与回调 → 回调配置」的订阅方式必须是
+		// 「使用长连接接收回调」，并在「已订阅的回调」里加了卡片回传交互。旧版
+		// `card.action.trigger_v1` 不支持长连接，这里不接。
+		OnP2CardActionTrigger(func(_ context.Context, event *callback.CardActionTriggerEvent) (*callback.CardActionTriggerResponse, error) {
+			return b.onCardAction(event), nil
 		})
 
 	wsCtx, wsCancel := context.WithCancel(context.Background())
@@ -215,10 +230,6 @@ func (b *bot) current() (*lark.Client, error) {
 
 // sendText 发一条消息，返回 message_id。card=true 用互动卡片（后续才能原地更新）。
 func (b *bot) sendText(chatID, text string, card bool) (string, error) {
-	client, err := b.current()
-	if err != nil {
-		return "", err
-	}
 	if strings.TrimSpace(chatID) == "" {
 		return "", errors.New("chat_id 不能为空")
 	}
@@ -232,6 +243,66 @@ func (b *bot) sendText(chatID, text string, card bool) (string, error) {
 		msgType = "interactive"
 		content, err = cardContent(body)
 	}
+	if err != nil {
+		return "", err
+	}
+	id, err := b.sendRaw(chatID, msgType, content)
+	if err != nil {
+		return "", err
+	}
+	if truncated {
+		b.emit(map[string]any{
+			"type":    "log",
+			"level":   "warn",
+			"message": "单条消息超过 140 KB，已截断（调用方应自行分片）",
+		})
+	}
+	return id, nil
+}
+
+// sendCard 发一张**任意结构**的互动卡片（插件侧拼好的 JSON 2.0 卡片）。
+//
+// 与 sendText(card=true) 的区别：那条只把一段文本塞进最简卡片（保活 / 最终答复
+// 用，形状固定），这条要原样发出带表单、下拉、按钮的卡片，所以 content 就是
+// 插件给的卡片 JSON 本身。
+func (b *bot) sendCard(chatID string, card map[string]any) (string, error) {
+	if strings.TrimSpace(chatID) == "" {
+		return "", errors.New("chat_id 不能为空")
+	}
+	content, err := marshalCard(card)
+	if err != nil {
+		return "", err
+	}
+	return b.sendRaw(chatID, "interactive", content)
+}
+
+// updateCard 原地把一条卡片消息换成新卡片（卡片按钮点完后的结果反馈）。
+func (b *bot) updateCard(messageID string, card map[string]any) error {
+	content, err := marshalCard(card)
+	if err != nil {
+		return err
+	}
+	return b.patchContent(messageID, content)
+}
+
+// marshalCard 序列化卡片 JSON，并挡掉空卡片与超大卡片（飞书上限 30 KB）。
+func marshalCard(card map[string]any) (string, error) {
+	if len(card) == 0 {
+		return "", errors.New("卡片内容不能为空")
+	}
+	raw, err := json.Marshal(card)
+	if err != nil {
+		return "", fmt.Errorf("卡片序列化失败：%w", err)
+	}
+	if len(raw) > maxCardBytes {
+		return "", fmt.Errorf("卡片超过 %d KB，飞书会拒收", maxCardBytes/1024)
+	}
+	return string(raw), nil
+}
+
+// sendRaw 发一条已拼好 content 的消息。
+func (b *bot) sendRaw(chatID, msgType, content string) (string, error) {
+	client, err := b.current()
 	if err != nil {
 		return "", err
 	}
@@ -252,18 +323,10 @@ func (b *bot) sendText(chatID, text string, card bool) (string, error) {
 	if !resp.Success() {
 		return "", fmt.Errorf("发送失败：%s（code=%d）", resp.Msg, resp.Code)
 	}
-	id := ""
 	if resp.Data != nil && resp.Data.MessageId != nil {
-		id = *resp.Data.MessageId
+		return *resp.Data.MessageId, nil
 	}
-	if truncated {
-		b.emit(map[string]any{
-			"type":    "log",
-			"level":   "warn",
-			"message": "单条消息超过 140 KB，已截断（调用方应自行分片）",
-		})
-	}
-	return id, nil
+	return "", nil
 }
 
 // updateText 原地更新一条已发出的**卡片**消息（保活与最终答复都走它）。
@@ -271,10 +334,6 @@ func (b *bot) sendText(chatID, text string, card bool) (string, error) {
 // 飞书 PATCH 只支持卡片：对文本消息会报 230001 `This message is NOT a card`，
 // 所以占位/保活消息一律用 `send(card=true)` 创建。
 func (b *bot) updateText(messageID, text string) error {
-	client, err := b.current()
-	if err != nil {
-		return err
-	}
 	if strings.TrimSpace(messageID) == "" {
 		return errors.New("message_id 不能为空")
 	}
@@ -285,6 +344,18 @@ func (b *bot) updateText(messageID, text string) error {
 	content, err := cardContent(body)
 	if err != nil {
 		return err
+	}
+	return b.patchContent(messageID, content)
+}
+
+// patchContent 用 PATCH 接口替换一条卡片消息的 content。
+func (b *bot) patchContent(messageID, content string) error {
+	client, err := b.current()
+	if err != nil {
+		return err
+	}
+	if strings.TrimSpace(messageID) == "" {
+		return errors.New("message_id 不能为空")
 	}
 	req := larkim.NewPatchMessageReqBuilder().
 		MessageId(messageID).
@@ -302,6 +373,53 @@ func (b *bot) updateText(messageID, text string) error {
 		return fmt.Errorf("更新消息失败：%s（code=%d）", resp.Msg, resp.Code)
 	}
 	return nil
+}
+
+// onCardAction 把卡片交互回调归一化成插件侧的扁平帧，并**立即**回一个 toast。
+//
+// 为什么立即回：飞书要求 3 秒内响应回调，超时用户端会直接报错（200341）。业务
+// 处理（切 agent、查会话、建会话）在插件侧是异步的——真正更新卡片由插件调
+// `update_card` 完成，不走回调响应体，因此这里只做出「收到了」的即时反馈。
+//
+// 帧字段与消息帧保持同一套命名（chat_id / message_id / open_id），插件侧的鉴权
+// 与白名单逻辑可以逐字复用；`value` / `form_value` 原样透传，解析交给插件。
+func (b *bot) onCardAction(event *callback.CardActionTriggerEvent) *callback.CardActionTriggerResponse {
+	toast := &callback.Toast{Type: "info", Content: "已收到，正在处理…"}
+	if event == nil || event.Event == nil {
+		return &callback.CardActionTriggerResponse{Toast: toast}
+	}
+	body := event.Event
+	frame := map[string]any{"type": "card_action"}
+	if body.Context != nil {
+		frame["chat_id"] = body.Context.OpenChatID
+		frame["message_id"] = body.Context.OpenMessageID
+	}
+	if body.Host != "" {
+		frame["host"] = body.Host
+	}
+	if body.Operator != nil {
+		frame["open_id"] = body.Operator.OpenID
+	}
+	if body.Action != nil {
+		frame["value"] = body.Action.Value
+		if len(body.Action.FormValue) > 0 {
+			frame["form_value"] = body.Action.FormValue
+		}
+		if body.Action.Name != "" {
+			frame["name"] = body.Action.Name
+		}
+		if body.Action.Tag != "" {
+			frame["tag"] = body.Action.Tag
+		}
+		if body.Action.Option != "" {
+			frame["option"] = body.Action.Option
+		}
+		if body.Action.InputValue != "" {
+			frame["input_value"] = body.Action.InputValue
+		}
+	}
+	b.emit(frame)
+	return &callback.CardActionTriggerResponse{Toast: toast}
 }
 
 // onMessage 把事件归一化成插件侧好用的扁平帧，并做幂等去重（飞书会重推）。

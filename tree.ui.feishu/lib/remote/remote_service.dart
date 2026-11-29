@@ -7,6 +7,7 @@ import '../io/config_store.dart';
 import '../io/core_api.dart';
 import '../io/core_ws.dart';
 import '../io/sidecar_client.dart';
+import 'cards.dart';
 import 'chat_bindings.dart';
 import 'commands.dart';
 import 'ports.dart';
@@ -430,6 +431,9 @@ class RemoteService extends ChangeNotifier {
       case 'agents':
         await _handleAgents(message.chatId, binding);
         return;
+      case 'sessions':
+        await _sendSessionPicker(message.chatId, binding);
+        return;
       case 'agent':
         await _handleAgentSwitch(message.chatId, binding, command.args);
         return;
@@ -451,25 +455,80 @@ class RemoteService extends ChangeNotifier {
   }
 
   Future<void> _handleAgents(String chatId, ChatBinding binding) async {
+    await _sendAgentPicker(chatId, binding);
+  }
+
+  /// 发 agent 选择卡：下拉里**只有名字**，`value` 才是 id（用户看不到 id）。
+  Future<void> _sendAgentPicker(String chatId, ChatBinding binding) async {
     try {
       final List<AgentSummary> agents = await gateway.agents();
       if (agents.isEmpty) {
         await _send(chatId, '当前没有可用的 agent。');
         return;
       }
-      final String current = _agentFor(binding);
-      final StringBuffer out = StringBuffer('可选 agent：\n');
-      for (final AgentSummary agent in agents) {
-        out.writeln(
-          '${agent.id == current ? '→ ' : '  '}${agent.name}（${agent.id}）',
-        );
-      }
-      out.write('发送 /agent <id|名字> 切换。');
-      await _send(chatId, out.toString());
+      final String agentId = _agentFor(binding);
+      await _sendCard(
+        chatId,
+        agentPickerCard(
+          agents: agents,
+          currentAgentId: agentId,
+          currentAgentName: _agentNameOf(agents, agentId),
+        ),
+        what: 'agent 选择卡',
+      );
     } catch (error) {
       await _send(chatId, '读取 agent 列表失败：$error');
     }
   }
+
+  /// 发会话选择卡：默认只列最近 [kSessionPageSize] 个，「加载更早会话」每次 +10。
+  Future<void> _sendSessionPicker(
+    String chatId,
+    ChatBinding binding, {
+    int limit = kSessionPageSize,
+  }) async {
+    final String agentId = _agentFor(binding);
+    if (agentId.isEmpty) {
+      await _send(chatId, '还没有选择 agent，先发送 /agents 选择。');
+      return;
+    }
+    try {
+      final List<AgentSummary> agents = await gateway.agents();
+      final List<AgentSessionSummary> all = await gateway.sessions(agentId);
+      final int pageSize = limit < kSessionPageSize ? kSessionPageSize : limit;
+      await _sendCard(
+        chatId,
+        sessionPickerCard(
+          agentName: _agentNameOf(agents, agentId),
+          sessions: all.take(pageSize).toList(growable: false),
+          total: all.length,
+          limit: pageSize,
+          currentSessionId: binding.sessionId,
+          currentSessionTitle: binding.title,
+          now: _now(),
+        ),
+        what: '会话选择卡',
+      );
+    } catch (error) {
+      await _send(chatId, '读取会话列表失败：$error');
+    }
+  }
+
+  static String _agentNameOf(List<AgentSummary> agents, String agentId) {
+    for (final AgentSummary agent in agents) {
+      if (agent.id == agentId) return agent.name;
+    }
+    return '';
+  }
+
+  /// 新建会话的自动标题（用户没填标题时用）。
+  String _autoSessionTitle() {
+    final DateTime now = _now();
+    String two(int value) => value.toString().padLeft(2, '0');
+    return '远程会话 ${now.year}-${two(now.month)}-${two(now.day)} '
+        '${two(now.hour)}:${two(now.minute)}';
+  }
+
 
   Future<void> _handleAgentSwitch(
     String chatId,
@@ -514,10 +573,11 @@ class RemoteService extends ChangeNotifier {
       }
       binding.agentId = match.id;
       binding.sessionId = '';
-      _turns.remove(chatId);
+      binding.title = '';
+      await _detachTurn(chatId, '已切换 agent，本会话后续进度不再推送到这条卡。');
       await bindings.put(binding);
       onBindingsChanged?.call();
-      await _send(chatId, '已切换到 ${match.name}（${match.id}），下一次消息会新开会话。');
+      await _send(chatId, '已切换到 ${match.name}，下一次消息会新开会话。');
     } catch (error) {
       await _send(chatId, '切换 agent 失败：$error');
     }
@@ -533,35 +593,472 @@ class RemoteService extends ChangeNotifier {
       await _send(chatId, '还没有选择 agent，发送 /agents 选择。');
       return;
     }
-    // 会话锁定：当前会话还在跑时不允许换会话，否则在途轮次会失去推送目标，
-    // 飞书侧表现为「发完 /new 之后这一轮就再也不推了」。
-    if (_isChatRunning(chatId, binding)) {
-      await _send(
-        chatId,
-        '当前会话仍在执行中，不能新建会话。\n'
-        '等它结束，或先发送 /stop 停止。',
+    // **不设会话锁**（用户 2026-11-29）：「运行中不允许换会话」会让远程彻底卡住
+    // ——旧会话还在跑，用户却既换不了也发不了新消息。现在随时可换：在途轮次从
+    // 推送表里摘掉并收口它那张卡（旧会话本身照常在 TREE 里跑完），新会话成为
+    // 之后唯一盯的目标。
+    try {
+      final String effective = title.trim().isEmpty
+          ? _autoSessionTitle()
+          : title.trim();
+      final String sessionId = await gateway.createSession(
+        agentId,
+        title: effective,
+      );
+      await _detachTurn(chatId, '已新建会话，本会话后续进度不再推送到这条卡。');
+      binding.agentId = agentId;
+      binding.sessionId = sessionId;
+      binding.title = effective;
+      await bindings.put(binding);
+      onBindingsChanged?.call();
+      await _send(chatId, '已新建会话「$effective」，后续执行进度会推送到这里。');
+    } catch (error) {
+      await _send(chatId, '新建会话失败：$error');
+    }
+  }
+
+  // ── 卡片交互（按钮 / 表单提交） ───────────────────────────────────
+
+  /// 卡片回调入口（sidecar 的 `card_action` 帧）。
+  ///
+  /// 与消息走同一条会话串行队列：同一会话里「点按钮切换」与「发文本」不会互相
+  /// 抢绑定关系（后到者看到的是前者写完的值）。
+  Future<void> onCardAction(SidecarCardAction action) {
+    return _enqueue(action.chatId, () => _handleCardAction(action));
+  }
+
+  Future<void> _handleCardAction(SidecarCardAction action) async {
+    if (_disposed) return;
+    final String chatId = action.chatId;
+    final ChatBinding? binding = bindings.get(chatId);
+    if (binding == null || !binding.isBound) {
+      await _finishCard(
+        action,
+        title: '还没有绑定 TREE',
+        content: '请打开悬浮球 → 安全页生成 6 位绑定码，然后发送 /bind <6位码>。',
+        template: 'red',
       );
       return;
     }
+    // 与文本消息同一套鉴权：按钮只能由绑定的那个人点。
+    if (binding.openId.isNotEmpty &&
+        action.openId.isNotEmpty &&
+        binding.openId != action.openId) {
+      await _finishCard(
+        action,
+        title: '已拒绝',
+        content: '这张卡片属于其他飞书账号。',
+        template: 'red',
+      );
+      return;
+    }
+    if (binding.chatType == 'group' && !configOf().groupsEnabled) {
+      await _finishCard(
+        action,
+        title: '群聊远程控制未开启',
+        content: '悬浮球 → 消息页可开启。',
+        template: 'red',
+      );
+      return;
+    }
+    switch (action.action) {
+      case CardAction.agentPick:
+        await _onAgentPicked(action, binding);
+        return;
+      case CardAction.sessionPick:
+        await _onSessionPicked(action, binding);
+        return;
+      case CardAction.sessionMore:
+        await _onSessionMore(action, binding);
+        return;
+      case CardAction.sessionNew:
+        await _onSessionNew(action, binding);
+        return;
+      case CardAction.sessionCreate:
+        await _onSessionCreate(action, binding);
+        return;
+      case CardAction.agentsOpen:
+        await _onOpenAgentPicker(action, binding);
+        return;
+      case CardAction.sessionsOpen:
+        await _onOpenSessionPicker(action, binding);
+        return;
+      default:
+        await _finishCard(
+          action,
+          title: '未识别的操作',
+          content: '这张卡片可能来自旧版本，发送 /agents 或 /sessions 重新打开。',
+          template: 'red',
+        );
+    }
+  }
+
+  Future<void> _onAgentPicked(
+    SidecarCardAction action,
+    ChatBinding binding,
+  ) async {
+    final String agentId = action.form('agent_pick');
+    if (agentId.isEmpty) {
+      await _finishCard(
+        action,
+        title: '没有选择 agent',
+        content: '请在下拉里选一个再提交。',
+        template: 'orange',
+      );
+      return;
+    }
+    try {
+      final List<AgentSummary> agents = await gateway.agents();
+      final String name = _agentNameOf(agents, agentId);
+      if (name.isEmpty && !agents.any((AgentSummary a) => a.id == agentId)) {
+        await _finishCard(
+          action,
+          title: 'agent 不存在',
+          content: '它可能已经被删除，发送 /agents 重新打开选择卡。',
+          template: 'red',
+        );
+        return;
+      }
+      await _detachTurn(
+        action.chatId,
+        '已切换 agent，本会话后续进度不再推送到这条卡。',
+      );
+      binding.agentId = agentId;
+      binding.sessionId = '';
+      binding.title = '';
+      await bindings.put(binding);
+      onBindingsChanged?.call();
+      await _finishCard(
+        action,
+        title: '已切换 Agent',
+        content:
+            '当前 agent：**${name.isEmpty ? '（未知）' : name}**\n'
+            '下一条消息会新开一个会话；想直接挑旧会话就点下面的按钮。',
+        actions: <Map<String, dynamic>>[
+          reopenButton(text: '切换会话', action: CardAction.sessionsOpen),
+        ],
+      );
+    } catch (error) {
+      await _finishCard(
+        action,
+        title: '切换失败',
+        content: '读取 agent 列表失败：$error',
+        template: 'red',
+      );
+    }
+  }
+
+  Future<void> _onSessionPicked(
+    SidecarCardAction action,
+    ChatBinding binding,
+  ) async {
+    final String sessionId = action.form('session_pick');
+    final String agentId = _agentFor(binding);
+    if (sessionId.isEmpty) {
+      await _finishCard(
+        action,
+        title: '没有选择会话',
+        content: '请在下拉里选一个再提交。',
+        template: 'orange',
+      );
+      return;
+    }
+    if (agentId.isEmpty) {
+      await _finishCard(
+        action,
+        title: '还没有选择 agent',
+        content: '先发送 /agents 选 agent，再选会话。',
+        template: 'orange',
+      );
+      return;
+    }
+    try {
+      final List<AgentSummary> agents = await gateway.agents();
+      final List<AgentSessionSummary> all = await gateway.sessions(agentId);
+      AgentSessionSummary? match;
+      for (final AgentSessionSummary session in all) {
+        if (session.id == sessionId) {
+          match = session;
+          break;
+        }
+      }
+      if (match == null) {
+        await _finishCard(
+          action,
+          title: '会话不存在',
+          content: '它可能已经被删除，发送 /sessions 重新打开选择卡。',
+          template: 'red',
+        );
+        return;
+      }
+      await _detachTurn(
+        action.chatId,
+        '已切换会话，本会话后续进度不再推送到这条卡。',
+      );
+      binding.sessionId = match.id;
+      binding.title = match.title;
+      await bindings.put(binding);
+      onBindingsChanged?.call();
+      await _finishCard(
+        action,
+        title: '已切换会话',
+        content:
+            '当前 agent：**${_agentNameOf(agents, agentId)}**\n'
+            '当前会话：**${sessionLabel(match)}**\n'
+            '之后这个会话的执行进度都会推送到这里。',
+        actions: <Map<String, dynamic>>[
+          reopenButton(text: '再换一个', action: CardAction.sessionsOpen),
+        ],
+      );
+    } catch (error) {
+      await _finishCard(
+        action,
+        title: '切换失败',
+        content: '读取会话列表失败：$error',
+        template: 'red',
+      );
+    }
+  }
+
+  Future<void> _onSessionMore(
+    SidecarCardAction action,
+    ChatBinding binding,
+  ) async {
+    final Object? raw = action.value['limit'];
+    final int limit = (raw is num ? raw.toInt() : 0) > 0
+        ? (raw! as num).toInt()
+        : kSessionPageSize + kSessionPageSize;
+    await _refreshSessionPicker(action, binding, limit: limit);
+    debugPrint('[Remote] ${action.chatId}: 已多加载 $kSessionPageSize 个会话');
+  }
+
+  Future<void> _onSessionNew(
+    SidecarCardAction action,
+    ChatBinding binding,
+  ) async {
+    try {
+      final String agentId = _agentFor(binding);
+      final List<AgentSummary> agents = await gateway.agents();
+      await _updateCard(
+        action.messageId,
+        newSessionCard(agentName: _agentNameOf(agents, agentId)),
+        what: '新建会话表单',
+      );
+    } catch (error) {
+      await _finishCard(
+        action,
+        title: '打开表单失败',
+        content: '读取 agent 列表失败：$error',
+        template: 'red',
+      );
+    }
+  }
+
+  Future<void> _onSessionCreate(
+    SidecarCardAction action,
+    ChatBinding binding,
+  ) async {
+    final String agentId = _agentFor(binding);
+    if (agentId.isEmpty) {
+      await _finishCard(
+        action,
+        title: '还没有选择 agent',
+        content: '先发送 /agents 选 agent，再新建会话。',
+        template: 'orange',
+      );
+      return;
+    }
+    final String typed = action.form('session_title');
+    final String title = typed.isEmpty ? _autoSessionTitle() : typed;
     try {
       final String sessionId = await gateway.createSession(
         agentId,
         title: title,
       );
-      binding.agentId = agentId;
+      await _detachTurn(
+        action.chatId,
+        '已新建会话，本会话后续进度不再推送到这条卡。',
+      );
       binding.sessionId = sessionId;
       binding.title = title;
-      _turns.remove(chatId);
       await bindings.put(binding);
       onBindingsChanged?.call();
-      await _send(
-        chatId,
-        '已新建会话${title.isEmpty ? '' : '「$title」'}（agent：$agentId）。',
+      await _finishCard(
+        action,
+        title: '已新建并切换会话',
+        content: '会话：**${sessionLabel(
+          AgentSessionSummary(
+            id: sessionId,
+            title: title,
+            updatedAt: _now().millisecondsSinceEpoch,
+            messageCount: 0,
+          ),
+        )}**\n之后这个会话的执行进度都会推送到这里。',
+        actions: <Map<String, dynamic>>[
+          reopenButton(text: '切换会话', action: CardAction.sessionsOpen),
+        ],
       );
     } catch (error) {
-      await _send(chatId, '新建会话失败：$error');
+      await _finishCard(
+        action,
+        title: '新建会话失败',
+        content: '$error',
+        template: 'red',
+      );
     }
   }
+
+  Future<void> _onOpenAgentPicker(
+    SidecarCardAction action,
+    ChatBinding binding,
+  ) async {
+    try {
+      final List<AgentSummary> agents = await gateway.agents();
+      final String agentId = _agentFor(binding);
+      await _updateCard(
+        action.messageId,
+        agentPickerCard(
+          agents: agents,
+          currentAgentId: agentId,
+          currentAgentName: _agentNameOf(agents, agentId),
+        ),
+        what: 'agent 选择卡',
+      );
+    } catch (error) {
+      await _finishCard(
+        action,
+        title: '打开选择卡失败',
+        content: '读取 agent 列表失败：$error',
+        template: 'red',
+      );
+    }
+  }
+
+  Future<void> _onOpenSessionPicker(
+    SidecarCardAction action,
+    ChatBinding binding,
+  ) async {
+    await _refreshSessionPicker(action, binding, limit: kSessionPageSize);
+  }
+
+  /// 把用户点的这张卡换回（或扩展成）会话选择卡。
+  Future<void> _refreshSessionPicker(
+    SidecarCardAction action,
+    ChatBinding binding, {
+    required int limit,
+  }) async {
+    final String agentId = _agentFor(binding);
+    if (agentId.isEmpty) {
+      await _finishCard(
+        action,
+        title: '还没有选择 agent',
+        content: '先发送 /agents 选 agent，再选会话。',
+        template: 'orange',
+      );
+      return;
+    }
+    try {
+      final List<AgentSummary> agents = await gateway.agents();
+      final List<AgentSessionSummary> all = await gateway.sessions(agentId);
+      await _updateCard(
+        action.messageId,
+        sessionPickerCard(
+          agentName: _agentNameOf(agents, agentId),
+          sessions: all.take(limit).toList(growable: false),
+          total: all.length,
+          limit: limit,
+          currentSessionId: binding.sessionId,
+          currentSessionTitle: binding.title,
+          now: _now(),
+        ),
+        what: '会话选择卡',
+      );
+    } catch (error) {
+      await _finishCard(
+        action,
+        title: '读取会话失败',
+        content: '$error',
+        template: 'red',
+      );
+    }
+  }
+
+  /// 把卡片换成结果卡；PATCH 失败时退回发一条文本（结果不能丢）。
+  Future<void> _finishCard(
+    SidecarCardAction action, {
+    required String title,
+    required String content,
+    String template = 'green',
+    List<Map<String, dynamic>> actions = const <Map<String, dynamic>>[],
+  }) async {
+    final Map<String, dynamic> card = resultCard(
+      title: title,
+      content: content,
+      template: template,
+      actions: actions,
+    );
+    if (action.messageId.isEmpty) {
+      await _send(action.chatId, '$title\n$content');
+      return;
+    }
+    try {
+      await sender.updateCard(action.messageId, card);
+    } catch (error) {
+      lastError = '更新卡片失败（已改发文本）：$error';
+      debugPrint('[Remote] 更新卡片失败（已改发文本）：$error');
+      await _send(action.chatId, '$title\n$content');
+    }
+  }
+
+  Future<String> _sendCard(
+    String chatId,
+    Map<String, dynamic> card, {
+    required String what,
+  }) async {
+    try {
+      return await sender.sendCard(chatId, card);
+    } catch (error) {
+      lastError = '发送$what失败：$error';
+      debugPrint('[Remote] 发送$what失败：$error');
+      await _send(chatId, '发送$what失败：$error\n可以先发送 /help 用文本命令。');
+      return '';
+    }
+  }
+
+  Future<void> _updateCard(
+    String messageId,
+    Map<String, dynamic> card, {
+    required String what,
+  }) async {
+    if (messageId.isEmpty) return;
+    try {
+      await sender.updateCard(messageId, card);
+    } catch (error) {
+      lastError = '更新$what失败：$error';
+      debugPrint('[Remote] 更新$what失败：$error');
+    }
+  }
+
+  /// 把某一轮**从推送表里摘掉**并收口它那张卡（会话/agent 切换、新消息接续时用）。
+  ///
+  /// 与 [_finalize] 的区别：这里**不**认为那一轮结束了——它可能还在 TREE 里跑。
+  /// 只是「不再推送到这个飞书会话」，所以卡片文案要说明去处，而不是写"工作结束"。
+  Future<void> _detachTurn(String chatId, String reason) async {
+    final _Turn? turn = _turns.remove(chatId);
+    if (turn == null) return;
+    _pendingQuestions.remove(chatId);
+    _notifyTurns();
+    final ChatBinding? binding = bindings.get(chatId);
+    if (binding != null && binding.hasActive) {
+      binding.clearActive();
+      await bindings.put(binding);
+      onBindingsChanged?.call();
+    }
+    if (turn.activityMessageId.isNotEmpty) {
+      await _update(turn.activityMessageId, reason);
+    }
+  }
+
 
   Future<void> _handleStop(String chatId, ChatBinding binding) async {
     final String agentId = _agentFor(binding);
@@ -626,12 +1123,14 @@ class RemoteService extends ChangeNotifier {
       await _send(message.chatId, '还没有选择 agent，发送 /agents 选择。');
       return;
     }
+    // **不因为上一轮还在跑就拒绝**（用户 2026-11-29「取消会话锁」）：核心收消息是
+    // 「落库 + 入队」，同一会话的新消息会排在在途轮次之后。旧的一轮不再往这条飞书
+    // 会话推送（它那张进度卡收口），新一轮换成新的卡——所以这里只摘不拦。
     if (_turns.containsKey(message.chatId)) {
-      await _send(
+      await _detachTurn(
         message.chatId,
-        '上一轮还在执行。发送 /stop 可停止，或等它结束再发。',
+        '收到你的新消息，这条卡的进度不再更新；后续进度请看下面新的一张。',
       );
-      return;
     }
     String placeholderId;
     try {

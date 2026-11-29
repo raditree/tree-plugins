@@ -50,6 +50,65 @@ class SidecarMessage {
   }
 }
 
+/// 一次卡片交互（按钮点击 / 表单提交）回调（sidecar 归一化后的扁平帧）。
+class SidecarCardAction {
+  const SidecarCardAction({
+    required this.chatId,
+    required this.messageId,
+    required this.openId,
+    required this.value,
+    required this.formValue,
+    required this.name,
+  });
+
+  /// 卡片所在会话（回调的 `context.open_chat_id`）。
+  final String chatId;
+
+  /// 卡片所在消息（回调的 `context.open_message_id`）——结果就 PATCH 回这张卡。
+  final String messageId;
+
+  /// 点击者的 open_id（与消息帧同一套鉴权口径）。
+  final String openId;
+
+  /// 组件上配置的回传参数（对象）；动作名取 `value['action']`。
+  final Map<String, dynamic> value;
+
+  /// 表单容器内各表单项的提交值（`name` → `value`）。
+  final Map<String, String> formValue;
+
+  /// 触发交互的组件 name（表单里的按钮 / 输入框标识）。
+  final String name;
+
+  String get action => '${value['action'] ?? ''}'.trim();
+
+  /// 表单里某个表单项的值（没有就是空串）。
+  String form(String key) => (formValue[key] ?? '').trim();
+
+  static SidecarCardAction? fromFrame(Map<String, dynamic> frame) {
+    final String chatId = '${frame['chat_id'] ?? ''}'.trim();
+    if (chatId.isEmpty) return null;
+    final Map<String, dynamic> value = _asMap(frame['value']);
+    final Map<String, String> form = <String, String>{};
+    _asMap(frame['form_value']).forEach((String key, dynamic item) {
+      // 多选组件回传的是数组，这里统一压成逗号串（本项目只做单选）。
+      form[key] = item is List ? item.join(',') : '$item';
+    });
+    return SidecarCardAction(
+      chatId: chatId,
+      messageId: '${frame['message_id'] ?? ''}'.trim(),
+      openId: '${frame['open_id'] ?? ''}'.trim(),
+      value: value,
+      formValue: form,
+      name: '${frame['name'] ?? ''}'.trim(),
+    );
+  }
+
+  static Map<String, dynamic> _asMap(Object? raw) {
+    if (raw is! Map) return <String, dynamic>{};
+    return raw.map((Object? k, Object? v) => MapEntry(k.toString(), v));
+  }
+}
+
 /// sidecar 进程与 Feishu 两个状态机会话。
 enum SidecarProcessState { stopped, starting, ready, error }
 
@@ -83,6 +142,9 @@ class SidecarClient extends ChangeNotifier implements FeishuSender {
   String feishuDetail = '';
 
   void Function(SidecarMessage message)? onMessage;
+
+  /// 卡片交互回调（按钮 / 表单提交）。未在飞书后台开启长连接回调时永远不会触发。
+  void Function(SidecarCardAction action)? onCardAction;
 
   /// sidecar 就绪（首次与每次自动重启后都会触发）。
   void Function()? onReady;
@@ -208,6 +270,24 @@ class SidecarClient extends ChangeNotifier implements FeishuSender {
         'text': text,
       });
 
+  /// 发一张结构任意（JSON 2.0）的互动卡片，返回 `message_id`。
+  @override
+  Future<String> sendCard(String chatId, Map<String, dynamic> card) async {
+    final Map<String, dynamic> data = await request(
+      'send_card',
+      <String, dynamic>{'chat_id': chatId, 'card_json': card},
+    );
+    return '${data['message_id'] ?? ''}'.trim();
+  }
+
+  /// 原地把一条卡片消息换成新卡片（卡片按钮点完的结果反馈）。
+  @override
+  Future<void> updateCard(String messageId, Map<String, dynamic> card) =>
+      request('update_card', <String, dynamic>{
+        'message_id': messageId,
+        'card_json': card,
+      });
+
   Future<void> registerStart() =>
       request('register_start', const <String, dynamic>{});
 
@@ -271,6 +351,10 @@ class SidecarClient extends ChangeNotifier implements FeishuSender {
       case 'message':
         final SidecarMessage? message = SidecarMessage.fromFrame(frame);
         if (message != null) onMessage?.call(message);
+        return;
+      case 'card_action':
+        final SidecarCardAction? action = SidecarCardAction.fromFrame(frame);
+        if (action != null) onCardAction?.call(action);
         return;
       case 'register_qr':
         onRegisterQr?.call(

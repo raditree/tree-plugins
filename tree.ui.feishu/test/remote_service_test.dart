@@ -3,6 +3,7 @@ import 'package:tree_ui_feishu/io/config_store.dart';
 import 'package:tree_ui_feishu/io/core_api.dart';
 import 'package:tree_ui_feishu/io/sidecar_client.dart';
 import 'package:tree_ui_feishu/remote/chat_bindings.dart';
+import 'package:tree_ui_feishu/remote/cards.dart';
 import 'package:tree_ui_feishu/remote/commands.dart';
 import 'package:tree_ui_feishu/remote/ports.dart';
 import 'package:tree_ui_feishu/remote/remote_service.dart';
@@ -13,8 +14,15 @@ class _FakeSender implements FeishuSender {
   final List<(String chatId, String text)> sent = <(String, String)>[];
   final List<(String chatId, String text)> editable = <(String, String)>[];
   final Map<String, String> updates = <String, String>{};
+  final List<(String chatId, Map<String, dynamic> card)> cards =
+      <(String, Map<String, dynamic>)>[];
+  final Map<String, Map<String, dynamic>> cardUpdates =
+      <String, Map<String, dynamic>>{};
   bool failUpdates = false;
   int _seq = 0;
+
+  /// 最近一次 `sendEditable` 返回的消息 id（测试要按它断言卡片更新）。
+  String lastEditableId = '';
 
   @override
   Future<String> sendText(String chatId, String text) async {
@@ -25,7 +33,8 @@ class _FakeSender implements FeishuSender {
   @override
   Future<String> sendEditable(String chatId, String text) async {
     editable.add((chatId, text));
-    return 'm${++_seq}';
+    lastEditableId = 'm${++_seq}';
+    return lastEditableId;
   }
 
   @override
@@ -34,6 +43,20 @@ class _FakeSender implements FeishuSender {
       throw StateError('This message is NOT a card. (code=230001)');
     }
     updates[messageId] = text;
+  }
+
+  @override
+  Future<String> sendCard(String chatId, Map<String, dynamic> card) async {
+    cards.add((chatId, card));
+    return 'card${++_seq}';
+  }
+
+  @override
+  Future<void> updateCard(
+    String messageId,
+    Map<String, dynamic> card,
+  ) async {
+    cardUpdates[messageId] = card;
   }
 }
 
@@ -44,6 +67,19 @@ class _FakeGateway implements AgentGateway {
       <(String, List<String>)>[];
   String sessionToReturn = 'sess-1';
 
+  /// 会话列表（默认 15 个，用于验证「默认 10 个 + 加载更早」）。
+  List<AgentSessionSummary> sessionList = <AgentSessionSummary>[
+    for (int i = 0; i < 15; i++)
+      AgentSessionSummary(
+        id: 'sess-$i',
+        title: '会话 $i',
+        updatedAt: 1795000000000 - i * 60000,
+        messageCount: 1,
+      ),
+  ];
+
+  List<String> createdTitles = <String>[];
+
   @override
   Future<List<AgentSummary>> agents() async => const <AgentSummary>[
     AgentSummary(id: 'a1', name: '一号', modelId: 'm', hasSsh: false),
@@ -51,8 +87,14 @@ class _FakeGateway implements AgentGateway {
   ];
 
   @override
-  Future<String> createSession(String agentId, {String title = ''}) async =>
-      sessionToReturn;
+  Future<List<AgentSessionSummary>> sessions(String agentId) async =>
+      sessionList;
+
+  @override
+  Future<String> createSession(String agentId, {String title = ''}) async {
+    createdTitles.add(title);
+    return sessionToReturn;
+  }
 
   @override
   Future<String> sendMessage(
@@ -488,27 +530,55 @@ void main() {
     });
   });
 
-  group('会话锁定', () {
+  group('取消会话锁（2026-11-29 口径）', () {
     setUp(() async {
       final String code = remote.generateBindCode();
       await remote.onMessage(_msg('/bind $code'));
       sender.sent.clear();
       sender.editable.clear();
       sender.updates.clear();
+      sender.cards.clear();
+      sender.cardUpdates.clear();
       gateway.sent.clear();
     });
 
-    test('飞书触发的一轮未结束时拒绝 /new', () async {
+    test('飞书触发的一轮未结束时也能 /new，旧卡收口、绑定换到新会话', () async {
       await remote.onMessage(_msg('跑一下'));
       expect(remote.activeCount, 1);
-      final String before = bindings.get('c1')!.sessionId;
+      final String oldCard = sender.lastEditableId;
+      gateway.sessionToReturn = 'sess-new';
       await remote.onMessage(_msg('/new 新会话'));
-      expect(sender.sent.last.$2, contains('当前会话仍在执行中'));
-      expect(bindings.get('c1')?.sessionId, before, reason: '被拒绝时不能换会话');
-      expect(remote.activeCount, 1);
+      expect(bindings.get('c1')?.sessionId, 'sess-new');
+      expect(bindings.get('c1')?.title, '新会话');
+      expect(remote.activeCount, 0, reason: '旧轮次从推送表里摘掉');
+      expect(
+        sender.updates[oldCard],
+        contains('已新建会话'),
+        reason: '旧进度卡要说明后续不再更新',
+      );
+      expect(sender.sent.last.$2, contains('已新建会话'));
     });
 
-    test('桌面端发起的执行未结束时也拒绝 /new', () async {
+    test('运行中也能继续发消息（不拒绝），新一轮接管推送', () async {
+      await remote.onMessage(_msg('跑一下'));
+      expect(remote.activeCount, 1);
+      final String oldCard = sender.lastEditableId;
+      await remote.onMessage(_msg('再补一句'));
+      expect(
+        gateway.sent.length,
+        2,
+        reason: '第二条消息必须照常发给 agent（核心按入队处理）',
+      );
+      expect(remote.activeCount, 1, reason: '同一会话只有一张当前进度卡');
+      expect(sender.updates[oldCard], contains('新消息'));
+      expect(
+        sender.sent.any((item) => item.$2.contains('上一轮还在执行')),
+        isFalse,
+        reason: '旧的「上一轮还在执行」拒绝必须消失',
+      );
+    });
+
+    test('桌面端发起的执行未结束时也允许 /new', () async {
       final ChatBinding binding = bindings.get('c1')!;
       binding.sessionId = 'sess-1';
       await bindings.put(binding);
@@ -522,9 +592,191 @@ void main() {
         },
       });
       await Future<void>.delayed(const Duration(milliseconds: 20));
+      gateway.sessionToReturn = 'sess-new';
       await remote.onMessage(_msg('/new 新会话'));
-      expect(sender.sent.last.$2, contains('当前会话仍在执行中'));
-      expect(bindings.get('c1')?.sessionId, 'sess-1');
+      expect(bindings.get('c1')?.sessionId, 'sess-new');
     });
   });
+
+  group('卡片交互', () {
+    setUp(() async {
+      final String code = remote.generateBindCode();
+      await remote.onMessage(_msg('/bind $code'));
+      sender.sent.clear();
+      sender.editable.clear();
+      sender.updates.clear();
+      sender.cards.clear();
+      sender.cardUpdates.clear();
+      gateway.sent.clear();
+      gateway.createdTitles.clear();
+    });
+
+    SidecarCardAction card(
+      String action, {
+      Map<String, String> form = const <String, String>{},
+      Map<String, dynamic> extra = const <String, dynamic>{},
+      String messageId = 'om_card',
+      String chat = 'c1',
+      String openId = 'u1',
+    }) => SidecarCardAction(
+      chatId: chat,
+      messageId: messageId,
+      openId: openId,
+      value: <String, dynamic>{'action': action, ...extra},
+      formValue: form,
+      name: 'btn',
+    );
+
+    test('/agents 发卡片，且选项文本里不出现 agent id', () async {
+      await remote.onMessage(_msg('/agents'));
+      expect(sender.cards, hasLength(1));
+      final Map<String, dynamic> built = sender.cards.single.$2;
+      final List<Map<String, dynamic>> options = _optionsOf(built);
+      expect(options.map((o) => o['text']['content']), <String>['一号', '二号']);
+      expect(
+        options.map((o) => o['value']),
+        <String>['a1', 'a2'],
+        reason: 'id 只放在回传 value 里，用户在下拉里只看到名字',
+      );
+      expect(built['schema'], '2.0');
+    });
+
+    test('/sessions 默认只列最近 10 个会话', () async {
+      await remote.onMessage(_msg('/sessions'));
+      expect(sender.cards, hasLength(1));
+      final Map<String, dynamic> built = sender.cards.single.$2;
+      final List<Map<String, dynamic>> options = _optionsOf(built);
+      expect(options, hasLength(10));
+      expect(options.first['value'], 'sess-0');
+      expect(options.first['text']['content'], contains('会话 0'));
+      expect(built.toString(), contains('加载更早会话'));
+      expect(built.toString(), contains('新建会话'));
+    });
+
+    test('加载更早会话把 limit 带上去，卡片列 15 个', () async {
+      await remote.onCardAction(
+        card(CardAction.sessionMore, extra: <String, dynamic>{'limit': 20}),
+      );
+      final Map<String, dynamic>? updated = sender.cardUpdates['om_card'];
+      expect(updated, isNotNull);
+      expect(_optionsOf(updated!), hasLength(15));
+      expect(updated.toString(), contains('已经到底了'));
+    });
+
+    test('选择会话后绑定切换，并可继续抓取推送', () async {
+      final ChatBinding binding = bindings.get('c1')!;
+      binding.sessionId = 'sess-0';
+      await bindings.put(binding);
+      await remote.onCardAction(
+        card(
+          CardAction.sessionPick,
+          form: <String, String>{'session_pick': 'sess-3'},
+        ),
+      );
+      expect(bindings.get('c1')?.sessionId, 'sess-3');
+      expect(bindings.get('c1')?.title, '会话 3');
+      expect(sender.cardUpdates['om_card']?['header']?['title']?['content'], contains('已切换会话'));
+
+      // 切换后只盯新会话：新会话的帧会开一轮推送。
+      remote.handleFrame(<String, dynamic>{
+        'type': 'station_delivery',
+        'payload': <String, dynamic>{
+          'type': 'agent_status',
+          'agent_id': 'a1',
+          'session_id': 'sess-3',
+          'status': 'working',
+        },
+      });
+      await Future<void>.delayed(const Duration(milliseconds: 20));
+      expect(remote.activeCount, 1);
+    });
+
+    test('切换 agent 后清空会话', () async {
+      final ChatBinding binding = bindings.get('c1')!;
+      binding.sessionId = 'sess-0';
+      await bindings.put(binding);
+      await remote.onCardAction(
+        card(CardAction.agentPick, form: <String, String>{'agent_pick': 'a2'}),
+      );
+      expect(bindings.get('c1')?.agentId, 'a2');
+      expect(bindings.get('c1')?.sessionId, isEmpty);
+      expect(
+        sender.cardUpdates['om_card']?['header']?['title']?['content'],
+        contains('已切换 Agent'),
+      );
+    });
+
+    test('新建会话表单 → 提交创建并切换', () async {
+      await remote.onCardAction(card(CardAction.sessionNew));
+      expect(
+        sender.cardUpdates['om_card']?.toString(),
+        contains('session_title'),
+      );
+      gateway.sessionToReturn = 'sess-created';
+      await remote.onCardAction(
+        card(
+          CardAction.sessionCreate,
+          form: <String, String>{'session_title': '飞书里新建的'},
+        ),
+      );
+      expect(gateway.createdTitles, contains('飞书里新建的'));
+      expect(bindings.get('c1')?.sessionId, 'sess-created');
+      expect(bindings.get('c1')?.title, '飞书里新建的');
+    });
+
+    test('未绑定 / 他人 / 群聊未开启都拒绝', () async {
+      await remote.onCardAction(
+        card(CardAction.sessionPick, chat: 'c2'),
+      );
+      expect(
+        sender.cardUpdates['om_card']?['header']?['title']?['content'],
+        contains('还没有绑定'),
+      );
+
+      await remote.onCardAction(
+        card(
+          CardAction.sessionPick,
+          openId: 'someone-else',
+          form: <String, String>{'session_pick': 'sess-1'},
+        ),
+      );
+      expect(
+        sender.cardUpdates['om_card']?['header']?['title']?['content'],
+        contains('已拒绝'),
+      );
+      expect(bindings.get('c1')?.sessionId, isEmpty);
+    });
+  });
+}
+
+/// 从卡片里取出所有 select_static 的选项（测试用）。
+List<Map<String, dynamic>> _optionsOf(Map<String, dynamic> card) {
+  final List<Map<String, dynamic>> out = <Map<String, dynamic>>[];
+  void walk(Object? node) {
+    if (node is List) {
+      for (final Object? item in node) {
+        walk(item);
+      }
+      return;
+    }
+    if (node is! Map) return;
+    if ('${node['tag'] ?? ''}' == 'select_static') {
+      final Object? options = node['options'];
+      if (options is List) {
+        for (final Object? option in options) {
+          if (option is Map) {
+            out.add(
+              option.map((Object? k, Object? v) => MapEntry(k.toString(), v)),
+            );
+          }
+        }
+      }
+    }
+    for (final Object? value in node.values) {
+      walk(value);
+    }
+  }
+
+  walk(card);
+  return out;
 }

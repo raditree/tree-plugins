@@ -22,7 +22,7 @@ import (
 )
 
 /// 与 `pubspec.yaml` / `plugin.json` 同源；升级时两处一起改。
-const sidecarVersion = "0.1.0"
+const sidecarVersion = "0.2.0"
 
 func main() {
 	realOut := os.Stdout

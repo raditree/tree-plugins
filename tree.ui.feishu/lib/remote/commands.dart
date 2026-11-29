@@ -33,9 +33,10 @@ FeishuCommand? parseCommand(String text) {
 const String kHelpText = '''
 可用命令：
 /help            查看命令
+/agents          卡片选择 agent（下拉只显示名字）
+/sessions        卡片切换会话（最近 10 个，可加载更早 / 新建）
 /new [标题]      新建会话（当前 agent）
-/agents          列出可选 agent
-/agent <id|名字>  切换 agent（会新开会话）
+/agent <名字>     切换 agent（文本方式，会新开会话）
 /stop            停止当前执行
 /status          查看当前状态
 /bind <6位码>     绑定本会话（首次）
