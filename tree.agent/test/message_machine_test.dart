@@ -1281,13 +1281,25 @@ void main() {
         );
         expect(stored.contentForModel, contains('<NOTICE>'));
         expect(stored.contentForModel, contains('不是用户的命令'));
+        // 名字进 `<teammate-name>`，正文里那个 `[来自 X] ` 前缀要**剥掉**：
+        // 同一个名字出现两遍是纯噪音（用户 2026-11-29 现场看到的 `[name]content`）。
         expect(
           stored.contentForModel,
           contains(
             '<TeammateMessage><teammate-name>lane-g-frontend</teammate-name>'
-            '<content>[来自 lane-g-frontend] 顺便把导航栏也改了</content>'
+            '<content>顺便把导航栏也改了</content>'
             '</TeammateMessage>',
           ),
+        );
+        expect(
+          stored.contentForModel,
+          isNot(contains('[来自 lane-g-frontend]')),
+          reason: '模型那份不重复名字',
+        );
+        expect(
+          stored.content.startsWith('[来自 lane-g-frontend] '),
+          isTrue,
+          reason: '落库正文保留前缀——界面靠它显示归属',
         );
         final CoreMessageRef ref = engine.histories.last.firstWhere(
           (CoreMessageRef r) => r.content == stored.content,

@@ -48,7 +48,9 @@ abstract final class NoticeEnvelope {
   /// 团队成员消息（对应 `<TeammateMessage>`）。
   ///
   /// [name] 是发送者的显示名（成员名），为空时省略 `<teammate-name>`；
-  /// [content] 原样保留（含调用方自己加的 `[来自 X]` 前缀——模型要靠它知道回给谁）。
+  /// [content] 是**原始正文**：调用方负责把落库时拼的 `[来自 X] ` 前缀剥掉——
+  /// 名字已经进了 `<teammate-name>`，正文再带一遍就是重复（见
+  /// `ConversationService._stripSenderPrefix`）。
   static String teammate({required String name, required String content}) => wrap(
     origin: teammateOrigin,
     payload:

@@ -1187,8 +1187,10 @@ class ConversationService {
   /// 团队消息投递（M5c）：把 **agent** 发来的消息落库并触发一轮生成。
   ///
   /// 与 `user_message` 的区别只在**来源坐标**与正文前缀：
-  /// - 消息带 `[来自 <发送者>]` 前缀——本项目的消息模型没有 sender 字段，而模型
-  ///   必须知道该向谁回发（参考实现用 session.sender_id 表达同一件事）；
+  /// - 消息带 `[来自 <发送者>]` 前缀——本项目的消息模型没有 sender 字段，而**界面**
+  ///   必须知道是谁发的（参考实现用 session.sender_id 表达同一件事）。送模型那份
+  ///   不靠它：NOTICE 信封的 `<teammate-name>` 已经写了名字，所以那边会把前缀剥掉
+  ///   （见 `_stripSenderPrefix`）；
   /// - 来源是真实 agent（`team_id` 取它的有效团队归属），因此它是
   ///   `common_message / task / direct`——与用户消息走同一条消息机通道。
   ///
@@ -2699,7 +2701,23 @@ class ConversationService {
     if (name.isEmpty) {
       return NoticeEnvelope.systemNotice(content: envelope.content);
     }
-    return NoticeEnvelope.teammate(name: name, content: envelope.content);
+    return NoticeEnvelope.teammate(
+      name: name,
+      content: _stripSenderPrefix(envelope.content, name),
+    );
+  }
+
+  /// 剥掉正文开头**与信封名字重复**的旧前缀 `[来自 X] `（只剥这一个，别处不动）。
+  ///
+  /// 前缀是给**界面**看的归属（[deliver] 拼上去的，消息模型没有 sender 字段）；
+  /// 送模型那份改用 `<teammate-name>X</teammate-name>` 说明是谁说的 ⇒ 正文里再带
+  /// 一遍只是噪音（用户 2026-11-29：看到 `<content>[来自 RadiPPT] …` 就是这个重复）。
+  /// 落库正文**不剥**：界面与历史接口照旧能看到是谁发的。
+  static String _stripSenderPrefix(String content, String name) {
+    final String prefix = '[来自 $name]';
+    if (!content.startsWith(prefix)) return content;
+    final String rest = content.substring(prefix.length);
+    return rest.startsWith(' ') ? rest.substring(1) : rest;
   }
 
   /// 真实 agent 的显示名；特殊来源（`user` / `system` / `plugin_*`）与已删除成员 → 空串。
