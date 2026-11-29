@@ -124,6 +124,7 @@ class CoreMessageRef {
   const CoreMessageRef({
     required this.role,
     required this.content,
+    this.contentForModel = '',
     this.kind = 'text',
     this.toolName,
     this.toolArguments,
@@ -149,6 +150,16 @@ class CoreMessageRef {
 
   /// 正文。
   final String content;
+
+  /// **送模型那一份正文**（空串 = 与 [content] 相同）。
+  ///
+  /// 存储层的 `content_for_model`：非用户来源的入站内容在这里已经套好 NOTICE 信封
+  /// （团队成员消息 / 临时员工完成报告 / hook 完成提示），界面那份 [content] 保持
+  /// 干净。翻译历史的每一处都取 [modelText]，不要在引擎里另拼一份。
+  final String contentForModel;
+
+  /// 真正发出去的正文：有 [contentForModel] 就用它，否则用 [content]。
+  String get modelText => contentForModel.isEmpty ? content : contentForModel;
 
   /// `text` / `thinking` / `tool`。
   final String kind;

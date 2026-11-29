@@ -6,6 +6,7 @@ import '../llm/llm_agent_engine.dart';
 import '../llm/llm_types.dart';
 import '../message/inbox_ledger.dart';
 import '../message/message_envelope.dart';
+import '../message/notice_envelope.dart';
 
 import '../plugin/agent_events.dart';
 import '../settings/core_settings.dart';
@@ -1212,7 +1213,9 @@ class ConversationService {
     });
     final CoreSession session = _resolveSession(agent, sessionId, content);
     await store.ensureMessagesLoaded(agent.id, session.sessionId);
-    _appendInbound(agent, session, envelope);
+    // 成员消息走 user 通道进来：送模型那一份必须套 NOTICE 信封——对模型而言它
+    // 与用户亲口说的话长得一样，不标出来就会被当成新命令执行（用户 2026-11-29）。
+    _appendInbound(agent, session, envelope, teammateName: sender);
     memoryTickRequest?.call(agent.id, session.sessionId);
     autoTitleRequest?.call(agent.id, session.sessionId);
     await _submitInbound(
@@ -2507,6 +2510,12 @@ class ConversationService {
       sessionId: session.sessionId,
       role: 'agent',
       content: content,
+      contentForModel: _noticeModelContent(
+        kind,
+        content,
+        llmHidden: llmHidden,
+        subagent: subagent,
+      ),
       kind: kind,
       timestamp: DateTime.now().millisecondsSinceEpoch,
       llmHidden: llmHidden,
@@ -2519,10 +2528,42 @@ class ConversationService {
     return message;
   }
 
+  /// 系统 / 子级发言**送模型那一份**正文：非用户来源套 NOTICE 信封（空串 = 不套）。
+  ///
+  /// 三类"经 user 通道转达但不是用户说的"内容，措辞各有对应标签：
+  /// - [MessageKinds.subagentReport]：临时员工的后台完成报告 ⇒ `<SubagentReport>`；
+  /// - [MessageKinds.notice]：`terminal` hook 的后台任务结果、热重启/失败提示 ⇒
+  ///   `<SystemNotice>`（这是 hook 结果进上下文的**唯一**入口，见
+  ///   `tool/terminal_hook_manager.dart` → `wake()`）；
+  /// - 其余（`subagent_task` / `text`）**不套**：`subagent_task` 是发起者交给它的
+  ///   任务（或用户直接对它说的话），那就是它该照着做的指令——套上信封会让它把
+  ///   自己的活当成"仅供参考"；`text` 是模型自己说的，本来不走 user 通道。
+  ///
+  /// [llmHidden] 的一律返回空串：它们压根不进请求（错误提示、重试进度、停止提示）。
+  String _noticeModelContent(
+    String kind,
+    String content, {
+    required bool llmHidden,
+    SubagentTag? subagent,
+  }) {
+    if (llmHidden) return '';
+    switch (kind) {
+      case MessageKinds.subagentReport:
+        return NoticeEnvelope.subagentReport(
+          name: subagent?.name ?? '',
+          content: content,
+        );
+      case MessageKinds.notice:
+        return NoticeEnvelope.systemNotice(content: content);
+    }
+    return '';
+  }
+
   /// 存储消息 → 引擎视图。
   static CoreMessageRef _toRef(CoreMessage message) => CoreMessageRef(
     role: message.role,
     content: message.content,
+    contentForModel: message.contentForModel,
     kind: message.kind,
     llmHidden: message.llmHidden,
     toolName: message.toolName,
@@ -2544,11 +2585,15 @@ class ConversationService {
   );
 
   /// 落库一条入站消息（C12 加法键：来源 / 类型 / 子类型 / 注入模式 / 幂等键）。
+  ///
+  /// [teammateName] = 发送者的显示名（`deliver` 知道它；`acceptMessage` 不知道，
+  /// 那就按来源 id 去存储里查）。它只影响**送模型那一份**的信封措辞。
   CoreMessage _appendInbound(
     CoreAgent agent,
     CoreSession session,
-    MessageEnvelope envelope,
-  ) {
+    MessageEnvelope envelope, {
+    String teammateName = '',
+  }) {
     final CoreMessage message = CoreMessage(
       id: CoreIds.message(),
       agentId: agent.id,
@@ -2557,6 +2602,7 @@ class ConversationService {
       // 其余入站消息是 user（引擎按"有人对它说话"翻译）。
       role: envelope.llmRole,
       content: envelope.content,
+      contentForModel: _modelContentOf(envelope, teammateName),
       timestamp: DateTime.now().millisecondsSinceEpoch,
       attachments: _attachments(envelope.attachments),
       sourceMessageId: envelope.messageId,
@@ -2569,6 +2615,34 @@ class ConversationService {
     );
     store.appendMessage(message);
     return message;
+  }
+
+  /// 入站消息**送模型那一份**正文：非用户来源套 NOTICE 信封（空串 = 与落库正文相同）。
+  ///
+  /// 判据是**来源**，不是内容：
+  /// - `role != user`（`system_message`）：System 通道本身就是"这不是用户在说话"的
+  ///   结构信号，再套一层 XML 只是噪音；
+  /// - 来源是用户本人：**绝不加**（用户的命令不能被降级成"仅供参考"）；
+  /// - 真实 agent / 已知显示名：`<TeammateMessage>`（团队成员转达）；
+  /// - 其余（system / plugin_* / 未知 id）：`<SystemNotice>`。
+  String _modelContentOf(MessageEnvelope envelope, String teammateName) {
+    if (envelope.llmRole != 'user') return '';
+    final MessageSource source = envelope.source;
+    if (source.isUser) return '';
+    final String name = teammateName.trim().isNotEmpty
+        ? teammateName.trim()
+        : _agentNameOf(source.agentId);
+    if (name.isEmpty) {
+      return NoticeEnvelope.systemNotice(content: envelope.content);
+    }
+    return NoticeEnvelope.teammate(name: name, content: envelope.content);
+  }
+
+  /// 真实 agent 的显示名；特殊来源（`user` / `system` / `plugin_*`）与已删除成员 → 空串。
+  String _agentNameOf(String agentId) {
+    final String id = agentId.trim();
+    if (id.isEmpty || MessageSources.isSpecialAgentId(id)) return '';
+    return (store.agent(id)?.name ?? '').trim();
   }
 
   /// 把非用户来源的入站消息推给界面（用户消息由前端自己回显，旧行为不变）。

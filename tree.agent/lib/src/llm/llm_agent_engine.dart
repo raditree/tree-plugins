@@ -429,8 +429,8 @@ class LlmAgentEngine implements AgentEngine {
         continue;
       }
       final String baseContent = ref.isUser
-          ? '${ref.content}${attachmentsPromptSuffix(ref.attachments)}'
-          : ref.content;
+          ? '${ref.modelText}${attachmentsPromptSuffix(ref.attachments)}'
+          : ref.modelText;
       if (baseContent.trim().isEmpty) continue;
       final VisionPartsOutcome visionParts = ref.isUser
           ? await _visionParts(vision, config, context.agentId, ref.attachments)
@@ -877,8 +877,8 @@ class LlmAgentEngine implements AgentEngine {
       // 模型对"用户发了图/文件"这件事一无所知 —— 只有 UI 气泡上的一张卡片。
       // 附件说明段与压缩估算共用同一个纯函数，两处口径逐字一致。
       final String baseContent = ref.isUser
-          ? '${ref.content}${attachmentsPromptSuffix(ref.attachments)}'
-          : ref.content;
+          ? '${ref.modelText}${attachmentsPromptSuffix(ref.attachments)}'
+          : ref.modelText;
       // 空内容跳过：**只有附件、没有正文**的消息不能算空——它带着附件路径，
       // 整条丢掉等于用户什么都没发（修复前的行为）。
       if (baseContent.trim().isEmpty) return;

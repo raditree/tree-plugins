@@ -490,6 +490,7 @@ class CoreMessage {
     required this.role,
     required this.content,
     required this.timestamp,
+    this.contentForModel = '',
     this.kind = 'text',
     this.toolName,
     this.toolArguments,
@@ -527,6 +528,7 @@ class CoreMessage {
       timestamp:
           JsonTime.decode(json['timestamp']) ??
           DateTime.now().millisecondsSinceEpoch,
+      contentForModel: json['content_for_model'] as String? ?? '',
       kind: json['kind'] as String? ?? 'text',
       toolName: json['tool_name'] as String?,
       toolArguments: (json['tool_arguments'] as Map<dynamic, dynamic>?)?.map(
@@ -583,7 +585,22 @@ class CoreMessage {
   final String agentId;
   final String sessionId;
   final String role;
+
+  /// 正文（**给人看 / 前端渲染 / 历史接口**的那一份）。
   final String content;
+
+  /// **送模型那一份正文**（空串 = 与 [content] 相同）。
+  ///
+  /// 与 [content] 的分工与 [toolResultForModel] 完全同构：那个是"模型当初收到的
+  /// 结果字节"，这个是"模型当初收到的输入字节"。目前只有一个用处——**非用户来源
+  /// 的入站内容套 NOTICE 信封**（团队成员消息 / 临时员工完成报告 / hook 完成提示，
+  /// 见 `message/notice_envelope.dart`）：模型必须知道"这不是用户的命令"，但界面
+  /// 上不该出现那层 XML，所以落库正文保持干净，信封只走这里。
+  ///
+  /// 为什么不在引擎里按来源现拼：① 界面已经被污染不了，但**前缀缓存**要求历史重建
+  /// 与实发逐字一致，现拼与落库两份口径迟早漂；② 引擎只认 `CoreMessageRef`，
+  /// 拿不到发送者显示名这类存储层信息。
+  final String contentForModel;
 
   /// 消息时间戳（毫秒）。
   ///
@@ -751,6 +768,9 @@ class CoreMessage {
     'answered': answered,
     // 只在该隐藏时才落这个键：普通消息的 jsonl 一行不该多个 false
     if (llmHidden) 'llm_hidden': true,
+    // 同 tool_arguments_raw / tool_result_for_model：只在真的记了"送模型那一份"
+    // 时才写，普通消息的一行不多键。
+    if (contentForModel.isNotEmpty) 'content_for_model': contentForModel,
     // 临时员工标记：只有带标记的消息才落这些键，普通消息的 jsonl 一行保持不变
     if (subagentId.isNotEmpty) ...<String, dynamic>{
       'subagent_id': subagentId,
