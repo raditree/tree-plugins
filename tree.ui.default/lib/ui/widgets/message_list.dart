@@ -70,8 +70,14 @@ class MessageList extends StatelessWidget {
 
   /// 哪些消息**进主消息流**（null = 全部可见）。
   ///
-  /// 临时员工的消息不进主消息流（它们在中栏只出现在"那次 subagent 工具调用的
-  /// 详情"里）：面板传 (m) => !m.isSubagentMessage。这类行渲染成**零高度**。
+  /// 主消息流**不需要**它了（2026-11-29）：临时员工的行由服务端 `view=main`
+  /// 挡在窗外，面板不再传谓词。这个能力留给"视图要隐藏一部分已加载行"的场景，
+  /// 语义有两条硬要求：
+  /// - 不可见的行渲染成**零高度**（不占位）；
+  /// - 它对折叠组是**透明**的：一组折叠的边界只由可见的工具/思考行决定，
+  ///   隐藏行既不切断组、也不参与计数（早先实现把隐藏行当边界，一屏十几根
+  ///   `运行命令×1` 折叠条就是这么来的，见
+  ///   `docs/subagent-out-of-main-feed-plan.md` §1）。
   final bool Function(ChatMessage message)? visible;
 
   /// 结构版本号：窗口发生结构性变化（放置 / 追加 / 合并 / 重载）时递增。
@@ -988,19 +994,27 @@ class _MessageListViewState extends State<_MessageListView>
   // 折叠
   // ---------------------------------------------------------------------------
 
-  /// 这一行**原本**能不能进折叠组（已完成工具 / 思考段）——不看豁免。
+  /// 这一行**原本**能不能进折叠组（已完成工具 / 思考段）——不看豁免、**也不看可见性**。
   ///
   /// 算 run 边界必须用它：用带豁免的版本会把"被豁免的整段"当成若干独立行，
   /// 于是出现"半截 run"，插入一行就换一次边界（因素 1-03 的根）。
+  /// 可见性同理**不参与**：不可见的行对组是透明的（见 [visible]），算进来的话
+  /// 每两条可见行之间都会断一次组（2026-11-29 现场：一屏十几根 `×1`）。
   bool _groupableRaw(int local) {
     final ChatMessage? m = _feed.at(local);
     if (m == null) return false;
-    final bool Function(ChatMessage message)? visible = widget.visible;
-    if (visible != null && !visible(m)) return false;
     if (m.isStreaming) return false;
     if (m.kind == 'thinking') return true;
     if (m.kind == 'tool') return !m.toolRunning;
     return false;
+  }
+
+  /// 这一行是不是**被过滤掉**（渲染零高度；对折叠组透明）。
+  bool _hidden(int local) {
+    final bool Function(ChatMessage message)? visible = widget.visible;
+    if (visible == null) return false;
+    final ChatMessage? m = _feed.at(local);
+    return m == null || !visible(m);
   }
 
   /// 这条行能不能进折叠组：可折叠 **且** 没被"工作期底部豁免"点名。
@@ -1030,6 +1044,7 @@ class _MessageListViewState extends State<_MessageListView>
     final Set<String> want = <String>{};
     int need = kWorkingTailExempt;
     for (int i = 0; i < _feed.rows.length && need > 0; i++) {
+      if (_hidden(i)) continue;
       if (!_groupableRaw(i)) continue;
       final String id = _feed.rows[i].message.id;
       if (id.isEmpty) continue;
@@ -1076,19 +1091,16 @@ class _MessageListViewState extends State<_MessageListView>
   final Map<int, _RunInfo?> _runCache = <int, _RunInfo?>{};
 
   _RunInfo? _computeRunAt(int local) {
-    if (!_groupableAt(local)) return null;
-    int head = local;
-    while (_groupableAt(head - 1)) {
-      head--;
-    }
-    int tail = local;
-    while (_groupableAt(tail + 1)) {
-      tail++;
-    }
+    final ({int head, int tail})? span = _runSpanAt(local);
+    if (span == null) return null;
+    final int head = span.head;
+    final int tail = span.tail;
     int toolCount = 0;
     int thinkingCount = 0;
     final Map<String, int> toolCountsByLabel = <String, int>{};
     for (int i = head; i <= tail; i++) {
+      // 隐藏行对组**透明**：不计数（展开时也看不见它们）
+      if (_hidden(i)) continue;
       final ChatMessage m = _feed.rows[i].message;
       if (m.kind == 'thinking') {
         thinkingCount++;
@@ -1109,6 +1121,46 @@ class _MessageListViewState extends State<_MessageListView>
     );
   }
 
+  /// 从 [from] 往**更旧**（下标 +1）方向，跳过隐藏行后第一个行下标（-1 = 到头）。
+  int _skipHiddenOlder(int from) {
+    for (int i = from + 1; i < _feed.rows.length; i++) {
+      if (!_hidden(i)) return i;
+    }
+    return -1;
+  }
+
+  /// 从 [from] 往**更新**（下标 -1）方向，跳过隐藏行后第一个行下标（-1 = 到头）。
+  int _skipHiddenNewer(int from) {
+    for (int i = from - 1; i >= 0; i--) {
+      if (!_hidden(i)) return i;
+    }
+    return -1;
+  }
+
+  /// `local` 所在折叠组的**原始跨度**（两端都落在非隐藏的可折叠行上）。
+  ///
+  /// 隐藏行**透明**：前后扩段时跳过它们继续找（早先实现里"撞到隐藏行就停"
+  /// 会把连续的工具/思考切成一根根 `×1` 折叠条——2026-11-29 现场症状，
+  /// 见 `docs/subagent-out-of-main-feed-plan.md` §1）。控制条钉在 `tail` 上，
+  /// 它必然是非隐藏行，所以不会出现"整组连条都不显示"。
+  ({int head, int tail})? _runSpanAt(int local) {
+    if (local < 0 || local >= _feed.rows.length) return null;
+    if (_hidden(local) || !_groupableAt(local)) return null;
+    int head = local;
+    while (true) {
+      final int p = _skipHiddenNewer(head);
+      if (p < 0 || !_groupableAt(p)) break;
+      head = p;
+    }
+    int tail = local;
+    while (true) {
+      final int p = _skipHiddenOlder(tail);
+      if (p < 0 || !_groupableAt(p)) break;
+      tail = p;
+    }
+    return (head: head, tail: tail);
+  }
+
   bool _isExpandedRun(int head, int tail) {
     for (final String id in _expandedAnchorIds) {
       final int local = _feed.indexOfId(id);
@@ -1126,17 +1178,12 @@ class _MessageListViewState extends State<_MessageListView>
     for (final String id in _expandedAnchorIds) {
       final int anchor = _feed.indexOfId(id);
       if (anchor < 0) continue;
-      int head = anchor;
-      while (_groupableAt(head - 1)) {
-        head--;
-      }
-      int tail = anchor;
-      while (_groupableAt(tail + 1)) {
-        tail++;
-      }
+      // 与 [_computeRunAt] 同一套跨度口径（隐藏行透明）
+      final ({int head, int tail})? span = _runSpanAt(anchor);
+      if (span == null) continue;
       final MessageRange range = MessageRange(
-        _feed.globalOfLocal(tail),
-        _feed.globalOfLocal(head) + 1,
+        _feed.globalOfLocal(span.tail),
+        _feed.globalOfLocal(span.head) + 1,
       );
       if (!ranges.contains(range)) ranges.add(range);
     }

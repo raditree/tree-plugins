@@ -96,11 +96,13 @@ Widget _app(
   int scrollRev = 0,
   int revision = 1,
   bool working = false,
+  bool Function(ChatMessage message)? visible,
 }) {
   return MaterialApp(
     home: Scaffold(
       body: MessageList(
         feed: feedOf(slots),
+        visible: visible,
         revision: revision,
         working: working,
         scrollToMessageId: scrollTo,
@@ -283,6 +285,41 @@ void main() {
     expect(tester.getRect(find.byType(ListView)).height,
         moreOrLessEquals(panel.height, epsilon: 0.5),
         reason: '够长之后不再补空白（列表回到满高）');
+  });
+
+  testWidgets('被过滤掉的行对折叠组透明：交错流也是一根条（SUB-FEED-OUT S4）',
+      (WidgetTester tester) async {
+    // 现场形态（docs/subagent-out-of-main-feed-plan.md §1）：主 agent 的工具/思考行
+    // 与"不进主消息流"的行 1:1 交错。旧实现把隐藏行当**边界**⇒ 每条可见行各自成组，
+    // 一屏十几根 `×1`；正确口径是**透明**：跳过隐藏行继续扩段，只数可见行。
+    final List<ChatMessage?> slots = <ChatMessage?>[
+      _text(0, user: true),
+      _tool(1, 'terminal'),
+      _text(2, user: true), // 隐藏行（模拟临时员工的消息）
+      _thinking(3),
+      _text(4, user: true), // 隐藏
+      _tool(5, 'terminal'),
+      _text(6, user: true), // 隐藏
+      _thinking(7),
+      _text(8),
+    ];
+    await tester.pumpWidget(
+      _app(slots, visible: (ChatMessage m) => !m.content.contains('正文消息')),
+    );
+    await tester.pumpAndSettle();
+
+    expect(find.byType(CollapsedRunRow), findsOneWidget,
+        reason: '隐藏行切碎了折叠组：连续的工具/思考应当只有一根控制条');
+    expect(find.text('运行命令×2 · 思考×2'), findsOneWidget,
+        reason: '隐藏行不参与计数（组内容只算可见的那 4 条）');
+
+    // 展开：只摊开**可见**的组员，隐藏行仍是零高度
+    // （控制条挂在组尾、key 取组**最新**那条的 id：反向窗口里 head = m7）
+    await tester.tap(find.byKey(const ValueKey<String>('collapsed-run-m7')));
+    await tester.pumpAndSettle();
+    expect(find.byType(ToolCallCard), findsNWidgets(2));
+    expect(find.byType(ThinkingCard), findsNWidgets(2));
+    expect(find.text('正文消息 2'), findsNothing, reason: '隐藏行永远不渲染');
   });
 
   testWidgets('跑着的工具不折叠；完成即折叠', (WidgetTester tester) async {
