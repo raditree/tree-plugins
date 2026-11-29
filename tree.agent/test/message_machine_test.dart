@@ -914,6 +914,11 @@ void main() {
       expect(tip.content, contains('热重启续跑'));
       expect(tip.content, contains('不要重试'));
       expect(
+        tip.content,
+        contains('tree.agent 插件'),
+        reason: '点名是 tree.agent 被重启——只说"插件"时模型不知道是哪个',
+      );
+      expect(
         hub.frames.where(
           (Map<String, dynamic> f) =>
               f['type'] == WsOutboundType.message &&

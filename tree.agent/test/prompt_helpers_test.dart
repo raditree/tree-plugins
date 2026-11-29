@@ -109,6 +109,11 @@ void main() {
       expect(text, contains('plugin_hot_restart'));
       expect(text, contains('预期'));
       expect(text, contains('不要重试'));
+      expect(
+        text,
+        contains('tree.agent'),
+        reason: '要点名是**哪个插件**被重启，否则模型分不清、会去四处查证',
+      );
     });
   });
 
@@ -120,6 +125,7 @@ void main() {
       expect(text, contains('不是故障'));
       expect(text, contains('不要重试这次重启'));
       expect(text, contains('action=state'));
+      expect(text, contains('tree.agent 插件'), reason: '点名被重启的是 tree.agent');
     });
   });
 }

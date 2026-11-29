@@ -40,12 +40,13 @@ String _mimeOfImageFormat(String format) => switch (format) {
 /// 一次热重启正是最该避免的事（会把刚起来的世代再打下去）。
 ///
 /// 所以文案要一次说清三件事：①这是预期、不是故障；②不要重试；③怎么确认结果。
+/// 并且**点名 tree.agent**：只说"插件热重启"时，模型分不清是哪个插件被动过。
 String hotRestartChannelClosedText(String raw) =>
     '$raw\n\n'
-    '【预期】这是插件热重启的正常表现，不是故障：重启会关闭调用通道，'
+    '【预期】这是 **tree.agent 插件**热重启的正常表现，不是故障：重启会关闭调用通道，'
     '本次调用因此拿不到回包。重启已受理并正在执行——**不要重试这次重启**。'
     '新一世会按台账自动续跑这一轮（你正在读的就是它）；'
-    '要确认结果，请用 action=state 读新世代的阶段/代际。';
+    '要确认结果，请用 action=state 读新世代的阶段/代际（generation 会增加）。';
 
 /// 通过核心执行站执行的**内置工具子集**（read / write / list / grep / terminal）。
 ///

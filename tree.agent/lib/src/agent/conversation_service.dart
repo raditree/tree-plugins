@@ -149,12 +149,18 @@ class _PendingInput {
 /// 口径与工具结果里那段（`hotRestartChannelClosedText`）一致，这里只是给模型的
 /// 一句话版本；用 tip 而不是 notice，是因为它**只补上下文、不唤醒 loop**——这一轮
 /// 正是续跑本身，不需要再被唤醒一次。
+///
+/// 文案里**点名 tree.agent**：被重启的就是本插件（agent 自己就活在里面）。
+/// 只说"插件热重启"时，模型分不清是哪个插件被动过，会去四处查证。
 const String hotRestartResumeTip =
-    '[热重启续跑] 上一世这一轮被插件热重启打断（进程退出），这是**预期**行为，不是故障。\n'
-    '- 已完成的工作与工具结果都在这条历史里：接着做，不要重复执行已完成的步骤；\n'
-    '- 历史末尾若有工具调用显示「通道已关闭」，那是重启关闭调用通道造成的，'
+    '[tree.agent 热重启续跑] 上一世这一轮因 **tree.agent 插件**（你自己所在的插件）'
+    '热重启而被打断（进程退出），这是**预期**行为，不是故障。\n'
+    '- 你正在**新一世**里继续这一轮：已完成的工作与工具结果都在这条历史里，'
+    '接着做，不要重复执行已完成的步骤；\n'
+    '- 历史末尾若有工具调用显示「通道已关闭」，那是 tree.agent 重启关闭调用通道造成的，'
     '**不要重试那次重启**；\n'
-    '- 需要确认插件状态时，用对应工具的 action=state 读新一世代的阶段/代际。';
+    '- 需要确认状态时，用对应工具的 action=state 读新一世代的阶段/代际'
+    '（tree.agent 的 generation 会增加）。';
 
 /// 热重启续跑的结果（可读数字，进日志与测试断言）。
 ///
@@ -633,7 +639,10 @@ class ConversationService {
                   .any(
                     (CoreMessage m) =>
                         m.messageSubtype == 'tip' &&
-                        m.content == hotRestartResumeTip,
+                        // 认新旧两种开头：老版本插的 `[热重启续跑]` 也算，
+                        // 否则改一次文案就会无视去重、再插一条。
+                        (m.content.startsWith('[tree.agent 热重启续跑]') ||
+                            m.content.startsWith('[热重启续跑]')),
                   );
               if (!alreadyTipped) {
                 final CoreMessage tip = CoreMessage(
