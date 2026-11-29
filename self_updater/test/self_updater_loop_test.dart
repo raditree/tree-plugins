@@ -182,6 +182,32 @@ void main() {
     );
   });
 
+  test('restart 的 ack 有预算：目标迟迟不回就先回执「已受理」，不把调用方挂死', () async {
+    // 2026-11-29 现场：agent 调 plugin_hot_restart 重启**自己所在的插件**。核心要等
+    // 目标插件停稳，而目标插件正卡在等这次工具回包 ⇒ 死锁：三分钟没有回执，界面上
+    // 那张工具卡永远转圈（输入框却已恢复发送键）。回执必须先于重启发生，否则回包
+    // 只能送给一个已经死掉的进程。
+    core.autoReply = false; // 手动模式：模拟"目标在调用链上，ack 永远不来"
+    final Map<String, dynamic> result = await core.request(
+      PluginMethods.toolsCall,
+      <String, dynamic>{
+        'name': SelfUpdaterTool.name,
+        'arguments': <String, dynamic>{
+          'action': 'restart',
+          'plugin_id': 'tree.agent',
+        },
+        'scope': const <String, dynamic>{'team_id': 'team-1'},
+      },
+    );
+    expect(result['isError'], isFalse, reason: '$result');
+    expect(_textOf(result), contains('"accepted":true'));
+    expect(
+      _textOf(result),
+      contains('续跑'),
+      reason: '回执要告诉模型：这一轮会被打断，重启后续跑会接着读到这里',
+    );
+  });
+
   test('快照原语不得做成 action：stateDump / stateFetch 被拒，且一条命令都不下', () async {
     await core.request(PluginMethods.hello, <String, dynamic>{
       'plugin_id': SelfUpdaterIdentity.pluginId,

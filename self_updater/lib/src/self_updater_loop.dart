@@ -6,6 +6,16 @@ import 'package:tree_tunnel_protocol/tree_tunnel_protocol.dart';
 import 'plugin_methods.dart';
 import 'tool_surface.dart';
 
+/// `plugin.restart` 的 ack 预算：到点就把「已受理」先送回去，动手由核心继续。
+///
+/// 为什么必须有上限：重启的是**调用链上的插件**时（agent 调本工具重启自己所在的
+/// 插件），核心要等目标插件停稳，而目标插件正卡在等这次工具回包 —— 互相等待就是
+/// 死锁。2026-11-29 现场：三分钟没有回执，那张工具卡永远转圈，但输入框已恢复。
+///
+/// 2 秒的依据：正常重启一个**不在**调用链上的插件（停 + 起 + 就绪）在本机通常
+/// 几百毫秒内 ack；超过 2 秒基本只剩"确实在互相等待"这一种解释。
+const Duration restartAckBudget = Duration(seconds: 2);
+
 /// 框架自迭代插件的主循环（L1：核心 ⇄ 本插件，stdio 上的 JSON-RPC 2.0）。
 ///
 /// 铁律逐条落到代码里（与 `tree_ssh_plugin` 的循环同一口径）：
@@ -240,7 +250,57 @@ class SelfUpdaterLoop {
     final bool selfRestart =
         command == PluginCommands.restart &&
         pluginId == SelfUpdaterIdentity.pluginId;
-    Map<String, dynamic> outcome = await _command(command, arguments, identity);
+    // restart 的 ack 只**略等**：核心重启一个插件时会等它停稳，而目标插件如果就在
+    // 本次调用的调用链上（agent 调本工具重启自己所在的插件），它正卡在等这次工具
+    // 回包 —— 互相等待就是死锁（2026-11-29 现场：三分钟不回，那张卡永远转，输入框
+    // 却已恢复发送键）。到点就把「已受理」送回去，重启由核心继续完成。
+    Map<String, dynamic> outcome;
+    if (command == PluginCommands.restart) {
+      final Future<Map<String, dynamic>> pending = _command(
+        command,
+        arguments,
+        identity,
+      );
+      final Map<String, dynamic>? fast = await Future.any(
+        <Future<Map<String, dynamic>?>>[
+          pending,
+          Future<Map<String, dynamic>?>.delayed(
+            restartAckBudget,
+            () => null,
+          ),
+        ],
+      );
+      if (fast == null) {
+        unawaited(
+          pending.catchError(
+            (Object _) => <String, dynamic>{'ok': false},
+          ),
+        );
+        log?.call(
+          '$command 在 ${restartAckBudget.inMilliseconds}ms 内没有 ack ⇒ 先回执；'
+          '目标（$pluginId）很可能在调用链上',
+        );
+        return _toolText(
+          _json(<String, dynamic>{
+            'ok': true,
+            'accepted': true,
+            'plugin_id': pluginId,
+            if (arguments['keep_state'] != null)
+              'keep_state': arguments['keep_state'],
+            'settled': <String, dynamic>{
+              'note':
+                  '重启已发出，但 ${restartAckBudget.inMilliseconds}ms 内没等到核心确认：'
+                  '目标插件很可能就在本次调用的调用链上（它正卡在等这个回包）。'
+                  '回执先送回，重启由核心继续完成——这一轮生成会被打断，'
+                  '插件重启后按台账续跑会接着读到这里。',
+            },
+          }),
+        );
+      }
+      outcome = fast;
+    } else {
+      outcome = await _command(command, arguments, identity);
+    }
     if (outcome['ok'] != true) {
       final String error = (outcome['error'] ?? '执行站没有给出原因').toString();
       log?.call('$command 失败：$error');
