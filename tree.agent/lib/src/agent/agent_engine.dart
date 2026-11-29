@@ -266,6 +266,7 @@ class AgentRunContext {
     this.isHardCancelled,
     this.pullInputs,
     this.shouldTerminate,
+    this.promoteMessageIds = const <String>[],
   });
 
   final String agentId;
@@ -317,6 +318,19 @@ class AgentRunContext {
   /// 由消息机提供（同步取出并标记台账），引擎负责把它们翻译成端点消息追加到
   /// 在途上下文末尾（**前缀字节不变**）。null = 未接线（最小骨架/测试）。
   final AgentInputBatch Function()? pullInputs;
+
+  /// **一次性投递**（2026-11-29 用户定稿）：
+  /// 这些入站消息（按 [CoreMessageRef.sourceMessageId] 匹配）在历史里**可能已经存在**
+  /// （入站时就落库了），但它们还没有被当作"本轮要处理的新输入"回应过。
+  ///
+  /// 引擎翻译历史时把它们从**原位置摘出来**、按给定顺序追加到请求末尾：
+  /// 内容只发一次（不是再补一条"补投"说明），位置却在末尾——模型因此把它们当成
+  /// 现在要处理的话，而不是"早就处理过的旧消息"。
+  ///
+  /// 为什么需要：热重启后按台账重放的消息正文早在历史中段（后面已经有 agent 自己的
+  /// 输出），若只是"再开一轮"，那一轮的历史末尾就是模型自己的话、没有任何新输入，
+  /// 只能吐一句「待命中」——2026-11-29 RadiPPT 8 连发即此（known-issues #65）。
+  final List<String> promoteMessageIds;
 
   /// **迭代边界终止**（C1/I1）：本批工具跑完后是否结束 loop。
   ///

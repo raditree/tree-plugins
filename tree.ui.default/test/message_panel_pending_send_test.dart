@@ -49,7 +49,11 @@ class _FakeCore {
   Future<void> close() => _http.close(force: true);
 
   /// 推一帧 agent_status（主 agent 自己这一轮的状态，带会话级真值）。
-  void pushAgentStatus({required String status, bool insertPoint = false}) {
+  void pushAgentStatus({
+    required String status,
+    bool insertPoint = false,
+    List<String> insertedIds = const <String>[],
+  }) {
     final bool running = status != 'idle';
     final Map<String, dynamic> frame = <String, dynamic>{
       'type': 'agent_status',
@@ -60,6 +64,8 @@ class _FakeCore {
         'own_running': running,
         'session_running': running,
         if (insertPoint) 'insert_point': true,
+        // 空窗期投递成功回执（2026-11-29）：agent 已把这批消息放进本次请求的上下文
+        if (insertedIds.isNotEmpty) 'inserted_message_ids': insertedIds,
       },
     };
     for (final WebSocket socket in sockets) {
@@ -132,6 +138,8 @@ class _FakeCore {
         'agent_id': 'a1',
         'session_id': 'session_default',
         'session_created': false,
+        // 受理凭据（2026-11-29）：界面靠它把等待槽里那条和"投递成功回执"对上
+        'message_id': 'msg_${messagePosts.length}',
       };
     }
     request.response.statusCode = 200;
@@ -181,15 +189,14 @@ void main() {
     await tester.pump(const Duration(seconds: 6));
   }
 
-  testWidgets('生成中按发送：先进等待槽（不投递）；收到空窗期信号才发出去',
-      (WidgetTester tester) async {
+  testWidgets('生成中按发送：立即投递 + 槽里留「已受理」，收到投递回执才收掉', (
+    WidgetTester tester,
+  ) async {
     await tester.pumpWidget(
       MaterialApp(home: Scaffold(body: MessagePanel(selectedAgent: agent()))),
     );
-    // 会话列表 + 空历史 + WS 连接 + 运行状态快照
     await flyIO(tester, rounds: 20);
 
-    // 前提：面板确实认为它在生成（输入为空时右下角是停止键）
     expect(find.byType(StopButton), findsOneWidget);
     expect(core.sockets, isNotEmpty, reason: '面板没连上 WS，后面的状态帧推不过去');
 
@@ -199,44 +206,40 @@ void main() {
     await flyIO(tester, rounds: 8);
 
     expect(
-      core.messagePosts,
-      isEmpty,
-      reason: '2026-11-28：生成中按发送只储存，不许立刻投递',
-    );
-    expect(
-      find.textContaining('等待发送 · 生成中要说的话'),
-      findsOneWidget,
-      reason: '消息要出现在等待发送槽里',
-    );
-
-    // 空窗期：这一次 API 调用及它的工具调用都跑完了，下一跳还没发出
-    core.pushAgentStatus(status: 'working', insertPoint: true);
-    await flyIO(tester, rounds: 12);
-
-    expect(
       core.messagePosts.length,
       1,
-      reason: '空窗期信号到达后才投递（不是等整轮结束）',
+      reason: '2026-11-29：按发送就立即投递，界面不再替 agent 压着',
     );
     expect(core.messagePosts.single['content'], '生成中要说的话');
     expect(core.messagePosts.single['session_id'], 'session_default');
     expect(
-      find.textContaining('等待发送 ·'),
-      findsNothing,
-      reason: '发出去之后等待槽要清空',
+      find.textContaining('已受理 · 等空窗期注入 · 生成中要说的话'),
+      findsOneWidget,
+      reason: '等待槽留痕：已受理，等空窗期注入',
     );
+
+    // 空窗期投递成功回执：agent 已经把这条放进本次请求的上下文
+    core.pushAgentStatus(status: 'working', insertedIds: <String>['msg_1']);
+    await flyIO(tester, rounds: 12);
+
+    expect(
+      find.textContaining('已受理 ·'),
+      findsNothing,
+      reason: '投递回执到达后等待槽收掉',
+    );
+    expect(core.messagePosts.length, 1, reason: '不许重复投递');
 
     await closePanel(tester);
   });
 
-  testWidgets('压缩中按发送：先进等待槽，压缩结束且到空窗期才发出',
-      (WidgetTester tester) async {
+  testWidgets('压缩中按发送：立即投递，压缩结束与空窗期信号都不重发', (
+    WidgetTester tester,
+  ) async {
     core.state = 'compacting';
     await tester.pumpWidget(
       MaterialApp(home: Scaffold(body: MessagePanel(selectedAgent: agent()))),
     );
     await flyIO(tester, rounds: 20);
-    // 压缩中也要先让面板知道（帧可能晚于快照）
     core.pushAgentStatus(status: 'compacting');
     await flyIO(tester, rounds: 6);
     expect(find.text('压缩中'), findsWidgets, reason: '顶栏要标「压缩中」');
@@ -244,36 +247,35 @@ void main() {
     await tester.enterText(find.byType(TextField), '压缩期间的话');
     await tester.pump();
     await tester.tap(find.byIcon(Icons.arrow_upward));
-    await flyIO(tester, rounds: 6);
+    await flyIO(tester, rounds: 8);
 
-    expect(core.messagePosts, isEmpty, reason: '压缩中先储存，不投递');
+    expect(core.messagePosts.length, 1, reason: '压缩中也立即投递（agent 侧排队到窗口）');
     expect(
-      find.textContaining('等待发送 · 压缩期间的话'),
+      find.textContaining('已受理 · 等空窗期注入 · 压缩期间的话'),
       findsOneWidget,
-      reason: '消息要出现在等待发送槽里',
     );
 
-    // 压缩结束（这一轮仍在跑）：仍要等空窗期信号，不是一结束就投递
+    // 压缩结束：已受理的那条**不能**再发一遍
     core.state = 'working';
     core.pushAgentStatus(status: 'working');
     await flyIO(tester, rounds: 8);
-    expect(
-      core.messagePosts,
-      isEmpty,
-      reason: '压缩结束≠空窗期：这一轮还在跑，继续等 insert_point',
-    );
+    expect(core.messagePosts.length, 1, reason: '压缩结束不会重发');
 
+    // 空窗期信号只负责"取件"，已受理的不走这条路
     core.pushAgentStatus(status: 'working', insertPoint: true);
+    await flyIO(tester, rounds: 10);
+    expect(core.messagePosts.length, 1, reason: 'insert_point 不能让同一条再发一次');
+
+    core.pushAgentStatus(status: 'working', insertedIds: <String>['msg_1']);
     await flyIO(tester, rounds: 12);
-    expect(core.messagePosts.length, 1, reason: '空窗期信号到达后立刻发出');
-    expect(core.messagePosts.single['content'], '压缩期间的话');
-    expect(find.textContaining('等待发送 ·'), findsNothing);
+    expect(find.textContaining('已受理 ·'), findsNothing, reason: '回执到达后收掉');
 
     await closePanel(tester);
   });
 
-  testWidgets('取消键：把消息从等待槽移走，之后来了空窗期信号也不发',
-      (WidgetTester tester) async {
+  testWidgets('已受理之后：不再出「取出修改」/「取消发送」（消息已在 agent 历史里）', (
+    WidgetTester tester,
+  ) async {
     core.state = 'compacting';
     await tester.pumpWidget(
       MaterialApp(home: Scaffold(body: MessagePanel(selectedAgent: agent()))),
@@ -285,17 +287,24 @@ void main() {
     await tester.enterText(find.byType(TextField), '这条不要了');
     await tester.pump();
     await tester.tap(find.byIcon(Icons.arrow_upward));
-    await flyIO(tester, rounds: 6);
-    expect(core.messagePosts, isEmpty);
+    await flyIO(tester, rounds: 8);
 
-    await tester.tap(find.byTooltip('取消发送'));
-    await tester.pump();
-    expect(find.textContaining('等待发送 ·'), findsNothing);
+    expect(core.messagePosts.length, 1, reason: '立即投递');
+    expect(
+      find.textContaining('已受理 · 等空窗期注入 · 这条不要了'),
+      findsOneWidget,
+    );
+    expect(
+      find.byTooltip('取消发送'),
+      findsNothing,
+      reason: '已受理 ⇒ 不能从界面撤（那条已经在 agent 的会话历史里）',
+    );
+    expect(find.byTooltip('取出修改'), findsNothing, reason: '同理不能取出修改');
 
-    core.state = 'working';
-    core.pushAgentStatus(status: 'working', insertPoint: true);
-    await flyIO(tester, rounds: 10);
-    expect(core.messagePosts, isEmpty, reason: '取消掉的消息不该再发出去');
+    // 回执到达后整条从槽里消失
+    core.pushAgentStatus(status: 'working', insertedIds: <String>['msg_1']);
+    await flyIO(tester, rounds: 12);
+    expect(find.textContaining('已受理 ·'), findsNothing);
 
     await closePanel(tester);
   });

@@ -874,6 +874,39 @@ void main() {
       await waitUntil(() => !service.isRunning(agent.id), '重放轮次收尾');
     });
 
+    test('插入点投递成功：广播 inserted_message_ids（界面据此收等待槽）', () async {
+      // 2026-11-29 定稿：界面**立即投递**，但等待槽留一条"已受理"痕迹，
+      // 靠这一帧（真正投进上下文）才收掉——这就是"多一次空窗期投递成功的状态同步"。
+      engine.gate = Completer<void>();
+      final Future<Map<String, dynamic>> running = service.acceptMessage(
+        task(id: 'msg_deliver_a', content: '一', createdAt: 100),
+      );
+      await waitUntil(() => engine.prompts.length == 1, '首轮启动');
+      await service.acceptMessage(
+        task(id: 'msg_deliver_b', content: '二', createdAt: 101),
+      );
+      engine.gate!.complete();
+      engine.gate = null;
+      await running;
+      await waitUntil(() => !service.isRunning(agent.id), '收尾');
+
+      final List<Map<String, dynamic>> receipts = hub.frames
+          .where(
+            (Map<String, dynamic> f) =>
+                f['type'] == WsOutboundType.agentStatus &&
+                ((f['data'] as Map<String, dynamic>?)?['inserted_message_ids']
+                            as List<dynamic>? ??
+                        const <dynamic>[])
+                    .contains('msg_deliver_b'),
+          )
+          .toList();
+      expect(
+        receipts,
+        hasLength(1),
+        reason: '消息真正进入上下文的那一刻播一次受理回执（而且只播一次）',
+      );
+    });
+
     test('积压重放：一批 direct 只跑一轮，且正文作为一次性投递提到末尾（#65）', () async {
       // 现场（2026-11-29 RadiPPT）：热重启把内存队列带走，台账里 8 条 pending；
       // 新世按台账重放时**一条一轮**，而第 2 条起历史末尾已经是 agent 自己的话

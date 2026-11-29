@@ -42,6 +42,7 @@ class PendingSend {
     required this.sessionId,
     required this.viewSubagentId,
     required this.workspaceId,
+    this.messageId,
   });
 
   /// 等待槽内的唯一 id（面板移除 / 去重用）。
@@ -60,6 +61,28 @@ class PendingSend {
 
   /// 附件上传要用的工作空间（空 = 退回 agentId，与发送路径同一口径）。
   final String workspaceId;
+
+  /// **已受理凭据**（2026-11-29 定稿）：非空 = 这条消息**已经投进 agent 台账/历史**，
+  /// 只是还没到空窗期投进模型上下文。
+  ///
+  /// 界面的投递口径因此变成两步：按发送 ⇒ 立刻投递（拿到这个 id）；agent 在插入点
+  /// 广播 `agent_status.inserted_message_ids` ⇒ 本条目出槽（真正投递成功）。
+  /// null = 还没发出去（只可能出现在发送进行中/重试）。
+  final String? messageId;
+
+  /// 已受理（agent 已收下，等空窗期注入）。
+  bool get accepted => (messageId ?? '').isNotEmpty;
+
+  PendingSend withMessageId(String id) => PendingSend(
+    id: this.id,
+    text: text,
+    filePaths: filePaths,
+    agentId: agentId,
+    sessionId: sessionId,
+    viewSubagentId: viewSubagentId,
+    workspaceId: workspaceId,
+    messageId: id,
+  );
 
   /// 同一收件目标（agent + 会话 + 视角）：排队只按这个键保证先后顺序。
   String get targetKey => '$agentId|$sessionId|$viewSubagentId';
@@ -927,8 +950,11 @@ class _MessageInputState extends State<MessageInput> {
   }
 
   Widget _buildPendingRow(ColorScheme cs, PendingSend pending) {
-    final bool canEdit = widget.onEditPending != null;
-    final bool canCancel = widget.onCancelPending != null;
+    // 已受理（已投进 agent 台账）之后**不能再取出修改**：那条消息已经在它的会话
+    // 历史里了，改草稿会造成"我改了但 agent 收到的是旧内容"。只能等空窗期投递成功。
+    final bool accepted = pending.accepted;
+    final bool canEdit = widget.onEditPending != null && !accepted;
+    final bool canCancel = widget.onCancelPending != null && !accepted;
     final int tokens = pending.estimatedTokens;
     return Container(
       margin: const EdgeInsets.only(bottom: 6),
@@ -946,7 +972,9 @@ class _MessageInputState extends State<MessageInput> {
               behavior: HitTestBehavior.opaque,
               onTap: canEdit ? () => _restorePending(pending) : null,
               child: Text(
-                '等待发送 · ${pending.preview}',
+                accepted
+                    ? '已受理 · 等空窗期注入 · ${pending.preview}'
+                    : '等待发送 · ${pending.preview}',
                 maxLines: 1,
                 overflow: TextOverflow.ellipsis,
                 style: TextStyle(fontSize: 12.5, color: cs.onSurfaceVariant),

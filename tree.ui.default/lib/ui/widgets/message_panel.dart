@@ -1878,6 +1878,26 @@ class _MessagePanelState extends State<MessagePanel> {
         }
         return;
       }
+      // **空窗期投递成功回执**（`inserted_message_ids`，2026-11-29 定稿）：agent
+      // 已经把这批消息放进"这一次请求的上下文"了 ⇒ 等待槽里对应的条目收掉。
+      // 与 `insert_point`（"我要取件了，快投递"）相反：这一帧是"已经投进去了"。
+      final Object? insertedRaw = d['inserted_message_ids'];
+      if (insertedRaw is List && insertedRaw.isNotEmpty) {
+        final Set<String> inserted = <String>{
+          for (final Object? id in insertedRaw)
+            if (id != null) '$id',
+        };
+        if (inserted.isNotEmpty) {
+          setState(() {
+            _pendingSends.removeWhere(
+              (PendingSend p) =>
+                  (p.messageId ?? '').isNotEmpty &&
+                  inserted.contains(p.messageId),
+            );
+          });
+        }
+        return;
+      }
       final bool wasCompacting = _compactingAgents.contains(agentId);
       if (subagentId.isNotEmpty) {
         // **子级帧只动子级那一份**（用户 2026-10-03：「临时成员的运行情况不应影响
@@ -2253,10 +2273,14 @@ class _MessagePanelState extends State<MessagePanel> {
 
   /// 处理发送
   ///
-  /// **2026-11-28 定稿（用户两次纠正后的口径）**：生成中按发送**不立刻投递**——
-  /// 消息先进等待发送槽，等 agent 广播**空窗期信号**（`agent_status.insert_point`，
-  /// = 这一次 LLM 调用及它产生的工具调用已全部跑完、下一跳请求还没发出）时由
-  /// [_drainPendingSends] 发出去。这样既不打断在途调用，也不用等整轮结束。
+  /// **2026-11-29 定稿（第三次改口径，用户拍板）**：按发送就**立即投递**——agent
+  /// 的 direct 语义本来就是"不打断在途调用、到空窗期才注入上下文"，所以界面没必要
+  /// 替它压着。目标在跑时：槽里**保留一条"已受理"记录**（看得见），同时立刻把消息
+  /// 发出去；等 agent 在插入点广播 `agent_status.inserted_message_ids`（= 空窗期
+  /// 投递成功）再把槽里那条收掉。
+  ///
+  /// 旧口径（2026-11-28）：生成中先储存、等 `insert_point` 信号才发。实测问题：
+  /// 一轮里有长工具（分钟级）时窗口迟迟不开，用户看到的是"我发了，但它没发出去"。
   ///
   /// 目标空闲（或从来没有在跑）⇒ 直接发，不必绕一趟槽。
   ///
@@ -2266,22 +2290,30 @@ class _MessagePanelState extends State<MessagePanel> {
     if (agent == null) return false;
     final String sessionId = _currentSessionId;
     final String viewId = _effectiveViewId;
-    // 在跑（含压缩中）⇒ 先储存，等空窗期；附件也还没上传，"取出修改"能原样拿回。
+    // 在跑（含压缩中）⇒ 槽里留痕 + 立刻投递；投递成功的同步由 inserted 帧完成。
     // 主会话看 `(agent, 会话)` 那一份（压缩也算在跑）；临时员工视角看它自己。
     final bool targetBusy = viewId.isEmpty
         ? _viewTargetWorkingFor(agent.id, sessionId)
         : _workingSubagents.contains(viewId);
-    if (targetBusy) {
-      _enqueuePendingSend(
-        agent: agent,
+    if (!targetBusy) {
+      final String? accepted = await _sendNow(
+        agentId: agent.id,
+        workspaceId: agent.workspaceId,
         sessionId: sessionId,
         viewId: viewId,
         text: text,
         filePaths: filePaths,
       );
-      return true;
+      return accepted != null;
     }
-    return _sendNow(
+    final PendingSend pending = _enqueuePendingSend(
+      agent: agent,
+      sessionId: sessionId,
+      viewId: viewId,
+      text: text,
+      filePaths: filePaths,
+    );
+    final String? accepted = await _sendNow(
       agentId: agent.id,
       workspaceId: agent.workspaceId,
       sessionId: sessionId,
@@ -2289,10 +2321,25 @@ class _MessagePanelState extends State<MessagePanel> {
       text: text,
       filePaths: filePaths,
     );
+    if (!mounted) return accepted != null;
+    if (accepted == null || accepted.isEmpty) {
+      // 发失败：槽里那条撤掉（错误提示已由 [_sendNow] 弹过）；
+      // 老核心没回 message_id ⇒ 无法做"投递成功"同步，同样不留痕（老行为）。
+      setState(() => _pendingSends.removeWhere((PendingSend p) => p.id == pending.id));
+      return accepted != null;
+    }
+    // 已受理：留在槽里等插入点回执（`inserted_message_ids`）再移除。
+    setState(() {
+      final int at = _pendingSends.indexWhere(
+        (PendingSend p) => p.id == pending.id,
+      );
+      if (at >= 0) _pendingSends[at] = pending.withMessageId(accepted);
+    });
+    return true;
   }
 
   /// 把一条消息收进等待发送槽（**不**落库、**不**上传附件）。
-  void _enqueuePendingSend({
+  PendingSend _enqueuePendingSend({
     required Agent agent,
     required String sessionId,
     required String viewId,
@@ -2309,10 +2356,12 @@ class _MessagePanelState extends State<MessagePanel> {
       viewSubagentId: viewId,
       workspaceId: agent.workspaceId,
     );
-    if (!mounted) return;
-    setState(() {
-      _pendingSends.add(pending);
-    });
+    if (mounted) {
+      setState(() {
+        _pendingSends.add(pending);
+      });
+    }
+    return pending;
   }
 
   /// 真正把一条消息发出去（原 [_handleSend] 的实现）。
@@ -2327,7 +2376,10 @@ class _MessagePanelState extends State<MessagePanel> {
   ///
   /// 返回值 = 是否已发出：`false` 时输入框保留文本与附件（上传失败不该让用户重写），
   /// 由 [MessageInput] 决定不清空草稿；等待槽则由调用方把条目放回去。
-  Future<bool> _sendNow({
+  /// 返回**受理凭据**：
+  /// `null` = 没发出去；空串 = 发出去了但回包没给 `message_id`
+  /// （老核心，无法做插入点回执同步）；非空 = 该条消息的 message_id。
+  Future<String?> _sendNow({
     required String agentId,
     required String workspaceId,
     required String sessionId,
@@ -2339,6 +2391,8 @@ class _MessagePanelState extends State<MessagePanel> {
     // 已启用的走注册/写入流程。fire-and-forget + 超时兜底，绝不阻塞消息发送。
     _ensureExecutorsReady(agentId);
     final bool isCurrent = _isCurrentSendTarget(agentId, sessionId, viewId);
+    // 回包里拿到的受理凭据（message_id）：成功返回它，失败返回 null。
+    String acceptedMessageId = '';
 
     List<Map<String, dynamic>> attachments = const <Map<String, dynamic>>[];
     if (filePaths.isNotEmpty) {
@@ -2354,9 +2408,9 @@ class _MessagePanelState extends State<MessagePanel> {
         );
       } catch (error) {
         _showSnackBar('附件上传失败，消息未发送：${_errorText(error)}');
-        return false;
+        return null;
       }
-      if (!mounted) return false;
+      if (!mounted) return null;
     }
 
     // 看临时员工视角时，这条消息发给**它**（用户 2026-10-04：向其发消息）：
@@ -2400,6 +2454,8 @@ class _MessagePanelState extends State<MessagePanel> {
         sessionId: sessionId,
         attachments: attachments,
       );
+      // 受理凭据（2026-11-29）：插入点回执靠它把等待槽里那条对上。
+      acceptedMessageId = (ack['message_id'] as String? ?? '').trim();
       // 新建会话：回包会带真正的 session_id（与本地默认的 session_default 不同）。
       // 不切过去的话，历史与后续帧都还按旧会话过滤，看起来像"消息没落库"。
       // 只在**仍停在这个目标**时切：等待槽里的消息可能在用户切走之后才发出去。
@@ -2417,9 +2473,9 @@ class _MessagePanelState extends State<MessagePanel> {
         setState(_clearWindow);
         unawaited(_loadHistory());
       }
-      return false;
+      return null;
     }
-    return true;
+    return acceptedMessageId;
   }
 
   /// 这条消息的收件目标是否就是当前面板正在看的目标。
@@ -2478,6 +2534,9 @@ class _MessagePanelState extends State<MessagePanel> {
         pending.sessionId == windowSessionId;
     final Set<String> blocked = <String>{};
     for (final PendingSend pending in _pendingSends) {
+      // 已受理（2026-11-29 起默认如此）：它**已经发出去了**，只在等插入点回执
+      // （`inserted_message_ids`）把它从槽里收掉——**不能**再发一次。
+      if (pending.accepted) continue;
       if (blocked.contains(pending.targetKey)) continue;
       if (!inWindow(pending) && _pendingTargetBlocked(pending)) {
         blocked.add(pending.targetKey);
@@ -2504,9 +2563,9 @@ class _MessagePanelState extends State<MessagePanel> {
     setState(() {
       _pendingSends.remove(next);
     });
-    bool sent = false;
+    String? accepted;
     try {
-      sent = await _sendNow(
+      accepted = await _sendNow(
         agentId: next.agentId,
         workspaceId: next.workspaceId,
         sessionId: next.sessionId,
@@ -2516,13 +2575,22 @@ class _MessagePanelState extends State<MessagePanel> {
       );
     } catch (_) {
       // 意外异常按"没发出去"处理：条目放回等待槽，等下一个时机重试
-      sent = false;
+      accepted = null;
     } finally {
       _drainingPendingSends = false;
     }
-    if (!sent && mounted) {
+    if (!mounted) return;
+    if (accepted == null) {
       setState(() {
         _pendingSends.insert(0, next);
+      });
+      return;
+    }
+    if (accepted.isNotEmpty) {
+      // 已受理：槽里留痕，等插入点回执（`inserted_message_ids`）再收——
+      // 绝不能再发一次（同一条消息在 agent 台账里只该有一个 message_id）。
+      setState(() {
+        _pendingSends.insert(0, next.withMessageId(accepted!));
       });
     }
   }

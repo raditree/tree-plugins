@@ -1049,7 +1049,21 @@ class LlmAgentEngine implements AgentEngine {
               .skip(context.compactedMessageCount)
               .toList(growable: false)
         : context.history;
+    // **一次性投递**：这些消息的正文在历史里已经有了（位置多半在中段），但它们
+    // 还没被当作本轮输入回应过。做法是**从原位置摘出来、末尾统一发**——内容只发
+    // 一次（不重复正文），位置在末尾（模型因此当成"现在要处理的话"）。
+    // 见 `AgentRunContext.promoteMessageIds` 与 known-issues #65。
+    final Set<String> promote = context.promoteMessageIds.isEmpty
+        ? const <String>{}
+        : context.promoteMessageIds.toSet();
+    final List<CoreMessageRef> promoted = <CoreMessageRef>[];
     for (final CoreMessageRef ref in visible) {
+      if (promote.isNotEmpty &&
+          ref.sourceMessageId.isNotEmpty &&
+          promote.contains(ref.sourceMessageId)) {
+        if (!ref.llmHidden) promoted.add(ref);
+        continue;
+      }
       if (ref.isTool) {
         toolBatch.add(ref);
         continue;
@@ -1120,6 +1134,11 @@ class LlmAgentEngine implements AgentEngine {
       pendingText.add(ref);
     }
     await flushRound();
+    // 末尾一次性投递（顺序 = 调用方给的顺序 = 到达顺序）：它们必须是**最后几条**
+    // user 消息，模型才会把它们当成本轮输入而不是旧历史。
+    for (final CoreMessageRef ref in promoted) {
+      await emitUser(ref);
+    }
     _noteTrailingAssistantWithoutReasoning(out);
     return out;
   }

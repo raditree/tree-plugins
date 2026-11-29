@@ -231,7 +231,11 @@ class StationToolRunner implements ToolRunner {
               'Windows 本机由 PowerShell 执行（优先 pwsh，其次 Windows PowerShell，'
               '都没有才回退 cmd）：`ls` / `dir` 是 Get-ChildItem 的别名，'
               '没有 GNU 的 `-la` 这类参数；POSIX 与 SSH 走 sh -c。'
-              '每次调用都要给 purpose：一句话说明这条命令在做什么（给用户看，不写命令本身）。',
+              '每次调用都要给 purpose：一句话说明这条命令在做什么（给用户看，不写命令本身）。'
+              '**预计超过 ~30 秒的命令（构建 / 全量测试 / 装包 / 全量 grep）用 `hook: true` '
+              '或 `timeout_seconds` 转后台**：前台跑一条长命令期间，这一轮**没有插入点**——'
+              '别人发给你的消息、后台任务完成通知都要等它返回才能进来'
+              '（2026-11-29 现场：一条 9 分钟的前台命令把 8 条消息压了半小时）。',
           parameters: <String, dynamic>{
             'type': 'object',
             'properties': <String, dynamic>{
