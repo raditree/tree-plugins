@@ -900,6 +900,27 @@ void main() {
           entry.messageId: entry.status,
       };
       expect(statuses[runningId], InboxStatus.done, reason: '续跑跑完即 done');
+      // 续跑必须补一条 **direct tip**：读历史的是另一个世代，它看到自己上一世那张
+      // 「通道已关闭」会以为出故障、去重试那次重启。
+      final CoreMessage tip = store
+          .messages(agent.id, sessionId)
+          .firstWhere(
+            (CoreMessage m) => m.messageSubtype == 'tip',
+            orElse: () => throw StateError('续跑时必须补一条 direct tip'),
+          );
+      expect(tip.role, 'system');
+      expect(tip.messageType, 'system_message');
+      expect(tip.injectMode, 'direct');
+      expect(tip.content, contains('热重启续跑'));
+      expect(tip.content, contains('不要重试'));
+      expect(
+        hub.frames.where(
+          (Map<String, dynamic> f) =>
+              f['type'] == WsOutboundType.message && f['kind'] == 'tip',
+        ),
+        isNotEmpty,
+        reason: 'tip 也要让界面即时看到（不用等历史重载）',
+      );
       expect(
         hub.frames.where(
           (Map<String, dynamic> f) =>

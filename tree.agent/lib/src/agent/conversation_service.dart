@@ -140,6 +140,22 @@ class _PendingInput {
   final CoreMessageRef ref;
 }
 
+/// 续跑前补进这一轮的 **direct tip**（只补上下文、不唤醒 loop）。
+///
+/// 为什么必须有：续跑后的模型是**另一个世代**，它在历史里会看到自己上一世那张
+/// 「工具执行失败：通道已关闭」的工具卡。没有这句说明，它很容易当成故障去
+/// **重试那次重启**——而重试一次热重启正是最该避免的事（会把刚起来的世代再打下去）。
+///
+/// 口径与工具结果里那段（`hotRestartChannelClosedText`）一致，这里只是给模型的
+/// 一句话版本；用 tip 而不是 notice，是因为它**只补上下文、不唤醒 loop**——这一轮
+/// 正是续跑本身，不需要再被唤醒一次。
+const String hotRestartResumeTip =
+    '[热重启续跑] 上一世这一轮被插件热重启打断（进程退出），这是**预期**行为，不是故障。\n'
+    '- 已完成的工作与工具结果都在这条历史里：接着做，不要重复执行已完成的步骤；\n'
+    '- 历史末尾若有工具调用显示「通道已关闭」，那是重启关闭调用通道造成的，'
+    '**不要重试那次重启**；\n'
+    '- 需要确认插件状态时，用对应工具的 action=state 读新一世代的阶段/代际。';
+
 /// 热重启续跑的结果（可读数字，进日志与测试断言）。
 ///
 /// 为什么分开计数：四类恢复的语义完全不同——可续的在途轮次接着跑、不可续的只能收尾、
@@ -603,6 +619,30 @@ class ConversationService {
                 : _ResumeVerdict.unknown;
             if (verdict == _ResumeVerdict.continueRun &&
                 interruptedEnvelope != null) {
+              // 补一条 **direct tip** 再续跑：读历史的是另一个世代，它看到上一世那
+              // 张「通道已关闭」会以为出故障、去重试那次重启。tip 只补上下文、
+              // 不唤醒 loop（这一轮正是续跑本身），引擎按 system 消息带给模型。
+              final CoreMessage tip = CoreMessage(
+                id: CoreIds.message(),
+                agentId: agent.id,
+                sessionId: session.sessionId,
+                role: 'system',
+                content: hotRestartResumeTip,
+                timestamp: DateTime.now().millisecondsSinceEpoch,
+                messageType: 'system_message',
+                messageSubtype: 'tip',
+                injectMode: 'direct',
+              );
+              store.appendMessage(tip);
+              hub.broadcast(<String, dynamic>{
+                'type': WsOutboundType.message,
+                'id': tip.id,
+                'role': 'system',
+                'content': tip.content,
+                'kind': 'tip',
+                'agent_id': agent.id,
+                'session_id': session.sessionId,
+              });
               _enqueueResumed(agent, session, interruptedEnvelope);
               _resumedMessageIds.add(entry.messageId);
               resumed += 1;
