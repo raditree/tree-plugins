@@ -316,6 +316,160 @@ Map<String, dynamic> newSessionCard({required String agentName}) => _card(
   ],
 );
 
+/// 卡片里一条消息（会话卡片的「列表」单元）。
+class CardMessage {
+  const CardMessage({
+    required this.role,
+    required this.text,
+    this.timestamp = 0,
+    this.toolName = '',
+    this.live = false,
+  });
+
+  /// `user` / `agent` / `tool` / `system`（与核心的消息 role 同口径，`tool` 是
+  /// 由工具行归一化出来的展示角色）。
+  final String role;
+  final String text;
+  final int timestamp;
+  final String toolName;
+
+  /// 正在流式输出、还没结束的那一段（渲染时加个光标提示）。
+  final bool live;
+
+  String get label => switch (role) {
+    'user' => '你',
+    'agent' => 'agent',
+    'tool' => '工具',
+    'system' => '系统',
+    _ => role.isEmpty ? '消息' : role,
+  };
+
+  CardMessage copyWith({String? text, bool? live}) => CardMessage(
+    role: role,
+    text: text ?? this.text,
+    timestamp: timestamp,
+    toolName: toolName,
+    live: live ?? this.live,
+  );
+
+  factory CardMessage.fromHistory(SessionHistoryEntry entry) => CardMessage(
+    role: entry.kind == 'tool' ? 'tool' : entry.role,
+    text: entry.kind == 'tool'
+        ? (entry.preview.isNotEmpty ? entry.preview : entry.text)
+        : entry.text,
+    timestamp: entry.timestamp,
+    toolName: entry.toolName,
+  );
+}
+
+/// 会话卡片里每条消息的正文上限（字符）。
+///
+/// 飞书卡片整卡上限 30 KB，10 条 × [kCardMessageLimit] 需留足结构开销：中文
+/// 3 字节/字，400 字 × 10 ≈ 12 KB，安全。超出的部分提示去桌面端看。
+const int kCardMessageLimit = 400;
+
+/// 会话卡片里最多展示几条消息（用户 2026-11-29：每次放最近十条）。
+const int kCardMessages = 10;
+
+/// 会话卡片：**所有推送都收敛到这一张卡**，正文是「最近 10 条消息」的列表。
+///
+/// 为什么不用（也不存在）`list` 组件：飞书卡片 JSON 2.0 的组件清单里没有 list /
+/// list_item（容器只有分栏 / 表单 / 交互容器 / 折叠面板 / 循环容器，且循环容器
+/// 只能用搭建工具）。所以这里用「markdown 条目 + 分割线」拼出列表：每条消息一个
+/// markdown 组件，条间一条 hr —— 观感与列表一致，且能放长文本、能加粗角色与时间。
+Map<String, dynamic> sessionCard({
+  required String title,
+  required String agentName,
+  required List<CardMessage> messages,
+  required String statusLine,
+  String template = 'blue',
+  bool working = false,
+}) {
+  final List<CardMessage> shown = <CardMessage>[];
+  for (final CardMessage message in messages) {
+    if (message.text.trim().isEmpty && !message.live) continue;
+    shown.add(message);
+  }
+  final List<Map<String, dynamic>> elements = <Map<String, dynamic>>[
+    _md('agent：**${agentName.isEmpty ? '（未选择）' : agentName}**'),
+  ];
+  if (shown.isEmpty) {
+    elements.add(_md('（这个会话还没有消息）'));
+  } else {
+    elements.add(<String, dynamic>{'tag': 'hr'});
+    for (int i = 0; i < shown.length; i++) {
+      if (i > 0) elements.add(<String, dynamic>{'tag': 'hr'});
+      elements.add(_md(_renderMessage(shown[i])));
+    }
+  }
+  elements.add(<String, dynamic>{'tag': 'hr'});
+  elements.add(
+    <String, dynamic>{
+      'tag': 'div',
+      'text': <String, dynamic>{
+        'tag': 'plain_text',
+        'content': statusLine,
+        'text_size': 'notation',
+        'text_color': working ? 'blue' : 'grey',
+      },
+    },
+  );
+  // 卡片里的两个入口：切换会话 / 切换 Agent（会话卡本身也就能交互）。
+  elements.add(<String, dynamic>{
+    'tag': 'column_set',
+    'flex_mode': 'bisect',
+    'horizontal_spacing': '8px',
+    'columns': <Map<String, dynamic>>[
+      <String, dynamic>{
+        'tag': 'column',
+        'width': 'auto',
+        'elements': <Map<String, dynamic>>[
+          _actionButton(
+            text: '切换会话',
+            value: <String, dynamic>{'action': CardAction.sessionsOpen},
+          ),
+        ],
+      },
+      <String, dynamic>{
+        'tag': 'column',
+        'width': 'auto',
+        'elements': <Map<String, dynamic>>[
+          _actionButton(
+            text: '切换 Agent',
+            value: <String, dynamic>{'action': CardAction.agentsOpen},
+          ),
+        ],
+      },
+    ],
+  });
+  return _card(title: title, template: template, elements: elements);
+}
+
+/// 一条消息的 markdown：`**角色** · 时间` + 正文（超长截断）。
+String _renderMessage(CardMessage message) {
+  final String when = _clock(message.timestamp);
+  final String head = message.toolName.isEmpty
+      ? '**${message.label}**${when.isEmpty ? '' : ' · $when'}'
+      : '**${message.label}**（${message.toolName}）${when.isEmpty ? '' : ' · $when'}';
+  final String body = _clipBody(message.text);
+  return message.live ? '$head\n$body ▌' : '$head\n$body';
+}
+
+String _clock(int timestamp) {
+  if (timestamp <= 0) return '';
+  final DateTime at = DateTime.fromMillisecondsSinceEpoch(timestamp);
+  String two(int value) => value.toString().padLeft(2, '0');
+  return '${two(at.hour)}:${two(at.minute)}';
+}
+
+String _clipBody(String text) {
+  final String body = text.trim();
+  final List<int> runes = body.runes.toList(growable: false);
+  if (runes.length <= kCardMessageLimit) return body;
+  return '${String.fromCharCodes(runes.take(kCardMessageLimit))}…\n'
+      '（已截断，完整内容在桌面端查看）';
+}
+
 /// 结果卡：把用户刚操作的那张卡换成「做成了什么」。
 ///
 /// 单独一张而不是直接发文本：卡片按钮点完必须**有可见变化**，否则用户不知道

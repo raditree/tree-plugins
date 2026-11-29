@@ -190,6 +190,124 @@ void main() {
       );
     });
   });
+  group('会话卡片（列表 = 最近 10 条消息）', () {
+    test('每条消息一行，带角色与时间；状态行在底部', () {
+      final Map<String, dynamic> card = sessionCard(
+        title: '会话：构建',
+        agentName: '小助手',
+        messages: <CardMessage>[
+          CardMessage(
+            role: 'user',
+            text: '帮我看下构建',
+            timestamp: DateTime(2026, 11, 29, 9, 5).millisecondsSinceEpoch,
+          ),
+          CardMessage(
+            role: 'agent',
+            text: '构建通过',
+            timestamp: DateTime(2026, 11, 29, 9, 6).millisecondsSinceEpoch,
+          ),
+        ],
+        statusLine: '工作结束，共 2 min · 最近一条回复后还没有工具调用 · 本会话现在 idle',
+      );
+      final String text = _allTextOf(card);
+      expect(text, contains('**你** · 09:05'));
+      expect(text, contains('帮我看下构建'));
+      expect(text, contains('**agent** · 09:06'));
+      expect(text, contains('构建通过'));
+      expect(text, contains('工作结束'));
+      expect(text, contains('最近一条回复后还没有工具调用'));
+      expect(card['schema'], '2.0');
+    });
+
+    test('工具行显示工具名', () {
+      final Map<String, dynamic> card = sessionCard(
+        title: '会话',
+        agentName: 'a',
+        messages: const <CardMessage>[
+          CardMessage(role: 'tool', toolName: 'terminal', text: '调用工具：terminal'),
+        ],
+        statusLine: '工作中',
+      );
+      expect(_allTextOf(card), contains('**工具**（terminal）'));
+    });
+
+    test('超过 10 条只保留最近 10 条（由调用方裁剪，这里验证渲染不超限）', () {
+      final List<CardMessage> messages = <CardMessage>[
+        for (int i = 0; i < 10; i++)
+          CardMessage(role: 'agent', text: '第 $i 条', timestamp: 0),
+      ];
+      final Map<String, dynamic> card = sessionCard(
+        title: '会话',
+        agentName: 'a',
+        messages: messages,
+        statusLine: '工作中',
+      );
+      expect(kCardMessages, 10);
+      final String text = _allTextOf(card);
+      expect(text, contains('第 0 条'));
+      expect(text, contains('第 9 条'));
+    });
+
+    test('超长正文被截断并提示去桌面端看', () {
+      final Map<String, dynamic> card = sessionCard(
+        title: '会话',
+        agentName: 'a',
+        messages: <CardMessage>[
+          CardMessage(role: 'agent', text: 'x' * (kCardMessageLimit + 50)),
+        ],
+        statusLine: '工作中',
+      );
+      expect(_allTextOf(card), contains('已截断'));
+    });
+
+    test('没有消息时写明「这个会话还没有消息」，且卡片仍可用', () {
+      final Map<String, dynamic> card = sessionCard(
+        title: '会话',
+        agentName: 'a',
+        messages: const <CardMessage>[],
+        statusLine: '已切换到该会话 · 当前状态：空闲',
+      );
+      expect(_allTextOf(card), contains('这个会话还没有消息'));
+      expect(_allTextOf(card), contains('切换会话'));
+    });
+
+    test('流式中的那一段带光标', () {
+      final Map<String, dynamic> card = sessionCard(
+        title: '会话',
+        agentName: 'a',
+        messages: const <CardMessage>[
+          CardMessage(role: 'agent', text: '正在写', live: true),
+        ],
+        statusLine: '工作中',
+      );
+      expect(_allTextOf(card), contains('▌'));
+    });
+  });
+}
+
+/// 把卡片里的文案（markdown / plain_text）摊平成一段文本。
+String _allTextOf(Map<String, dynamic> card) {
+  final List<String> out = <String>[];
+  void walk(Object? node) {
+    if (node is List) {
+      for (final Object? item in node) {
+        walk(item);
+      }
+      return;
+    }
+    if (node is! Map) return;
+    final String tag = '${node['tag'] ?? ''}';
+    if (tag == 'markdown' || tag == 'plain_text') {
+      final Object? content = node['content'];
+      if (content != null) out.add('$content');
+    }
+    for (final Object? value in node.values) {
+      walk(value);
+    }
+  }
+
+  walk(card);
+  return out.join('\n');
 }
 
 Map<String, dynamic> _asMap(Object? value) =>

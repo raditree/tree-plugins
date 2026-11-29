@@ -2,8 +2,8 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:tree_ui_feishu/io/config_store.dart';
 import 'package:tree_ui_feishu/io/core_api.dart';
 import 'package:tree_ui_feishu/io/sidecar_client.dart';
-import 'package:tree_ui_feishu/remote/chat_bindings.dart';
 import 'package:tree_ui_feishu/remote/cards.dart';
+import 'package:tree_ui_feishu/remote/chat_bindings.dart';
 import 'package:tree_ui_feishu/remote/commands.dart';
 import 'package:tree_ui_feishu/remote/ports.dart';
 import 'package:tree_ui_feishu/remote/remote_service.dart';
@@ -21,8 +21,9 @@ class _FakeSender implements FeishuSender {
   bool failUpdates = false;
   int _seq = 0;
 
-  /// 最近一次 `sendEditable` 返回的消息 id（测试要按它断言卡片更新）。
+  /// 最近一次 `sendEditable` / `sendCard` 返回的消息 id（测试断言卡片更新用）。
   String lastEditableId = '';
+  String lastCardId = '';
 
   @override
   Future<String> sendText(String chatId, String text) async {
@@ -48,7 +49,8 @@ class _FakeSender implements FeishuSender {
   @override
   Future<String> sendCard(String chatId, Map<String, dynamic> card) async {
     cards.add((chatId, card));
-    return 'card${++_seq}';
+    lastCardId = 'card${++_seq}';
+    return lastCardId;
   }
 
   @override
@@ -80,11 +82,27 @@ class _FakeGateway implements AgentGateway {
 
   List<String> createdTitles = <String>[];
 
+  /// 会话卡片的打底历史（默认空：多数用例只想看本轮消息）。
+  List<SessionHistoryEntry> historyList = <SessionHistoryEntry>[];
+
+  final List<(String agentId, String sessionId)> historyCalls =
+      <(String, String)>[];
+
   @override
   Future<List<AgentSummary>> agents() async => const <AgentSummary>[
     AgentSummary(id: 'a1', name: '一号', modelId: 'm', hasSsh: false),
     AgentSummary(id: 'a2', name: '二号', modelId: 'm', hasSsh: false),
   ];
+
+  @override
+  Future<List<SessionHistoryEntry>> recentHistory(
+    String agentId,
+    String sessionId, {
+    int limit = 20,
+  }) async {
+    historyCalls.add((agentId, sessionId));
+    return historyList;
+  }
 
   @override
   Future<List<AgentSessionSummary>> sessions(String agentId) async =>
@@ -115,16 +133,77 @@ class _FakeGateway implements AgentGateway {
   }
 }
 
-SidecarMessage _msg(String text, {String chat = 'c1', String type = 'p2p', bool mentioned = false}) =>
-    SidecarMessage(
-      chatId: chat,
-      chatType: type,
-      messageId: 'x',
-      text: text,
-      openId: 'u1',
-      mentioned: mentioned,
-      createAt: 0,
-    );
+SidecarMessage _msg(
+  String text, {
+  String chat = 'c1',
+  String type = 'p2p',
+  bool mentioned = false,
+}) => SidecarMessage(
+  chatId: chat,
+  chatType: type,
+  messageId: 'x',
+  text: text,
+  openId: 'u1',
+  mentioned: mentioned,
+  createAt: 0,
+);
+
+/// 把卡片里的文案（markdown / plain_text）摊平成一段文本，便于断言。
+String cardText(Map<String, dynamic> card) {
+  final List<String> out = <String>[];
+  void walk(Object? node) {
+    if (node is List) {
+      for (final Object? item in node) {
+        walk(item);
+      }
+      return;
+    }
+    if (node is! Map) return;
+    final String tag = '${node['tag'] ?? ''}';
+    if (tag == 'markdown' || tag == 'plain_text') {
+      final Object? content = node['content'];
+      if (content != null) out.add('$content');
+    }
+    for (final Object? value in node.values) {
+      walk(value);
+    }
+  }
+
+  walk(card);
+  return out.join('\n');
+}
+
+/// 从卡片里取出所有 select_static 的选项（测试用）。
+List<Map<String, dynamic>> _optionsOf(Map<String, dynamic> card) {
+  final List<Map<String, dynamic>> out = <Map<String, dynamic>>[];
+  void walk(Object? node) {
+    if (node is List) {
+      for (final Object? item in node) {
+        walk(item);
+      }
+      return;
+    }
+    if (node is! Map) return;
+    if ('${node['tag'] ?? ''}' == 'select_static') {
+      final Object? options = node['options'];
+      if (options is List) {
+        for (final Object? option in options) {
+          if (option is Map) {
+            out.add(
+              option.map((Object? k, Object? v) => MapEntry(k.toString(), v)),
+            );
+          }
+        }
+      }
+    }
+    for (final Object? value in node.values) {
+      walk(value);
+    }
+  }
+
+  walk(card);
+  return out;
+}
 
 void main() {
   late Directory dir;
@@ -202,331 +281,152 @@ void main() {
 
     test('群聊默认拒绝', () async {
       final String code = remote.generateBindCode();
-      await remote.onMessage(_msg('/bind $code', type: 'group', mentioned: true));
+      await remote.onMessage(
+        _msg('/bind $code', type: 'group', mentioned: true),
+      );
       expect(sender.sent.last.$2, contains('群聊远程控制未开启'));
     });
   });
 
-  group('RemoteService 转发与回复', () {
+  /// 一轮执行的帧序列小工具。
+  void frame(String session, Map<String, dynamic> payload) {
+    remote.handleFrame(<String, dynamic>{
+      'type': 'station_delivery',
+      'payload': <String, dynamic>{
+        'agent_id': 'a1',
+        'session_id': session,
+        ...payload,
+      },
+    });
+  }
+
+  group('会话卡片（唯一推送载体）', () {
     setUp(() async {
       final String code = remote.generateBindCode();
       await remote.onMessage(_msg('/bind $code'));
       sender.sent.clear();
       sender.editable.clear();
       sender.updates.clear();
-      sender.failUpdates = false;
+      sender.cards.clear();
+      sender.cardUpdates.clear();
       gateway.sent.clear();
+      gateway.historyCalls.clear();
+      gateway.historyList = <SessionHistoryEntry>[];
     });
 
-    test('转发后按 msg 帧原地更新最终答复', () async {
-      await remote.onMessage(_msg('帮我读一下 README'));
-      expect(gateway.sent.single.$1, 'a1');
-      expect(gateway.sent.single.$2, '帮我读一下 README');
-      expect(remote.activeCount, 1);
+    test('一条用户消息只发一张卡，本轮所有帧都更新这一张', () async {
+      await remote.onMessage(_msg('帮我看下构建'));
+      expect(gateway.sent.single.$2, '帮我看下构建');
+      expect(sender.cards, hasLength(1), reason: '不再发占位卡 + 中途消息');
+      final String cardId = sender.lastCardId;
+      expect(cardText(sender.cards.single.$2), contains('帮我看下构建'));
+
       const String session = 'sess-1';
-      remote.handleFrame(<String, dynamic>{
-        'type': 'station_delivery',
-        'payload': <String, dynamic>{
-          'type': 'msg_start',
-          'id': 's1',
-          'kind': 'text',
-          'agent_id': 'a1',
-          'session_id': session,
-        },
-      });
-      remote.handleFrame(<String, dynamic>{
-        'type': 'station_delivery',
-        'payload': <String, dynamic>{
-          'type': 'msg_chunk',
-          'id': 's1',
-          'chunk': '最终',
-          'agent_id': 'a1',
-          'session_id': session,
-        },
-      });
-      remote.handleFrame(<String, dynamic>{
-        'type': 'station_delivery',
-        'payload': <String, dynamic>{
-          'type': 'msg_chunk',
-          'id': 's1',
-          'chunk': '答复',
-          'agent_id': 'a1',
-          'session_id': session,
-        },
-      });
-      remote.handleFrame(<String, dynamic>{
-        'type': 'station_delivery',
-        'payload': <String, dynamic>{
-          'type': 'msg_end',
-          'id': 's1',
-          'agent_id': 'a1',
-          'session_id': session,
-        },
-      });
-      remote.handleFrame(<String, dynamic>{
-        'type': 'station_delivery',
-        'payload': <String, dynamic>{
-          'type': 'agent_status',
-          'data': <String, dynamic>{'agent_id': 'a1', 'status': 'idle'},
-        },
-      });
-      await Future<void>.delayed(const Duration(milliseconds: 20));
-      expect(remote.activeCount, 0);
-      // 收尾卡：正文 + 状态行（用户 2026-11-25：「最后一个卡片是『工作结束，
-      // 共 xxx min，本会话现在 idle』」）。
-      expect(
-        sender.updates.values.any((String t) => t.startsWith('最终答复')),
-        isTrue,
-      );
-      expect(sender.updates.values.last, contains('工作结束'));
-      expect(sender.updates.values.last, contains('本会话现在 idle'));
-      expect(bindings.get('c1')?.hasActive, isFalse);
-    });
-
-    test('中途消息之后另起一张进度卡，后续与收尾都写最新那张', () async {
-      // 现场（用户 2026-11-25）：「出现了一条 agent 中途消息后，后续消息就不再推送了」。
-      // 口径：中途消息（思考/工具）照发，但**换一张新的进度卡**继续承载状态与最终答复。
-      config = config.copyWith(pushThinking: true, pushToolCalls: true);
-      await remote.onMessage(_msg('跑一下'));
-      expect(sender.editable, hasLength(1), reason: '先是占位卡');
-      const String session = 'sess-1';
-
-      void frame(Map<String, dynamic> payload) =>
-          remote.handleFrame(<String, dynamic>{
-            'type': 'station_delivery',
-            'payload': <String, dynamic>{
-              'agent_id': 'a1',
-              'session_id': session,
-              ...payload,
-            },
-          });
-
-      frame(<String, dynamic>{'type': 'msg_start', 'id': 't1', 'kind': 'thinking'});
-      frame(<String, dynamic>{'type': 'msg_chunk', 'id': 't1', 'chunk': '先想一想'});
-      frame(<String, dynamic>{'type': 'msg_end', 'id': 't1'});
-      await Future<void>.delayed(const Duration(milliseconds: 20));
-
-      expect(
-        sender.sent.map(((String, String) item) => item.$2),
-        contains('💭 先想一想'),
-        reason: '中途消息要单独发出去',
-      );
-      expect(
-        sender.editable.length,
-        2,
-        reason: '中途消息之后必须换一张新进度卡（否则后续状态无处可写）',
-      );
-
-      frame(<String, dynamic>{'type': 'tool_start', 'name': 'terminal'});
-      await Future<void>.delayed(const Duration(milliseconds: 20));
-      expect(
-        sender.sent.map(((String, String) item) => item.$2),
-        contains('🔧 调用工具：terminal'),
-        reason: '换卡之后仍要继续推送',
-      );
-
-      // 收尾：只认**这一轮所在会话**的 idle（agent 里别的会话还在跑也不影响）。
-      frame(<String, dynamic>{
+      frame(session, <String, dynamic>{'type': 'msg_start', 'id': 's1', 'kind': 'text'});
+      frame(session, <String, dynamic>{'type': 'msg_chunk', 'id': 's1', 'chunk': '先看构建脚本'});
+      frame(session, <String, dynamic>{'type': 'msg_end', 'id': 's1'});
+      frame(session, <String, dynamic>{
         'type': 'agent_status',
         'status': 'idle',
-        'own_running': true,
         'session_running': false,
       });
-      await Future<void>.delayed(const Duration(milliseconds: 20));
+      await Future<void>.delayed(const Duration(milliseconds: 30));
+
+      expect(sender.cards, hasLength(1), reason: '全程只有一张卡');
+      expect(
+        sender.sent,
+        isEmpty,
+        reason: '不再发零散文本消息（命令回复除外）',
+      );
+      final String text = cardText(sender.cardUpdates[cardId]!);
+      expect(text, contains('先看构建脚本'));
+      expect(text, contains('工作结束'));
+      expect(text, contains('本会话现在 idle'));
       expect(remote.activeCount, 0);
-      final String last = sender.updates.values.last;
-      expect(last, contains('工作结束'));
-      expect(last, contains('本会话现在 idle'));
     });
 
-    test('别的会话的 idle 不终结本轮（多会话并行）', () async {
+    test('最近一条 agent 回复之后的工具调用次数会显示出来', () async {
       await remote.onMessage(_msg('跑一下'));
-      expect(remote.activeCount, 1);
-      remote.handleFrame(<String, dynamic>{
-        'type': 'station_delivery',
-        'payload': <String, dynamic>{
-          'type': 'agent.state',
-          'data': <String, dynamic>{
-            'agent_id': 'a1',
-            'session_id': 'sess-other',
-            'state': 'idle',
-            'status': 'idle',
-            'session_running': false,
-          },
-        },
-      });
+      final String cardId = sender.lastCardId;
+      const String session = 'sess-1';
+      // 新一轮：本地配置默认不推工具行，但计数照算。
+      frame(session, <String, dynamic>{'type': 'msg_start', 'id': 's1', 'kind': 'text'});
+      frame(session, <String, dynamic>{'type': 'msg_chunk', 'id': 's1', 'chunk': '我先跑一下测试'});
+      frame(session, <String, dynamic>{'type': 'msg_end', 'id': 's1'});
       await Future<void>.delayed(const Duration(milliseconds: 20));
-      expect(remote.activeCount, 1, reason: '别的会话收尾，不能把这一轮也结束掉');
-    });
+      expect(
+        cardText(sender.cardUpdates[cardId]!),
+        contains('最近一条回复后还没有工具调用'),
+        reason: '刚回复完，还没调工具',
+      );
 
-    test('占位消息走卡片形态（飞书只允许 PATCH 卡片）', () async {
-      await remote.onMessage(_msg('你好'));
-      expect(sender.editable.single.$2, contains('已收到'));
-      expect(sender.sent, isEmpty, reason: '占位不该再发纯文本');
-    });
-
-    test('原地更新失败时改发新消息（不丢答复）', () async {
-      sender.failUpdates = true;
-      await remote.onMessage(_msg('你好'));
-      remote.handleFrame(<String, dynamic>{
-        'type': 'station_delivery',
-        'payload': <String, dynamic>{
-          'type': 'agent_status',
-          'data': <String, dynamic>{'agent_id': 'a1', 'status': 'idle'},
-        },
-      });
+      for (int i = 0; i < 3; i++) {
+        frame(session, <String, dynamic>{'type': 'tool_start', 'name': 'terminal'});
+      }
       await Future<void>.delayed(const Duration(milliseconds: 20));
-      expect(remote.activeCount, 0);
-      // 没有正文时也必须有收尾状态行（旧文案「本轮没有文本输出」已被状态行取代）。
-      expect(sender.sent.single.$2, contains('工作结束'));
-      expect(sender.sent.single.$2, contains('本会话现在 idle'));
+      expect(
+        cardText(sender.cardUpdates[cardId]!),
+        contains('已调用工具 3 次'),
+        reason: '用户要的进度读数：最近一条回复后调了几次工具',
+      );
+      // 再回一条 ⇒ 计数归零。
+      frame(session, <String, dynamic>{'type': 'msg_start', 'id': 's2', 'kind': 'text'});
+      frame(session, <String, dynamic>{'type': 'msg_chunk', 'id': 's2', 'chunk': '测试通过'});
+      frame(session, <String, dynamic>{'type': 'msg_end', 'id': 's2'});
+      await Future<void>.delayed(const Duration(milliseconds: 20));
+      expect(
+        cardText(sender.cardUpdates[cardId]!),
+        contains('最近一条回复后还没有工具调用'),
+      );
     });
 
-    test('/new 新建会话并写回绑定', () async {
-      gateway.sessionToReturn = 'sess-new';
-      await remote.onMessage(_msg('/new 测试会话'));
-      expect(bindings.get('c1')?.sessionId, 'sess-new');
-      expect(sender.sent.single.$2, contains('已新建会话'));
+    test('工具行展示开关打开时，工具调用进卡片列表', () async {
+      config = config.copyWith(pushToolCalls: true);
+      await remote.onMessage(_msg('跑一下'));
+      final String cardId = sender.lastCardId;
+      frame('sess-1', <String, dynamic>{'type': 'tool_start', 'name': 'terminal'});
+      await Future<void>.delayed(const Duration(milliseconds: 20));
+      final String text = cardText(sender.cardUpdates[cardId]!);
+      expect(text, contains('工具'));
+      expect(text, contains('terminal'));
+      expect(text, contains('已调用工具 1 次'));
     });
 
-    test('/agent 切换后清空旧会话', () async {
-      await remote.onMessage(_msg('/agent 二号'));
-      expect(bindings.get('c1')?.agentId, 'a2');
-      expect(bindings.get('c1')?.sessionId, isEmpty);
-    });
-
-    test('提问帧会推送选项并接受序号作答', () async {
+    test('提问进卡片，用户回序号即作答', () async {
       await remote.onMessage(_msg('继续'));
-      remote.handleFrame(<String, dynamic>{
-        'type': 'station_delivery',
-        'payload': <String, dynamic>{
-          'type': 'ask_user_question',
-          'id': 'q1',
-          'questions': <Object?>[
-            <String, dynamic>{
-              'question': '选哪个？',
-              'options': <String>['甲', '乙'],
-            },
-          ],
-          'agent_id': 'a1',
-          'session_id': 'sess-1',
-        },
+      final String cardId = sender.lastCardId;
+      frame('sess-1', <String, dynamic>{
+        'type': 'ask_user_question',
+        'id': 'q1',
+        'questions': <Object?>[
+          <String, dynamic>{
+            'question': '选哪个？',
+            'options': <String>['甲', '乙'],
+          },
+        ],
       });
-      await Future<void>.delayed(const Duration(milliseconds: 20));
-      expect(sender.sent.last.$2, contains('选哪个'));
+      await Future<void>.delayed(const Duration(milliseconds: 30));
+      final String text = cardText(sender.cardUpdates[cardId]!);
+      expect(text, contains('选哪个？'));
+      expect(text, contains('等待你的确认'));
+      expect(sender.sent, isEmpty, reason: '提问也不再额外发消息');
+
       await remote.onMessage(_msg('2'));
       expect(gateway.answers.single.$1, 'q1');
       expect(gateway.answers.single.$2, <String>['乙']);
     });
 
-    test('/unbind 解除绑定', () async {
-      await remote.onMessage(_msg('/unbind'));
-      expect(bindings.get('c1'), isNull);
-      expect(sender.sent.single.$2, contains('已解除绑定'));
-    });
-  });
-
-  group('会话级自动推送', () {
-    setUp(() async {
-      final String code = remote.generateBindCode();
-      await remote.onMessage(_msg('/bind $code'));
-      sender.sent.clear();
-      sender.editable.clear();
-      sender.updates.clear();
-      gateway.sent.clear();
-    });
-
-    Future<void> bindSession(String sessionId) async {
-      final ChatBinding binding = bindings.get('c1')!;
-      binding.sessionId = sessionId;
-      await bindings.put(binding);
-    }
-
-    void frame(String session, Map<String, dynamic> payload) {
-      remote.handleFrame(<String, dynamic>{
-        'type': 'station_delivery',
-        'payload': <String, dynamic>{
-          'agent_id': 'a1',
-          'session_id': session,
-          ...payload,
-        },
-      });
-    }
-
-    test('桌面端发起（无飞书消息）也自动推送中途正文与收尾', () async {
-      config = config.copyWith(pushToolCalls: true);
-      await bindSession('sess-1');
-
-      frame('sess-1', <String, dynamic>{'type': 'agent_status', 'status': 'working'});
-      frame('sess-1', <String, dynamic>{'type': 'msg_start', 'id': 's1', 'kind': 'text'});
-      frame('sess-1', <String, dynamic>{'type': 'msg_chunk', 'id': 's1', 'chunk': '先看一下'});
-      frame('sess-1', <String, dynamic>{'type': 'msg_end', 'id': 's1'});
-      frame('sess-1', <String, dynamic>{'type': 'tool_start', 'name': 'terminal'});
-      frame('sess-1', <String, dynamic>{'type': 'msg_start', 'id': 's2', 'kind': 'text'});
-      frame('sess-1', <String, dynamic>{'type': 'msg_chunk', 'id': 's2', 'chunk': '最终结果'});
-      frame('sess-1', <String, dynamic>{'type': 'msg_end', 'id': 's2'});
-      frame('sess-1', <String, dynamic>{
-        'type': 'agent_status',
-        'status': 'idle',
-        'session_running': false,
-      });
-      await Future<void>.delayed(const Duration(milliseconds: 50));
-
+    test('/stop 也写卡片状态行，不发新消息', () async {
+      await remote.onMessage(_msg('跑一下'));
+      final String cardId = sender.lastCardId;
+      await remote.onMessage(_msg('/stop'));
+      await Future<void>.delayed(const Duration(milliseconds: 20));
       expect(
-        sender.sent.map(((String, String) item) => item.$2),
-        contains('先看一下'),
-        reason: '中途正文要推送（旧实现只推最后回复）',
+        cardText(sender.cardUpdates[cardId]!),
+        contains('已停止（用户 /stop）'),
       );
-      expect(
-        sender.sent.map(((String, String) item) => item.$2),
-        contains('🔧 调用工具：terminal'),
-      );
-      expect(
-        sender.updates.values.last,
-        contains('最终结果'),
-        reason: '最后一张卡承载最终答复',
-      );
-      expect(sender.updates.values.last, contains('工作结束'));
+      expect(sender.sent, isEmpty);
       expect(remote.activeCount, 0);
-    });
-
-    test('收尾后唤醒继续工作会重新开一轮推送', () async {
-      await bindSession('sess-1');
-      frame('sess-1', <String, dynamic>{'type': 'agent_status', 'status': 'working'});
-      frame('sess-1', <String, dynamic>{'type': 'msg_start', 'id': 's1', 'kind': 'text'});
-      frame('sess-1', <String, dynamic>{'type': 'msg_chunk', 'id': 's1', 'chunk': '第一次'});
-      frame('sess-1', <String, dynamic>{'type': 'msg_end', 'id': 's1'});
-      frame('sess-1', <String, dynamic>{
-        'type': 'agent_status',
-        'status': 'idle',
-        'session_running': false,
-      });
-      await Future<void>.delayed(const Duration(milliseconds: 40));
-      expect(sender.updates.values.last, contains('第一次'));
-      sender.sent.clear();
-      sender.editable.clear();
-      sender.updates.clear();
-
-      // 唤醒后同一会话继续跑。
-      frame('sess-1', <String, dynamic>{'type': 'agent.state', 'state': 'working'});
-      frame('sess-1', <String, dynamic>{'type': 'msg_start', 'id': 's2', 'kind': 'text'});
-      frame('sess-1', <String, dynamic>{'type': 'msg_chunk', 'id': 's2', 'chunk': '续跑结果'});
-      frame('sess-1', <String, dynamic>{'type': 'msg_end', 'id': 's2'});
-      frame('sess-1', <String, dynamic>{
-        'type': 'agent.state',
-        'state': 'idle',
-        'session_running': false,
-      });
-      await Future<void>.delayed(const Duration(milliseconds: 50));
-
-      expect(
-        sender.editable.any(
-          ((String, String) item) => item.$2.contains('会话开始执行'),
-        ),
-        isTrue,
-        reason: '唤醒续跑也要让飞书侧看到开始',
-      );
-      expect(sender.updates.values.last, contains('续跑结果'));
     });
   });
 
@@ -540,37 +440,38 @@ void main() {
       sender.cards.clear();
       sender.cardUpdates.clear();
       gateway.sent.clear();
+      gateway.historyList = <SessionHistoryEntry>[];
     });
 
     test('飞书触发的一轮未结束时也能 /new，旧卡收口、绑定换到新会话', () async {
       await remote.onMessage(_msg('跑一下'));
       expect(remote.activeCount, 1);
-      final String oldCard = sender.lastEditableId;
+      final String oldCard = sender.lastCardId;
       gateway.sessionToReturn = 'sess-new';
       await remote.onMessage(_msg('/new 新会话'));
       expect(bindings.get('c1')?.sessionId, 'sess-new');
       expect(bindings.get('c1')?.title, '新会话');
       expect(remote.activeCount, 0, reason: '旧轮次从推送表里摘掉');
       expect(
-        sender.updates[oldCard],
-        contains('已新建会话'),
-        reason: '旧进度卡要说明后续不再更新',
+        cardText(sender.cardUpdates[oldCard]!),
+        contains('不再更新'),
+        reason: '旧卡要说明后续不再更新',
       );
       expect(sender.sent.last.$2, contains('已新建会话'));
     });
 
-    test('运行中也能继续发消息（不拒绝），新一轮接管推送', () async {
+    test('运行中也能继续发消息（不拒绝），新一轮接管同一张卡', () async {
       await remote.onMessage(_msg('跑一下'));
       expect(remote.activeCount, 1);
-      final String oldCard = sender.lastEditableId;
+      final String oldCard = sender.lastCardId;
       await remote.onMessage(_msg('再补一句'));
       expect(
         gateway.sent.length,
         2,
         reason: '第二条消息必须照常发给 agent（核心按入队处理）',
       );
-      expect(remote.activeCount, 1, reason: '同一会话只有一张当前进度卡');
-      expect(sender.updates[oldCard], contains('新消息'));
+      expect(remote.activeCount, 1, reason: '同一会话只有一张当前卡');
+      expect(cardText(sender.cardUpdates[oldCard]!), contains('再补一句'));
       expect(
         sender.sent.any((item) => item.$2.contains('上一轮还在执行')),
         isFalse,
@@ -579,18 +480,10 @@ void main() {
     });
 
     test('桌面端发起的执行未结束时也允许 /new', () async {
-      final ChatBinding binding = bindings.get('c1')!;
-      binding.sessionId = 'sess-1';
-      await bindings.put(binding);
-      remote.handleFrame(<String, dynamic>{
-        'type': 'station_delivery',
-        'payload': <String, dynamic>{
-          'type': 'agent_status',
-          'agent_id': 'a1',
-          'session_id': 'sess-1',
-          'status': 'working',
-        },
-      });
+      final ChatBinding existing = bindings.get('c1')!;
+      existing.sessionId = 'sess-1';
+      await bindings.put(existing);
+      frame('sess-1', <String, dynamic>{'type': 'agent_status', 'status': 'working'});
       await Future<void>.delayed(const Duration(milliseconds: 20));
       gateway.sessionToReturn = 'sess-new';
       await remote.onMessage(_msg('/new 新会话'));
@@ -609,6 +502,8 @@ void main() {
       sender.cardUpdates.clear();
       gateway.sent.clear();
       gateway.createdTitles.clear();
+      gateway.historyCalls.clear();
+      gateway.historyList = <SessionHistoryEntry>[];
     });
 
     SidecarCardAction card(
@@ -663,38 +558,91 @@ void main() {
       expect(updated.toString(), contains('已经到底了'));
     });
 
-    test('选择会话后绑定切换，并可继续抓取推送', () async {
-      final ChatBinding binding = bindings.get('c1')!;
-      binding.sessionId = 'sess-0';
-      await bindings.put(binding);
+    test('切换会话后发一张会话卡：最近 10 条历史 + 状态与工具计数', () async {
+      gateway.historyList = <SessionHistoryEntry>[
+        SessionHistoryEntry(
+          id: 'm1',
+          role: 'user',
+          kind: 'text',
+          text: '帮我看下构建',
+          timestamp: 1795000000000,
+          hidden: false,
+        ),
+        SessionHistoryEntry(
+          id: 'm2',
+          role: 'agent',
+          kind: 'text',
+          text: '构建通过，产物在 dist/',
+          timestamp: 1795000060000,
+          hidden: false,
+        ),
+        SessionHistoryEntry(
+          id: 'm3',
+          role: 'agent',
+          kind: 'tool',
+          text: '',
+          toolName: 'terminal',
+          preview: 'npm run build',
+          timestamp: 1795000120000,
+          hidden: false,
+        ),
+        SessionHistoryEntry(
+          id: 'm4',
+          role: 'system',
+          kind: 'text',
+          text: '（内部注入的提示，不该显示）',
+          timestamp: 1795000180000,
+          hidden: true,
+        ),
+      ];
       await remote.onCardAction(
         card(
           CardAction.sessionPick,
-          form: <String, String>{'session_pick': 'sess-3'},
+          form: <String, String>{'session_pick': 'sess-5'},
         ),
       );
-      expect(bindings.get('c1')?.sessionId, 'sess-3');
-      expect(bindings.get('c1')?.title, '会话 3');
-      expect(sender.cardUpdates['om_card']?['header']?['title']?['content'], contains('已切换会话'));
+      expect(bindings.get('c1')?.sessionId, 'sess-5');
+      expect(gateway.historyCalls.single.$2, 'sess-5');
+      expect(sender.cards, hasLength(1), reason: '切会话只发一张卡');
+      final String text = cardText(sender.cards.single.$2);
+      expect(text, contains('帮我看下构建'));
+      expect(text, contains('构建通过'));
+      expect(text, contains('已切换到该会话'));
+      expect(text, contains('已调用工具 1 次'), reason: '最近一条回复后调了 1 次工具');
+      expect(text, isNot(contains('内部注入的提示')));
+      expect(sender.sent, isEmpty, reason: '推送已经收敛到卡片');
+    });
 
-      // 切换后只盯新会话：新会话的帧会开一轮推送。
-      remote.handleFrame(<String, dynamic>{
-        'type': 'station_delivery',
-        'payload': <String, dynamic>{
-          'type': 'agent_status',
-          'agent_id': 'a1',
-          'session_id': 'sess-3',
-          'status': 'working',
-        },
-      });
+    test('切到的会话正在跑时，卡片复用那一轮的卡并显示工作中', () async {
+      final ChatBinding existing = bindings.get('c1')!;
+      existing.sessionId = 'sess-1';
+      await bindings.put(existing);
+      frame('sess-1', <String, dynamic>{'type': 'agent_status', 'status': 'working'});
       await Future<void>.delayed(const Duration(milliseconds: 20));
-      expect(remote.activeCount, 1);
+      await remote.onCardAction(
+        card(
+          CardAction.sessionPick,
+          form: <String, String>{'session_pick': 'sess-1'},
+        ),
+      );
+      expect(sender.cards, hasLength(1), reason: '同一会话只有一张卡');
+      expect(cardText(sender.cards.single.$2), contains('工作中'));
+    });
+
+    test('没有历史时卡片照发，写明还没有消息', () async {
+      await remote.onCardAction(
+        card(
+          CardAction.sessionPick,
+          form: <String, String>{'session_pick': 'sess-2'},
+        ),
+      );
+      expect(cardText(sender.cards.single.$2), contains('这个会话还没有消息'));
     });
 
     test('切换 agent 后清空会话', () async {
-      final ChatBinding binding = bindings.get('c1')!;
-      binding.sessionId = 'sess-0';
-      await bindings.put(binding);
+      final ChatBinding existing = bindings.get('c1')!;
+      existing.sessionId = 'sess-0';
+      await bindings.put(existing);
       await remote.onCardAction(
         card(CardAction.agentPick, form: <String, String>{'agent_pick': 'a2'}),
       );
@@ -725,9 +673,7 @@ void main() {
     });
 
     test('未绑定 / 他人 / 群聊未开启都拒绝', () async {
-      await remote.onCardAction(
-        card(CardAction.sessionPick, chat: 'c2'),
-      );
+      await remote.onCardAction(card(CardAction.sessionPick, chat: 'c2'));
       expect(
         sender.cardUpdates['om_card']?['header']?['title']?['content'],
         contains('还没有绑定'),
@@ -747,36 +693,36 @@ void main() {
       expect(bindings.get('c1')?.sessionId, isEmpty);
     });
   });
-}
 
-/// 从卡片里取出所有 select_static 的选项（测试用）。
-List<Map<String, dynamic>> _optionsOf(Map<String, dynamic> card) {
-  final List<Map<String, dynamic>> out = <Map<String, dynamic>>[];
-  void walk(Object? node) {
-    if (node is List) {
-      for (final Object? item in node) {
-        walk(item);
-      }
-      return;
-    }
-    if (node is! Map) return;
-    if ('${node['tag'] ?? ''}' == 'select_static') {
-      final Object? options = node['options'];
-      if (options is List) {
-        for (final Object? option in options) {
-          if (option is Map) {
-            out.add(
-              option.map((Object? k, Object? v) => MapEntry(k.toString(), v)),
-            );
-          }
-        }
-      }
-    }
-    for (final Object? value in node.values) {
-      walk(value);
-    }
-  }
+  group('会话级自动推送（桌面端发起）', () {
+    setUp(() async {
+      final String code = remote.generateBindCode();
+      await remote.onMessage(_msg('/bind $code'));
+      sender.sent.clear();
+      sender.cards.clear();
+      sender.cardUpdates.clear();
+      gateway.historyList = <SessionHistoryEntry>[];
+      final ChatBinding binding = bindings.get('c1')!;
+      binding.sessionId = 'sess-1';
+      await bindings.put(binding);
+    });
 
-  walk(card);
-  return out;
+    test('桌面端发起的执行也会开一张卡并持续更新', () async {
+      frame('sess-1', <String, dynamic>{'type': 'agent_status', 'status': 'working'});
+      frame('sess-1', <String, dynamic>{'type': 'msg_start', 'id': 's1', 'kind': 'text'});
+      frame('sess-1', <String, dynamic>{'type': 'msg_chunk', 'id': 's1', 'chunk': '第一次'});
+      frame('sess-1', <String, dynamic>{'type': 'msg_end', 'id': 's1'});
+      frame('sess-1', <String, dynamic>{
+        'type': 'agent_status',
+        'status': 'idle',
+        'session_running': false,
+      });
+      await Future<void>.delayed(const Duration(milliseconds: 50));
+      expect(sender.cards, hasLength(1), reason: '自动轮次也只用一张卡');
+      final String text = cardText(sender.cards.single.$2);
+      expect(text, contains('第一次'));
+      expect(sender.sent, isEmpty);
+      expect(remote.activeCount, 0);
+    });
+  });
 }

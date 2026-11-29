@@ -23,6 +23,13 @@ abstract class AgentGateway {
   /// 某个 agent 的会话列表（核心按 `updated_at` 降序返回）。
   Future<List<AgentSessionSummary>> sessions(String agentId);
 
+  /// 某个会话末尾若干条历史（显示行；切会话后推一条"上次干到哪"用）。
+  Future<List<SessionHistoryEntry>> recentHistory(
+    String agentId,
+    String sessionId, {
+    int limit = 20,
+  });
+
   Future<String> createSession(String agentId, {String title = ''});
 
   Future<String> sendMessage(

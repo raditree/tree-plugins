@@ -20,57 +20,62 @@ const int kFeishuChunkRunes = 6000;
 const Duration kBindCodeTtl = Duration(minutes: 10);
 
 /// 一轮远程执行（一个飞书会话同时只允许一轮）。
+///
+/// 2026-11-29 重构：**所有推送收敛到一张会话卡片**（[sessionCard]），卡里是
+/// 「最近 [kCardMessages] 条消息」的列表。不再有占位卡 / 中途消息 / 换卡 / 收口卡
+/// 这套多消息编排——那套会因为"中途消息把卡占住"而断流，也会在飞书里刷出一串
+/// 零散消息。
 class _Turn {
   _Turn({
     required this.chatId,
     required this.agentId,
     required this.sessionId,
-    required this.placeholderId,
     required this.startedAt,
-  }) : activityMessageId = placeholderId;
+  });
 
   final String chatId;
   final String agentId;
   String sessionId;
 
-  /// 本轮最早那张占位卡（保留 id 供日志/兼容；真正被更新的是 [activityMessageId]）。
-  final String placeholderId;
-
-  /// **当前进度卡**：保活、状态行、最终答复都写这一张。
-  ///
-  /// 每次推一条中途消息（思考 / 工具调用）之后就**换一张新卡**（见
-  /// [_RemoteServiceX.rotateActivity]）：否则中途消息会把那张卡"占住"，后续状态
-  /// 与最终答复无处可写——现场表现正是"出现一条中途消息后，后面就再也不推了"。
-  String activityMessageId;
+  /// 这张会话卡的消息 id（空 = 还没发出去/发送失败，后续只更新内存不推送）。
+  String cardMessageId = '';
 
   final DateTime startedAt;
 
-  /// `msg_start` 给每个段一个 id；这里按 id 累积内容。
-  final Map<String, _Segment> segments = <String, _Segment>{};
+  /// 卡片里展示的最近消息（最旧在前，最多 [kCardMessages] 条）。
+  final List<CardMessage> messages = <CardMessage>[];
 
-  /// 最后一段闭合的正文（飞书最终答复取它）。
-  String finalText = '';
+  /// 正在流式累积的那一段（`msg_start` → `msg_chunk` → `msg_end`）。
+  final StringBuffer live = StringBuffer();
+  String liveKind = '';
+  int liveStartedAt = 0;
 
-  /// 最近一段**已闭合但还没推送**的正文。
-  ///
-  /// 正文段结束时还不知道它是不是本轮最终答复：先留在这里，等下一段正文 / 工具
-  /// 调用 / 提问到来时确认"后面还有活"，才作为中途消息推出去（见 [_flushPendingText]）。
-  /// 本轮直接收尾时它就是最终答复，不额外刷屏。
-  String pendingText = '';
+  /// 上一次 PATCH 卡片的时间（流式节流用）。
+  DateTime? lastCardAt;
 
-  /// 已推过的中途消息条数（诊断用）。
-  int midwayCards = 0;
+  /// 卡片底部的状态行（工作中 / 等待确认 / 已结束…）。
+  String statusLine = '工作中…';
 
   int lastKeepaliveMinute = 0;
   String pendingQuestionId = '';
+
+  /// 最近一条 agent 文本**之后**发生的工具调用次数（用户 2026-11-29：进度读数）。
+  ///
+  /// 与 `messages` 里的工具行数量不是一回事：`pushToolCalls` 关掉时卡里不铺工具行，
+  /// 但"回复完之后又调了几次工具"照样要数——那才是"还在干活"的证据。
+  int toolsSinceLastText = 0;
+
+  /// 追加一条消息（超过上限丢最旧的）。
+  void append(CardMessage message) {
+    messages.add(message);
+    while (messages.length > kCardMessages) {
+      messages.removeAt(0);
+    }
+  }
 }
 
-class _Segment {
-  _Segment(this.kind);
-
-  final String kind;
-  final StringBuffer buffer = StringBuffer();
-}
+/// 卡片更新的最小间隔（流式 chunk 很密，飞书更新接口也有频控）。
+const Duration kCardUpdateInterval = Duration(milliseconds: 1200);
 
 class _PendingQuestion {
   _PendingQuestion({required this.id, required this.options, required this.count});
@@ -127,6 +132,11 @@ class RemoteService extends ChangeNotifier {
   String lastError = '';
 
   final Map<String, _Turn> _turns = <String, _Turn>{};
+
+  /// 每个飞书会话当前那张「会话卡」的消息 id（切会话发的卡 / 上一轮的卡）。
+  ///
+  /// 作用：让「切会话」「新一轮」「收尾」共用同一张卡，而不是每步都新发一条消息。
+  final Map<String, String> _sessionCards = <String, String>{};
   final Map<String, _PendingQuestion> _pendingQuestions =
       <String, _PendingQuestion>{};
   final Map<String, Future<void>> _queues = <String, Future<void>>{};
@@ -176,7 +186,7 @@ class RemoteService extends ChangeNotifier {
 
   /// 本世要交给下一世的视图状态（计划 §5.3）：窗口/壳 + 在途轮次 + 待答提问。
   ///
-  /// **只放视图状态**：轮次的占位 / 进度卡 id、已累积的文本段、保活分钟数。
+  /// **只放视图状态**：会话卡 id、卡里那 10 条消息、状态行、保活分钟数。
   /// 真相（消息、工具结果、轮次状态）仍在核心与 tree.agent 那边。
   Map<String, dynamic> suspendSnapshot() => <String, dynamic>{
     'turns': <Map<String, dynamic>>[
@@ -185,20 +195,18 @@ class RemoteService extends ChangeNotifier {
           'chat_id': turn.chatId,
           'agent_id': turn.agentId,
           'session_id': turn.sessionId,
-          'placeholder_id': turn.placeholderId,
-          'activity_message_id': turn.activityMessageId,
+          'card_message_id': turn.cardMessageId,
           'started_at': turn.startedAt.millisecondsSinceEpoch,
-          'final_text': turn.finalText,
-          'pending_text': turn.pendingText,
-          'midway_cards': turn.midwayCards,
+          'status_line': turn.statusLine,
           'last_keepalive_minute': turn.lastKeepaliveMinute,
           'pending_question_id': turn.pendingQuestionId,
-          'segments': <Map<String, dynamic>>[
-            for (final MapEntry<String, _Segment> entry in turn.segments.entries)
+          'messages': <Map<String, dynamic>>[
+            for (final CardMessage message in turn.messages)
               <String, dynamic>{
-                'id': entry.key,
-                'kind': entry.value.kind,
-                'text': entry.value.buffer.toString(),
+                'role': message.role,
+                'text': message.text,
+                'timestamp': message.timestamp,
+                'tool_name': message.toolName,
               },
           ],
         },
@@ -218,8 +226,8 @@ class RemoteService extends ChangeNotifier {
   /// 从上一世快照恢复（热重启路径；**不**调用 [recoverActiveTurns]）。
   ///
   /// 恢复后仍有 [start] 的保活定时器与 agent 广播：轮次是否真的还在跑，由
-  /// 核心广播（`agent_status` / `msg_*`）说话；只有"核心也说不跑了"才把占位卡
-  /// 收口成中断。这就是热重启与崩溃的区别（计划 §4.7）。
+  /// 核心广播（`agent_status` / `msg_*`）说话；只有"核心也说不跑了"才把卡收口
+  /// 成中断。这就是热重启与崩溃的区别（计划 §4.7）。
   void restoreFromSnapshot(Object? payload) {
     if (payload is! Map) return;
     final Object? turns = payload['turns'];
@@ -235,27 +243,27 @@ class RemoteService extends ChangeNotifier {
           chatId: chatId,
           agentId: '${item['agent_id'] ?? ''}',
           sessionId: '${item['session_id'] ?? ''}',
-          placeholderId: '${item['placeholder_id'] ?? ''}',
           startedAt: DateTime.fromMillisecondsSinceEpoch(
             (item['started_at'] as num?)?.toInt() ?? 0,
           ),
         );
-        turn.activityMessageId = '${item['activity_message_id'] ?? ''}';
-        turn.finalText = '${item['final_text'] ?? ''}';
-        turn.pendingText = '${item['pending_text'] ?? ''}';
-        turn.midwayCards = (item['midway_cards'] as num?)?.toInt() ?? 0;
+        turn.cardMessageId = '${item['card_message_id'] ?? ''}';
+        turn.statusLine = '${item['status_line'] ?? '工作中…'}';
         turn.lastKeepaliveMinute =
             (item['last_keepalive_minute'] as num?)?.toInt() ?? 0;
         turn.pendingQuestionId = '${item['pending_question_id'] ?? ''}';
-        final Object? segments = item['segments'];
-        if (segments is List) {
-          for (final Object? seg in segments) {
-            if (seg is! Map) continue;
-            final String id = '${seg['id'] ?? ''}';
-            if (id.isEmpty) continue;
-            final _Segment segment = _Segment('${seg['kind'] ?? 'text'}');
-            segment.buffer.write('${seg['text'] ?? ''}');
-            turn.segments[id] = segment;
+        final Object? messages = item['messages'];
+        if (messages is List) {
+          for (final Object? row in messages) {
+            if (row is! Map) continue;
+            turn.append(
+              CardMessage(
+                role: '${row['role'] ?? 'agent'}',
+                text: '${row['text'] ?? ''}',
+                timestamp: (row['timestamp'] as num?)?.toInt() ?? 0,
+                toolName: '${row['tool_name'] ?? ''}',
+              ),
+            );
           }
         }
         _turns[chatId] = turn;
@@ -282,14 +290,14 @@ class RemoteService extends ChangeNotifier {
     _notifyTurns();
   }
 
-  /// 插件重启后收尾：内存里的轮次已经丢了，把上次遗留的占位消息改成"已中断"，
+  /// 插件重启后收尾：内存里的轮次已经丢了，把上次遗留的会话卡状态行改成"已中断"，
   /// 否则用户会一直看到「已工作 12 min」却等不到结果。
   Future<void> recoverActiveTurns() async {
     bool changed = false;
     for (final ChatBinding binding in bindings.all) {
       if (!binding.hasActive) continue;
       if (binding.activeMessageId.isNotEmpty) {
-        await _update(
+        await _updateCardLine(
           binding.activeMessageId,
           '（TREE 插件重启，本轮已中断；结果请在桌面端查看）',
         );
@@ -802,14 +810,22 @@ class RemoteService extends ChangeNotifier {
         );
         return;
       }
-      await _detachTurn(
-        action.chatId,
-        '已切换会话，本会话后续进度不再推送到这条卡。',
-      );
+      // 目标会话正好是「正在跑的那一轮」盯的会话：不要 detach，否则同一个会话会
+      // 出现两张卡（detach 收口一张、切会话再发一张）。
+      final bool sameSessionRunning =
+          _turns[action.chatId]?.sessionId == match.id;
+      if (!sameSessionRunning) {
+        await _detachTurn(
+          action.chatId,
+          '已切换会话，本会话后续进度不再推送到这条卡。',
+        );
+      }
       binding.sessionId = match.id;
       binding.title = match.title;
       await bindings.put(binding);
       onBindingsChanged?.call();
+      // 先把「上次干到哪」推过去：切过去就有内容可看，不用等下一轮跑起来。
+      await _pushSessionHistory(action.chatId, binding);
       await _finishCard(
         action,
         title: '已切换会话',
@@ -1050,10 +1066,80 @@ class RemoteService extends ChangeNotifier {
     }
   }
 
+  /// 切到某个会话后立刻发一张**会话卡**：卡里是最近 [kCardMessages] 条消息，
+  /// 状态行带「当前状态 + 最近一条回复后调用工具几次」（用户 2026-11-29）。
+  ///
+  /// 这张卡会被后续这一轮的推送「接着用」（[`_sessionCards`] 记住它），所以切会话
+  /// 不会再多出一张卡；没有历史时也照发（卡里写"这个会话还没有消息"），至少让用户
+  /// 看到"切过去了、当前状态是什么"。
+  Future<void> _pushSessionHistory(String chatId, ChatBinding binding) async {
+    final String agentId = _agentFor(binding);
+    final String sessionId = binding.sessionId;
+    if (agentId.isEmpty || sessionId.isEmpty) return;
+    // 已经有一轮盯的就是这个会话（例如桌面端刚发起、帧先到了）：不另发一张卡，
+    // 就地把它更新出来即可——否则同一个会话会出现两张并行的卡。
+    final _Turn? inFlight = _turns[chatId];
+    if (inFlight != null && inFlight.sessionId == sessionId) {
+      inFlight.statusLine = _workingLine(inFlight);
+      await _updateSessionCard(inFlight, force: true);
+      return;
+    }
+    final bool running = _runningSessions.contains('$agentId|$sessionId');
+    List<SessionHistoryEntry> rows;
+    try {
+      rows = await gateway.recentHistory(
+        agentId,
+        sessionId,
+        limit: kCardMessages,
+      );
+    } catch (error) {
+      lastError = '读取会话历史失败：$error';
+      await _send(chatId, '已切到该会话，但读取最近消息失败：$error');
+      return;
+    }
+    final List<CardMessage> messages = <CardMessage>[];
+    for (final SessionHistoryEntry entry in rows) {
+      if (entry.hidden) continue;
+      if (entry.kind != 'tool' && !entry.hasVisibleText) continue;
+      messages.add(CardMessage.fromHistory(entry));
+    }
+    final int tools = _toolsAfterLastText(messages);
+    final String toolPart = tools <= 0
+        ? '最近一条回复后还没有工具调用'
+        : '最近一条回复后已调用工具 $tools 次';
+    final String title = binding.title.trim().isEmpty
+        ? '会话'
+        : '会话：${_clip(binding.title.trim(), 30)}';
+    final Map<String, dynamic> card = sessionCard(
+      title: title,
+      agentName: await _agentNameOfId(agentId),
+      messages: messages,
+      statusLine:
+          '已切换到该会话 · 当前状态：${running ? '执行中' : '空闲'} · $toolPart',
+      template: running ? 'blue' : 'green',
+      working: running,
+    );
+    try {
+      final String id = await sender.sendCard(chatId, card);
+      if (id.isNotEmpty) _sessionCards[chatId] = id;
+    } catch (error) {
+      lastError = '发送会话卡片失败：$error';
+      debugPrint('[Remote] 发送会话卡片失败：$error');
+      await _send(chatId, '已切到该会话，但发送卡片失败：$error');
+    }
+  }
+
+  /// 按字符截断（不切坏 emoji）。
+  static String _clip(String text, int limit) {
+    final List<int> runes = text.runes.toList(growable: false);
+    if (runes.length <= limit) return text;
+    return '${String.fromCharCodes(runes.take(limit))}…\n（已截断，完整内容在桌面端查看）';
+  }
+
   /// 把某一轮**从推送表里摘掉**并收口它那张卡（会话/agent 切换、新消息接续时用）。
   ///
   /// 与 [_finalize] 的区别：这里**不**认为那一轮结束了——它可能还在 TREE 里跑。
-  /// 只是「不再推送到这个飞书会话」，所以卡片文案要说明去处，而不是写"工作结束"。
+  /// 只是「这张卡不再更新」，所以状态行要说明去向，而不是写"工作结束"。
   Future<void> _detachTurn(String chatId, String reason) async {
     final _Turn? turn = _turns.remove(chatId);
     if (turn == null) return;
@@ -1065,9 +1151,16 @@ class RemoteService extends ChangeNotifier {
       await bindings.put(binding);
       onBindingsChanged?.call();
     }
-    if (turn.activityMessageId.isNotEmpty) {
-      await _update(turn.activityMessageId, reason);
-    }
+    _sealLive(turn);
+    turn.append(
+      CardMessage(
+        role: 'system',
+        text: reason,
+        timestamp: _now().millisecondsSinceEpoch,
+      ),
+    );
+    turn.statusLine = '本卡不再更新（$reason）';
+    await _updateSessionCard(turn, force: true);
   }
 
 
@@ -1085,7 +1178,16 @@ class RemoteService extends ChangeNotifier {
       final _Turn? turn = _turns.remove(chatId);
       _notifyTurns();
       if (turn != null) {
-        await _update(turn.activityMessageId, '已停止（用户 /stop）。');
+        _sealLive(turn);
+        turn.append(
+          CardMessage(
+            role: 'system',
+            text: '已停止（用户 /stop）。',
+            timestamp: _now().millisecondsSinceEpoch,
+          ),
+        );
+        turn.statusLine = '已停止（用户 /stop）· 本会话现在 idle';
+        await _updateSessionCard(turn, force: true);
       } else {
         await _send(chatId, '已发送停止指令。');
       }
@@ -1135,43 +1237,34 @@ class RemoteService extends ChangeNotifier {
       return;
     }
     // **不因为上一轮还在跑就拒绝**（用户 2026-11-29「取消会话锁」）：核心收消息是
-    // 「落库 + 入队」，同一会话的新消息会排在在途轮次之后。旧的一轮不再往这条飞书
-    // 会话推送（它那张进度卡收口），新一轮换成新的卡——所以这里只摘不拦。
+    // 「落库 + 入队」，同一会话的新消息会排在在途轮次之后。旧的一轮不再更新卡片
+    // （状态行收口），新一轮接着用同一张会话卡推。
     if (_turns.containsKey(message.chatId)) {
-      await _detachTurn(
-        message.chatId,
-        '收到你的新消息，这条卡的进度不再更新；后续进度请看下面新的一张。',
-      );
-    }
-    String placeholderId;
-    try {
-      // 占位必须是卡片：飞书只允许 PATCH 卡片消息，文本消息更新会报 230001。
-      placeholderId = await sender.sendEditable(
-        message.chatId,
-        '已收到，正在处理…',
-      );
-    } catch (error) {
-      lastError = '发送占位消息失败：$error';
-      await _send(message.chatId, lastError);
-      return;
-    }
-    if (placeholderId.isEmpty) {
-      await _send(message.chatId, '飞书没有返回消息 id，本轮结果将直接以新消息发出。');
+      await _detachTurn(message.chatId, '收到你的新消息，这条卡不再更新。');
     }
     final _Turn turn = _Turn(
       chatId: message.chatId,
       agentId: agentId,
       sessionId: binding.sessionId,
-      placeholderId: placeholderId,
       startedAt: _now(),
     );
     _turns[message.chatId] = turn;
     _notifyTurns();
-    binding.activeMessageId = placeholderId;
+    // 卡片先用会话历史打底（最近 10 条），再把这条用户消息追加进去。
+    await _seedHistory(turn);
+    turn.append(
+      CardMessage(
+        role: 'user',
+        text: message.text,
+        timestamp: _now().millisecondsSinceEpoch,
+      ),
+    );
+    turn.statusLine = '工作中…';
+    if (binding.agentId.isEmpty) binding.agentId = agentId;
     binding.activeStartedAt = _now().millisecondsSinceEpoch;
     binding.activeStatus = 'working';
-    if (binding.agentId.isEmpty) binding.agentId = agentId;
     await bindings.put(binding);
+    await _sendSessionCard(turn);
 
     try {
       final String actualSession = await gateway.sendMessage(
@@ -1191,15 +1284,23 @@ class RemoteService extends ChangeNotifier {
       _notifyTurns();
       binding.clearActive();
       await bindings.put(binding);
-      await _update(turn.activityMessageId, '转发失败：$error');
+      turn.append(
+        CardMessage(
+          role: 'system',
+          text: '转发失败：$error',
+          timestamp: _now().millisecondsSinceEpoch,
+        ),
+      );
+      turn.statusLine = '转发失败';
+      await _updateSessionCard(turn, force: true);
     }
   }
 
   /// 核心 WS 帧入口（`station_delivery` 里的 payload 是 agent 原帧）。
   ///
-  /// **会话级推送**：绑定会话的活动不再依赖"飞书端先发一条消息"——桌面端发起、
-  /// 或被唤醒后继续跑，只要广播帧属于绑定会话，就自动开一轮推送（含中途正文与
-  /// 收尾状态），见 [_startAutoTurn]。
+  /// **所有推送都写进同一张会话卡**（[sessionCard]）：正文段、工具调用、提问、
+  /// 状态行都变成卡里那条列表的新增项/状态行更新，不再发零散消息。
+  /// 会话级推送不依赖"飞书端先发一条消息"——桌面端发起的执行也会在这里开卡。
   void handleFrame(Map<String, dynamic> frame) {
     if (_disposed) return;
     final Object? payload = frame['type'] == 'station_delivery'
@@ -1223,56 +1324,51 @@ class RemoteService extends ChangeNotifier {
     final _Turn turn = resolved;
     switch (type) {
       case 'msg_start':
-        final String id = '${event['id'] ?? ''}';
-        if (id.isEmpty) return;
-        // 新段开始 ⇒ 上一段正文确认是"中途消息"，先推出去再收集这一段。
-        _flushPendingText(turn);
-        turn.segments[id] = _Segment('${event['kind'] ?? 'text'}');
+        final String kind = '${event['kind'] ?? 'text'}';
+        // 上一段还没收尾（少见：缺 msg_end）就先把它落成一条，再开新段。
+        _sealLive(turn);
+        turn.liveKind = kind;
+        turn.liveStartedAt = _now().millisecondsSinceEpoch;
         return;
       case 'msg_chunk':
-        final String id = '${event['id'] ?? ''}';
-        final _Segment? segment = turn.segments[id];
-        if (segment == null) return;
-        segment.buffer.write('${event['chunk'] ?? ''}');
+        turn.live.write('${event['chunk'] ?? ''}');
+        unawaited(_updateSessionCard(turn));
         return;
       case 'msg_end':
-        final String id = '${event['id'] ?? ''}';
-        final _Segment? segment = turn.segments.remove(id);
-        if (segment == null) return;
-        final String body = segment.buffer.toString().trim();
-        if (segment.kind == 'text') {
-          if (body.isNotEmpty) {
-            // 先缓住：本轮可能还有后续（工具/下一段正文）。下一段开始时再作为
-            // 中途消息补推；若本轮就此收尾，它就是最终答复（不重复发）。
-            turn.pendingText = body;
-            turn.finalText = body;
-          }
-        } else if (segment.kind == 'thinking' &&
-            body.isNotEmpty &&
-            configOf().pushThinking) {
-          unawaited(_enqueue(turn.chatId, () => _pushMidway(turn, '💭 $body')));
-        }
+        _sealLive(turn);
+        unawaited(_updateSessionCard(turn, force: true));
         return;
       case 'tool_start':
-        // 有工具调用 ⇒ 后面的活还没完，上一段正文按中途消息推出去。
-        _flushPendingText(turn);
-        if (!configOf().pushToolCalls) return;
+        // 工具计数与「工具行是否展示」分开：用户要的是进度（调用了几次），
+        // 展示开关只决定要不要在卡里铺开每一行。
+        turn.toolsSinceLastText++;
+        turn.statusLine = _workingLine(turn);
         final String name = _field(event, 'name');
-        if (name.isNotEmpty) {
-          unawaited(
-            _enqueue(turn.chatId, () => _pushMidway(turn, '🔧 调用工具：$name')),
+        if (configOf().pushToolCalls && name.isNotEmpty) {
+          turn.append(
+            CardMessage(
+              role: 'tool',
+              toolName: name,
+              text: '调用工具：$name',
+              timestamp: _now().millisecondsSinceEpoch,
+            ),
           );
         }
+        unawaited(_updateSessionCard(turn, force: true));
         return;
       // `agent_status` 是旧帧名、`agent.state` 是消息机的新帧名：两个都认，且都按
       // **会话**判收尾（多会话并行时，别的会话结束不该终结这一轮）。
       case 'agent_status':
       case 'agent.state':
-        if (!_isTurnSessionIdle(event)) return;
+        if (!_isTurnSessionIdle(event)) {
+          turn.statusLine = _workingLine(turn);
+          unawaited(_updateSessionCard(turn));
+          return;
+        }
         unawaited(_enqueue(chatId, () => _finalize(chatId, turn)));
         return;
       case 'ask_user_question':
-        _flushPendingText(turn);
+        _sealLive(turn);
         unawaited(_enqueue(chatId, () => _onQuestion(chatId, turn, event)));
         return;
       case 'error':
@@ -1301,13 +1397,12 @@ class RemoteService extends ChangeNotifier {
     return false;
   }
 
-  /// 为绑定会话开一轮自动推送：先发一张开始卡，后续中途消息 / 收尾都围绕它。
+  /// 为绑定会话开一轮自动推送：建卡（历史打底）→ 之后所有帧都写这张卡。
   _Turn _startAutoTurn(String chatId, String agentId, String sessionId) {
     final _Turn turn = _Turn(
       chatId: chatId,
       agentId: agentId,
       sessionId: sessionId,
-      placeholderId: '',
       startedAt: _now(),
     );
     _turns[chatId] = turn;
@@ -1316,36 +1411,20 @@ class RemoteService extends ChangeNotifier {
     if (binding != null) {
       if (binding.agentId.isEmpty) binding.agentId = agentId;
       if (binding.sessionId.isEmpty) binding.sessionId = sessionId;
+      binding.activeStartedAt = _now().millisecondsSinceEpoch;
+      binding.activeStatus = 'working';
       unawaited(bindings.put(binding));
     }
-    unawaited(_enqueue(chatId, () => _startAutoCard(turn)));
+    unawaited(_enqueue(chatId, () => _openSessionCard(turn)));
     return turn;
   }
 
-  /// 自动轮次的开始卡（让飞书侧看到"这个会话又开始干活了"）。
-  Future<void> _startAutoCard(_Turn turn) async {
+  /// 自动轮次开卡：历史打底 + 发一张新卡（让飞书侧看到"这个会话又开始干活了"）。
+  Future<void> _openSessionCard(_Turn turn) async {
     if (_turns[turn.chatId] != turn) return;
-    String id;
-    try {
-      id = await sender.sendEditable(
-        turn.chatId,
-        '会话开始执行，进度会继续推送到这里…',
-      );
-    } catch (error) {
-      lastError = '发送进度卡片失败：$error';
-      debugPrint('[Remote] 发送进度卡片失败：$error');
-      return;
-    }
-    if (id.isEmpty || _turns[turn.chatId] != turn) return;
-    turn.activityMessageId = id;
-  }
-
-  /// 把上一段正文作为中途消息推出去（只在确认本轮还有后续时调用）。
-  void _flushPendingText(_Turn turn) {
-    final String body = turn.pendingText.trim();
-    turn.pendingText = '';
-    if (body.isEmpty) return;
-    unawaited(_enqueue(turn.chatId, () => _pushMidway(turn, body)));
+    await _seedHistory(turn);
+    turn.statusLine = _workingLine(turn);
+    await _sendSessionCard(turn);
   }
 
   /// 从广播帧跟踪会话运行态（供会话锁定与 `/status` 使用）。
@@ -1417,45 +1496,217 @@ class RemoteService extends ChangeNotifier {
     return null;
   }
 
-  /// 推一条**中途消息**（思考 / 工具），然后换一张新的进度卡。
+  // ── 会话卡片（所有推送的唯一去处） ───────────────────────────────
+
+  /// 用会话历史给卡片打底：最近 [kCardMessages] 条（工具行归一化成「工具」条目）。
   ///
-  /// 为什么"换卡"：飞书只能 PATCH 卡片，一张卡被中途消息写过后，后续状态与最终答复
-  /// 就没有文案位的观念可用（旧实现甚至只发文本，PATCH 直接 230001 失败）；用户
-  /// 2026-11-25 的口径是「发了中途消息后再推送一个新消息卡片，继续推送状态及后续
-  /// 消息，最后一张卡片是『工作结束，共 xxx min，本会话现在 idle』」。
-  Future<void> _pushMidway(_Turn turn, String text) async {
-    if (_disposed) return;
-    if (_turns[turn.chatId] != turn) return; // 已被 /stop 或新一轮替换
+  /// 同时算出「最近一条 agent 文本之后的工具调用次数」的初值——用户要的进度读数
+  /// 是从**上一条回复**算起，而不是本轮算起（切过去就能看到"回复完之后还在干"）。
+  Future<void> _seedHistory(_Turn turn) async {
+    if (turn.sessionId.isEmpty) return;
+    List<SessionHistoryEntry> rows;
     try {
-      await sender.sendText(turn.chatId, text);
-      turn.midwayCards++;
+      rows = await gateway.recentHistory(
+        turn.agentId,
+        turn.sessionId,
+        limit: kCardMessages,
+      );
     } catch (error) {
-      lastError = '发送中途消息失败：$error';
-      debugPrint('[Remote] 发送中途消息失败：$error');
+      lastError = '读取会话历史失败：$error';
+      debugPrint('[Remote] 读取会话历史失败：$error');
       return;
     }
-    await _rotateActivity(turn);
+    for (final SessionHistoryEntry entry in rows) {
+      if (entry.hidden) continue;
+      if (entry.kind != 'tool' && !entry.hasVisibleText) continue;
+      turn.append(CardMessage.fromHistory(entry));
+    }
+    turn.toolsSinceLastText = _toolsAfterLastText(turn.messages);
   }
 
-  /// 换一张进度卡（中途消息之后 / 提问之后），后续状态与最终答复都写这张。
-  Future<void> _rotateActivity(_Turn turn, {String text = '继续处理中…'}) async {
-    if (_disposed) return;
+  static int _toolsAfterLastText(List<CardMessage> messages) {
+    int count = 0;
+    for (final CardMessage message in messages.reversed) {
+      if (message.role == 'agent') break; // 上一条回复之后才算
+      if (message.role == 'tool') count++;
+    }
+    return count;
+  }
+
+  /// 状态行：工作中 + 已跑多久 + **最近一条回复后的工具调用次数**。
+  String _workingLine(_Turn turn) {
+    final int minutes = _now().difference(turn.startedAt).inMinutes;
+    final String span = minutes < 1 ? '不到 1 min' : '$minutes min';
+    final int tools = turn.toolsSinceLastText;
+    final String toolLine = tools <= 0 ? '还没有工具调用' : '已调用工具 $tools 次';
+    return '工作中 · 已 $span · 最近一条回复后$toolLine';
+  }
+
+  /// 发这张会话卡（新的一轮 / 切会话后打底）。
+  ///
+  /// 如果这个飞书会话已经有一张卡（切会话时发的那张，或上一轮的卡），**接着用它**
+  /// ——「不再发零散消息」也包括「不要每轮再开一张新卡」。
+  Future<void> _sendSessionCard(_Turn turn) async {
     if (_turns[turn.chatId] != turn) return;
+    final String? existing = _sessionCards[turn.chatId];
+    if (existing != null && existing.isNotEmpty) {
+      turn.cardMessageId = existing;
+      await _updateSessionCard(turn, force: true);
+      return;
+    }
+    final String agentName = await _agentNameOfId(turn.agentId);
+    final String title = await _cardTitleOf(turn);
+    final Map<String, dynamic> card = sessionCard(
+      title: title,
+      agentName: agentName,
+      messages: _cardMessages(turn),
+      statusLine: turn.statusLine,
+      working: true,
+    );
     String id;
     try {
-      id = await sender.sendEditable(turn.chatId, text);
+      id = await sender.sendCard(turn.chatId, card);
     } catch (error) {
-      lastError = '发送进度卡片失败：$error';
-      debugPrint('[Remote] 发送进度卡片失败：$error');
+      lastError = '发送会话卡片失败：$error';
+      debugPrint('[Remote] 发送会话卡片失败：$error');
       return;
     }
     if (id.isEmpty) return;
-    turn.activityMessageId = id;
+    turn.cardMessageId = id;
+    turn.lastCardAt = _now();
+    _sessionCards[turn.chatId] = id;
     final ChatBinding? binding = bindings.get(turn.chatId);
-    if (binding != null && binding.hasActive) {
+    if (binding != null && !binding.hasActive) {
       binding.activeMessageId = id;
+      binding.activeStartedAt = turn.startedAt.millisecondsSinceEpoch;
+      binding.activeStatus = 'working';
       await bindings.put(binding);
     }
+  }
+
+  /// 更新卡片（流式节流；[force] 时立刻 PATCH）。
+  ///
+  /// 节流的意义：`msg_chunk` 一秒几十次，飞书更新接口有频控，而且每次都重建卡片
+  /// 既费流量也容易抖动；[kCardUpdateInterval] 已经让人眼觉得是"实时"。
+  Future<void> _updateSessionCard(_Turn turn, {bool force = false}) async {
+    if (_disposed) return;
+    if (turn.cardMessageId.isEmpty) return;
+    final DateTime now = _now();
+    final DateTime? last = turn.lastCardAt;
+    if (!force && last != null && now.difference(last) < kCardUpdateInterval) {
+      return;
+    }
+    turn.lastCardAt = now;
+    // 在跑的这一轮，状态行统一由 [_workingLine] 生成（时长 + 最近一条回复后的
+    // 工具调用次数）；收尾/停止/切会话这些场景会先把 turn 从 `_turns` 里摘掉，
+    // 所以它们设的定制文案不会被这里覆盖。
+    if (_turns[turn.chatId] == turn && turn.pendingQuestionId.isEmpty) {
+      turn.statusLine = _workingLine(turn);
+    }
+    final String agentName = await _agentNameOfId(turn.agentId);
+    final String title = await _cardTitleOf(turn);
+    final Map<String, dynamic> card = sessionCard(
+      title: title,
+      agentName: agentName,
+      messages: _cardMessages(turn),
+      statusLine: turn.statusLine,
+      working: _turns[turn.chatId] == turn,
+    );
+    try {
+      await sender.updateCard(turn.cardMessageId, card);
+    } catch (error) {
+      lastError = '更新会话卡片失败：$error';
+      debugPrint('[Remote] 更新会话卡片失败：$error');
+    }
+  }
+
+  /// 卡片里要展示的消息：已落定的 + 正在流式的那一段（带光标）。
+  List<CardMessage> _cardMessages(_Turn turn) {
+    final List<CardMessage> out = <CardMessage>[
+      ...turn.messages,
+    ];
+    final String live = turn.live.toString().trim();
+    if (live.isNotEmpty) {
+      final String role = turn.liveKind == 'user' ? 'user' : 'agent';
+      out.add(
+        CardMessage(
+          role: role,
+          text: live,
+          timestamp: turn.liveStartedAt,
+          live: true,
+        ),
+      );
+    }
+    if (out.length > kCardMessages) {
+      return out.sublist(out.length - kCardMessages);
+    }
+    return out;
+  }
+
+  /// 一段流式文本收尾：落成一条卡片消息（思考段受 `pushThinking` 开关控制）。
+  void _sealLive(_Turn turn) {
+    final String body = turn.live.toString().trim();
+    final String kind = turn.liveKind;
+    turn.live.clear();
+    turn.liveKind = '';
+    if (body.isEmpty) return;
+    if (kind == 'thinking') {
+      if (!configOf().pushThinking) return;
+      turn.append(
+        CardMessage(
+          role: 'agent',
+          text: '💭 $body',
+          timestamp: turn.liveStartedAt,
+        ),
+      );
+      return;
+    }
+    if (kind == 'text') {
+      // 一条新的回复落地 ⇒ 工具计数归零（进度读数从这条回复之后重新算）。
+      turn.append(
+        CardMessage(role: 'agent', text: body, timestamp: turn.liveStartedAt),
+      );
+      turn.toolsSinceLastText = 0;
+      return;
+    }
+    turn.append(
+      CardMessage(role: 'agent', text: body, timestamp: turn.liveStartedAt),
+    );
+  }
+
+  /// 只知道 message_id 时更新卡片状态行（重启收尾等场景）。
+  Future<void> _updateCardLine(String messageId, String line) async {
+    if (messageId.isEmpty) return;
+    try {
+      await sender.updateCard(
+        messageId,
+        resultCard(title: '本轮已中断', content: line, template: 'orange'),
+      );
+    } catch (error) {
+      debugPrint('[Remote] 更新中断卡片失败：$error');
+    }
+  }
+
+  Future<String> _cardTitleOf(_Turn turn) async {
+    final ChatBinding? binding = bindings.get(turn.chatId);
+    final String title = (binding?.title ?? '').trim();
+    return title.isEmpty ? '会话' : '会话：${_clip(title, 30)}';
+  }
+
+  /// agent 名字缓存（卡片正文里只出现名字，不出现 id）。
+  final Map<String, String> _agentNames = <String, String>{};
+
+  Future<String> _agentNameOfId(String agentId) async {
+    if (agentId.isEmpty) return '';
+    if (_agentNames.containsKey(agentId)) return _agentNames[agentId]!;
+    try {
+      for (final AgentSummary agent in await gateway.agents()) {
+        _agentNames[agent.id] = agent.name;
+      }
+    } catch (error) {
+      debugPrint('[Remote] 读取 agent 名字失败：$error');
+    }
+    return _agentNames[agentId] ?? '';
   }
 
   Future<void> _onQuestion(
@@ -1519,10 +1770,16 @@ class RemoteService extends ChangeNotifier {
       binding.activeStatus = 'waiting';
       await bindings.put(binding);
     }
-    if (turn.activityMessageId.isNotEmpty) {
-      await _update(turn.activityMessageId, '等待你的确认（见下一条消息）。');
-    }
-    await _send(chatId, out.toString());
+    // 提问也进卡片（不再额外发一条长消息）：条目 + 状态行，用户直接回序号/内容。
+    turn.statusLine = '等待你的确认（回复序号或直接输入答案）';
+    turn.append(
+      CardMessage(
+        role: 'system',
+        text: out.toString().trim(),
+        timestamp: _now().millisecondsSinceEpoch,
+      ),
+    );
+    await _updateSessionCard(turn, force: true);
   }
 
   Future<void> _answerPending(
@@ -1559,8 +1816,16 @@ class RemoteService extends ChangeNotifier {
         binding.activeStartedAt = _now().millisecondsSinceEpoch;
         await bindings.put(binding);
       }
-      if (turn != null && turn.activityMessageId.isNotEmpty) {
-        await _update(turn.activityMessageId, '已确认，继续执行…');
+      if (turn != null && turn.cardMessageId.isNotEmpty) {
+        turn.statusLine = _workingLine(turn);
+        turn.append(
+          CardMessage(
+            role: 'system',
+            text: '已回答：${answers.join(' / ')}',
+            timestamp: _now().millisecondsSinceEpoch,
+          ),
+        );
+        await _updateSessionCard(turn, force: true);
       }
     } catch (error) {
       await _send(message.chatId, '提交回答失败：$error');
@@ -1569,6 +1834,7 @@ class RemoteService extends ChangeNotifier {
 
   Future<void> _finalize(String chatId, _Turn turn, {String? error}) async {
     if (_turns[chatId] != turn) return; // 已被 /stop 或新一轮替换
+    _sealLive(turn);
     _turns.remove(chatId);
     _pendingQuestions.remove(chatId);
     if (turn.sessionId.isNotEmpty) {
@@ -1581,53 +1847,26 @@ class RemoteService extends ChangeNotifier {
       await bindings.put(binding);
       onBindingsChanged?.call();
     }
-    // 收尾那一张卡固定带**状态行**（用户 2026-11-25：「最后一个卡片是『工作结束，
-    // 共 xxx min，本会话现在 idle』」）：有正文时正文在上、状态行在下。
+    // 收尾只改**状态行**（用户 2026-11-25：「最后一个卡片是『工作结束，共 xxx min，
+    // 本会话现在 idle』」；2026-11-29：进度读数带上最近一条回复后的工具调用次数）。
     final int minutes = _now().difference(turn.startedAt).inMinutes;
     final String duration = minutes < 1 ? '不到 1 min' : '$minutes min';
-    final String statusLine = '工作结束，共 $duration，本会话现在 idle';
-    final String text;
+    final int tools = turn.toolsSinceLastText;
+    final String toolPart = tools <= 0 ? '最近一条回复后还没有工具调用' : '最近一条回复后已调用工具 $tools 次';
     if (error != null && error.trim().isNotEmpty) {
       lastError = 'agent 执行失败：$error';
-      text = '执行失败：$error\n\n— $statusLine';
+      turn.append(
+        CardMessage(
+          role: 'system',
+          text: '执行失败：${error.trim()}',
+          timestamp: _now().millisecondsSinceEpoch,
+        ),
+      );
+      turn.statusLine = '执行失败 · 共 $duration · $toolPart · 本会话现在 idle';
     } else {
-      // 末段正文缓存在 pendingText（中途从未被下一段确认过）；兼容旧快照的 finalText。
-      final String body = turn.pendingText.trim().isNotEmpty
-          ? turn.pendingText.trim()
-          : turn.finalText.trim();
-      turn.finalText = body;
-      turn.pendingText = '';
-      text = body.isEmpty ? statusLine : '$body\n\n— $statusLine';
+      turn.statusLine = '工作结束，共 $duration · $toolPart · 本会话现在 idle';
     }
-    await _deliver(chatId, turn.activityMessageId, text);
-  }
-
-  /// 把长文本投递到飞书：第一段原地更新占位消息，其余追加新消息。
-  ///
-  /// 原地更新失败（消息被撤回 / 卡片失效 / 权限不足）不能让答复直接丢掉：
-  /// 退化成一条新消息，至少把内容送到用户面前。
-  Future<void> _deliver(String chatId, String messageId, String text) async {
-    final List<String> chunks = splitForFeishu(text, kFeishuChunkRunes);
-    for (int i = 0; i < chunks.length; i++) {
-      final String chunk = chunks[i];
-      final bool first = i == 0;
-      if (first && messageId.isNotEmpty) {
-        try {
-          await sender.updateText(messageId, chunk);
-          continue;
-        } catch (error) {
-          lastError = '原地更新失败，已改发新消息：$error';
-          debugPrint('[Remote] 原地更新失败，已改发新消息：$error');
-        }
-      }
-      try {
-        await sender.sendText(chatId, chunk);
-      } catch (error) {
-        lastError = '发送回复失败：$error';
-        debugPrint('[Remote] 发送回复失败：$error');
-        return;
-      }
-    }
+    await _updateSessionCard(turn, force: true);
   }
 
   // ── 保活 ─────────────────────────────────────────────────────────
@@ -1639,20 +1878,14 @@ class RemoteService extends ChangeNotifier {
     final int interval = config.keepaliveSeconds.clamp(15, 3600);
     for (final _Turn turn in _turns.values.toList(growable: false)) {
       if (turn.pendingQuestionId.isNotEmpty) continue;
-      if (turn.activityMessageId.isEmpty) continue;
+      if (turn.cardMessageId.isEmpty) continue;
       final int elapsed = _now().difference(turn.startedAt).inSeconds;
       if (elapsed < interval) continue;
       final int minutes = elapsed ~/ 60;
       if (minutes <= turn.lastKeepaliveMinute) continue;
       turn.lastKeepaliveMinute = minutes;
-      try {
-        await sender.updateText(
-          turn.activityMessageId,
-          '已工作 ${minutes < 1 ? '不到 1' : minutes} min…',
-        );
-      } catch (error) {
-        debugPrint('[Remote] 保活更新失败：$error');
-      }
+      turn.statusLine = _workingLine(turn);
+      await _updateSessionCard(turn, force: true);
     }
   }
 
@@ -1720,16 +1953,6 @@ class RemoteService extends ChangeNotifier {
     } catch (error) {
       lastError = '发送消息失败：$error';
       debugPrint('[Remote] 发送消息失败：$error');
-    }
-  }
-
-  Future<void> _update(String messageId, String text) async {
-    if (messageId.isEmpty) return;
-    try {
-      await sender.updateText(messageId, text);
-    } catch (error) {
-      lastError = '更新消息失败：$error';
-      debugPrint('[Remote] 更新消息失败：$error');
     }
   }
 

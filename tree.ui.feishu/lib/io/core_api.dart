@@ -168,6 +168,81 @@ class AgentSessionSummary {
     }
     return 0;
   }
+
+  /// [_timeOf] 的公开别名（消息行的 `timestamp` 是 ISO 字符串，会话行是毫秒数，
+  /// 两处解析口径必须一致，所以共用一份）。
+  static int timeOf(Object? value) => _timeOf(value);
+}
+
+/// 一条会话历史（显示行口径）。
+///
+/// 只取「切到某个会话后，一眼看清它上次干到哪」需要的字段：角色、正文、时间。
+/// 数据来自 `GET /api/conversations/{agentId}`（**显示行**，不含工具参数/结果等
+/// 重负载，见 tree.agent 的 `displayRowToJson`）。
+class SessionHistoryEntry {
+  const SessionHistoryEntry({
+    required this.id,
+    required this.role,
+    required this.kind,
+    required this.text,
+    required this.timestamp,
+    required this.hidden,
+    this.toolName = '',
+    this.preview = '',
+  });
+
+  final String id;
+
+  /// `user` / `agent` / `system`（tree.agent 的口径，不是 OpenAI 的 `assistant`）。
+  final String role;
+
+  /// `text` / `tool` / …（工具行不是"消息"，不拿来做状态摘要）。
+  final String kind;
+  final String text;
+
+  /// 毫秒时间戳（0 = 核心没给）。
+  final int timestamp;
+
+  /// `llm_hidden`：只喂模型、不在界面显示的行（注入的提示等），不该被当成状态。
+  final bool hidden;
+
+  /// 工具行的工具名（`kind == 'tool'` 时有值）。
+  final String toolName;
+
+  /// 工具行的一行摘要（核心算好的 `preview`）。
+  final String preview;
+
+  /// 适合作为「上次干到哪」的摘要行：agent 自己说的、纯文本、有内容、可见。
+  bool get isAgentText =>
+      role == 'agent' && kind == 'text' && !hidden && text.trim().isNotEmpty;
+
+  /// 兜底：任何有正文的可见行。
+  bool get hasVisibleText => kind == 'text' && !hidden && text.trim().isNotEmpty;
+
+  static List<SessionHistoryEntry> listFromPage(Map<String, dynamic> body) {
+    final Object? raw = body['messages'];
+    if (raw is! List) return const <SessionHistoryEntry>[];
+    final List<SessionHistoryEntry> out = <SessionHistoryEntry>[];
+    for (final Object? item in raw) {
+      if (item is! Map) continue;
+      final Map<String, dynamic> row = item.map(
+        (Object? k, Object? v) => MapEntry(k.toString(), v),
+      );
+      out.add(
+        SessionHistoryEntry(
+          id: '${row['id'] ?? ''}'.trim(),
+          role: '${row['role'] ?? ''}'.trim(),
+          kind: '${row['kind'] ?? 'text'}'.trim(),
+          text: '${row['content'] ?? ''}',
+          timestamp: AgentSessionSummary.timeOf(row['timestamp']),
+          hidden: row['llm_hidden'] == true,
+          toolName: '${row['tool_name'] ?? ''}'.trim(),
+          preview: '${row['preview'] ?? ''}'.trim(),
+        ),
+      );
+    }
+    return out;
+  }
 }
 
 /// 对核心的 REST 封装（`Authorization: Bearer <一次性 token>`）。
@@ -231,6 +306,25 @@ class CoreApi implements AgentGateway {
       '/api/agents/${Uri.encodeComponent(agentId)}/sessions',
     );
     return AgentSessionSummary.listFromSessions(body);
+  }
+
+  /// 会话末尾若干条历史（显示行）。
+  ///
+  /// `view=main`：排掉临时员工（subagent）的行 —— "这个会话上次干到哪"说的是主
+  /// agent 自己。`limit` 取**末尾**一页，正好是「最近」。
+  @override
+  Future<List<SessionHistoryEntry>> recentHistory(
+    String agentId,
+    String sessionId, {
+    int limit = 20,
+  }) async {
+    final String path =
+        '/api/conversations/${Uri.encodeComponent(agentId)}'
+        '?session_id=${Uri.encodeComponent(sessionId)}'
+        '&limit=$limit'
+        '&view=main';
+    final Map<String, dynamic> body = await _getJson(path);
+    return SessionHistoryEntry.listFromPage(body);
   }
 
   /// 新建会话，返回 `session_id`。
