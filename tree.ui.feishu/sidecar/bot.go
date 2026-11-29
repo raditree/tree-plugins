@@ -56,6 +56,9 @@ func (b *bot) handle(req request) {
 		state, detail, appID := b.state, b.detail, b.appID
 		b.mu.Unlock()
 		out := map[string]any{"state": stateOrIdle(state), "detail": detail}
+		// 卡片帧补丁是否在编译期生效（见 sidecar/sdkpatch/）：没生效的二进制
+		// 根本编译不出来，能跑到这里就是 true；回给插件侧只为观测/排障。
+		out["card_frames"] = larkws.TreeCardFramePatch
 		if appID != "" {
 			out["app_id"] = appID
 		}
@@ -176,7 +179,9 @@ func (b *bot) connect(appID, appSecret string) error {
 	wsCtx, wsCancel := context.WithCancel(context.Background())
 	wsClient := larkws.NewClient(appID, appSecret,
 		larkws.WithEventHandler(handler),
-		larkws.WithLogLevel(larkcore.LogLevelError),
+		// Info：让「卡片回调帧到达」这类关键链路在插件日志里留痕（Debug 会打出
+		// 每条事件的完整 payload，太重；Error 又什么都看不到）。
+		larkws.WithLogLevel(larkcore.LogLevelInfo),
 	)
 
 	b.mu.Lock()

@@ -1,0 +1,199 @@
+// PATCH(tree) —— 这是飞书官方 Go SDK（oapi-sdk-go/v3）`ws/client_message.go` 的
+// 本地补丁副本，构建时用 `go build -overlay` 覆盖模块缓存里的那份（见
+// `<插件>/tool/build_sidecar.dart`），**不要**直接改模块缓存。
+//
+// 为什么要打这个补丁：飞书把「卡片回传交互」回调（`card.action.trigger`）作为
+// `type=card` 的下行帧推送，而 SDK v3.13.0 / v3.14.0 的 ws 客户端只放行
+// `type=event`：
+//
+//	if MessageType(messageType) != MessageTypeEvent || c.eventHandler == nil {
+//		return
+//	}
+//
+// 于是 card 帧被静默丢弃 —— 现场表现正是「卡片发得出去，点按钮毫无反应、服务端
+// 收不到回调」。补丁只做两件事：放行 `type=card`，并导出 [TreeCardFramePatch]
+// 作为编译期哨兵（我们的 sidecar 引用它：补丁没生效时构建会失败，而不是产出
+// 一个点不动卡片的二进制）。
+//
+// 官方 SDK 修好之后删掉本文件与构建脚本里的 overlay 即可。
+package ws
+
+import (
+	"encoding/json"
+	"net/http"
+	"strconv"
+	"time"
+
+	ws "github.com/gorilla/websocket"
+)
+
+// TreeCardFramePatch 是补丁哨兵：sidecar 引用它来证明「card 帧会被放行」。
+const TreeCardFramePatch = "card-frame-v1"
+
+type eventMessage struct {
+	frame       Frame
+	headers     Headers
+	messageType string
+	messageID   string
+	traceID     string
+	payload     []byte
+	startedAt   int64
+}
+
+// startMessageTask atomically admits one SDK-owned message task. Once a stop
+// wins, the same run cannot add more tracked work.
+func (c *Client) startMessageTask(run *clientRun, msg []byte) bool {
+	if run.ctx.Err() != nil {
+		return false
+	}
+	c.stateMu.Lock()
+	defer c.stateMu.Unlock()
+	if run.stopReason != runStopNone {
+		return false
+	}
+	run.wg.Add(1)
+	go c.handleMessageTask(run, msg)
+	return true
+}
+
+func (c *Client) handleMessageTask(run *clientRun, msg []byte) {
+	defer run.wg.Done()
+	defer func() {
+		if recover() != nil {
+			c.logger.Error(run.ctx, c.fmtLog("websocket message handler panicked")...)
+		}
+	}()
+
+	var frame Frame
+	if err := frame.Unmarshal(msg); err != nil {
+		c.logger.Error(run.ctx, c.fmtLog("websocket message decode failed")...)
+		return
+	}
+
+	switch FrameType(frame.Method) {
+	case FrameTypeControl:
+		c.handleControlFrame(run, frame)
+	case FrameTypeData:
+		c.handleDataFrame(run, frame)
+	default:
+	}
+}
+
+func (c *Client) handleDataFrame(run *clientRun, frame Frame) {
+	hs := Headers(frame.Headers)
+	sum := hs.GetInt(HeaderSum)
+	seq := hs.GetInt(HeaderSeq)
+	msgID := hs.GetString(HeaderMessageID)
+	traceID := hs.GetString(HeaderTraceID)
+	messageType := hs.GetString(HeaderType)
+
+	payload := frame.Payload
+	if sum > 1 {
+		payload = c.combine(msgID, sum, seq, payload)
+		if payload == nil {
+			return
+		}
+	}
+
+	c.logger.Debug(run.ctx, c.fmtLog("receive message, message_type: %s, message_id: %s, trace_id: %s, payload: %s",
+		messageType, msgID, traceID, payload))
+	// PATCH(tree)：除 `type=event` 外也放行 `type=card`（卡片回传交互）。
+	// dispatcher.Do 会按 payload 里的 `header.event_type` 找到 OnP2CardActionTrigger，
+	// 并把响应体写回同一帧（writeEventResponse 走 resp.Data）。
+	if c.eventHandler == nil {
+		return
+	}
+	switch MessageType(messageType) {
+	case MessageTypeEvent:
+	case MessageTypeCard:
+		// 关键链路留一行痕：卡片回调到没到、message_id 是哪个，一眼可查。
+		c.logger.Info(run.ctx, c.fmtLog("receive card frame, message_id: %s", msgID)...)
+	default:
+		return
+	}
+
+	startedAt := time.Now().UnixNano() / int64(time.Millisecond) // 兼容 go < 1.17
+	handler := c.eventHandler
+	event := eventMessage{
+		frame:       frame,
+		headers:     hs,
+		messageType: messageType,
+		messageID:   msgID,
+		traceID:     traceID,
+		payload:     payload,
+		startedAt:   startedAt,
+	}
+	response, err := handler.Do(run.ctx, event.payload)
+	c.writeEventResponse(run, event, response, err)
+}
+
+func (c *Client) writeEventResponse(
+	run *clientRun,
+	event eventMessage,
+	response interface{},
+	handlerErr error,
+) {
+	endedAt := time.Now().UnixNano() / int64(time.Millisecond)
+	event.headers.Add(HeaderBizRt, strconv.FormatInt(endedAt-event.startedAt, 10))
+
+	resp := NewResponseByCode(http.StatusOK)
+	if handlerErr != nil {
+		c.logger.Error(run.ctx, c.fmtLog("handle message failed, message_type: %s, message_id: %s, trace_id: %s, err: %v",
+			event.messageType, event.messageID, event.traceID, handlerErr)...)
+		resp = NewResponseByCode(http.StatusInternalServerError)
+	} else if response != nil {
+		data, err := json.Marshal(response)
+		if err != nil {
+			c.logger.Error(run.ctx, c.fmtLog("handle message failed, message_type: %s, message_id: %s, trace_id: %s, err: %v",
+				event.messageType, event.messageID, event.traceID, err)...)
+			resp = NewResponseByCode(http.StatusInternalServerError)
+		} else {
+			resp.Data = data
+		}
+	}
+
+	payload, err := json.Marshal(resp)
+	if err != nil {
+		c.logger.Error(run.ctx, c.fmtLog("response message encode failed")...)
+		return
+	}
+	event.frame.Payload = payload
+	event.frame.Headers = event.headers
+	message, err := event.frame.Marshal()
+	if err != nil {
+		c.logger.Error(run.ctx, c.fmtLog("response frame encode failed")...)
+		return
+	}
+
+	if err := c.writeMessage(run, ws.BinaryMessage, message); err != nil {
+		c.logger.Error(run.ctx, c.fmtLog("response message failed, type: %s, message_id: %s, trace_id: %s", event.messageType, event.messageID, event.traceID)...)
+	}
+}
+
+func (c *Client) combine(msgID string, sum, seq int, bs []byte) []byte {
+	val := c.cache.Get(msgID)
+	if val == nil {
+		buf := make([][]byte, sum)
+		buf[seq] = bs
+		c.cache.Set(msgID, buf, 5*time.Second)
+		return nil
+	}
+
+	buf := val.([][]byte)
+	buf[seq] = bs
+	capacity := 0
+	for _, v := range buf {
+		if len(v) == 0 {
+			c.cache.Set(msgID, buf, 5*time.Second)
+			return nil
+		}
+		capacity += len(v)
+	}
+
+	payload := make([]byte, 0, capacity)
+	for _, v := range buf {
+		payload = append(payload, v...)
+	}
+
+	return payload
+}

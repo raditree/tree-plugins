@@ -6,3 +6,8 @@ build/
 windows/flutter/ephemeral/
 *.pdb
 .flutter-plugins-dependencies
+
+# sidecar 的 Go 依赖目录：每次 `tool/build_sidecar.dart` 都会重新 `go mod vendor`
+# 并把 `sidecar/sdkpatch/` 的补丁覆盖进去（见该脚本头注释），所以只提补丁、不提
+# vendor（23 MB）。要跑 `go test` 请先执行一次构建脚本生成 vendor。
+sidecar/vendor/
