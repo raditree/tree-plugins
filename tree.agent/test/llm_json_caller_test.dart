@@ -98,4 +98,25 @@ void main() {
     expect(result['json'], <String, dynamic>{'ok': true});
     expect(result['text'], '{"ok":true}');
   });
+
+  test('text 形态回的是纯文本：解析失败但原文照样带回（调用方按 text 自愈）', () async {
+    // 会话标题精修走的就是这条路：它明确要**纯文本标题**（不要 JSON）。解析不出
+    // JSON ⇒ `error` 非空（json_parse），但 `text` 必须原样带回 —— 调用方以前
+    // 先看 `error` 就判失败，于是标题永远停在规则段（现场：70 个会话 0 个
+    // auto_final，日志每轮一条"模型正文不是合法 JSON"）。
+    final _CapturingTransport transport = _CapturingTransport('修复登录崩溃');
+    final Map<String, dynamic> result = await callerOf(transport).call(
+      agentId: 'agt_1',
+      modelId: 'demo',
+      messages: oneUser,
+      responseFormat: 'text',
+    );
+    expect(result['ok'], isNull, reason: 'JSON 口径下这次解析是失败的');
+    expect(result['error_kind'], 'json_parse');
+    expect(
+      result['text'],
+      '修复登录崩溃',
+      reason: '纯文本标题必须原样带回，调用方才能自愈',
+    );
+  });
 }

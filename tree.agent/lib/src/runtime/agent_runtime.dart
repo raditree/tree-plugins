@@ -375,6 +375,13 @@ class AgentRuntime {
   /// 正在精修标题的 `agentId|sessionId`（同一会话不并发两次模型调用）。
   final Set<String> _refiningTitles = <String>{};
 
+  /// 标题精修**连续失败**计数的 `agentId|sessionId`。
+  ///
+  /// 精修在**每一轮收尾**都会被触发（成功才把 `title_source` 改成 `auto_final`），
+  /// 所以模型持续失败时就是每轮白烧一次调用：连续 3 次后放弃该会话。进程内记忆，
+  /// 重启清零（临时性故障不该让会话永久失去精修机会）。
+  final Map<String, int> _titleRefineFailures = <String, int>{};
+
   final Map<String, Future<MemoryPipeline>> _memoryPipelines =
       <String, Future<MemoryPipeline>>{};
 
@@ -1048,6 +1055,7 @@ class AgentRuntime {
   Future<void> _refineAutoTitle(String agentId, String sessionId) async {
     final String key = '$agentId|$sessionId';
     if (!_refiningTitles.add(key)) return;
+    if ((_titleRefineFailures[key] ?? 0) >= 3) return;
     try {
       final DomainSettings domain = settings.domain;
       if (!domain.autoTitle || !domain.autoTitleRefine) return;
@@ -1088,13 +1096,24 @@ class AgentRuntime {
         system: autoTitleSystemPrompt,
         responseFormat: 'text',
       );
-      final String error = '${reply['error'] ?? ''}';
-      if (error.isNotEmpty) {
-        _memoryLog('会话标题精修失败（$agentId|$sessionId）：$error');
+      // 本次请求是 `responseFormat: 'text'`（**不发** `response_format`，为保住对话
+      // 前缀缓存）：端点回的是**纯文本标题**，不是 JSON。而 `LlmJsonCaller` 的成功
+      // 口径是"回包能解析成 JSON"，所以这条路上 `error` 必然非空
+      // （`error_kind: json_parse`），真正的标题由 `text` 原样带回。
+      //
+      // 以前这里先判 `error` ⇒ 每次都判失败、退回规则标题：现场 70 个会话
+      // 0 个 `auto_final`，日志里每轮收尾一条"模型正文不是合法 JSON"。
+      final String title = cleanRefinedTitle('${reply['text'] ?? ''}');
+      if (title.isEmpty) {
+        final String error = '${reply['error'] ?? ''}';
+        _titleRefineFailures[key] = (_titleRefineFailures[key] ?? 0) + 1;
+        _memoryLog(
+          '会话标题精修失败（$agentId|$sessionId）：'
+          '${error.isEmpty ? '模型没有给出可用标题' : error}',
+        );
         return;
       }
-      final String title = cleanRefinedTitle('${reply['text'] ?? ''}');
-      if (title.isEmpty) return;
+      _titleRefineFailures.remove(key);
       _renameSessionTitle(
         agentId,
         sessionId,
@@ -1102,6 +1121,7 @@ class AgentRuntime {
         source: CoreSession.titleSourceAutoFinal,
       );
     } catch (error) {
+      _titleRefineFailures[key] = (_titleRefineFailures[key] ?? 0) + 1;
       _memoryLog('会话标题精修异常（$agentId|$sessionId）：$error');
     } finally {
       _refiningTitles.remove(key);
