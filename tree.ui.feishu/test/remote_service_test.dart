@@ -716,6 +716,30 @@ void main() {
       expect(bindings.get('c1')?.title, '飞书里新建的');
     });
 
+    test('卡片输入框发送：走普通消息路径，不解析 / 命令', () async {
+      await remote.onCardAction(
+        card(
+          CardAction.chatSend,
+          form: <String, String>{'chat_input': '/new 我不是命令'},
+        ),
+      );
+      expect(gateway.sent.single.$2, '/new 我不是命令');
+      expect(
+        gateway.createdTitles,
+        isEmpty,
+        reason: '卡片内发送不解析命令，不能触发 /new',
+      );
+      expect(sender.cards, hasLength(1), reason: '会开一张会话卡承载这一轮');
+    });
+
+    test('卡片输入为空时不发送', () async {
+      await remote.onCardAction(
+        card(CardAction.chatSend, form: <String, String>{'chat_input': '   '}),
+      );
+      expect(gateway.sent, isEmpty);
+      expect(sender.sent.last.$2, contains('空的'));
+    });
+
     test('未绑定 / 他人 / 群聊未开启都拒绝', () async {
       await remote.onCardAction(card(CardAction.sessionPick, chat: 'c2'));
       expect(

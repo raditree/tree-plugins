@@ -25,6 +25,9 @@ class CardAction {
 
   /// 结果卡按钮：重新打开会话选择卡。
   static const String sessionsOpen = 'sessions.open';
+
+  /// 会话卡底部输入框提交（**不解析 `/` 命令**，见 RemoteService）。
+  static const String chatSend = 'chat.send';
 }
 
 /// 会话选择器默认展示的条数（飞书卡片一屏放得下，也不用翻很久）。
@@ -473,6 +476,26 @@ Map<String, dynamic> sessionCard({
           ),
         ],
       },
+    ],
+  });
+  // 输入窗口：卡片里就能接着聊（这条路径**不解析 `/` 命令**，见 RemoteService）。
+  elements.add(<String, dynamic>{
+    'tag': 'form',
+    'name': 'form_send',
+    'direction': 'vertical',
+    'vertical_spacing': '8px',
+    'elements': <Map<String, dynamic>>[
+      <String, dynamic>{
+        'tag': 'input',
+        'name': 'chat_input',
+        'placeholder': _plain('输入消息（从卡片发送时不解析 / 命令）'),
+        'required': true,
+      },
+      _submitButton(
+        name: 'btn_chat_send',
+        text: '发送',
+        value: <String, dynamic>{'action': CardAction.chatSend},
+      ),
     ],
   });
   return _card(title: title, template: template, elements: elements);

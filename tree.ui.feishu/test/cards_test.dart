@@ -337,6 +337,22 @@ void main() {
       expect(_allTextOf(card), contains('切换会话'));
     });
 
+    test('会话卡底部带输入窗口与发送按钮（提交动作 chat.send）', () {
+      final Map<String, dynamic> card = sessionCard(
+        title: '会话',
+        agentName: 'a',
+        messages: const <CardMessage>[
+          CardMessage(role: 'agent', text: '在'),
+        ],
+        statusLine: '工作中',
+      );
+      final String text = card.toString();
+      expect(text, contains('chat_input'));
+      expect(text, contains('btn_chat_send'));
+      expect(text, contains(CardAction.chatSend));
+      expect(text, contains('不解析'));
+    });
+
     test('流式中的那一段带光标', () {
       final Map<String, dynamic> card = sessionCard(
         title: '会话',

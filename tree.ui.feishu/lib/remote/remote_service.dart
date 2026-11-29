@@ -702,6 +702,9 @@ class RemoteService extends ChangeNotifier {
       case CardAction.sessionsOpen:
         await _onOpenSessionPicker(action, binding);
         return;
+      case CardAction.chatSend:
+        await _onCardSend(action, binding);
+        return;
       default:
         await _finishCard(
           action,
@@ -933,6 +936,40 @@ class RemoteService extends ChangeNotifier {
         template: 'red',
       );
     }
+  }
+
+  /// 会话卡底部输入框提交：**不解析 `/` 命令**，原样当普通消息发给 agent。
+  ///
+  /// 为什么要区分两条入口（用户 2026-11-29）：飞书里的 `/xx` 是控制面命令，
+  /// 而卡片内是"接着聊"的输入框——用户在这里敲 `/help`、`/new` 更可能是想**让
+  /// agent 处理这段文字**（比如让它解释一个以 `/` 开头的路径或正则）。所以这条
+  /// 路径绕过 `parseCommand`，直接进转发流程；命令仍然可以像以前那样在会话里
+  /// 直接发文本消息使用。
+  Future<void> _onCardSend(
+    SidecarCardAction action,
+    ChatBinding binding,
+  ) async {
+    final String text = action.form('chat_input');
+    if (text.trim().isEmpty) {
+      await _send(action.chatId, '卡片里的输入是空的，没有发送。');
+      return;
+    }
+    if (_agentFor(binding).isEmpty) {
+      await _send(action.chatId, '还没有选择 agent，发送 /agents 选择。');
+      return;
+    }
+    await _forward(
+      SidecarMessage(
+        chatId: action.chatId,
+        chatType: binding.chatType,
+        messageId: 'card:${action.messageId}',
+        text: text,
+        openId: action.openId,
+        mentioned: true,
+        createAt: _now().millisecondsSinceEpoch,
+      ),
+      binding,
+    );
   }
 
   Future<void> _onOpenAgentPicker(
