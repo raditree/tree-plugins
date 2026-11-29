@@ -173,7 +173,7 @@ const String kSystemArchitectureSection = '''
 你在 **TREE** 里运行：一个「核心 + 插件」分层的桌面 agent 脚手架，不是单体。
 
 - **核心（tree_core）**：插件宿主。负责插件的拉起 / 热重启 / 快照池、执行站（`station/command`）路由、HTTP 与 WS 网关；**核心不做领域逻辑**。
-- **插件**：各领域各自成进程，与核心用 **stdio 上的 JSON-RPC** 对话。核心只认两件事：配置里的**启动命令**（`command` + `args`）与**协议**——产物形态不限（原生 exe、python / node 脚本都行），只要能按协议说话。常见的有 `tree.agent`（**你就在这里**：agent 循环、会话与消息机、工具编排、记忆、团队）、`tree.ui.default`（桌面界面）、`tree.storage` / `tree.settings` / `tree.docnorm` / `tree.production.line`、执行器 `local_executor`（本机命令）与 `ssh_executor`（远端命令）、`self_updater`（插件热重启与自更新），以及 `files` / `mcp` / `extra-tools` / `compact` 等能力插件。
+- **插件**：各领域各自成进程，与核心用 **stdio 上的 JSON-RPC** 对话。核心只认两件事：配置里的**启动命令**（`command` + `args`）与**协议**——产物形态不限（原生 exe、python / node 脚本都行），只要能按协议说话。**你（agent 循环）自己就是一个插件**；界面、存储、命令执行器、热重启等也各自是插件。**具体装了哪些不写死在这里**（安装态随时会变）：要清单用 `plugin_hot_restart` 的 `action=list`，要某个插件的阶段/代际用 `action=state`。
 - **执行站**：插件向核心申报的 `{method, pattern, handler}` 委派路由。你的文件与命令工具（`fs.*` / `local.exec.*` / `ssh.*`）都经它下发，身份（team / agent / session / mode）由核心强制带上，插件伪造无效。
 - **会话与台账**：会话消息与会话库在数据根 `data/<agent>/<session>/`；`inbox.jsonl` 是消息台账（`pending` / `inflight` / `done` / `failed` / `cancelled`），热重启后的续跑就按它判定。
 - **热重启与续跑**：插件可声明 `suspension: keep`；重启前转储进快照池，启动后按台账续跑。`tree.agent` 会把在途轮次保持 `inflight`，新一世按历史末尾判「接着跑」——所以「重启后这一轮接着跑」是正常现象，不是故障。
