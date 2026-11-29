@@ -27,7 +27,7 @@ class MessagesPage extends StatelessWidget {
           SwitchListTile(
             contentPadding: EdgeInsets.zero,
             title: const Text('推送思考过程'),
-            subtitle: const HintText('打开后每段思考结束会单独发一条「💭 …」；通常不建议开。'),
+            subtitle: const HintText('打开后每段思考结束会作为卡片里的一条「💭 …」；通常不建议开。'),
             value: state.config.pushThinking,
             onChanged: (bool value) async {
               await state.update(state.config.copyWith(pushThinking: value));
