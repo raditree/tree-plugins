@@ -1061,23 +1061,14 @@ void main() {
         contains('tree.agent 插件'),
         reason: '点名是 tree.agent 被重启——只说"插件"时模型不知道是哪个',
       );
-      // 送模型那一份必须带 NOTICE 信封（用户 2026-11-29：这句话也要加外壳）。
-      // 落库正文保持干净——去重是按 `content.startsWith(...)` 判的，正文被包脏了
-      // 就会每次热重启都再插一条。
-      expect(tip.content.startsWith('[tree.agent 热重启续跑]'), isTrue);
-      expect(tip.contentForModel, startsWith('<NOTICE>以下消息来自系统'));
-      expect(tip.contentForModel, contains(NoticeEnvelope.notUserCommand));
+      // 系统通道**不套信封**（用户 2026-11-29 复审：System 通道本身就是"这不是用户
+      // 在说话"的结构信号，再包一层只是噪音）：续跑说明 tip 的正文原样进模型。
+      expect(tip.contentForModel, isEmpty);
       expect(
-        tip.contentForModel,
-        contains('<SystemNotice><content>[tree.agent 热重启续跑]'),
-      );
-      final CoreMessageRef tipRef = engine.histories.last.firstWhere(
-        (CoreMessageRef r) => r.content == tip.content,
-      );
-      expect(
-        tipRef.modelText,
-        tip.contentForModel,
-        reason: '模型读到的就是带信封那份（否则"不要重试"这句还是裸的）',
+        engine.histories.last
+            .firstWhere((CoreMessageRef r) => r.content == tip.content)
+            .modelText,
+        tip.content,
       );
       expect(
         hub.frames.where(

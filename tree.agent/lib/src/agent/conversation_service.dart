@@ -664,12 +664,6 @@ class ConversationService {
                   sessionId: session.sessionId,
                   role: 'system',
                   content: hotRestartResumeTip,
-                  // 这条 tip **不走 [_appendInbound]**（它不经消息机投递），所以送模型
-                  // 那一份要在这里自己写：它同样是"不是用户说的、却进了上下文"的话，
-                  // 用户 2026-11-29 明确要求这类也要标出来（见 notice_envelope.dart）。
-                  contentForModel: NoticeEnvelope.systemNotice(
-                    content: hotRestartResumeTip,
-                  ),
                   timestamp: DateTime.now().millisecondsSinceEpoch,
                   messageType: 'system_message',
                   messageSubtype: 'tip',
@@ -1924,6 +1918,11 @@ class ConversationService {
           : null,
     );
 
+    // **一次性投递进上下文**：这一批消息（含上一轮遗留的）在本次请求里被提到末尾
+    // ⇒ 播一条投递成功回执，界面据此把等待槽里的"已受理"收掉。
+    if (promoteAll.isNotEmpty) {
+      _broadcastInserted(agent.id, session.sessionId, promoteAll);
+    }
     try {
       await for (final AgentEvent event in engine.run(
         context,
@@ -2683,17 +2682,15 @@ class ConversationService {
 
   /// 入站消息**送模型那一份**正文：非用户来源套 NOTICE 信封（空串 = 与落库正文相同）。
   ///
-  /// 判据是**来源**，不是内容，也**不看通道**：
+  /// 判据是**来源**，不是内容：
+  /// - `role != user`（`system_message`）：System 通道本身就是"这不是用户在说话"的
+  ///   结构信号，再套一层 XML 只是噪音（用户 2026-11-29 复审：续跑说明 tip 这类
+  ///   系统提示**不该**再包一层，见 round 2 回退）；
   /// - 来源是用户本人：**绝不加**（用户的命令不能被降级成"仅供参考"）；
   /// - 真实 agent / 已知显示名：`<TeammateMessage>`（团队成员转达）；
   /// - 其余（system / plugin_* / 未知 id）：`<SystemNotice>`。
-  ///
-  /// `role=system`（`system_message`/tip）也照样套——用户 2026-11-29 定：只要是
-  /// "不是用户说的却进了上下文"，就得标出来，"System 通道能看出来"不算免责。
-  /// 唯一例外是**不经本函数**的那些消息：热重启续跑的说明 tip 是手搓的
-  /// [CoreMessage]（见 `hotRestartResumeTip` 的落库点），它在构造处自己写
-  /// `contentForModel`。
   String _modelContentOf(MessageEnvelope envelope, String teammateName) {
+    if (envelope.llmRole != 'user') return '';
     final MessageSource source = envelope.source;
     if (source.isUser) return '';
     final String name = teammateName.trim().isNotEmpty
@@ -2845,6 +2842,14 @@ class ConversationService {
       if (item.messageId.isEmpty) continue;
       unawaited(_markInboxDone(inbox, item.messageId));
     }
+    // **投递成功回执**（2026-11-29 定稿）：这些消息真正被放进"这一次请求的上下文"
+    // 了，界面据此把等待槽里那条从"已受理"改成"已投进上下文"（或直接清掉）。
+    // 只在真有 message_id 时播（临时员工的通知没有台账 id）。
+    final List<String> inserted = <String>[
+      for (final _PendingInput item in pending)
+        if (item.messageId.isNotEmpty) item.messageId,
+    ];
+    _broadcastInserted(agentId, sessionId, inserted);
     return AgentInputBatch(
       history: <CoreMessageRef>[
         for (final _PendingInput item in pending) item.ref,
@@ -3169,6 +3174,46 @@ class ConversationService {
         'session_id': sessionId,
         'status': state.wire,
         'insert_point': true,
+        'own_running': isSessionRunning(agentId, sessionId),
+        'session_running': isSessionRunning(agentId, sessionId),
+        'agent_running': isRunning(agentId),
+        'subagent_running': hasSubagentRunning(agentId),
+        'queue_depth': queueDepth(agentId, sessionId),
+      },
+    });
+  }
+
+  /// **投递成功回执**（2026-11-29 定稿）：这几条消息已经被放进"这一次请求的上下文"。
+  ///
+  /// 为什么要有它：界面从 2026-11-29 起**立即投递**（不再等空窗期才发），但等待槽
+  /// 仍然留着那条消息——用户看到的是"已受理、还没进上下文"。这一帧就是那次状态同步：
+  /// 收到之后界面才把等待槽里对应的条目去掉（= 空窗期投递成功）。
+  ///
+  /// 形态是 `agent_status` 的**加法键**（`inserted_message_ids`），不是新帧类型：
+  /// 老界面把它当普通状态帧忽略，不需要版本门禁；本帧**不改**任何状态。
+  ///
+  /// 两个播点：
+  /// - 在途轮次的插入点取件（[_drainPendingInputs]，= 用户的"空窗期投递成功"）；
+  /// - 队列侧一次性投递（[_runTurn] 里 `promoteMessageIds` 进入本次请求时）。
+  void _broadcastInserted(
+    String agentId,
+    String sessionId,
+    List<String> messageIds,
+  ) {
+    if (messageIds.isEmpty) return;
+    final AgentInstance? instance = agentInstances?.existing(agentId);
+    final AgentActivityState state =
+        instance?.stateOfSession(sessionId) ??
+        (isSessionRunning(agentId, sessionId)
+            ? AgentActivityState.working
+            : AgentActivityState.idle);
+    hub.broadcast(<String, dynamic>{
+      'type': WsOutboundType.agentStatus,
+      'data': <String, dynamic>{
+        'agent_id': agentId,
+        'session_id': sessionId,
+        'status': state.wire,
+        'inserted_message_ids': messageIds,
         'own_running': isSessionRunning(agentId, sessionId),
         'session_running': isSessionRunning(agentId, sessionId),
         'agent_running': isRunning(agentId),
