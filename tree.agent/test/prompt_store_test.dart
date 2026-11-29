@@ -20,25 +20,25 @@ void main() {
   });
 
   test('reset：备份自定义提示词并写回默认种子，备份序号递增', () async {
-    await io.writeFile(SystemPromptStore.promptPath, 'my custom prompt');
+    await io.writeFile(SystemPromptStore.promptPathFor('agt'), 'my custom prompt');
     final SystemPromptStore store = SystemPromptStore();
     final PromptResetResult first = await store.reset('agt', io);
     expect(first.restored, isTrue);
-    expect(first.backup, '${SystemPromptStore.promptPath}.bak.1');
+    expect(first.backup, '${SystemPromptStore.promptPathFor('agt')}.bak.1');
     expect((await io.readFile(first.backup)).text, contains('my custom prompt'));
-    final String seeded = (await io.readFile(SystemPromptStore.promptPath)).text;
+    final String seeded = (await io.readFile(SystemPromptStore.promptPathFor('agt'))).text;
     expect(seeded, contains('专业执行者'));
 
     final PromptResetResult second = await store.reset('agt', io);
-    expect(second.backup, '${SystemPromptStore.promptPath}.bak.2');
+    expect(second.backup, '${SystemPromptStore.promptPathFor('agt')}.bak.2');
   });
 
   test('seedIfMissing：只补缺失，不覆盖用户文件', () async {
     final SystemPromptStore store = SystemPromptStore();
-    expect(await store.seedIfMissing(io), isTrue);
-    await io.writeFile(SystemPromptStore.promptPath, 'user version');
-    expect(await store.seedIfMissing(io), isFalse);
-    expect((await io.readFile(SystemPromptStore.promptPath)).text, 'user version');
+    expect(await store.seedIfMissing('agt', io), isTrue);
+    await io.writeFile(SystemPromptStore.promptPathFor('agt'), 'user version');
+    expect(await store.seedIfMissing('agt', io), isFalse);
+    expect((await io.readFile(SystemPromptStore.promptPathFor('agt'))).text, 'user version');
   });
 
   test('refresh/cached：刷新前空串（不注入），刷新后按缓存同步可读', () async {
@@ -51,7 +51,7 @@ void main() {
     expect(seeded, contains('专业执行者'));
     expect(store.cached('agt'), seeded, reason: 'provider 读的是同一份缓存');
     // 用户改写后再次刷新要跟着变
-    await io.writeFile(SystemPromptStore.promptPath, '我的全局约定');
+    await io.writeFile(SystemPromptStore.promptPathFor('agt'), '我的全局约定');
     expect(await store.refresh('agt'), '我的全局约定');
     expect(store.cached('agt'), '我的全局约定');
   });
@@ -68,20 +68,20 @@ void main() {
 
 - 任务开始前先看 Spec 索引并 spec select。
 ''';
-    await io.writeFile(SystemPromptStore.promptPath, legacy);
+    await io.writeFile(SystemPromptStore.promptPathFor('agt'), legacy);
     final SystemPromptStore store = SystemPromptStore(
       ioFor: (String agentId) async => io,
     );
     final String after = await store.refresh('agt');
     expect(after, isNot(contains('spec select')), reason: '旧模板必须换掉');
     expect(after, contains('专业执行者'));
-    expect((await io.readFile('${SystemPromptStore.promptPath}.bak.1')).text,
+    expect((await io.readFile('${SystemPromptStore.promptPathFor('agt')}.bak.1')).text,
         legacy,
         reason: '旧内容要留备份，不静默销毁');
   });
 
   test('refresh：用户自己写的文件不迁移（只认出厂旧模板）', () async {
-    await io.writeFile(SystemPromptStore.promptPath, '我的全局约定：先读需求再动手');
+    await io.writeFile(SystemPromptStore.promptPathFor('agt'), '我的全局约定：先读需求再动手');
     final SystemPromptStore store = SystemPromptStore(
       ioFor: (String agentId) async => io,
     );

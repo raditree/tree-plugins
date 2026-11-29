@@ -57,11 +57,8 @@ void main() {
           },
       workspaceDirOf: (String id) => p.join(temp.path, id),
       // 活动日志走工作空间 IO（与 SSH 模式同一口径）：每个 agent 的私有目录是
-      // `<工作空间>/.tree/<agent_id>/.self/`。
-      ioFor: (String id) async => TestPrivateWorkspaceIO(
-        TestWorkspaceIO(p.join(temp.path, id)),
-        id,
-      ),
+      // `<工作空间>/.tree/<agent_id>/.self/`（**没有** `.self/…` 自动路由，见 private_paths）。
+      ioFor: (String id) async => TestWorkspaceIO(p.join(temp.path, id)),
       startGrace: const Duration(milliseconds: 40),
       pollInterval: const Duration(milliseconds: 10),
     );
@@ -214,7 +211,7 @@ void main() {
           }) => Future<void>.value(),
       workspaceDirOf: (String _) => '',
       ioFor: (String id) async =>
-          TestPrivateWorkspaceIO(TestWorkspaceIO(p.join(temp.path, id)), id),
+          TestWorkspaceIO(p.join(temp.path, id)),
       startGrace: const Duration(milliseconds: 40),
       pollInterval: const Duration(milliseconds: 10),
     );
@@ -243,7 +240,7 @@ void main() {
     // 读日志 API 同样走 IO：远端模式与本地同一个实现
     final Map<String, dynamic> read = await remote.readActivityLog(ready, lines: 10);
     expect(read['log'], contains('[start(成员)]'));
-    expect(read['path'], '.self/activity.log');
+    expect(read['path'], TeamMessageDispatcher.activityLogPathFor(ready));
   });
 
   test('SSH 模式：附件经工作空间 IO 投递（两侧都在远端，走本机中转）', () async {
@@ -266,7 +263,7 @@ void main() {
       // 与 CLI 接线同口径：teamSshConfigFor 非空 ⇒ workspaceDirOf 给空串（远端拿不到本机目录）
       workspaceDirOf: (String _) => '',
       ioFor: (String id) async =>
-          TestPrivateWorkspaceIO(TestWorkspaceIO(p.join(temp.path, id)), id),
+          TestWorkspaceIO(p.join(temp.path, id)),
       startGrace: const Duration(milliseconds: 40),
       pollInterval: const Duration(milliseconds: 10),
     );

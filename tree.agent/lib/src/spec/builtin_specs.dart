@@ -3,7 +3,7 @@
 /// 为什么**内嵌**而不是随包放资源文件：核心进程要 `dart compile exe` 成单文件，
 /// 运行时按相对路径找 `assets/` 在打包后非常脆弱（工作目录、安装位置都可能变）。
 /// 内嵌字符串保证"一定读得到"；首次进入某工作空间时把它们播种到该工作空间的
-/// `.self/spec/`，用户可直接查看。副本由**核心维护**（升级时先备份成 `.bak.<n>`
+/// `.tree/<agent_id>/.self/spec/`，用户可直接查看。副本由**核心维护**（升级时先备份成 `.bak.<n>`
 /// 再刷新，见 `SpecService.seedInto`）；要按工作空间定制请 `spec create` 另存一份。
 ///
 /// **changelog 约定：每条内置模板的 front matter `changelog:` 至多保留最近 3 条**——
@@ -85,7 +85,7 @@ const Map<String, String> kBuiltinSpecs = <String, String>{
 id: general-task
 title: 通用任务（单人串行完成）
 task_type: general
-description: 跨文件跨模块 / 新功能多组件 / 环境依赖变更的多步任务，单人串行完成；检索 Spec 后先侦察代码/环境/历史/约束，再建 todo，必须产出 .self/plan 计划并经用户审核后实施，含测试、回归、中断恢复与闭环验证
+description: 跨文件跨模块 / 新功能多组件 / 环境依赖变更的多步任务，单人串行完成；检索 Spec 后先侦察代码/环境/历史/约束，再建 todo，必须产出 .tree/<agent_id>/.self/plan 计划并经用户审核后实施，含测试、回归、中断恢复与闭环验证
 when:
   - 跨文件、跨模块改动，且单人可收敛
   - 新功能涉及多组件，但无需团队分工
@@ -153,14 +153,14 @@ changelog:
    - **环境侦察**：`terminal` 确认构建命令、测试命令、依赖版本、运行环境（是否有虚拟环境）、git 工作区与当前分支状态。
    - **历史侦察**：用系统提示词里的 Spec 索引找历史 Spec，用 `spec select` 取全文查决策记录；查近期相关提交、历史遗留问题与已知坑。
    - **约束侦察**：明确不可改范围、外部依赖、兼容性要求、对外接口/存储格式约束。
-   - **产出**：侦察笔记写入 `.self/plan/{YYYYMMDD}-{task_slug}/recon.md`，至少含——现状、涉及面（文件/模块/接口清单）、**文档侦察结论（读了哪几份文档、文档给出的关键结论、与代码的偏差）**、依赖与约束、未知项、初始风险、待确认问题；构建命令、测试命令、依赖版本、运行环境、git 工作区与当前分支状态写入 .self/memory.md。
+   - **产出**：侦察笔记写入 `.tree/<agent_id>/.self/plan/{YYYYMMDD}-{task_slug}/recon.md`，至少含——现状、涉及面（文件/模块/接口清单）、**文档侦察结论（读了哪几份文档、文档给出的关键结论、与代码的偏差）**、依赖与约束、未知项、初始风险、待确认问题；构建命令、测试命令、依赖版本、运行环境、git 工作区与当前分支状态写入 .self/memory.md。
    - 侦察发现判型有变（如需分工/架构级影响）→ 立即按边界与异常处理升级 hard。
 
 4. **生成 plan 文件（强制，除非用户明确特殊要求跳过审核）**：
-   - 默认必须产出 `.self/plan/{YYYYMMDD}-{task_slug}/plan.md`，并请求用户审核；未获批准前不得正式实施修改。
+   - 默认必须产出 `.tree/<agent_id>/.self/plan/{YYYYMMDD}-{task_slug}/plan.md`，并请求用户审核；未获批准前不得正式实施修改。
    - 用户明确说"直接做 / 跳过计划 / 无需审核"等特殊要求时，可跳过审核，但仍应在 plan 中记录跳过原因，且不得省略测试与回归。
    - **4.1 生成前：上下文背景识别**
-     - 以 `.self/plan/{YYYYMMDD}-{task_slug}/recon.md` 为主要输入，补读必要文件；
+     - 以 `.tree/<agent_id>/.self/plan/{YYYYMMDD}-{task_slug}/recon.md` 为主要输入，补读必要文件；
      - 明确：目标、范围、不做项、约束、验收标准、未知项、初始风险。
    - **4.2 生成前：任务调研拆解方法论**
      - 基于侦察结论拆解，不凭想象拆；
@@ -172,7 +172,7 @@ changelog:
      - plan 文件必须包含以下章节，缺一不可：
        1. 任务标识与摘要
        2. 目标与范围（含明确不做项）
-       3. 上下文与现状（引用 `.self/plan/{YYYYMMDD}-{task_slug}/recon.md` 要点：相关文件、模块、依赖、约束、git 状态）
+       3. 上下文与现状（引用 `.tree/<agent_id>/.self/plan/{YYYYMMDD}-{task_slug}/recon.md` 要点：相关文件、模块、依赖、约束、git 状态）
        4. 方案与步骤（为何这样改，简述替代方案与否决理由）
        5. 影响面与文件清单（拟改文件、接口/数据/配置变更）
        6. 测试计划（单元、集成、回归、关键路径、手工核对）
@@ -205,8 +205,8 @@ changelog:
 
 - **单人串行，不分工**：general-task 不调用 team/message 派活，不设成员，不做团队验收；发现需要分工协作、多角色并行、需要会议决策 → 立即升级 hard-task。
 - **但「单人串行」不等于不能并行干活**：互不依赖的子项可以现场召**临时员工**（`subagent`）并行推进——它不建队、不进名册、不算"分工"，仍属单人串行的范畴；派活时按文件/目录划清各自的改写范围（它们**共享同一工作空间**），`task` 要写全背景/涉及文件/验收标准（它看不到你的会话历史），只有同一职责范围的延续才复用同一个 `subagent_id`。
-- **先文档后代码，先侦察再规划**：开工先按「文档侦察 → 代码/环境/历史/约束侦察」的顺序完成 Recon 并写入 `.self/plan/{YYYYMMDD}-{task_slug}/recon.md`；禁止无侦察直接拆 todo 或写 plan，也禁止跳过文档一上来就 `grep` 代码。
-- **plan 必产出且先审后做**：用户无特殊要求时，必须先生成 `.self/plan/{YYYYMMDD}-{task_slug}/plan.md` 并经用户审核；未批准不得 edit/write 业务文件。
+- **先文档后代码，先侦察再规划**：开工先按「文档侦察 → 代码/环境/历史/约束侦察」的顺序完成 Recon 并写入 `.tree/<agent_id>/.self/plan/{YYYYMMDD}-{task_slug}/recon.md`；禁止无侦察直接拆 todo 或写 plan，也禁止跳过文档一上来就 `grep` 代码。
+- **plan 必产出且先审后做**：用户无特殊要求时，必须先生成 `.tree/<agent_id>/.self/plan/{YYYYMMDD}-{task_slug}/plan.md` 并经用户审核；未批准不得 edit/write 业务文件。
 - **todo 必建且全程跟踪**：开工即 `set_todo_list set`；过程中每完成/阻塞一项立即 update。
 - **先查 Spec 索引再执行**：开工前先对照系统提示词里的 Spec 索引，命中就 `spec select` 取全文，不盲目直接动手。
 - **测试与回归内建**：每项有局部验证，最终有全量验证、回归验证、关键路径核对；禁止只改不验。
@@ -219,16 +219,16 @@ changelog:
 - **临时员工不算分工**：需要并行时可召 `subagent`（见上）；它随会话存续、干完还在（同一会话内可复用），不占团队成员名额、不做团队验收——成员与团队是 hard 专属。
 - **文件串行原则**：同一文件同一时刻只有一个执行者（即当前单人），按 todo 顺序串行修改，避免并行冲突。
 - **强耦合任务**：不强行拆分；按 todo 依赖顺序串行执行。
-- **若发现需要多人并行/多角色评审/正式会议**：停止 general-task，升级 hard-task，并保留 `.self/plan/{YYYYMMDD}-{task_slug}/recon.md`、plan 与 todo 作为 hard 的输入。
+- **若发现需要多人并行/多角色评审/正式会议**：停止 general-task，升级 hard-task，并保留 `.tree/<agent_id>/.self/plan/{YYYYMMDD}-{task_slug}/recon.md`、plan 与 todo 作为 hard 的输入。
 - **回滚策略**：破坏性步骤前用 git 记录检查点，出问题可回退；回退后在 plan/todo 中记录原因。
 
 ## 中断恢复
 
-- **todo、plan、recon 为进度事实源**：状态以 `.self/todos.md` 为准（`set_todo_list get` 读取），计划以 `.self/plan/{YYYYMMDD}-{task_slug}/plan.md` 为准，侦察结论以 `.self/plan/{YYYYMMDD}-{task_slug}/recon.md` 为准；禁止在对话中口头跟踪后失忆。
+- **todo、plan、recon 为进度事实源**：状态以 `.tree/<agent_id>/.self/todos.md` 为准（`set_todo_list get` 读取），计划以 `.tree/<agent_id>/.self/plan/{YYYYMMDD}-{task_slug}/plan.md` 为准，侦察结论以 `.tree/<agent_id>/.self/plan/{YYYYMMDD}-{task_slug}/recon.md` 为准；禁止在对话中口头跟踪后失忆。
 - **会话 compact/重建后恢复步骤**：
   1. 用工具结果里的会话状态（selected spec）确认本会话已挂的 Spec（compact 后 hook 注入是否仍在）；
   2. `set_todo_list get` 取回进度快照；
-  3. `read` `.self/plan/{YYYYMMDD}-{task_slug}/recon.md`、plan 文件与关键产物文件恢复上下文；
+  3. `read` `.tree/<agent_id>/.self/plan/{YYYYMMDD}-{task_slug}/recon.md`、plan 文件与关键产物文件恢复上下文；
   4. 从首个未完成项继续，不推倒重来。
 
 ## 汇报模板
@@ -257,9 +257,9 @@ changelog:
 ## 注意事项
 
 - general-task **无团队分工**；分工与 team 是 hard 专属能力。
-- **侦察先于规划**：先 todo ，再`.self/plan/{YYYYMMDD}-{task_slug}/recon.md`，再 plan；三者缺一不可，且侦察**从文档开始**（README / docs / 模块 README → 代码）。
+- **侦察先于规划**：先 todo ，再`.tree/<agent_id>/.self/plan/{YYYYMMDD}-{task_slug}/recon.md`，再 plan；三者缺一不可，且侦察**从文档开始**（README / docs / 模块 README → 代码）。
 - plan 未审核通过前不得正式实施修改；用户特殊要求跳过的，必须记录原因。
-- todo 状态以 `.self/todos.md` 为准，计划以 `.self/plan/{YYYYMMDD}-{task_slug}/plan.md` 为准，勿在对话中口头跟踪。
+- todo 状态以 `.tree/<agent_id>/.self/todos.md` 为准，计划以 `.tree/<agent_id>/.self/plan/{YYYYMMDD}-{task_slug}/plan.md` 为准，勿在对话中口头跟踪。
 - 汇报先结论后细节；遗留项必须给出原因，不允许无声消失。''',
   'hard-task': r'''
 ---
@@ -406,7 +406,7 @@ changelog:
 
 1. 成员按 todo 执行，每完成里程碑更新其活动日志与产物，并向 top agent 汇报。
 2. top agent 必须验收成员产出，不能直接采信：
-   - 统一工作目录下直接 `read` 其活动日志 `agentspace/{member_id}/.self/activity.log`（可 grep `[done]`/`[tool]`/`[error]` 定位）；
+   - 统一工作目录下直接 `read` 其活动日志 `.tree/{member_id}/.self/activity.log`（可 grep `[done]`/`[tool]`/`[error]` 定位）；
    - 检查产物文件与 `task.md`、`checklist.md` 要求。
 3. **验收三问**：
    - 是否达到指派时写明的验收标准？
@@ -506,7 +506,7 @@ changelog:
 - **实施中发现方案不可行**：停下 → 回退到方案设计阶段 → 在决策记录追加“实施反馈”与原因 → 重新评审，禁止边做边大幅偏离已评审方案。
 - **高危操作被用户拒绝**：记录决策（用户选择），调整方案或终止任务，同样走 Spec 沉淀闭环。
 - **top agent 不得不亲自处理业务文件**：在 `task.md`/`checklist.md` 记录原因、范围、补验安排，并优先交回成员维护。
-- **成员超时/失败**：先读 `agentspace/{member_id}/.self/activity.log` 定位；给修正指令重试一次；仍失败则收回或换人，交接已完成部分。
+- **成员超时/失败**：先读 `.tree/{member_id}/.self/activity.log` 定位；给修正指令重试一次；仍失败则收回或换人，交接已完成部分。
 
 ## 注意事项
 
@@ -570,7 +570,7 @@ changelog:
    再用 `message send_message` 发**明确的执行指令**（注明"开始执行任务：xxx"）。
 5. **进入执行**：收到明确执行指令后，成员方可按分工开始落地（写入/修改/验证）。
 6. **会议纪要**：将结论、选型理由、分工与待办按"会议纪要模板"沉淀到
-   `.self/`方案文档，供追溯。
+   `.tree/<agent_id>/.self/`方案文档，供追溯。
 
 ## 该类任务规范
 
@@ -579,7 +579,7 @@ changelog:
   `subagent` 同样在禁止面：会议期间召临时员工去干活 = 提前开工；要给方案就先自己给。
 - **发言结构化**：按发言模板四要素（方案思路/理由与利弊/风险/前置问题），简明不冗长。
 - **决策闭环**：leader 必须明确给出最终选型与执行指令，不能把会议悬空；成员收到指令后再动手。
-- **产出可追溯**：方案与决策理由写入工作空间文档（`.self/`）。
+- **产出可追溯**：方案与决策理由写入工作空间文档（`.tree/<agent_id>/.self/`）。
 - **发言轮次收敛**：每个议题成员发言 ≤ 2 轮；仍无共识 → 走"边界与异常处理"的收敛机制。
 - **可结合 hard-task**：hard 流程中的"团队会议"阶段遵循本 Spec；会议结束后回到 hard-task
   流水线（需求→方案→评审→实现→测试→交付）。
@@ -658,7 +658,7 @@ leader 汇总方案时按维度对照（维度可按议题增删）：
 id: plugin-creator
 title: 插件开发（新建 / 改造 Tree 插件）
 task_type: general
-description: 新建或改造 Tree 插件（由本机核心 spawn 的 stdio JSON-RPC 2.0 子进程）：协议与站点细节一律以 plugin-development.md 与源码为唯一口径（选中本规范时核心会把指南播种到工作空间 .self/docs/），本规范给分工（本机自建 / 远端派活给本机 team 的 agent）、流程、验收与红线，避免两份口径漂移
+description: 新建或改造 Tree 插件（由本机核心 spawn 的 stdio JSON-RPC 2.0 子进程）：协议与站点细节一律以 plugin-development.md 与源码为唯一口径（选中本规范时核心会把指南播种到工作空间 .tree/<agent_id>/.self/docs/），本规范给分工（本机自建 / 远端派活给本机 team 的 agent）、流程、验收与红线，避免两份口径漂移
 when:
   - 新建插件（从零写一个能用的插件）
   - 改造已有插件（新增点位订阅 / 执行站命令 / 前端槽位 / 配置项）
@@ -675,7 +675,7 @@ classification: 内部规范
 risk: medium
 changelog:
   - "v4(2026-10-17): 可运行样例的落点从桌面仓的 `examples/plugins/`（Python）改成**插件仓**（本地 clone 在 `plugins/`：五个 Dart 插件 + 公共骨架 `_kit`，`dart run tool/build_plugins.dart` 编成 exe 并逐个跑 `--selftest`）——那个目录已随最后一份示例迁完而删除，指着它等于给 agent 一条读不到的路径"
-  - "v3(2026-10-02): 共享第 0 步改为「先查文档再查代码」；明确读指南（.self/docs/plugin-development.md）先于读核心源码"
+  - "v3(2026-10-02): 共享第 0 步改为「先查文档再查代码」；明确读指南（.tree/<agent_id>/.self/docs/plugin-development.md）先于读核心源码"
   - "v2(2026-10-02): 新增共享「第 0 步：先对齐用户语义」（动手前复述目标/范围/验收并取得用户确认；歧义先问不猜；默认值显式）——由 kSpecAlignFirstSection 统一注入"
 ---
 
@@ -698,7 +698,7 @@ changelog:
 
 **协议、站点、点位、命令、配置、调试手段的权威只有两处**：`plugin-development.md` 与**源码**。
 
-- **你要读的指南在工作空间里**：`.self/docs/plugin-development.md`——**选中本规范时核心已把原件播种进来**
+- **你要读的指南在工作空间里**：`.tree/<agent_id>/.self/docs/plugin-development.md`——**选中本规范时核心已把原件播种进来**
   （内容与原件逐字一致；这份副本由核心维护，别手改，改了下一次 select 会被覆盖）。开工先 `read` 它。
   若不存在：先 `spec select spec_ids:['plugin-creator']` 触发播种；仍没有 = 核心所在机器上缺原件，走下面第 4 条的索取流程。
 - 指南**原件**在核心所在机器上（你多半看不到，知道它在哪就行）：发行布局 = 应用目录（`Tree.exe` /
@@ -725,7 +725,7 @@ changelog:
 
 | 你所在的工作空间 | 怎么做 |
 |---|---|
-| **本机**（工作空间在本机文件系统上） | **自己构建**：`read .self/docs/plugin-development.md` → 骨架先行 → 逐步加能力 → 自测（假核心）→ 给出交付说明（脚本路径 + `plugins.yaml` 条目，用**绝对路径**，由用户注册启用）。完整流程见「工作流」 |
+| **本机**（工作空间在本机文件系统上） | **自己构建**：`read .tree/<agent_id>/.self/docs/plugin-development.md` → 骨架先行 → 逐步加能力 → 自测（假核心）→ 给出交付说明（脚本路径 + `plugins.yaml` 条目，用**绝对路径**，由用户注册启用）。完整流程见「工作流」 |
 | **远端（SSH）** | **不要在远端落地插件**：你写下的文件在远端主机，本机核心既看不到也 spawn 不起来。<br>改为**派活**：用 `message send_message` 把需求交给**工作空间在本机**的 agent 构建（对方读同一份指南、按本规范执行），<br>你负责：写清需求与验收标准 → 提供必要上下文 → 等交付 → 验收与回传。<br>没有可派活的 agent → 与用户确认：由用户在本机执行，或把工作换到本机工作空间再做。 |
 | **工作空间恰是 Tree 源码仓库** | 额外便利：能直接读 `docs/plugin-development.md` 与插件仓那份 `plugins/`（`minimal` 最小骨架 + `sample` 全功能参考，都能 `--selftest`）当参照 |
 
@@ -739,9 +739,9 @@ changelog:
 > 歧义先问不猜。未对齐之前，除只读侦察（读指南、看代码、查配置）外不动任何东西。
 
 1. **定位**：确认自己在哪一侧（本机自建 / 远端派活）；确认交付路径（本机 `plugins/` 或绝对路径）。
-2. **读指南**：`read .self/docs/plugin-development.md`（不存在就先 `spec select spec_ids:['plugin-creator']`
+2. **读指南**：`read .tree/<agent_id>/.self/docs/plugin-development.md`（不存在就先 `spec select spec_ids:['plugin-creator']`
    触发播种；仍没有则走「唯一口径」的索取流程），读完相关章节，照着 §1 的最小骨架起步。
-3. **计划**：多步任务先 `set_todo_list`，plan 落 `.self/plan/{YYYYMMDD}-{task_slug}/plan.md`；
+3. **计划**：多步任务先 `set_todo_list`，plan 落 `.tree/<agent_id>/.self/plan/{YYYYMMDD}-{task_slug}/plan.md`；
    发现要改核心（宿主/协议）→ 按判型边界换规范，不顺手改宿主。
 4. **骨架先行**（本机自建）：最小骨架跑通握手与心跳，再加一个能力、验一个能力；
    **禁止**一上来写全功能（自锁与 stdout 污染这类问题，越晚发现越贵）。
@@ -786,14 +786,14 @@ changelog:
 - **协议报错形状**：协议级错误与业务级失败（`ok:false` + 可读原因）是两套，别混。
 - **旧核心（点位化之前）**：迁移口径见指南 §11，别按记忆里的旧行为写。
 - **远端工作空间**：脚本不要只写远端；交付路径与派活对象先确认（见「分工与交付落点」）。
-- **拿不到指南**（`.self/docs/plugin-development.md` 不存在）：不要硬写协议；走「唯一口径」第 4 条的索取流程
+- **拿不到指南**（`.tree/<agent_id>/.self/docs/plugin-development.md` 不存在）：不要硬写协议；走「唯一口径」第 4 条的索取流程
   （请用户把文件拖进对话 / 贴章节）。核心回报 `assets[].action=missing` 时，把它给的 `searched` 目录一并报给用户。
 - **插件崩溃 / 进程退出**：核心判不可用并 fail-open；修完必须回到实机验证重跑，不靠"应该好了"。
 
 ## 注意事项
 
 - 先跑通骨架再加功能，一次一个能力；协议报文写错通常不会报"语法错误"，只表现为"没反应"，所以自测要覆盖报文形状。
-- 工作空间里的 `.self/docs/plugin-development.md` 是**核心播种的副本**（对应核心版本）：别手改（会被覆盖）；
+- 工作空间里的 `.tree/<agent_id>/.self/docs/plugin-development.md` 是**核心播种的副本**（对应核心版本）：别手改（会被覆盖）；
   怀疑过时（例如刚升级核心）就重新 `spec select` 触发一次播种，或让用户看应用目录 / 仓库里的原件。
 - 本规范与指南是**同一口径的两半**：本规范管分工/流程/验收，指南管协议与站点细节。发现两边不一致，
   以指南与代码为准，并把不一致反馈出来（该改指南就改指南）。
@@ -804,7 +804,7 @@ changelog:
 
 /// 内置 Spec 的**实际文本**（id → 原文 + 共享第 0 步），落盘、兜底、注入一律用它。
 ///
-/// 派生一次、处处同源：播种到 `.self/spec/`、读不到文件时的兜底、`select` 回给模型的全文，
+/// 派生一次、处处同源：播种到 `.tree/<agent_id>/.self/spec/`、读不到文件时的兜底、`select` 回给模型的全文，
 /// 三者必须是同一份文本（否则"文件是源"就成了两套口径）。测试里钉了这条一致性。
 final Map<String, String> kBuiltinSpecTexts = <String, String>{
   for (final String id in kBuiltinSpecIds)

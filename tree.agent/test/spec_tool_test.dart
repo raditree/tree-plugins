@@ -134,12 +134,12 @@ void main() {
       final list = await run(<String, dynamic>{'action': 'list'});
       expect(list.outcome.isError, isFalse);
       expect(list.body['count'], kBuiltinSpecIds.length);
-      expect(list.body['spec_dir'], '.self/spec');
+      expect(list.body['spec_dir'], '.tree/${agent.id}/.self/spec');
       expect(list.body['selected_spec_ids'], isEmpty);
       final List<dynamic> specs = list.body['specs'] as List<dynamic>;
       expect((specs.first as Map)['spec_id'], 'general-task');
       expect(
-        File(p.join(temp.path, '.self', 'spec', 'general-task.md')).existsSync(),
+        File(p.join(temp.path, '.tree', agent.id, '.self', 'spec', 'general-task.md')).existsSync(),
         isTrue,
         reason: 'list 会像 REST 一样先播种内置模板',
       );
@@ -253,28 +253,28 @@ void main() {
       );
       expect(
         (reset.body['removed'] as List<dynamic>).contains(
-          '.self/spec/db-migration.md',
+          '.tree/${agent.id}/.self/spec/db-migration.md',
         ),
         isTrue,
       );
       expect(
         (reset.body['restored'] as List<dynamic>).contains(
-          '.self/spec/general-task.md',
+          '.tree/${agent.id}/.self/spec/general-task.md',
         ),
         isTrue,
       );
       expect(
-        File(p.join(temp.path, '.self', 'spec', 'db-migration.md')).existsSync(),
+        File(p.join(temp.path, '.tree', agent.id, '.self', 'spec', 'db-migration.md')).existsSync(),
         isFalse,
       );
       expect(
         File(
-          p.join(temp.path, '.self', 'spec', 'db-migration.md.bak.1'),
+          p.join(temp.path, '.tree', agent.id, '.self', 'spec', 'db-migration.md.bak.1'),
         ).existsSync(),
         isTrue,
       );
       expect(
-        File(p.join(temp.path, '.self', 'spec', 'general-task.md')).existsSync(),
+        File(p.join(temp.path, '.tree', agent.id, '.self', 'spec', 'general-task.md')).existsSync(),
         isTrue,
       );
 
@@ -287,7 +287,7 @@ void main() {
       expect(ids, isNot(contains('db-migration')));
     });
 
-    test('reset：列目录只回文件名（远端风格）也归一到 .self/spec/（契约面与后端无关）', () async {
+    test('reset：列目录只回文件名（远端风格）也归一到私有目录 spec/（契约面与后端无关）', () async {
       await run(<String, dynamic>{
         'action': 'create',
         'title': 'DB Migration',
@@ -297,17 +297,17 @@ void main() {
       // 与真实执行器的「工作空间相对路径」是两种后端风格，回包必须一致。
       final reset = await run(<String, dynamic>{'action': 'reset'});
       expect(reset.outcome.isError, isFalse);
-      expect(reset.body['spec_dir'], '.self/spec');
+      expect(reset.body['spec_dir'], '.tree/${agent.id}/.self/spec');
       expect(
         (reset.body['removed'] as List<dynamic>).contains(
-          '.self/spec/db-migration.md',
+          '.tree/${agent.id}/.self/spec/db-migration.md',
         ),
         isTrue,
         reason: '回包必须是工作空间相对路径：${reset.body['removed']}',
       );
       expect(
         (reset.body['backed_up'] as List<dynamic>).contains(
-          '.self/spec/db-migration.md → .self/spec/db-migration.md.bak.1',
+          '.tree/${agent.id}/.self/spec/db-migration.md → .tree/${agent.id}/.self/spec/db-migration.md.bak.1',
         ),
         isTrue,
         reason: '备份条目同样要归一：${reset.body['backed_up']}',
@@ -315,7 +315,7 @@ void main() {
       // 备份落在真实路径上，而不是工作空间根目录下的裸名文件
       expect(
         File(
-          p.join(temp.path, '.self', 'spec', 'db-migration.md.bak.1'),
+          p.join(temp.path, '.tree', agent.id, '.self', 'spec', 'db-migration.md.bak.1'),
         ).existsSync(),
         isTrue,
       );

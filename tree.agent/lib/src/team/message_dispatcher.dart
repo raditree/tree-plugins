@@ -6,6 +6,7 @@ import 'dart:typed_data';
 import 'package:path/path.dart' as p;
 import '../workspace/workspace_io.dart';
 
+import '../agent/private_paths.dart';
 import '../store/atomic_file.dart';
 import '../store/tree_store.dart';
 import '../util/liveness.dart';
@@ -238,9 +239,12 @@ class TeamMessageDispatcher {
   /// 因心跳丢失而登记待补发的消息队列（重连后由 [flushPendingResends] 补发）。
   final List<_PendingDelivery> _pendingResends = <_PendingDelivery>[];
 
-  /// 活动日志的**模型口径**相对路径（真实落点由工作空间 IO 按 agent 分栏：
-  /// `.self/activity.log` ⇒ `.tree/<agent_id>/.self/activity.log`）。
-  static const String activityLogRelativePath = '.self/activity.log';
+  /// 活动日志在该 agent **私有目录**下的相对路径（`.tree/<agent_id>/.self/activity.log`）。
+  ///
+  /// 显式拼出完整路径（用户 2026-11-29：不做 .self/… 自动路由，否则 terminal 与文件工具
+  /// 两套语义并存）。
+  static String activityLogPathFor(String agentId) =>
+      '${privateSelfDir(agentId)}/activity.log';
 
   /// 每次日志写入前的读取上限；超过就只保留尾部（见 [_activityKeepLines]）。
   static const int _maxActivityReadBytes = 512 * 1024;
@@ -940,7 +944,7 @@ class TeamMessageDispatcher {
         String existing = '';
         try {
           final FileContent content = await io.readFile(
-            activityLogRelativePath,
+            activityLogPathFor(agentId),
             maxBytes: _maxActivityReadBytes,
           );
           existing = content.text;
@@ -959,7 +963,7 @@ class TeamMessageDispatcher {
         final StringBuffer next = StringBuffer(existing);
         if (next.isNotEmpty && !existing.endsWith('\n')) next.write('\n');
         next.writeln(line);
-        await io.writeFile(activityLogRelativePath, next.toString());
+        await io.writeFile(activityLogPathFor(agentId), next.toString());
         return;
       }
     }
@@ -983,7 +987,7 @@ class TeamMessageDispatcher {
         final WorkspaceIO? io = await lookup(agentId);
         if (io != null) {
           text = (await io.readFile(
-            activityLogRelativePath,
+            activityLogPathFor(agentId),
             maxBytes: _maxActivityReadBytes,
           )).text;
         }
@@ -1007,7 +1011,7 @@ class TeamMessageDispatcher {
     return <String, dynamic>{
       'success': true,
       'log': log,
-      'path': activityLogRelativePath,
+      'path': activityLogPathFor(agentId),
     };
   }
 

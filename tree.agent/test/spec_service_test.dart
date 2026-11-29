@@ -103,8 +103,8 @@ void main() {
     expect(last.builtin, isTrue);
     expect(last.body, contains('唯一口径'));
     expect(last.body, contains('docs/plugin-development.md'));
-    // 正文要告诉 agent"指南副本在工作空间里"——它读不到应用目录/仓库里的原件
-    expect(last.body, contains('.self/docs/plugin-development.md'));
+    // 正文要告诉 agent"指南副本在私有目录里"——它读不到应用目录/仓库里的原件
+    expect(last.body, contains('.tree/<agent_id>/.self/docs/plugin-development.md'));
     expect(last.raw, kBuiltinSpecTexts['plugin-creator']);
     // 与 general-task 同一条纪律：最新一条对应当前 version，“第 0 步”那条沉在历史里
     expect(
@@ -120,16 +120,16 @@ void main() {
     );
   });
 
-  test('seedInto：内置模板播种到工作空间 .self/spec/（含共享第 0 步）', () async {
-    final List<Map<String, dynamic>> notes = await service.seedInto(io);
+  test('seedInto：内置模板播种到私有目录 .tree/<agent>/.self/spec/（含共享第 0 步）', () async {
+    final List<Map<String, dynamic>> notes = await service.seedInto(agent.id, io);
     final File file = File(
-      p.join(temp.path, '.self', 'spec', 'general-task.md'),
+      p.join(temp.path, '.tree', agent.id, '.self', 'spec', 'general-task.md'),
     );
     expect(file.existsSync(), isTrue);
     expect(file.readAsStringSync(), kBuiltinSpecTexts['general-task']);
     // 每个内置模板都要落盘（新增内置时漏播种 = 用户看不到文件）
     for (final String id in kBuiltinSpecIds) {
-      final File seeded = File(p.join(temp.path, '.self', 'spec', '$id.md'));
+      final File seeded = File(p.join(temp.path, '.tree', agent.id, '.self', 'spec', '$id.md'));
       expect(seeded.existsSync(), isTrue, reason: '内置模板未播种：$id');
       expect(
         seeded.readAsStringSync(),
@@ -142,7 +142,7 @@ void main() {
       everyElement('created'),
     );
     // 再播一次：内容一致 → 不写（不刷 mtime）
-    final List<Map<String, dynamic>> again = await service.seedInto(io);
+    final List<Map<String, dynamic>> again = await service.seedInto(agent.id, io);
     expect(
       again.map((Map<String, dynamic> n) => n['action']),
       everyElement('unchanged'),
@@ -160,9 +160,9 @@ void main() {
 
   test('seedInto 升级语义：旧副本先备份再刷新；比模板新的副本保留不动；自定义不受影响', () async {
     // 1) 先播种（当作"上一版核心播下的"），再手改成"旧模板 + 手改"
-    await service.seedInto(io);
+    await service.seedInto(agent.id, io);
     final File builtin = File(
-      p.join(temp.path, '.self', 'spec', 'general-task.md'),
+      p.join(temp.path, '.tree', agent.id, '.self', 'spec', 'general-task.md'),
     );
     // 版本号从模板现取后改小：硬编码 'version: N' 会在模板 bump 时误伤这个测试
     final String oldText = kBuiltinSpecTexts['general-task']!
@@ -171,7 +171,7 @@ void main() {
     builtin.writeAsStringSync(oldText);
 
     // 2) 副本 version 低于模板且内容不同 → 备份 + 刷新
-    final List<Map<String, dynamic>> refreshed = await service.seedInto(io);
+    final List<Map<String, dynamic>> refreshed = await service.seedInto(agent.id, io);
     final Map<String, dynamic> general = refreshed.firstWhere(
       (Map<String, dynamic> n) => n['id'] == 'general-task',
     );
@@ -181,7 +181,7 @@ void main() {
     expect(general['template_version'], greaterThan(2));
     expect(builtin.readAsStringSync(), kBuiltinSpecTexts['general-task']);
     final File backup = File(
-      p.join(temp.path, '.self', 'spec', 'general-task.md.bak.1'),
+      p.join(temp.path, '.tree', agent.id, '.self', 'spec', 'general-task.md.bak.1'),
     );
     expect(backup.readAsStringSync(), oldText, reason: '手改内容必须留在备份里，不丢');
     // `.bak.*` 不该被当成规范文件
@@ -190,14 +190,14 @@ void main() {
 
     // 3) 副本 version 高于模板（更新的核心 / 别人手改过）→ 保留不动，绝不降级
     final File newer = File(
-      p.join(temp.path, '.self', 'spec', 'team-meeting.md'),
+      p.join(temp.path, '.tree', agent.id, '.self', 'spec', 'team-meeting.md'),
     );
     final String newerText = kBuiltinSpecTexts['team-meeting']!
         .replaceFirst(_versionLine, 'version: 99');
     newer.writeAsStringSync(newerText);
     final List<String> logs = <String>[];
     final SpecService logged = SpecService(store: store, log: logs.add);
-    final List<Map<String, dynamic>> kept = await logged.seedInto(io);
+    final List<Map<String, dynamic>> kept = await logged.seedInto(agent.id, io);
     final Map<String, dynamic> meeting = kept.firstWhere(
       (Map<String, dynamic> n) => n['id'] == 'team-meeting',
     );
@@ -207,10 +207,10 @@ void main() {
 
     // 4) 自定义规范完全不碰
     final File custom = File(
-      p.join(temp.path, '.self', 'spec', 'my-custom.md'),
+      p.join(temp.path, '.tree', agent.id, '.self', 'spec', 'my-custom.md'),
     );
     custom.writeAsStringSync('---\nid: my-custom\ntitle: 我的\n---\n\n正文\n');
-    await service.seedInto(io);
+    await service.seedInto(agent.id, io);
     expect(custom.readAsStringSync(), contains('我的'));
   });
 
@@ -279,6 +279,7 @@ void main() {
     ).writeAsStringSync('# 指南\n');
     service.seedAssetsFor =
         (WorkspaceIO callIo, List<String> ids) => seedBuiltinSpecAssets(
+          agent.id,
           callIo,
           ids,
           overrideDir: src.path,
@@ -296,11 +297,11 @@ void main() {
     final Map<String, dynamic> asset =
         (ok['assets'] as List<dynamic>).single as Map<String, dynamic>;
     expect(asset['spec_id'], 'plugin-creator');
-    expect(asset['path'], '.self/docs/plugin-development.md');
+    expect(asset['path'], '.tree/${agent.id}/.self/docs/plugin-development.md');
     expect(asset['action'], 'created');
     expect(ok['note'], contains('随附文档已就绪'));
     expect(
-      File(p.join(temp.path, '.self', 'docs', 'plugin-development.md'))
+      File(p.join(temp.path, '.tree', agent.id, '.self', 'docs', 'plugin-development.md'))
           .readAsStringSync(),
       '# 指南\n',
       reason: '正文让 agent 读这份副本，副本必须真的在工作空间里',
@@ -369,8 +370,8 @@ void main() {
     );
     final String id = created['spec_id'] as String;
     expect(id, startsWith('spec-'), reason: '中文标题退化为时间戳 id');
-    final File file = File(p.join(temp.path, '.self', 'spec', '$id.md'));
-    expect(file.existsSync(), isTrue, reason: '落盘在工作空间 .self/spec/');
+    final File file = File(p.join(temp.path, '.tree', agent.id, '.self', 'spec', '$id.md'));
+    expect(file.existsSync(), isTrue, reason: '落盘在该 agent 的私有目录（.tree/<agent>/.self/spec/）');
     final String text = file.readAsStringSync();
     expect(text, contains('## 工作流（workflow）'));
     expect(text, contains('## 该类任务规范'));
@@ -585,7 +586,7 @@ void main() {
   test('ensureSnapshots：拼提示词前先把 ⑦/⑧ 快照热起来（冷热不在会话中途切换）', () async {
     service.ioFor = (String id) async => io;
     // 工作空间里放一条自定义规范：只有全量扫描过才会出现在索引里
-    final Directory dir = Directory(p.join(temp.path, '.self', 'spec'));
+    final Directory dir = Directory(p.join(temp.path, '.tree', agent.id, '.self', 'spec'));
     await dir.create(recursive: true);
     await File(p.join(dir.path, 'my-spec.md')).writeAsString(
       '---\nid: my-spec\ntitle: 自定义规范（工作空间）\n---\n\n正文',

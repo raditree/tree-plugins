@@ -440,7 +440,7 @@ Future<Map<String, dynamic>> _dispatchDelegate(
       result['system_prompt'] = reset.toJson();
     }
     if (target == 'spec' || target == 'all') {
-      result['spec'] = await runtime.specService.reset(io);
+      result['spec'] = await runtime.specService.reset(agentId, io);
       await runtime.specService.refreshIndex(agentId, io);
     }
     return _jsonReply(200, result);

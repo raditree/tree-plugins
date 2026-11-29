@@ -2,11 +2,16 @@ import 'dart:io';
 
 import 'package:path/path.dart' as p;
 
+import '../agent/private_paths.dart';
 import '../workspace/workspace_io.dart';
 import 'builtin_specs.dart';
 
-/// 插件开发指南在工作空间里的落点（与核心 `kPluginGuideWorkspacePath` 同值）。
-const String kPluginGuideWorkspacePath = '.self/docs/plugin-development.md';
+/// 插件开发指南在**该 agent 私有状态目录**里的落点。
+///
+/// 口径（用户 2026-11-29）：私有状态只有一个位置 `.tree/<agent_id>/.self/`；`.self/`
+/// 是废弃的旧位置，且**没有**路径自动路由——所以这里显式拼出完整相对路径。
+String pluginGuideWorkspacePath(String agentId) =>
+    '${privateSelfDir(agentId)}/docs/plugin-development.md';
 
 /// 选中内置规范时，把它引用的**随附文档**播种到工作空间。
 ///
@@ -14,6 +19,7 @@ const String kPluginGuideWorkspacePath = '.self/docs/plugin-development.md';
 /// 核心应用目录里的整套插件文档）；查找顺序 overrideDir → currentDir →
 /// executableDir，找不到就如实回报 `missing` + 找过的路径。
 Future<List<Map<String, dynamic>>> seedBuiltinSpecAssets(
+  String agentId,
   WorkspaceIO io,
   List<String> specIds, {
   String? executableDir,
@@ -39,7 +45,7 @@ Future<List<Map<String, dynamic>>> seedBuiltinSpecAssets(
       log?.call('未找到 plugin-development.md（找过：${searched.join('、')}）');
       results.add(<String, dynamic>{
         'spec_id': id,
-        'path': kPluginGuideWorkspacePath,
+        'path': pluginGuideWorkspacePath(agentId),
         'action': 'missing',
         'searched': searched,
       });
@@ -48,15 +54,15 @@ Future<List<Map<String, dynamic>>> seedBuiltinSpecAssets(
     final String text = File(found).readAsStringSync();
     String action;
     try {
-      final String current = (await io.readFile(kPluginGuideWorkspacePath)).text;
+      final String current = (await io.readFile(pluginGuideWorkspacePath(agentId))).text;
       action = current == text ? 'unchanged' : 'updated';
     } on WorkspaceIoException {
       action = 'created';
     }
-    await io.writeFile(kPluginGuideWorkspacePath, text);
+    await io.writeFile(pluginGuideWorkspacePath(agentId), text);
     results.add(<String, dynamic>{
       'spec_id': id,
-      'path': kPluginGuideWorkspacePath,
+      'path': pluginGuideWorkspacePath(agentId),
       'action': action,
       'source': found,
     });

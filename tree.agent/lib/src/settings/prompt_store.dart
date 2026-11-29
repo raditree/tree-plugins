@@ -1,3 +1,4 @@
+import '../agent/private_paths.dart';
 import '../workspace/workspace_io.dart';
 
 /// 工作空间内系统提示词文件（`.self/system_prompt.md`）：读取、播种、重置。
@@ -26,21 +27,25 @@ class SystemPromptStore {
   final Future<WorkspaceIO?> Function(String agentId)? ioFor;
   final void Function(String message)? log;
 
-  static const String promptPath = '.self/system_prompt.md';
+  /// 提示词文件在**该 agent 私有目录**下的相对路径（`.tree/<agent_id>/.self/system_prompt.md`）。
+  ///
+  /// 显式拼完整路径（用户 2026-11-29：不做 .self/… 自动路由）。
+  static String promptPathFor(String agentId) =>
+      '${privateSelfDir(agentId)}/system_prompt.md';
   final Map<String, String> _cache = <String, String>{};
 
-  Future<String?> read(WorkspaceIO io) async {
+  Future<String?> read(String agentId, WorkspaceIO io) async {
     try {
-      final FileContent content = await io.readFile(promptPath);
+      final FileContent content = await io.readFile(promptPathFor(agentId));
       return content.text;
     } catch (_) {
       return null;
     }
   }
 
-  Future<bool> seedIfMissing(WorkspaceIO io) async {
-    if (await read(io) != null) return false;
-    await io.writeFile(promptPath, defaultSystemPromptSeed);
+  Future<bool> seedIfMissing(String agentId, WorkspaceIO io) async {
+    if (await read(agentId, io) != null) return false;
+    await io.writeFile(promptPathFor(agentId), defaultSystemPromptSeed);
     return true;
   }
 
@@ -65,13 +70,13 @@ class SystemPromptStore {
     try {
       final WorkspaceIO? io = await lookup(agentId);
       if (io == null) return _cache[agentId] ?? '';
-      await seedIfMissing(io);
-      String? text = await read(io);
+      await seedIfMissing(agentId, io);
+      String? text = await read(agentId, io);
       if (text != null && _isLegacyDefaultSeed(text)) {
         final String backup =
-            '$promptPath.bak.${await _nextBackupIndex(io, promptPath)}';
+            '${promptPathFor(agentId)}.bak.${await _nextBackupIndex(io, promptPathFor(agentId))}';
         await io.writeFile(backup, text);
-        await io.writeFile(promptPath, defaultSystemPromptSeed);
+        await io.writeFile(promptPathFor(agentId), defaultSystemPromptSeed);
         text = defaultSystemPromptSeed;
         log?.call('系统提示词仍是出厂旧模板（含 Spec 强制口径）⇒ 已换新模板并备份 $backup');
       }
@@ -85,16 +90,16 @@ class SystemPromptStore {
   }
 
   Future<PromptResetResult> reset(String agentId, WorkspaceIO io) async {
-    final String? existing = await read(io);
+    final String? existing = await read(agentId, io);
     String backup = '';
     if (existing != null) {
-      final int index = await _nextBackupIndex(io, promptPath);
-      backup = '$promptPath.bak.$index';
+      final int index = await _nextBackupIndex(io, promptPathFor(agentId));
+      backup = '${promptPathFor(agentId)}.bak.$index';
       await io.writeFile(backup, existing);
     }
-    await io.writeFile(promptPath, defaultSystemPromptSeed);
+    await io.writeFile(promptPathFor(agentId), defaultSystemPromptSeed);
     _cache[agentId] = stripHtmlComments(defaultSystemPromptSeed).trim();
-    return PromptResetResult(path: promptPath, backup: backup, restored: true);
+    return PromptResetResult(path: promptPathFor(agentId), backup: backup, restored: true);
   }
 
   static String stripHtmlComments(String text) =>
@@ -103,7 +108,7 @@ class SystemPromptStore {
   static Future<int> _nextBackupIndex(WorkspaceIO io, String path) async {
     try {
       final List<String> entries = await io.listFiles(
-        relativePath: '.self',
+        relativePath: path.contains('/') ? path.substring(0, path.lastIndexOf('/')) : '.',
         maxDepth: 1,
         maxEntries: 1000,
       );

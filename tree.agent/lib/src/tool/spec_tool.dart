@@ -12,7 +12,7 @@ import 'tool_runner.dart';
 /// - `read`：按 id 取一份规范全文（不挂 hook，适合只查一次历史决策）；
 /// - `select`：选择 / 取消选择（空数组 = 取消），并在结果里**直接带全文**；
 /// - `create` / `update`：沉淀、维护自定义规范（内置规范不可改）；
-/// - `reset`：备份并重建 `.self/spec/`（**破坏性**：会清掉自定义规范，只应在
+/// - `reset`：备份并重建 `.tree/<agent_id>/.self/spec/`（**破坏性**：会清掉自定义规范，只应在
 ///   用户明确要求时调用）。
 ///
 /// 工具层只做参数归一与结果格式化；文件与语义全部经 [SpecService] + [WorkspaceIO]，
@@ -53,7 +53,7 @@ abstract final class SpecTool {
         '动作：list=核对工作空间规范清单与本会话已选；read=按 id 读原文（不挂 hook）；'
         'select=挂 hook 并**直接返回全文**（不需要先 read；空数组 = 取消全部）；'
         'create/update=沉淀、维护自定义规范（内置规范只读）；'
-        'reset=先备份再重建 .self/spec/（**破坏性**，只在用户明确要求时调用）。\n'
+        'reset=先备份再重建 .tree/<agent_id>/.self/spec/（**破坏性**，只在用户明确要求时调用）。\n'
         '边界：list/read/reset 是工作空间级；select 的 selected_spec_ids 是**会话级**；'
         'create/update 只改自定义规范，内置 id 不可 update。',
     parameters: <String, dynamic>{
@@ -172,7 +172,7 @@ abstract final class SpecTool {
             const <String>[];
         return <String, dynamic>{
           'action': 'list',
-          'spec_dir': SpecService.specDir,
+          'spec_dir': SpecService.specDirFor(invocation.agentId),
           'session_id': invocation.sessionId,
           'count': documents.length,
           'specs': <Map<String, dynamic>>[
@@ -205,7 +205,7 @@ abstract final class SpecTool {
           'content': document.raw,
         };
       case 'reset':
-        final Map<String, dynamic> reset = await service.reset(io);
+        final Map<String, dynamic> reset = await service.reset(invocation.agentId, io);
         // reset 会重建内置副本：索引与已选全文快照都要跟着热一次。
         await service.refreshIndex(invocation.agentId, io);
         await service.refreshSelectedSpecs(

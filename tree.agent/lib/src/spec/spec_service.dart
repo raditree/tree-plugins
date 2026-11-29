@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'dart:convert';
 
+import '../agent/private_paths.dart';
 import '../workspace/workspace_io.dart';
 
 import '../store/tree_store.dart';
@@ -127,7 +128,7 @@ class SpecService {
   ///
   /// 与 `.self/results`、`.self/plan` 同一隐藏根：规范属于该工作空间/团队，
   /// 不同团队各有一份、互不影响；内置模板在首次进入工作空间时播种到这里。
-  static const String specDir = '.self/spec';
+  static String specDirFor(String agentId) => '${privateSelfDir(agentId)}/spec';
 
   /// 首次进入某工作空间时播种内置模板，并在核心升级后**刷新**它们。
   ///
@@ -144,14 +145,43 @@ class SpecService {
   /// 要按工作空间自定义，请用 `spec create` 另存一份（`spec update` 本来就拒绝内置 id）。
   /// 工作空间不可用（SSH 未连上 / 目录不可读）时不抛，只记日志——内置模板始终有内嵌常量兜底。
   /// 返回值是逐步动作（`id` / `action` / 备份名 / 版本），供日志与测试核对。
-  Future<List<Map<String, dynamic>>> seedInto(WorkspaceIO io) async {
+  /// 旧位置（工作空间根的 `.self/spec/`）→ 按 agent 分栏的新位置的一次性搬运。
+  ///
+  /// 为什么需要：2026-11-29 起规范文件也归到 `<工作空间>/.tree/<agent_id>/.self/spec/`
+  /// （`.self/` 已废弃，且**不做**路径自动路由）。老工作空间的规范躺在旧位置，
+  /// 不搬就等于"升级后规范全没了"。只补**缺失**的文件：新旧都有时以新位置为准
+  /// （那份可能已被 `spec update` 改过）。
+  Future<void> _migrateLegacySpecs(String agentId, WorkspaceIO io) async {
+    const String legacy = '.self/spec';
+    try {
+      final List<String> listed = await io.listFiles(
+        relativePath: legacy,
+        maxDepth: 1,
+        maxEntries: 1000,
+      );
+      if (listed.isEmpty) return;
+      final Set<String> existing = await _specFileNames(agentId, io);
+      for (final String listedPath in listed) {
+        final String name = listedPath.replaceAll('\\', '/').split('/').last;
+        if (!name.endsWith('.md') || name.contains('.bak.')) continue;
+        if (existing.contains(name)) continue;
+        final FileContent content = await io.readFile('$legacy/$name');
+        await io.writeFile('${specDirFor(agentId)}/$name', content.text);
+        log?.call('旧位置的规范已搬到私有目录：$name → ${specDirFor(agentId)}/$name');
+      }
+    } catch (error) {
+      log?.call('旧位置规范迁移失败（$agentId）：$error');
+    }
+  }
+  Future<List<Map<String, dynamic>>> seedInto(String agentId, WorkspaceIO io) async {
+    await _migrateLegacySpecs(agentId, io);
     final List<Map<String, dynamic>> notes = <Map<String, dynamic>>[];
-    final Set<String> existing = await _specFileNames(io);
+    final Set<String> existing = await _specFileNames(agentId, io);
     for (final String id in kBuiltinSpecIds) {
       final String template = kBuiltinSpecTexts[id] ?? '';
       if (!existing.contains('$id.md')) {
         try {
-          await io.writeFile('$specDir/$id.md', template);
+          await io.writeFile('${specDirFor(agentId)}/$id.md', template);
           notes.add(<String, dynamic>{'id': id, 'action': 'created'});
         } catch (error) {
           log?.call('写内置 Spec 失败（$id）：$error');
@@ -159,7 +189,7 @@ class SpecService {
         continue;
       }
       try {
-        final String current = (await io.readFile('$specDir/$id.md')).text;
+        final String current = (await io.readFile('${specDirFor(agentId)}/$id.md')).text;
         if (_sameSpecText(current, template)) {
           notes.add(<String, dynamic>{'id': id, 'action': 'unchanged'});
           continue;
@@ -180,10 +210,10 @@ class SpecService {
           });
           continue;
         }
-        final int index = await _nextBackupIndex(io);
+        final int index = await _nextBackupIndex(agentId, io);
         final String backup = '$id.md.bak.$index';
-        await io.writeFile('$specDir/$backup', current);
-        await io.writeFile('$specDir/$id.md', template);
+        await io.writeFile('${specDirFor(agentId)}/$backup', current);
+        await io.writeFile('${specDirFor(agentId)}/$id.md', template);
         // 同版本但内容不同也要说清楚（否则日志里"v6 → v6"看着像 bug）
         final String versionNote = fileVersion == templateVersion
             ? '同版本（v$fileVersion）但内容不同'
@@ -205,16 +235,16 @@ class SpecService {
 
   /// 一键重置：把 `.self/spec/` 下每个规范文件备份成 `.bak.<n>`（保留旧备份）后
   /// 删除，再播种内置模板。自定义规范一同被清理（备份里可找回）。
-  Future<Map<String, dynamic>> reset(WorkspaceIO io) async {
-    final List<String> files = await _listSpecFiles(io);
-    final int index = await _nextBackupIndex(io);
+  Future<Map<String, dynamic>> reset(String agentId, WorkspaceIO io) async {
+    final List<String> files = await _listSpecFiles(agentId, io);
+    final int index = await _nextBackupIndex(agentId, io);
     final List<String> backedUp = <String>[];
     final List<String> removed = <String>[];
     for (final String listed in files) {
       // 列目录的回包风格**按后端而异**：本机回工作空间相对路径，SSH/私有工作空间
       // 可能回请求目录相对的文件名或带前缀的路径。回包是契约面（见
       // agent_api_contract §9「reset」），必须与后端无关 ⇒ 一律归一到 `specDir/<名>`。
-      final String file = _specRelativeOf(listed);
+      final String file = _specRelativeOf(agentId, listed);
       String text;
       try {
         text = (await io.readFile(file)).text;
@@ -230,14 +260,14 @@ class SpecService {
         log?.call('删除规范文件失败（$file）：$error');
       }
     }
-    await seedInto(io);
+    await seedInto(agentId, io);
     return <String, dynamic>{
-      'spec_dir': specDir,
+      'spec_dir': specDirFor(agentId),
       'backup_index': index,
       'backed_up': backedUp,
       'removed': removed,
       'restored': <String>[
-        for (final String id in kBuiltinSpecIds) '$specDir/$id.md',
+        for (final String id in kBuiltinSpecIds) '${specDirFor(agentId)}/$id.md',
       ],
     };
   }
@@ -248,14 +278,14 @@ class SpecService {
   /// - 工作空间相对：`.self/spec/a.md`（本机执行器）；
   /// - 请求目录相对：`a.md`（部分远端 find/list 实现）；
   /// - 带私有前缀：`agents/<id>/.self/spec/a.md`（团队/私有工作空间）。
-  static String _specRelativeOf(String listed) {
+  static String _specRelativeOf(String agentId, String listed) {
     final String normalized = listed.replaceAll('\\', '/');
-    final int marker = normalized.lastIndexOf('/$specDir/');
+    final int marker = normalized.lastIndexOf('/${specDirFor(agentId)}/');
     if (marker >= 0) return normalized.substring(marker + 1);
-    if (normalized.startsWith('$specDir/')) return normalized;
+    if (normalized.startsWith('${specDirFor(agentId)}/')) return normalized;
     final int slash = normalized.lastIndexOf('/');
     final String name = slash >= 0 ? normalized.substring(slash + 1) : normalized;
-    return '$specDir/$name';
+    return '${specDirFor(agentId)}/$name';
   }
 
   /// 工具入口（Q9：只有 select / create / update 三个动作）。
@@ -298,8 +328,8 @@ class SpecService {
   Future<List<SpecDocument>> index(String agentId, WorkspaceIO? io) async {
     final Map<String, SpecDocument> byId = <String, SpecDocument>{};
     if (io != null) {
-      await seedInto(io);
-      for (final SpecDocument file in await _customSpecs(io)) {
+      await seedInto(agentId, io);
+      for (final SpecDocument file in await _customSpecs(agentId, io)) {
         byId.putIfAbsent(file.id, () => file); // 同名只保留第一个（文件名唯一）
       }
     }
@@ -516,7 +546,7 @@ class SpecService {
     // 工作空间文件优先（内置模板也落了盘，一个工作空间的副本优先于内嵌模板；
     // 副本与模板的一致性由 seedInto 的刷新语义维护）；文件缺失时用内嵌模板兜底。
     if (io != null) {
-      final SpecDocument? file = await _readCustom(io, id);
+      final SpecDocument? file = await _readCustom(agentId, io, id);
       if (file != null) return file;
     }
     final String? builtinText = kBuiltinSpecTexts[id];
@@ -622,6 +652,7 @@ class SpecService {
     ToolInvocation invocation,
     WorkspaceIO io,
   ) async {
+    final String agentId = invocation.agentId;
     final String title = (invocation.arguments['title'] ?? '')
         .toString()
         .trim();
@@ -669,15 +700,15 @@ class SpecService {
       notes: notes,
     );
     try {
-      await io.writeFile('$specDir/$id.md', text);
+      await io.writeFile('${specDirFor(agentId)}/$id.md', text);
     } catch (error) {
-      return <String, dynamic>{'error': 'Spec 文件写入失败: $specDir/$id.md（$error）'};
+      return <String, dynamic>{'error': 'Spec 文件写入失败: ${specDirFor(agentId)}/$id.md（$error）'};
     }
     return <String, dynamic>{
       'action': 'create',
       'spec_id': id,
       'title': title,
-      'note': '已创建并落盘到工作空间 .self/spec/；下一轮系统提示词的 Spec 索引里就会列出它。',
+      'note': '已创建并落盘到 ${privateSelfDir(invocation.agentId)}/spec/；下一轮系统提示词的 Spec 索引里就会列出它。',
     };
   }
 
@@ -685,12 +716,13 @@ class SpecService {
     ToolInvocation invocation,
     WorkspaceIO io,
   ) async {
+    final String agentId = invocation.agentId;
     final String id = (invocation.arguments['spec_id'] ?? '').toString().trim();
     if (id.isEmpty) return <String, dynamic>{'error': 'update 需要 spec_id'};
     if (kBuiltinSpecs.containsKey(id)) {
       return <String, dynamic>{'error': '$id 为内置 Spec，不可修改'};
     }
-    final SpecDocument? existing = await _readCustom(io, id);
+    final SpecDocument? existing = await _readCustom(agentId, io, id);
     if (existing == null) {
       return <String, dynamic>{'error': 'Spec 不存在: $id'};
     }
@@ -738,9 +770,9 @@ class SpecService {
       notes: pick('notes', sections[notesHeading] ?? ''),
     );
     try {
-      await io.writeFile('$specDir/$id.md', text);
+      await io.writeFile('${specDirFor(agentId)}/$id.md', text);
     } catch (error) {
-      return <String, dynamic>{'error': 'Spec 文件写入失败: $specDir/$id.md（$error）'};
+      return <String, dynamic>{'error': 'Spec 文件写入失败: ${specDirFor(agentId)}/$id.md（$error）'};
     }
     return <String, dynamic>{
       'action': 'update',
@@ -752,23 +784,23 @@ class SpecService {
 
   // ── 文件层 ───────────────────────────────────────────────────────────
 
-  Future<List<SpecDocument>> _customSpecs(WorkspaceIO io) async {
+  Future<List<SpecDocument>> _customSpecs(String agentId, WorkspaceIO io) async {
     final List<SpecDocument> out = <SpecDocument>[];
-    for (final String file in await _listSpecFiles(io)) {
+    for (final String file in await _listSpecFiles(agentId, io)) {
       final String id = file
           .substring(file.lastIndexOf('/') + 1)
           .replaceAll(RegExp(r'\.md$'), '');
-      final SpecDocument? document = await _readCustom(io, id);
+      final SpecDocument? document = await _readCustom(agentId, io, id);
       if (document != null) out.add(document);
     }
     return out;
   }
 
   /// `.self/spec/` 下的规范文件（工作空间相对路径；仅 `.md`，不含 `.bak.*`）。
-  Future<List<String>> _listSpecFiles(WorkspaceIO io) async {
+  Future<List<String>> _listSpecFiles(String agentId, WorkspaceIO io) async {
     try {
       final List<String> files = await io.listFiles(
-        relativePath: specDir,
+        relativePath: specDirFor(agentId),
         maxDepth: 1,
         maxEntries: 500,
       );
@@ -782,10 +814,10 @@ class SpecService {
   }
 
   /// 目录下的**文件名集合**（播种时判断内置模板是否已存在）。
-  Future<Set<String>> _specFileNames(WorkspaceIO io) async {
+  Future<Set<String>> _specFileNames(String agentId, WorkspaceIO io) async {
     try {
       final List<String> files = await io.listFiles(
-        relativePath: specDir,
+        relativePath: specDirFor(agentId),
         maxDepth: 1,
         maxEntries: 500,
       );
@@ -817,11 +849,11 @@ class SpecService {
   }
 
   /// 下一个可用的 `.bak.<n>` 序号（同目录已有备份时顺延，绝不覆盖旧备份）。
-  Future<int> _nextBackupIndex(WorkspaceIO io) async {
+  Future<int> _nextBackupIndex(String agentId, WorkspaceIO io) async {
     int max = 0;
     try {
       final List<String> files = await io.listFiles(
-        relativePath: specDir,
+        relativePath: specDirFor(agentId),
         maxDepth: 1,
         maxEntries: 1000,
       );
@@ -838,9 +870,9 @@ class SpecService {
     return max + 1;
   }
 
-  Future<SpecDocument?> _readCustom(WorkspaceIO io, String id) async {
+  Future<SpecDocument?> _readCustom(String agentId, WorkspaceIO io, String id) async {
     try {
-      final FileContent content = await io.readFile('$specDir/$id.md');
+      final FileContent content = await io.readFile('${specDirFor(agentId)}/$id.md');
       // 内置模板也落在同一目录：按 id 判定"内置"，与是否手改过无关。
       return parseSpecText(
         content.text,
