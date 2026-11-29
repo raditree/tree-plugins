@@ -1853,6 +1853,18 @@ class RemoteService extends ChangeNotifier {
     final String duration = minutes < 1 ? '不到 1 min' : '$minutes min';
     final int tools = turn.toolsSinceLastText;
     final String toolPart = tools <= 0 ? '最近一条回复后还没有工具调用' : '最近一条回复后已调用工具 $tools 次';
+    // 最终答复超过卡片额度时，把**完整内容**按飞书消息分片补发（卡片只有前
+    // `kCardMessageLimitLong` 字，硬截断会让用户看不到结论）。
+    final String finalBody = _lastAgentText(turn);
+    int extraChunks = 0;
+    if (finalBody.runes.length > kCardMessageLimitLong) {
+      final List<String> chunks = splitForFeishu(finalBody, kFeishuChunkRunes);
+      for (final String chunk in chunks) {
+        await _send(turn.chatId, chunk);
+      }
+      extraChunks = chunks.length;
+    }
+    final String tail = extraChunks > 0 ? ' · 完整回复见上方 $extraChunks 条消息' : '';
     if (error != null && error.trim().isNotEmpty) {
       lastError = 'agent 执行失败：$error';
       turn.append(
@@ -1862,11 +1874,21 @@ class RemoteService extends ChangeNotifier {
           timestamp: _now().millisecondsSinceEpoch,
         ),
       );
-      turn.statusLine = '执行失败 · 共 $duration · $toolPart · 本会话现在 idle';
+      turn.statusLine =
+          '执行失败 · 共 $duration · $toolPart · 本会话现在 idle';
     } else {
-      turn.statusLine = '工作结束，共 $duration · $toolPart · 本会话现在 idle';
+      turn.statusLine =
+          '工作结束，共 $duration · $toolPart · 本会话现在 idle$tail';
     }
     await _updateSessionCard(turn, force: true);
+  }
+
+  /// 最后一条 agent 文本（= 本轮最终答复；没有就返回空串）。
+  static String _lastAgentText(_Turn turn) {
+    for (final CardMessage message in turn.messages.reversed) {
+      if (message.role == 'agent') return message.text;
+    }
+    return '';
   }
 
   // ── 保活 ─────────────────────────────────────────────────────────

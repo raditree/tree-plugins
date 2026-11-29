@@ -248,16 +248,31 @@ void main() {
       expect(text, contains('第 9 条'));
     });
 
-    test('超长正文被截断并提示去桌面端看', () {
+    test('非最新的旧消息按 400 字截断（最新回复另有额度）', () {
       final Map<String, dynamic> card = sessionCard(
         title: '会话',
         agentName: 'a',
         messages: <CardMessage>[
           CardMessage(role: 'agent', text: 'x' * (kCardMessageLimit + 50)),
+          const CardMessage(role: 'agent', text: '最新一条'),
         ],
         statusLine: '工作中',
       );
-      expect(_allTextOf(card), contains('已截断'));
+      final String text = _allTextOf(card);
+      expect(text, contains('完整内容见下方消息或桌面端'));
+      expect(text, contains('最新一条'));
+    });
+
+    test('最新一条 agent 回复放宽到 kCardMessageLimitLong，不再硬截断', () {
+      final String body = 'x' * (kCardMessageLimitLong - 100);
+      final Map<String, dynamic> card = sessionCard(
+        title: '会话',
+        agentName: 'a',
+        messages: <CardMessage>[CardMessage(role: 'agent', text: body)],
+        statusLine: '工作中',
+      );
+      expect(_allTextOf(card), contains(body));
+      expect(_allTextOf(card), isNot(contains('完整内容见下方消息或桌面端')));
     });
 
     test('没有消息时写明「这个会话还没有消息」，且卡片仍可用', () {

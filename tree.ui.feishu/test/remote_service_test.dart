@@ -416,6 +416,50 @@ void main() {
       expect(gateway.answers.single.$2, <String>['乙']);
     });
 
+    test('最终答复超长时按消息分片补发全文，卡片只放摘要', () async {
+      await remote.onMessage(_msg('写一篇长报告'));
+      final String cardId = sender.lastCardId;
+      final String long = '要点' * 2000; // 4000 字 > kCardMessageLimitLong
+      frame('sess-1', <String, dynamic>{'type': 'msg_start', 'id': 's1', 'kind': 'text'});
+      frame('sess-1', <String, dynamic>{'type': 'msg_chunk', 'id': 's1', 'chunk': long});
+      frame('sess-1', <String, dynamic>{'type': 'msg_end', 'id': 's1'});
+      frame('sess-1', <String, dynamic>{
+        'type': 'agent_status',
+        'status': 'idle',
+        'session_running': false,
+      });
+      await Future<void>.delayed(const Duration(milliseconds: 60));
+
+      final List<String> texts = sender.sent.map((item) => item.$2).toList();
+      expect(texts, isNotEmpty, reason: '超长最终答复必须补发全文');
+      expect(
+        texts.join().contains(long),
+        isTrue,
+        reason: '补发的是完整内容，不是再截断一次',
+      );
+      final String card = cardText(sender.cardUpdates[cardId]!);
+      expect(card, contains('完整内容见下方消息或桌面端'));
+      expect(card, contains('完整回复见上方'));
+    });
+
+    test('不超过卡片额度的最终答复不额外补发', () async {
+      await remote.onMessage(_msg('简短问题'));
+      frame('sess-1', <String, dynamic>{'type': 'msg_start', 'id': 's1', 'kind': 'text'});
+      frame('sess-1', <String, dynamic>{'type': 'msg_chunk', 'id': 's1', 'chunk': '简短答案'});
+      frame('sess-1', <String, dynamic>{'type': 'msg_end', 'id': 's1'});
+      frame('sess-1', <String, dynamic>{
+        'type': 'agent_status',
+        'status': 'idle',
+        'session_running': false,
+      });
+      await Future<void>.delayed(const Duration(milliseconds: 40));
+      expect(
+        sender.sent,
+        isEmpty,
+        reason: '卡片装得下就不该再发消息',
+      );
+    });
+
     test('/stop 也写卡片状态行，不发新消息', () async {
       await remote.onMessage(_msg('跑一下'));
       final String cardId = sender.lastCardId;

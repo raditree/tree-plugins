@@ -365,8 +365,16 @@ class CardMessage {
 /// 会话卡片里每条消息的正文上限（字符）。
 ///
 /// 飞书卡片整卡上限 30 KB，10 条 × [kCardMessageLimit] 需留足结构开销：中文
-/// 3 字节/字，400 字 × 10 ≈ 12 KB，安全。超出的部分提示去桌面端看。
+/// 3 字节/字，400 字 × 10 ≈ 12 KB，安全。超出的部分由「最新一条回复」的放宽额度
+/// （[kCardMessageLimitLong]）与超长时分片补发兜住。
 const int kCardMessageLimit = 400;
+
+/// **最新一条 agent 回复**的正文上限（字符）：最终答复通常很长，400 字显然不够看。
+///
+/// 3000 字中文 ≈ 9 KB，加上其余 9 条约 11 KB 与结构开销仍远低于 30 KB。超过这个
+/// 额度时，`RemoteService` 会把完整内容按飞书消息分片补发（每片 ≤ 6000 字），卡片里
+/// 只保留这段摘要。
+const int kCardMessageLimitLong = 3000;
 
 /// 会话卡片里最多展示几条消息（用户 2026-11-29：每次放最近十条）。
 const int kCardMessages = 10;
@@ -397,9 +405,24 @@ Map<String, dynamic> sessionCard({
     elements.add(_md('（这个会话还没有消息）'));
   } else {
     elements.add(<String, dynamic>{'tag': 'hr'});
+    // 最新一条 agent 回复给更大的额度（最终答复往往很长，400 字看不了）。
+    int longIndex = -1;
+    for (int i = shown.length - 1; i >= 0; i--) {
+      if (shown[i].role == 'agent') {
+        longIndex = i;
+        break;
+      }
+    }
     for (int i = 0; i < shown.length; i++) {
       if (i > 0) elements.add(<String, dynamic>{'tag': 'hr'});
-      elements.add(_md(_renderMessage(shown[i])));
+      elements.add(
+        _md(
+          _renderMessage(
+            shown[i],
+            limit: i == longIndex ? kCardMessageLimitLong : kCardMessageLimit,
+          ),
+        ),
+      );
     }
   }
   elements.add(<String, dynamic>{'tag': 'hr'});
@@ -445,13 +468,13 @@ Map<String, dynamic> sessionCard({
   return _card(title: title, template: template, elements: elements);
 }
 
-/// 一条消息的 markdown：`**角色** · 时间` + 正文（超长截断）。
-String _renderMessage(CardMessage message) {
+/// 一条消息的 markdown：`**角色** · 时间` + 正文（按 [limit] 截断）。
+String _renderMessage(CardMessage message, {int limit = kCardMessageLimit}) {
   final String when = _clock(message.timestamp);
   final String head = message.toolName.isEmpty
       ? '**${message.label}**${when.isEmpty ? '' : ' · $when'}'
       : '**${message.label}**（${message.toolName}）${when.isEmpty ? '' : ' · $when'}';
-  final String body = _clipBody(message.text);
+  final String body = _clipBody(message.text, limit);
   return message.live ? '$head\n$body ▌' : '$head\n$body';
 }
 
@@ -462,12 +485,12 @@ String _clock(int timestamp) {
   return '${two(at.hour)}:${two(at.minute)}';
 }
 
-String _clipBody(String text) {
+String _clipBody(String text, int limit) {
   final String body = text.trim();
   final List<int> runes = body.runes.toList(growable: false);
-  if (runes.length <= kCardMessageLimit) return body;
-  return '${String.fromCharCodes(runes.take(kCardMessageLimit))}…\n'
-      '（已截断，完整内容在桌面端查看）';
+  if (runes.length <= limit) return body;
+  return '${String.fromCharCodes(runes.take(limit))}…\n'
+      '（卡片里只放前 $limit 字；完整内容见下方消息或桌面端）';
 }
 
 /// 结果卡：把用户刚操作的那张卡换成「做成了什么」。
