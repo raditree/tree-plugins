@@ -306,19 +306,34 @@ class AgentRuntime {
     // ── AGENT-MEM M4：记忆段注入 + 异步管道触发 ──────────────────────────
     // ① 记忆段只在**快照重建**时生效（D1）：钉住前先 await 把段算进缓存，
     //    同步拼装函数再从 provider 读缓存，两处（会话生成 / 压缩估算）自动同字节。
-    conversation.promptStatePrewarm = (String agentId, String sessionId) async {
-      await refreshMemorySection(agentId);
-      // 全局基础段（`.self/system_prompt.md`）：拼装是同步的，读盘/播种在这里 await，
-      // 与「会话生成」「压缩估算」两处自动同字节（provider 只读缓存）。
-      await promptStore.refresh(agentId);
-    };
     memorySectionProvider = (CoreAgent agent, String _) =>
         _memorySections[agent.id] ?? '';
-    // ── 全局基础段：工作空间系统提示词文件 ────────────────────────────────
-    // 语义（用户 2026-11-29）：它进**全局基础段**（身份段/架构段之后、agent 个人段之前），
-    // 但**不承载 Spec**——Spec 只经「Spec 索引 / 已选 Spec 全文」两段出现（有才出现）。
-    // 未预热过时返回空串：行为与接线前逐字一致。
+    // ── 全局基础段：工作空间系统提示词文件（`.self/system_prompt.md`）──────
+    // 语义（用户 2026-11-29）：进**全局基础段**（身份段/架构段之后、agent 个人段之前），
+    // 但**不承载 Spec**——Spec 只经下面两段出现；未预热过时返回空串（与接线前逐字一致）。
     systemPromptFileProvider = (CoreAgent agent) => promptStore.cached(agent.id);
+    // ── Spec 两段（索引 / 已选全文）：只在这个 agent 真能挂规范时才注入 ──────
+    // 判据是工具策略里有没有 `spec`（用户 2026-11-29：「90% 情况我都不给 agent spec」）。
+    // 没这个工具时注入索引是有害的：它诱导模型去 `spec select` 一个根本调不了的工具，
+    // 而工具表里没有它 ⇒ 白烧一轮，还可能被当成"该做没做"。
+    // 只看**工具策略**，不看工作空间里有没有规范文件：有文件但没工具，同样不注入。
+    specIndexProvider = (CoreAgent agent) => toolPolicyFor(agent.id).allows('spec')
+        ? specService.indexSnapshot(agent.id)
+        : '';
+    selectedSpecsProvider = (CoreAgent agent, String sessionId) =>
+        toolPolicyFor(agent.id).allows('spec')
+        ? specService.selectedSpecsSnapshot(agent.id, sessionId)
+        : '';
+    // ── 快照生成点（D1）：钉住提示词之前，把"异步补热"的三件事 await 完 ──────
+    // 记忆段 / 全局基础段 / Spec 快照都是"异步补热 + 同步拼装读缓存"；不在钉住前 await，
+    // 冷→热的切换会让 [0] system 的字节在会话中途变化，整条前缀缓存作废（known-issues #8）。
+    conversation.promptStatePrewarm = (String agentId, String sessionId) async {
+      await refreshMemorySection(agentId);
+      await promptStore.refresh(agentId);
+      if (toolPolicyFor(agentId).allows('spec')) {
+        await specService.ensureSnapshots(agentId, sessionId);
+      }
+    };
     // ② 消息落库后跑一次异步管道（单飞 + 失败只记日志，不阻断回答）。
     conversation.memoryTickRequest = _requestMemoryTick;
     // ③ 会话自动命名（TITLE-AUTO）：首条用户消息规则出标题，本轮收尾 LLM 精修。

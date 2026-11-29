@@ -5,6 +5,7 @@ import 'package:test/test.dart';
 import 'package:tree_agent_loop/src/agent/compaction_service.dart';
 import 'package:tree_agent_loop/src/agent/scripted_agent.dart';
 import 'package:tree_agent_loop/src/agent/subagent_service.dart';
+import 'package:tree_agent_loop/src/agent/workspace_prompt.dart';
 import 'package:tree_agent_loop/src/llm/llm_agent_engine.dart';
 import 'package:tree_agent_loop/src/llm/vision_files.dart';
 import 'package:tree_agent_loop/src/memory/memory_db.dart';
@@ -45,10 +46,61 @@ void main() {
   tearDown(() async {
     AgentRuntime.stationClient = null;
     AgentRuntime.stationTrigger = null;
+    // 提示词 provider 是全局变量：runtime 构造器会赋值，跑完必须还原，否则会串到
+    // 后续用例（它们用的是另一个 runtime / 压根没接线的场景）。
+    specIndexProvider = null;
+    selectedSpecsProvider = null;
+    systemPromptFileProvider = null;
     await AgentRuntime.debugCloseAll();
     try {
       if (temp.existsSync()) temp.deleteSync(recursive: true);
     } catch (_) {}
+  });
+
+  test('Spec 两段按工具策略注入：没勾 spec 就连索引都不给（用户 2026-11-29）', () async {
+    final AgentRuntime runtime = AgentRuntime(paths: paths);
+    runtime.store.putAgent(
+      CoreAgent(
+        id: 'agt_no_spec',
+        name: '没勾规范',
+        createdAt: 1,
+        updatedAt: 1,
+        modelId: 'm1',
+        toolPolicy: <String>['read', 'grep', 'terminal'],
+      ),
+    );
+    runtime.store.putAgent(
+      CoreAgent(
+        id: 'agt_with_spec',
+        name: '勾了规范',
+        createdAt: 1,
+        updatedAt: 1,
+        modelId: 'm1',
+        toolPolicy: <String>['read', 'spec'],
+      ),
+    );
+    final CoreAgent noSpec = runtime.store.agent('agt_no_spec')!;
+    final CoreAgent withSpec = runtime.store.agent('agt_with_spec')!;
+
+    // provider 层：没这个工具 ⇒ 直接空串（连内置模板也不给，免得诱导它去 select）
+    expect(specIndexProvider!(noSpec), isEmpty);
+    expect(selectedSpecsProvider!(noSpec, 'session_default'), isEmpty);
+    // 有这个工具 ⇒ 索引照给（冷的时候回内置模板），没挂 hook 时全文仍为空
+    expect(specIndexProvider!(withSpec), isNotEmpty);
+    expect(
+      selectedSpecsProvider!(withSpec, 'session_default'),
+      isEmpty,
+      reason: '没挂 hook 就没有全文段',
+    );
+
+    // 拼装层：这才是"快照生成时"真正看到的字节
+    expect(
+      systemPromptWithWorkspace(noSpec),
+      isNot(contains('Spec 索引')),
+      reason: '没勾 spec 的 agent 提示词里不该出现索引段',
+    );
+    expect(systemPromptWithWorkspace(withSpec), contains('Spec 索引'));
+    await runtime.close();
   });
 
   test('默认引擎接线了视觉解析器（if_vision 的像素链路，迁移后曾漏接）', () async {
