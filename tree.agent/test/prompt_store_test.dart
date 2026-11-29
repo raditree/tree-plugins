@@ -40,4 +40,59 @@ void main() {
     expect(await store.seedIfMissing(io), isFalse);
     expect((await io.readFile(SystemPromptStore.promptPath)).text, 'user version');
   });
+
+  test('refresh/cached：刷新前空串（不注入），刷新后按缓存同步可读', () async {
+    final SystemPromptStore store = SystemPromptStore(
+      ioFor: (String agentId) async => io,
+    );
+    expect(store.cached('agt'), '', reason: '没预热过就不注入基础段（与接线前一致）');
+    // 文件不存在 ⇒ refresh 会播种后再读回
+    final String seeded = await store.refresh('agt');
+    expect(seeded, contains('专业执行者'));
+    expect(store.cached('agt'), seeded, reason: 'provider 读的是同一份缓存');
+    // 用户改写后再次刷新要跟着变
+    await io.writeFile(SystemPromptStore.promptPath, '我的全局约定');
+    expect(await store.refresh('agt'), '我的全局约定');
+    expect(store.cached('agt'), '我的全局约定');
+  });
+
+  test('refresh：出厂旧模板（含 Spec 强制口径）换成新模板，旧内容留备份', () async {
+    const String legacy = '''
+你是当前任务的专业执行者。
+
+## 任务执行范式（按复杂度分型）
+
+**开工第一步是判型并挂规范**：只要会改文件就必须先 `spec select`。
+
+## Spec 维护
+
+- 任务开始前先看 Spec 索引并 spec select。
+''';
+    await io.writeFile(SystemPromptStore.promptPath, legacy);
+    final SystemPromptStore store = SystemPromptStore(
+      ioFor: (String agentId) async => io,
+    );
+    final String after = await store.refresh('agt');
+    expect(after, isNot(contains('spec select')), reason: '旧模板必须换掉');
+    expect(after, contains('专业执行者'));
+    expect((await io.readFile('${SystemPromptStore.promptPath}.bak.1')).text,
+        legacy,
+        reason: '旧内容要留备份，不静默销毁');
+  });
+
+  test('refresh：用户自己写的文件不迁移（只认出厂旧模板）', () async {
+    await io.writeFile(SystemPromptStore.promptPath, '我的全局约定：先读需求再动手');
+    final SystemPromptStore store = SystemPromptStore(
+      ioFor: (String agentId) async => io,
+    );
+    expect(await store.refresh('agt'), '我的全局约定：先读需求再动手');
+  });
+
+  test('默认种子不承载 Spec：spec 只经 Spec 索引 / 已选全文两段出现', () {
+    // 用户 2026-11-29：全局基础段里不许出现 spec 口径——90% 的场景根本不给 agent
+    // 挂规范，基础段强制"必须先 spec select"会把没挂规范的会话带沟里。
+    final String seed = defaultSystemPromptSeed.toLowerCase();
+    expect(seed.contains('spec'), isFalse, reason: '默认种子里不应出现任何 spec 字样');
+    expect(seed.contains('规范'), isTrue, reason: '但要保留"有索引时才照规范走"的指引');
+  });
 }

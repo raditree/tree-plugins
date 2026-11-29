@@ -33,6 +33,7 @@ import '../llm/llm_summarizer.dart';
 import '../llm/vision_files.dart';
 import '../paths.dart';
 import '../settings/core_settings.dart';
+import '../settings/prompt_store.dart';
 import '../settings/domain_settings.dart';
 import '../settings/file_settings_sink.dart';
 import '../settings/ssh_config.dart';
@@ -284,6 +285,11 @@ class AgentRuntime {
       ioFor: (String agentId, String sessionId) =>
           workspaceIoFor(agentId, sessionId),
     );
+    // 全局基础段的来源文件：与 spec / 记忆同一条工作空间解析路径。
+    promptStore = SystemPromptStore(
+      ioFor: (String agentId) async => workspaceIoFor(agentId, ''),
+      log: (String message) => stderr.writeln('[tree.agent] $message'),
+    );
 
     subagentService.runner = conversation.runSubagent;
     subagentService.onFinished =
@@ -302,9 +308,17 @@ class AgentRuntime {
     //    同步拼装函数再从 provider 读缓存，两处（会话生成 / 压缩估算）自动同字节。
     conversation.promptStatePrewarm = (String agentId, String sessionId) async {
       await refreshMemorySection(agentId);
+      // 全局基础段（`.self/system_prompt.md`）：拼装是同步的，读盘/播种在这里 await，
+      // 与「会话生成」「压缩估算」两处自动同字节（provider 只读缓存）。
+      await promptStore.refresh(agentId);
     };
     memorySectionProvider = (CoreAgent agent, String _) =>
         _memorySections[agent.id] ?? '';
+    // ── 全局基础段：工作空间系统提示词文件 ────────────────────────────────
+    // 语义（用户 2026-11-29）：它进**全局基础段**（身份段/架构段之后、agent 个人段之前），
+    // 但**不承载 Spec**——Spec 只经「Spec 索引 / 已选 Spec 全文」两段出现（有才出现）。
+    // 未预热过时返回空串：行为与接线前逐字一致。
+    systemPromptFileProvider = (CoreAgent agent) => promptStore.cached(agent.id);
     // ② 消息落库后跑一次异步管道（单飞 + 失败只记日志，不阻断回答）。
     conversation.memoryTickRequest = _requestMemoryTick;
     // ③ 会话自动命名（TITLE-AUTO）：首条用户消息规则出标题，本轮收尾 LLM 精修。
@@ -338,6 +352,13 @@ class AgentRuntime {
 
   /// Agent 记忆服务（`.self/memory.md`）；生产线经执行站命令消费。
   late final MemoryService memory;
+
+  /// 工作空间系统提示词文件（`.self/system_prompt.md`）的读取 / 播种 / 重置。
+  ///
+  /// 之前**只有写入没有读者**：`prompt reset` 与 `seedIfMissing` 会把它写盘，但
+  /// `systemPromptFileProvider` 从未接线，于是那份文件对系统提示词毫无影响
+  /// （用户 2026-11-29：「放全局基础段」）。这里接上后，它成为**全局基础段**。
+  late final SystemPromptStore promptStore;
   late final SubagentService subagentService;
   late final CompactionService compaction;
   late final ConversationService conversation;
