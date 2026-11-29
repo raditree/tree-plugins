@@ -58,6 +58,13 @@ class _RunToken {
   /// terminal/subagent hook 完成消息）在工具调用期间必须排队等待」。
   bool hardCancelled = false;
 
+  /// 这一轮是被**挂起（热重启）**打断的，而不是人叫停的。
+  ///
+  /// 与 [cancelled] 同时为真时含义是"我要退出进程，请尽快收敛，但这一轮**还要被
+  /// 新世接续**"——所以收尾时既不播"已停止本轮生成。"（没人点停止），也不把台账
+  /// 写成任何终态（保持 `inflight`，交给 [resumeFromSnapshot] 判续跑）。
+  bool suspended = false;
+
   /// 本轮开始时刻（毫秒）：handover 切点用它区分“本轮新到的用户插话”与
   /// “启动本轮的那条用户消息”（后者在 token 创建之前落库）。
   int startedAt = 0;
@@ -385,6 +392,15 @@ class ConversationService {
   /// 之后 `_drainMessages` 无论如何都**不许**把它们写成 `done`——否则"用户看到一条
   /// 完整回答 + 一句被中断"就会同时发生（计划 §4.6-①）。
   final Set<String> _interruptedMessageIds = <String>{};
+
+  /// 被**挂起（热重启）**打断、但这一轮还要被新世接续的消息 id。
+  ///
+  /// 与 [_interruptedMessageIds] 相反：那一份是"旧世定性为中断、不许再写 done"；
+  /// 这一份是"**还没收尾**，台账保持 inflight，让新世按历史判续跑"。命中的 job
+  /// 跑完时**不写任何终态**——写 done 会让新世以为已完成，写 cancelled 会让
+  /// 续跑永远轮不到（2026-11-29 现场：`hot_restart_interrupted` 就是这么把它
+  /// 钉死的）。
+  final Set<String> _suspendedMessageIds = <String>{};
 
   /// 本次进程里**已经由续跑重新入队过**的消息 id（幂等闸）。
   ///
@@ -1422,24 +1438,32 @@ class ConversationService {
       final String messageId = _runningMessageIds[entry.key] ?? '';
       if (messageId.isNotEmpty) {
         _interruptedMessageIds.add(messageId);
-        final MessageInbox? inbox = agentInstances
-            ?.existing(token.agentId)
-            ?.inbox(token.sessionId);
-        // 可续的热重启：台账保持 inflight，交给新世判续跑。
-        if (inbox != null && !interrupted) {
-          try {
-            await _markInboxFailed(
-              inbox,
-              messageId,
-              '进程退出中断：该轮未收尾',
-            );
-          } catch (error) {
-            log?.call('中断收尾写台账失败（$messageId）：$error');
+        if (interrupted) {
+          // **可续**的热重启：台账保持 `inflight`，交给新世按历史判续跑；
+          // 同时记进 `_suspendedMessageIds`，让这一轮跑完时**不写任何终态**。
+          _suspendedMessageIds.add(messageId);
+        } else {
+          // 不可续（软关停）：照旧定性成 failed。
+          _interruptedMessageIds.add(messageId);
+          final MessageInbox? inbox = agentInstances
+              ?.existing(token.agentId)
+              ?.inbox(token.sessionId);
+          if (inbox != null) {
+            try {
+              await _markInboxFailed(
+                inbox,
+                messageId,
+                '进程退出中断：该轮未收尾',
+              );
+            } catch (error) {
+              log?.call('中断收尾写台账失败（$messageId）：$error');
+            }
           }
         }
       }
       token.cancelled = true;
       token.hardCancelled = true; // 关服 = 真取消：在途提问不能挂着
+      token.suspended = interrupted; // 收尾时不播"已停止"、不写终态
     }
     _running.clear();
     _runningMessageIds.clear();
@@ -1940,7 +1964,10 @@ class ConversationService {
         transcriptAgentId: ownerId,
       );
     }
-    if (cancelled) {
+    // 挂起（热重启）不是"人叫停"：播"已停止本轮生成"会让人以为是自己停的，
+    // 而且这一轮马上会被新世接着跑。只有真人叫停才播、才上报 cancelled。
+    final bool userStoppedHere = cancelled && !token.suspended;
+    if (userStoppedHere) {
       // 取消只可能来自**显式停止**（用户 `stop` / 删除 agent / 关服）：AC-2 起
       // 新消息不再打断在途轮次，因此这里总是给一条可见提示。
       _sendNotice(
@@ -1957,7 +1984,7 @@ class ConversationService {
       session: session,
       teamAgentId: ownerId,
       errorMessage: failure,
-      cancelled: cancelled,
+      cancelled: userStoppedHere,
       contentChars: roundText.length,
       elapsedMs: turnWatch.elapsedMilliseconds,
       toolRounds: toolRound,
@@ -2682,7 +2709,11 @@ class ConversationService {
         _runningMessageIds.remove(key);
       }
       if (!failed) {
-        if (_interruptedMessageIds.contains(job.envelope.messageId)) {
+        if (_suspendedMessageIds.contains(job.envelope.messageId)) {
+          // **挂起（热重启）**：这一轮还会被新世接续 ⇒ 台账保持 `inflight`，
+          // 不写任何终态。写 `done` 会让新世以为已完成；写 `cancelled` 会让
+          // 续跑永远轮不到（2026-11-29 现场：`hot_restart_interrupted`）。
+        } else if (_interruptedMessageIds.contains(job.envelope.messageId)) {
           // 旧世已经把它定性成中断了（shutdown 先写 failed）：这一轮即便正常
           // 返回也不能写 done——否则"完整回答 + 被中断"会同时出现。
           await _markInboxCancelled(

@@ -772,6 +772,23 @@ void main() {
       engine.gate!.complete();
       engine.gate = null;
       await running;
+
+      // 跑完后**仍必须保持 inflight**：写 done 会让新世以为已完成，写 cancelled
+      // 会让续跑永远轮不到（2026-11-29 现场：cancelled = hot_restart_interrupted）。
+      final Map<String, InboxStatus> afterRun = <String, InboxStatus>{
+        for (final InboxEntry entry in await inbox().readAll())
+          entry.messageId: entry.status,
+      };
+      expect(afterRun[id], InboxStatus.inflight, reason: '挂起的轮次不许写终态');
+      expect(
+        hub.frames.where(
+          (Map<String, dynamic> f) =>
+              f['type'] == WsOutboundType.message &&
+              '${f['content']}'.contains('已停止本轮生成'),
+        ),
+        isEmpty,
+        reason: '没人点停止，就不该播"已停止本轮生成"（热重启不是人叫停）',
+      );
     });
 
     test('软关停（不可续）：在途轮次仍按 failed 定性', () async {
