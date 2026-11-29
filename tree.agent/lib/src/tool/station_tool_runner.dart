@@ -32,6 +32,21 @@ String _mimeOfImageFormat(String format) => switch (format) {
   _ => 'application/octet-stream',
 };
 
+/// 插件热重启把调用通道关掉时的工具结果文案（纯函数：措辞由测试钉住）。
+///
+/// 为什么必须写进**工具结果**而不是只写日志：这条结果会落库、留在历史里。新一世
+/// 续跑时读到它的是**另一个世代**（甚至别的 agent 读这段历史），它看不到现场发生过
+/// 什么，只会看到"工具执行失败：通道已关闭"——很容易当成故障去**重试重启**，而重试
+/// 一次热重启正是最该避免的事（会把刚起来的世代再打下去）。
+///
+/// 所以文案要一次说清三件事：①这是预期、不是故障；②不要重试；③怎么确认结果。
+String hotRestartChannelClosedText(String raw) =>
+    '$raw\n\n'
+    '【预期】这是插件热重启的正常表现，不是故障：重启会关闭调用通道，'
+    '本次调用因此拿不到回包。重启已受理并正在执行——**不要重试这次重启**。'
+    '新一世会按台账自动续跑这一轮（你正在读的就是它）；'
+    '要确认结果，请用 action=state 读新世代的阶段/代际。';
+
 /// 通过核心执行站执行的**内置工具子集**（read / write / list / grep / terminal）。
 ///
 /// 插件不直接碰文件与进程：每个工具都翻译成 `station/command` 的 `fs.*` /
@@ -366,7 +381,20 @@ class StationToolRunner implements ToolRunner {
         ),
       ]);
     } catch (error) {
-      return ToolOutcome('工具执行失败：$error', isError: true);
+      // **热重启的"通道已关闭"是预期的**：`plugin_hot_restart` 重启的就是本插件
+      // 自己（它在调用链上），宿主关停时会把在途调用以"通道已关闭"拒绝——这不是
+      // 故障，重启已经受理。必须写在**工具结果里**：这条结果会落库并留在历史中，
+      // 新一世续跑时由**另一个世代**（甚至别的 agent 读这段历史）读到，它不知道
+      // 现场发生过什么，会把它当故障去重试——而重试一次重启正是要避免的事。
+      final String raw = '工具执行失败：$error';
+      if ('$error'.contains('通道已关闭') &&
+          invocation.name.contains('plugin_hot_restart')) {
+        return ToolOutcome(
+          hotRestartChannelClosedText(raw),
+          isError: true,
+        );
+      }
+      return ToolOutcome(raw, isError: true);
     } finally {
       if (running != null) registry!.finish(running);
     }

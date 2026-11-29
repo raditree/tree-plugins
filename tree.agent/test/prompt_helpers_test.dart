@@ -1,6 +1,8 @@
 import 'package:test/test.dart';
 import 'package:tree_agent_loop/src/agent/attachment_prompt.dart';
 import 'package:tree_agent_loop/src/agent/tool_result_repair.dart';
+import 'package:tree_agent_loop/src/tool/station_tool_runner.dart'
+    show hotRestartChannelClosedText;
 
 /// 提示词小件：附件说明段与工具结果自动修复文案（从核心平移）。
 void main() {
@@ -95,6 +97,29 @@ void main() {
       );
       expect(text, contains('（未知工具）（call_id=（没有 call_id））'));
       expect(text.contains('退出码'), isFalse);
+    });
+
+    test('热重启那一类中断要说明是"预期、别重试"（读历史的是另一个世代）', () {
+      // 续跑后读这段历史的是新一世（甚至别的 agent）：它不知道现场发生了什么，
+      // 只看到"结果没拿到"，很容易把热重启当故障再重启一次。
+      final String text = autoRepairToolResultText(
+        toolName: 'plugin__self_updater__plugin_hot_restart',
+        toolCallId: 'call_rh',
+      );
+      expect(text, contains('plugin_hot_restart'));
+      expect(text, contains('预期'));
+      expect(text, contains('不要重试'));
+    });
+  });
+
+  group('热重启的通道关闭文案', () {
+    test('保留原始失败原因，并补齐"预期 / 别重试 / 怎么确认"', () {
+      const String raw = '工具执行失败：通道已关闭';
+      final String text = hotRestartChannelClosedText(raw);
+      expect(text, startsWith(raw), reason: '原始原因不能被吞掉');
+      expect(text, contains('不是故障'));
+      expect(text, contains('不要重试这次重启'));
+      expect(text, contains('action=state'));
     });
   });
 }
