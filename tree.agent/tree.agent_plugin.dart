@@ -2398,7 +2398,8 @@ Future<int> selfTest() async {
           };
         case 'local.file.list':
           // 与 local_executor 同口径：entries 是**工作空间根为基准的相对路径**
-          // （`.self/spec/x.md`），不是裸文件名（SpecService.reset 依赖这一点）。
+          // （`.tree/<agent_id>/.self/spec/x.md`），不是裸文件名（SpecService.reset
+          // 依赖这一点）。
           final String rel = arguments['path'].toString();
           final Directory dir = Directory(abs(rel));
           return <String, dynamic>{
@@ -2497,7 +2498,16 @@ Future<int> selfTest() async {
       );
 
       final File customSpec = File(
-        p.join(specWorkspace.path, '.self', 'spec', 'my-custom.md'),
+        // 私有状态口径（2026-11-29）：规范落在 `.tree/<agent_id>/.self/spec/`，
+        // 根下 `.self/` 是废弃位置且不再有路径别名 ⇒ 自检必须按新位置造文件。
+        p.join(
+          specWorkspace.path,
+          '.tree',
+          'agt',
+          '.self',
+          'spec',
+          'my-custom.md',
+        ),
       );
       await customSpec.parent.create(recursive: true);
       await customSpec.writeAsString(
@@ -2525,7 +2535,7 @@ Future<int> selfTest() async {
       );
       check.that(
         (specResetBody['restored'] as List<dynamic>? ?? <dynamic>[]).contains(
-          '.self/spec/general-task.md',
+          '.tree/agt/.self/spec/general-task.md',
         ),
         'spec.reset：重建内置规范',
       );
@@ -2533,6 +2543,8 @@ Future<int> selfTest() async {
         File(
           p.join(
             specWorkspace.path,
+            '.tree',
+            'agt',
             '.self',
             'spec',
             'general-task.md',
