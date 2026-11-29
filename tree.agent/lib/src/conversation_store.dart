@@ -28,6 +28,11 @@ const int kHistoryPageByteBudget = 768 * 1024;
 ///   **seq**（会话库的 agent 全局单调键，落库顺序的显式化，规格 §3.1.2）；
 /// - `limit` 取**末尾**一页；`before` 取该消息之前的一页；`from` 按下标；
 ///   `at` 以该消息为中心取一页；都找不到时按核心口径退回末尾一页；
+/// - `view=main`（[mainOnly]）：只数/只回**主 agent 自己的行**（排掉
+///   `subagent_id` 非空的临时员工行）。`total` / `offset` / `has_more` 与
+///   `at` / `from` / `before` 全部在**过滤后的行集**上算——界面窗口要求连续
+///   全局下标，过滤必须发生在数据面（见
+///   `docs/subagent-out-of-main-feed-plan.md` §1.5/§3.1）；
 /// - 响应 `offset` = 这一页第一条的全局下标；`has_more` = 前面还有没有。
 Future<Map<String, dynamic>> conversationPage(
   ConversationDb db,
@@ -38,9 +43,11 @@ Future<Map<String, dynamic>> conversationPage(
   String before = '',
   int? from,
   String at = '',
+  bool mainOnly = false,
 }) async {
   final List<Map<String, dynamic>> rows = await db.displayRows(
     sessionId: sessionId == 'all' ? null : sessionId,
+    mainOnly: mainOnly,
   );
   final List<Map<String, dynamic>> ordered = <Map<String, dynamic>>[
     for (final Map<String, dynamic> row in rows)
@@ -108,6 +115,9 @@ Future<Map<String, dynamic>> conversationPage(
   return <String, dynamic>{
     'agent_id': agentId,
     'session_id': sessionId,
+    // 回显生效的视图口径：非法 / 缺省值一律按 `all`（等于改造前的行为），
+    // 调用方据此能自证"我拿到的是哪个行集"，不用猜。
+    'view': mainOnly ? 'main' : 'all',
     'messages': visible,
     'total': total,
     'offset': start,

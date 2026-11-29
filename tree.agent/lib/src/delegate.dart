@@ -1399,6 +1399,10 @@ Future<Map<String, dynamic>> _dispatchDelegate(
       return _jsonReply(404, <String, dynamic>{'detail': 'agent 不存在'});
     }
     final String rawSession = _queryString(query, 'session_id');
+    // 视图口径（契约 #1 的 `view`）：`main` = 只回主 agent 自己的行（排掉临时
+    // 员工行）。缺省 / `all` / 任何无法识别的值一律等于改造前的行为——不静默
+    // 改变语义，响应里回显生效值（`conversationPage` 的 `view` 键）。
+    final String view = _queryString(query, 'view').trim().toLowerCase();
     final ConversationDb db = await ConversationDbRegistry.open(
       TreePaths(paths.root),
       agentId,
@@ -1414,6 +1418,7 @@ Future<Map<String, dynamic>> _dispatchDelegate(
         before: _queryString(query, 'before').trim(),
         from: int.tryParse(_queryString(query, 'from')),
         at: _queryString(query, 'at').trim(),
+        mainOnly: view == 'main',
       ),
     );
   }

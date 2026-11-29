@@ -1407,6 +1407,103 @@ void main() {
     });
   });
 
+  group('会话历史视图口径（view）', () {
+    test('view=main 只回主 agent 的行；缺省 / all / 非法值都等于改造前', () async {
+      await _seedAgent(paths);
+      final ConversationDb db = await ConversationDbRegistry.open(
+        TreePaths(paths.root),
+        'agt',
+      );
+      for (final CoreMessage m in <CoreMessage>[
+        CoreMessage(
+          id: 'm1',
+          agentId: 'agt',
+          sessionId: 'session_default',
+          role: 'agent',
+          content: '主一',
+          timestamp: 1,
+        ),
+        CoreMessage(
+          id: 's1',
+          agentId: 'agt',
+          sessionId: 'session_default',
+          role: 'agent',
+          content: '临时员工的话',
+          timestamp: 2,
+          subagentId: 'sub_1',
+        ),
+        CoreMessage(
+          id: 'm2',
+          agentId: 'agt',
+          sessionId: 'session_default',
+          role: 'agent',
+          content: '主二',
+          timestamp: 3,
+        ),
+      ]) {
+        await db.appendMessage(m);
+      }
+
+      Future<Map<String, dynamic>> fetch([Map<String, String>? query]) async {
+        final Map<String, dynamic> reply = await _call(
+          'GET',
+          '/api/conversations/agt',
+          paths,
+          params: <String, String>{'agentId': 'agt'},
+          query: query ?? const <String, String>{},
+        );
+        expect(reply['status'], 200);
+        return _bodyOf(reply);
+      }
+
+      List<Object?> ids(Map<String, dynamic> body) => <Object?>[
+            for (final dynamic m in body['messages'] as List<dynamic>)
+              (m as Map<String, dynamic>)['id'],
+          ];
+
+      final Map<String, dynamic> main = await fetch(
+        <String, String>{'view': 'main'},
+      );
+      expect(main['view'], 'main');
+      expect(main['total'], 2);
+      expect(ids(main), <Object?>['m1', 'm2']);
+
+      // 大写也认（服务端统一 lowerCase）
+      final Map<String, dynamic> upper = await fetch(
+        <String, String>{'view': 'MAIN'},
+      );
+      expect(upper['view'], 'main');
+      expect(upper['total'], 2);
+
+      // 缺省 / all / 非法值：逐字等于改造前（含临时员工行）
+      for (final Map<String, String> query in <Map<String, String>>[
+        const <String, String>{},
+        <String, String>{'view': 'all'},
+        <String, String>{'view': 'everything'},
+      ]) {
+        final Map<String, dynamic> body = await fetch(query);
+        expect(body['view'], 'all');
+        expect(body['total'], 3);
+        expect(ids(body), <Object?>['m1', 's1', 'm2']);
+      }
+
+      // 被排掉的那条仍可按 id 即查详情（详情端点不受 view 影响）
+      final Map<String, dynamic> detail = await _call(
+        'GET',
+        '/api/conversations/agt/messages/s1',
+        paths,
+        params: <String, String>{'agentId': 'agt', 'messageId': 's1'},
+        query: <String, String>{'session_id': 'session_default'},
+      );
+      expect(detail['status'], 200);
+      expect(_bodyOf(detail)['subagent_id'], 'sub_1');
+
+      await ConversationDbRegistry.close(
+        ConversationDbRegistry.pathFor(TreePaths(paths.root), 'agt'),
+      );
+    });
+  });
+
   group('委派回包字节预算', () {
     test('超过 768 KiB 的 body 落盘走 result_path，路径在插件命名空间内', () async {
       await _seedAgent(paths);

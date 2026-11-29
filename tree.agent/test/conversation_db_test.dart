@@ -379,6 +379,167 @@ void main() {
     });
   });
 
+  group('conversationPage 视图口径（view=main）', () {
+    // 现场形态：主 agent 的思考/工具行与临时员工的行**交错**在同一个会话流里
+    // （中栏折叠被切碎的根因，见 docs/subagent-out-of-main-feed-plan.md §1）。
+    Future<ConversationDb> seed() async {
+      final ConversationDb db = await openDb();
+      await db.appendMessage(msg('u1', role: 'user', content: '干活'));
+      await db.appendMessage(
+        msg('m1', kind: 'thinking', content: '想一下', timestamp: 1001),
+      );
+      await db.appendMessage(
+        msg(
+          'sub1',
+          kind: 'tool',
+          toolName: 'terminal',
+          subagentId: 'sub_x',
+          timestamp: 1002,
+        ),
+      );
+      await db.appendMessage(
+        msg('m2', kind: 'tool', toolName: 'terminal', timestamp: 1003),
+      );
+      await db.appendMessage(
+        msg(
+          'sub2',
+          kind: 'thinking',
+          content: '子想法',
+          subagentId: 'sub_x',
+          timestamp: 1004,
+        ),
+      );
+      await db.appendMessage(
+        msg('m3', kind: 'tool', toolName: 'edit', timestamp: 1005),
+      );
+      await db.appendMessage(msg('t1', content: '完成', timestamp: 1006));
+      return db;
+    }
+
+    List<String> idsOf(Map<String, dynamic> page) => <String>[
+          for (final dynamic m in page['messages'] as List<dynamic>)
+            '${(m as Map<String, dynamic>)['id']}',
+        ];
+
+    test('mainOnly 只回主 agent 的行，顺序仍按 seq', () async {
+      final ConversationDb db = await seed();
+      final List<Map<String, dynamic>> all = await db.displayRows(
+        sessionId: 'ses',
+      );
+      expect(all.length, 7);
+      final List<Map<String, dynamic>> main = await db.displayRows(
+        sessionId: 'ses',
+        mainOnly: true,
+      );
+      expect(
+        main.map((Map<String, dynamic> r) => r['msg_id']),
+        <Object?>['u1', 'm1', 'm2', 'm3', 't1'],
+      );
+      // 全局合并（sessionId = null）同口径
+      final List<Map<String, dynamic>> mergedMain = await db.displayRows(
+        mainOnly: true,
+      );
+      expect(mergedMain.length, 5);
+      await db.close();
+    });
+
+    test('total / offset / has_more / before / from / at 全在过滤集上自洽', () async {
+      final ConversationDb db = await seed();
+      final AgentDataPaths paths = AgentDataPaths(temp.path);
+
+      final Map<String, dynamic> tail = await conversationPage(
+        db,
+        paths,
+        'agt',
+        sessionId: 'ses',
+        limit: 2,
+        mainOnly: true,
+      );
+      expect(tail['view'], 'main');
+      expect(tail['total'], 5);
+      expect(tail['offset'], 3);
+      expect(tail['has_more'], isTrue);
+      expect(idsOf(tail), <String>['m3', 't1']);
+
+      // before：以本页第一条为游标往回翻，必须**接上**（offset + 条数 = 上一页 offset）
+      final Map<String, dynamic> older = await conversationPage(
+        db,
+        paths,
+        'agt',
+        sessionId: 'ses',
+        limit: 2,
+        before: 'm3',
+        mainOnly: true,
+      );
+      expect(idsOf(older), <String>['m1', 'm2']);
+      expect(older['offset'], 1);
+      expect(older['has_more'], isTrue);
+      expect((older['offset'] as int) + idsOf(older).length, tail['offset']);
+
+      // from：按下标取一段（滑块出窗重锚走这条）
+      final Map<String, dynamic> from = await conversationPage(
+        db,
+        paths,
+        'agt',
+        sessionId: 'ses',
+        from: 1,
+        limit: 2,
+        mainOnly: true,
+      );
+      expect(idsOf(from), <String>['m1', 'm2']);
+      expect(from['offset'], 1);
+
+      // at：以目标为中心取一页
+      final Map<String, dynamic> at = await conversationPage(
+        db,
+        paths,
+        'agt',
+        sessionId: 'ses',
+        at: 'm2',
+        limit: 3,
+        mainOnly: true,
+      );
+      expect(idsOf(at), <String>['m1', 'm2', 'm3']);
+
+      // all 合并会话同口径（total 也按过滤集）
+      final Map<String, dynamic> merged = await conversationPage(
+        db,
+        paths,
+        'agt',
+        sessionId: 'all',
+        mainOnly: true,
+      );
+      expect(merged['total'], 5);
+      expect(merged['offset'], 0);
+      expect(merged['has_more'], isFalse);
+
+      // 被排掉的那些行仍能按 id 即查详情（详情端点不受 view 影响）
+      expect(await db.detailRow('sub2'), isNotNull);
+      await db.close();
+    });
+
+    test('缺省 / mainOnly=false 逐字等于改造前（含 subagent 行）', () async {
+      final ConversationDb db = await seed();
+      final AgentDataPaths paths = AgentDataPaths(temp.path);
+
+      final Map<String, dynamic> page = await conversationPage(
+        db,
+        paths,
+        'agt',
+        sessionId: 'ses',
+        limit: 2,
+      );
+      expect(page['view'], 'all');
+      expect(page['total'], 7);
+      expect(page['offset'], 5);
+      expect(idsOf(page), <String>['m3', 't1']);
+
+      // 会话列表条数口径不变（排 tool、排临时员工）：u1 / m1 / t1
+      expect(await messageCountOf(db, 'ses'), 3);
+      await db.close();
+    });
+  });
+
   group('conversationPage 字节预算', () {
     test('超预算从页首丢行：offset 前移、has_more 保持真', () async {
       final ConversationDb db = await openDb();

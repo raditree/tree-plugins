@@ -131,11 +131,34 @@ class ConversationDb {
   // ── 读 ──────────────────────────────────────────────────────────────
 
   /// 显示行（按 seq 升序）。[sessionId] 为 null = 全部会话合并。
-  Future<List<Map<String, dynamic>>> displayRows({String? sessionId}) async {
+  ///
+  /// [mainOnly] = **主消息流口径**：排掉临时员工（`subagent_id` 非空）的行。
+  /// 界面那边"渲染成零高度"的可见性谓词挪到数据面之后，中栏窗口里就没有
+  /// "看不见但会断组"的行（折叠组因此不再被切碎），每页也少传约 1/5 的行——
+  /// 见 `docs/subagent-out-of-main-feed-plan.md` §3.1。
+  ///
+  /// 口径与界面逐字一致：`subagent_id == ''`（`ChatMessage.isSubagentMessage`
+  /// 的否定）。`kind == subagent_report` 也带标记 ⇒ 同样排掉（现状如此）。
+  Future<List<Map<String, dynamic>>> displayRows({
+    String? sessionId,
+    bool mainOnly = false,
+  }) async {
+    final Filter? mainFilter = mainOnly
+        ? Filter.equals('subagent_id', '')
+        : null;
+    final Filter? filter;
+    if (sessionId == null) {
+      filter = mainFilter;
+    } else if (mainFilter == null) {
+      filter = Filter.equals('session_id', sessionId);
+    } else {
+      filter = Filter.and(<Filter>[
+        Filter.equals('session_id', sessionId),
+        mainFilter,
+      ]);
+    }
     final Finder finder = Finder(
-      filter: sessionId == null
-          ? null
-          : Filter.equals('session_id', sessionId),
+      filter: filter,
       sortOrders: <SortOrder>[SortOrder('seq')],
     );
     final List<RecordSnapshot<int, Map<String, Object?>>> records =
