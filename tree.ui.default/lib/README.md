@@ -372,9 +372,16 @@
 18. **临时员工的产出不混杂进主消息流，去它自己的视角看**（[ui/services/subagent_transcript.dart](ui/services/subagent_transcript.dart)、
     [ui/widgets/subagent_view_switcher.dart](ui/widgets/subagent_view_switcher.dart)、[ui/widgets/subagent_process_list.dart](ui/widgets/subagent_process_list.dart)，
     **用户断言 2026-10-04**）：
-    ① **中栏只渲染主 agent 自己的消息**（列表的 `visible` 谓词 = `!isSubagentMessage`，命中者渲染成**零高度槽位**；
-    `visibleStreamMessages` 仍是这条口径的纯函数落点，见不变量 19）：临时员工的文本 / 思考 /
-    工具调用不再与主 agent 的混在一起；
+    ① **主消息流的数据面就不含临时员工的行**（**2026-11-29 起**，`docs/subagent-out-of-main-feed-plan.md`）：
+    面板所有取页都带 `view=main`（服务端按 `subagent_id == ''` 过滤，`total` / `offset` / `has_more`
+    与 `at` / `from` / `before` 都在该行集上算），实时帧（`message` / `msg_start` / `msg_chunk` /
+    `msg_end` / `tool_start` / `tool_end` / `ask_user_question_resolved`）按 `subagent_id` / 消息 id
+    **直达** [SubagentTranscript](ui/services/subagent_transcript.dart)（`ingest` / `byId` / `touch`），
+    `MessageList.visible` 在主栏退役。为什么必须在**数据面**：客户端丢行会让窗口留洞，而
+    `MessageFeed` 的不变量是"连续全局下标"（滑块分母、`from=` 重锚、`at=` 定位全读它）；顺带每页
+    少传约 1/5 的行。旧形态（`visible` = `!isSubagentMessage` + 零高度槽位）已删除——那些"看不见
+    但仍在流里"的行会把折叠组一根根切断（现场一屏十几根 `运行命令×1`），见不变量 19 ⑪；
+    `visibleStreamMessages` 仍是无服务端过滤的消费方（teammates 窗口 / 视角切换）的纯函数落点；
     ② 两处能看它的过程，且**共用同一份渲染**（[SubagentProcessList]）：**调用它的那次 `subagent` 工具调用的详情页**
     （就地看，里面的工具行还能再点进去看那条工具的详情），以及**中栏就地切换的「临时员工视角」**；
     ③ **进它的视角不新开窗口**（**用户断言 2026-10-04**）：借父 agent 那个窗口，只把**对话数据**与**上下文长度条**
@@ -447,7 +454,12 @@
     把内容顶在页底（会话里只有一两条消息时那一条会蹲在最下面），`_updateBottomFill` 在列表**外面**
     补一段空白 = 外框高 −（实测内容高 + 内边距）⇒ 第一条消息钉在顶部、往后一条条向下长；补出来的
     列表自然不可滚，内容长过一屏后补 0。滚动模型一个字没改（`pixels == 0` 仍是跟随、分页仍是反向、
-    锚点仍是上一条），只缩了视口。
+    锚点仍是上一条），只缩了视口；
+    ⑪ **被过滤掉的行（`visible` 谓词）对折叠组是透明的**（**2026-11-29**，`_runSpanAt` /
+    `_skipHiddenOlder|Newer`）：算 run 跨度时**跳过隐藏行继续扩段**、计数只数可见行，控制条锚在
+    最旧的**可见**成员上（隐藏行渲染零高度，所以"整组连条都不显示"不会发生）。反例即旧实现：把
+    隐藏行当边界 ⇒ 主 agent 的工具/思考行被交错切断，117 行窗口切出 34 根 `×1` 折叠条（隐藏行
+    透明后是 4 根）。主栏现在已经没有隐藏行（不变量 18①），这条是给任何未来过滤留的硬口径。
 
 20. **「用量」与「核心日志」两块读数都直接读本机文件，路径只能来自握手**（
     [ui/services/usage_log_files.dart](ui/services/usage_log_files.dart)、
