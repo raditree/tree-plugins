@@ -816,6 +816,117 @@ void main() {
       await waitUntil(() => !service.isRunning(agent.id), '重放轮次收尾');
     });
 
+    test('热重启续跑：在途那一轮的工具批没走完 ⇒ 接着跑，不标 failed', () async {
+      // 续跑 ≠ 重跑：已完成的工具结果都在历史里，不会被执行第二次；中途断掉的工具卡
+      // 由引擎的自动修复在组装请求时收口成"失败"。所以只要历史末尾还在等下一跳，
+      // 这一轮就该接着跑 —— 否则 agent 给自己打补丁再热重启，那一轮就作废了。
+      store.ensureDefaultSession(agent.id);
+      const String runningId = 'msg_prev_tool';
+      store.appendMessage(
+        CoreMessage(
+          id: 'm_user',
+          agentId: agent.id,
+          sessionId: sessionId,
+          role: 'user',
+          content: '查一下端口',
+          timestamp: 1,
+        ),
+      );
+      store.appendMessage(
+        CoreMessage(
+          id: 'm_tool',
+          agentId: agent.id,
+          sessionId: sessionId,
+          role: 'agent',
+          content: '',
+          kind: 'tool',
+          timestamp: 2,
+          toolName: 'terminal',
+          toolCallId: 'call_1',
+        ),
+      );
+      await inbox().appendPending(task(id: runningId, content: '查一下端口'));
+      await inbox().markInflight(runningId);
+
+      final InboxResumeReport report = await service.resumeFromSnapshot(
+        service.suspendSnapshot(),
+      );
+      expect(report.resumed, 1, reason: '末尾是工具卡 ⇒ 接着跑');
+      expect(report.interrupted, 0);
+      expect(report.settled, 0);
+
+      await waitUntil(() => engine.prompts.contains('查一下端口'), '续跑接着跑了一轮');
+      final Map<String, InboxStatus> statuses = <String, InboxStatus>{
+        for (final InboxEntry entry in await inbox().readAll())
+          entry.messageId: entry.status,
+      };
+      expect(statuses[runningId], InboxStatus.done, reason: '续跑跑完即 done');
+      expect(
+        hub.frames.where(
+          (Map<String, dynamic> f) =>
+              f['type'] == WsOutboundType.message &&
+              '${f['content']}'.contains('被中断'),
+        ),
+        isEmpty,
+        reason: '能续就别告诉用户"被中断"',
+      );
+    });
+
+    test('热重启续跑：上一世已产出正文 ⇒ 只补终态，不重跑也不播中断', () async {
+      // 上一世已经把这一轮跑完（末尾是它自己的正文），只是没来得及把台账标 done。
+      // 重跑会让同一段回答出现两次；播"被中断"会让用户以为丢了东西。
+      store.ensureDefaultSession(agent.id);
+      const String runningId = 'msg_prev_settled';
+      store.appendMessage(
+        CoreMessage(
+          id: 'm_u',
+          agentId: agent.id,
+          sessionId: sessionId,
+          role: 'user',
+          content: '你好',
+          timestamp: 1,
+        ),
+      );
+      store.appendMessage(
+        CoreMessage(
+          id: 'm_a',
+          agentId: agent.id,
+          sessionId: sessionId,
+          role: 'agent',
+          content: '已经答完了',
+          timestamp: 2,
+        ),
+      );
+      await inbox().appendPending(task(id: runningId, content: '你好'));
+      await inbox().markInflight(runningId);
+
+      final InboxResumeReport report = await service.resumeFromSnapshot(
+        service.suspendSnapshot(),
+      );
+      expect(report.settled, 1);
+      expect(report.resumed, 0);
+      expect(report.interrupted, 0);
+      expect(
+        engine.prompts,
+        isEmpty,
+        reason: '已经产出，不重跑，避免同一段回答出现两次',
+      );
+      final Map<String, InboxStatus> statuses = <String, InboxStatus>{
+        for (final InboxEntry entry in await inbox().readAll())
+          entry.messageId: entry.status,
+      };
+      expect(statuses[runningId], InboxStatus.done);
+      expect(
+        hub.frames.where(
+          (Map<String, dynamic> f) =>
+              f['type'] == WsOutboundType.message &&
+              '${f['content']}'.contains('被中断'),
+        ),
+        isEmpty,
+        reason: '什么都没丢，就不该说被中断',
+      );
+    });
+
     test('热重启续跑：在途标 failed 收尾、pending task 重放、pending tip 结算', () async {
       store.ensureDefaultSession(agent.id);
       const String runningId = 'msg_prev_running';

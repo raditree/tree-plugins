@@ -595,7 +595,9 @@ class AgentRuntime {
   /// 本数据根的**可续跑状态**（热重启转储；纯 JSON，跨进程边界）。
   ///
   /// 只转储"下一世真的用得上的东西"：数据根 + 会话服务的调度/台账视角。
-  /// 正在跑的 LLM 流与工具调用不可序列化，续跑时按 interrupted 收尾
+  ///
+  /// 正在跑的 LLM 流与工具调用不可序列化，但**不代表那一轮作废**：历史就是这一轮的
+  /// 持久化进度，续跑时按台账 `inflight` + 历史末尾决定"接着跑 / 只补终态 / 收尾"
   /// （见 [ConversationService.resumeFromSnapshot]）。
   Map<String, dynamic> suspendSnapshot() => <String, dynamic>{
     'root': paths.root,

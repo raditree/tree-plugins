@@ -135,18 +135,26 @@ class _PendingInput {
 
 /// 热重启续跑的结果（可读数字，进日志与测试断言）。
 ///
-/// 为什么分开计数：三类恢复的语义完全不同——中断轮次只能收尾（重放会重复工具副作用）、
+/// 为什么分开计数：四类恢复的语义完全不同——可续的在途轮次接着跑、不可续的只能收尾、
 /// pending task 必须重跑、pending tip 只需记账。混成一个"恢复了 N 条"排障时分不清。
 class InboxResumeReport {
   const InboxResumeReport({
+    this.resumed = 0,
     this.interrupted = 0,
+    this.settled = 0,
     this.requeued = 0,
     this.settledTips = 0,
     this.skipped = 0,
   });
 
-  /// 上一世在途、续跑时按 `failed` 收尾的条数（不可续）。
+  /// 上一世在途、且历史末尾还在等下一跳 ⇒ **接着跑**的条数。
+  final int resumed;
+
+  /// 上一世在途、但这一轮已经没有可续的下一跳 ⇒ 按 `failed` 收尾的条数。
   final int interrupted;
+
+  /// 上一世其实已经跑完（末尾是它自己的正文）、只补终态的条数。
+  final int settled;
 
   /// 台账里 `pending` 的 task 重新入队的条数（从未开始，可安全重跑）。
   final int requeued;
@@ -157,12 +165,26 @@ class InboxResumeReport {
   /// 解析失败 / 归属不符 / 已在内存队列里而跳过的条数。
   final int skipped;
 
-  bool get changed => interrupted + requeued + settledTips > 0;
+  bool get changed =>
+      resumed + interrupted + settled + requeued + settledTips > 0;
 
   @override
   String toString() =>
-      '中断 $interrupted 条（已收尾）、重新入队 $requeued 条、'
+      '续跑 $resumed 条（接着跑）、中断 $interrupted 条（已收尾）、'
+      '补终态 $settled 条（上一世已产出）、重新入队 $requeued 条、'
       'tip 收尾 $settledTips 条、跳过 $skipped 条';
+}
+
+/// 上一世在途轮次在**这一世**怎么收（[ConversationService._resumeVerdict]）。
+enum _ResumeVerdict {
+  /// 历史末尾还在等下一跳（用户 / 通知 / 工具卡）⇒ 接着跑。
+  continueRun,
+
+  /// 末尾是 agent 自己的正文 ⇒ 这一轮其实已产出，只补台账终态。
+  alreadySettled,
+
+  /// 读不出历史 / 空历史 / 目标不符 ⇒ 无从续跑，按中断收尾。
+  unknown,
 }
 
 /// 本轮正在生成的一条消息（与前端消息一一对应：先立 start，再追加 chunk）。
@@ -405,8 +427,9 @@ class ConversationService {
   /// 本世**真实可续跑**的调度状态（纯 JSON，可跨进程）。
   ///
   /// 只放「跨进程有意义」的东西：agent 清单、在途/排队/待注入的 message_id。
-  /// **不放正在跑的 LLM 流与工具调用**——它们随进程一起断，续跑时只能按中断收尾
-  /// （见 [resumeFromSnapshot]）；把半截内容塞进快照只会让下一世拿着脏上下文。
+  /// **不放正在跑的 LLM 流与工具调用**——它们随进程一起断。但"断"不等于"这一轮作废"：
+  /// 历史就是这一轮的持久化进度，续跑时按它决定还能不能再跳一次
+  /// （见 [resumeFromSnapshot] 与 [_shouldResumeTurn]）。
   ///
   /// 真正的零丢失底座仍是磁盘上的 `inbox.jsonl`：这里给的 id 用来与台账互相印证。
   Map<String, dynamic> suspendSnapshot() {
@@ -464,8 +487,11 @@ class ConversationService {
   /// 从上一世快照续跑：按台账把未完成的消息**收尾或重新入队**。
   ///
   /// 三类处理的语义（与 [InboxResumeReport] 一一对应）：
-  /// - `inflight`：上一世正在跑（LLM 流/工具调用已断）⇒ 标 `failed` + 一条可见提示
-  ///   + 强制播一条 idle。**绝不重放**：重跑会重复已经发生的工具副作用；
+  /// - `inflight`：上一世正在跑（LLM 流/工具调用已断）。**先看历史还能不能续**：
+  ///   末尾还在等下一跳（用户/通知/工具卡）⇒ 原样重新入队、接着跑——续跑不重跑
+  ///   任何工具，已完成的工具结果都在历史里，中途断掉的工具卡由引擎的自动修复收口；
+  ///   末尾已是 agent 的收尾文本 ⇒ 这一轮已经产出，只把台账标 `done`，**不再生成**
+  ///   （否则同一段回答会出现两次）。判不了 / 目标不符 ⇒ 标 `failed` + 一条可见提示；
   /// - `pending` 的 task：入过队但从未开始 ⇒ 原样重新入队。历史里已有这条消息
   ///   （入站时落库），所以只重跑生成、不再落库；
   /// - `pending` 的 tip：只补上下文 ⇒ 标 `done`，下一轮生成自然从历史读到。
@@ -496,6 +522,8 @@ class ConversationService {
     };
     final Set<String> notifiedInterrupted = <String>{};
     int interrupted = 0;
+    int resumed = 0;
+    int settled = 0;
     int requeued = 0;
     int settledTips = 0;
     int skipped = 0;
@@ -538,21 +566,53 @@ class ConversationService {
             );
           }
           if (interruptedEntry) {
-            if (notifiedInterrupted.add(entry.messageId)) {
-              await _markInboxFailed(
-                inbox,
-                entry.messageId,
-                '热重启中断：上一世在途轮次无法跨进程续跑',
+            if (!notifiedInterrupted.add(entry.messageId)) continue;
+            MessageEnvelope? interruptedEnvelope;
+            try {
+              interruptedEnvelope = MessageEnvelope.parse(entry.envelope);
+            } catch (error) {
+              log?.call(
+                '续跑：${entry.messageId} 信封无法解析（按中断收尾）：$error',
               );
-              _sendNotice(
-                agent,
-                session,
-                '上一轮生成因插件热重启被中断，无法续跑；请重新发送。',
-                llmHidden: true,
-              );
-              _broadcastIdleNow(agent.id, session.sessionId);
-              interrupted += 1;
             }
+            // **能续就续**：续跑 ≠ 重跑。已完成的工具结果都在历史里，不会被执行
+            // 第二次（中途断掉的工具卡由引擎的自动修复在组装请求时收口成"失败"）；
+            // 这里只是把"这一轮还没发出去的下一跳请求"重新发一次。判据见
+            // [_resumeVerdict]。
+            final _ResumeVerdict verdict =
+                interruptedEnvelope != null &&
+                    interruptedEnvelope.targetAgentId == agent.id &&
+                    !_isMessageKnown(entry.messageId)
+                ? await _resumeVerdict(agent.id, session.sessionId)
+                : _ResumeVerdict.unknown;
+            if (verdict == _ResumeVerdict.continueRun &&
+                interruptedEnvelope != null) {
+              _enqueueResumed(agent, session, interruptedEnvelope);
+              _resumedMessageIds.add(entry.messageId);
+              resumed += 1;
+              continue;
+            }
+            if (verdict == _ResumeVerdict.alreadySettled) {
+              // 上一世其实已经跑完这一轮（末尾是它自己的正文），只是没来得及标终态。
+              // 只补账、不生成、也不播"被中断"——否则用户会看到一条完整回答
+              // 配一句"被中断"，还会收到重复的一段。
+              await _markInboxDone(inbox, entry.messageId);
+              settled += 1;
+              continue;
+            }
+            await _markInboxFailed(
+              inbox,
+              entry.messageId,
+              '热重启中断：这一轮没有可续的下一跳（历史为空或不可读）',
+            );
+            _sendNotice(
+              agent,
+              session,
+              '上一轮生成因插件热重启被中断（未再续跑）。',
+              llmHidden: true,
+            );
+            _broadcastIdleNow(agent.id, session.sessionId);
+            interrupted += 1;
             continue;
           }
           if (entry.status != InboxStatus.pending) continue;
@@ -591,13 +651,40 @@ class ConversationService {
       }
     }
     final InboxResumeReport report = InboxResumeReport(
+      resumed: resumed,
       interrupted: interrupted,
+      settled: settled,
       requeued: requeued,
       settledTips: settledTips,
       skipped: skipped,
     );
     log?.call('热重启续跑：$report');
     return report;
+  }
+
+  /// 上一世在途的那一轮，**从历史末尾怎么收**（见 [resumeFromSnapshot]）。
+  Future<_ResumeVerdict> _resumeVerdict(String agentId, String sessionId) async {
+    final List<CoreMessage> messages;
+    try {
+      await store.ensureMessagesLoaded(agentId, sessionId);
+      messages = store.messages(agentId, sessionId);
+    } catch (error) {
+      log?.call('续跑判定读历史失败（$agentId|$sessionId）：$error');
+      return _ResumeVerdict.unknown;
+    }
+    for (int i = messages.length - 1; i >= 0; i--) {
+      final CoreMessage message = messages[i];
+      // 不进模型上下文的东西不参与判据（思考段、`llm_hidden` 过程提示）。
+      if (message.llmHidden || message.isThinking) continue;
+      if (message.isTool) return _ResumeVerdict.continueRun;
+      if (message.role == 'user' || message.isNotice) {
+        return _ResumeVerdict.continueRun;
+      }
+      if (message.role == 'agent') return _ResumeVerdict.alreadySettled;
+      // system_message（tip 等）：模型看得到，算"还在等它说话"。
+      return _ResumeVerdict.continueRun;
+    }
+    return _ResumeVerdict.unknown;
   }
 
   /// 该消息是否已经在内存里的任一条队列 / 在途映射中（防重复续跑）。
