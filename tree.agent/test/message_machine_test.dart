@@ -439,6 +439,57 @@ void main() {
       expect(engine.cancelledAtEnd, <bool>[false, false]);
     });
 
+    test('wake 在途：hook 通知走插入点，不排进队列另起一轮', () async {
+      // 病根（2026-11-29 现场）：`wake()` 把通知落库后调用 `_submitInbound` 时
+      // **没传 `message:`**，于是在途 direct 的注入分支
+      // （`active != null && direct && message != null`）不成立，通知退化成
+      // "排进 direct 队列、等整轮结束再起一轮"。一轮能跑十几分钟，等轮到这条
+      // 通知时，它的位置早被本轮后续的 thinking/工具/正文淹到历史中间，
+      // `history` 末尾又成了 agent 自己的输出 ⇒ 这一轮没有以 user 收尾的输入，
+      // 模型读到空 user turn（现场："The user turn is empty again"）。
+      engine.gate = Completer<void>();
+      final Future<Map<String, dynamic>> running = service.acceptMessage(
+        task(id: 'msg_running', content: '正在跑', createdAt: 100),
+      );
+      await waitUntil(() => engine.prompts.length == 1, '首轮启动');
+
+      const String notice = '[terminal hook] 后台任务已结束：hook_1';
+      await service.wake(
+        agentId: agent.id,
+        sessionId: sessionId,
+        notice: notice,
+      );
+
+      engine.gate!.complete();
+      engine.gate = null;
+      await running;
+
+      expect(
+        engine.prompts,
+        <String>['正在跑'],
+        reason: 'wake 在途时按 direct 语义插入当前轮，不得另起一轮',
+      );
+      expect(
+        engine.injectedInputs.first,
+        contains(notice),
+        reason: '通知必须出现在本轮插入点（下一跳请求前）',
+      );
+      final Map<String, InboxStatus> statuses = <String, InboxStatus>{
+        for (final InboxEntry entry in await inbox().readAll())
+          entry.messageId: entry.status,
+      };
+      expect(
+        statuses['msg_running'],
+        InboxStatus.done,
+        reason: '首轮正常收尾',
+      );
+      expect(
+        statuses.values.where((InboxStatus s) => s == InboxStatus.done).length,
+        2,
+        reason: '通知的台账在注入后收尾为 done',
+      );
+    });
+
     test('stop 作废排队的 task；tip 已落库不受影响', () async {
       engine.gate = Completer<void>();
       final Future<Map<String, dynamic>> running = service.acceptMessage(

@@ -1166,7 +1166,7 @@ class ConversationService {
     // 后台完成报告用**独立 kind**（`subagent_report`）：它带 subagent 标记（前端按
     // 它分组到那名临时员工名下），但又是**唯一**会进发起者模型上下文的带标记消息
     // （发起者必须知道活干完了）；临时员工自己的历史则把它排掉（见 store/records.dart）。
-    _sendNotice(
+    final CoreMessage noticeMessage = _sendNotice(
       agent,
       session,
       notice,
@@ -1175,8 +1175,15 @@ class ConversationService {
           : MessageKinds.subagentReport,
       subagent: subagent,
     );
-    // hook 完成提示是**系统来源的 task**：走消息机，`working` 时进 direct 队列而
-    // 不是打断当前这一轮（AC-2）。
+    // hook 完成提示是**系统来源的 task**：走消息机。在途时它按 direct 语义插进
+    // "最近一次 API 调用 + 它的工具调用全部跑完"的空窗期（AC-3 插入点）。
+    //
+    // **必须把落库的 `noticeMessage` 传进去**：`_submitInbound` 的在途注入分支
+    // 要求 `message != null`，漏传就退化成"排进 direct 队列、等整轮结束再起一轮"。
+    // 而一轮可能跑十几分钟：等轮到这条通知时，它的位置早已被本轮后续的
+    // thinking/工具/正文淹到历史中间，`history` 末尾又成了 agent 自己的输出，于是
+    // 这一轮**没有以 user 收尾的输入**——模型读到空 user turn（现场表现为
+    // "The user turn is empty again"，见 2026-11-29 的 hook 通知排队 37 分钟）。
     final MessageEnvelope envelope = MessageEnvelope.parse(<String, dynamic>{
       'type': MessageType.commonMessage.wire,
       'subtype': MessageSubtype.task.wire,
@@ -1196,6 +1203,7 @@ class ConversationService {
       envelope,
       session,
       () => _runReply(agent, session, notice),
+      message: noticeMessage,
     );
   }
 
@@ -2257,7 +2265,10 @@ class ConversationService {
   ///
   /// [llmHidden] = **不插进模型提示词**（系统发言 / 过程提示用）：消息照常落库、照常
   /// 下发，但引擎重建请求时整条跳过。
-  void _sendNotice(
+  /// 返回落库的那条消息：走消息机的调用方（[wake]）必须把它交给
+  /// [ConversationService._submitInbound] 的 `message:`，否则 direct 的"在途
+  /// 插入点"不成立（条件里有 `message != null`），通知会退化成排队起新一轮。
+  CoreMessage _sendNotice(
     CoreAgent agent,
     CoreSession session,
     String content, {
@@ -2279,22 +2290,22 @@ class ConversationService {
       'session_id': session.sessionId,
       if (subagent != null) ...subagent.frameFields,
     });
-    store.appendMessage(
-      CoreMessage(
-        id: id,
-        agentId: ownerId,
-        sessionId: session.sessionId,
-        role: 'agent',
-        content: content,
-        kind: kind,
-        timestamp: DateTime.now().millisecondsSinceEpoch,
-        llmHidden: llmHidden,
-        subagentId: subagent?.id ?? '',
-        subagentName: subagent?.name ?? '',
-        subagentParentId: subagent?.parentId ?? '',
-        subagentLevel: subagent?.level ?? 0,
-      ),
+    final CoreMessage message = CoreMessage(
+      id: id,
+      agentId: ownerId,
+      sessionId: session.sessionId,
+      role: 'agent',
+      content: content,
+      kind: kind,
+      timestamp: DateTime.now().millisecondsSinceEpoch,
+      llmHidden: llmHidden,
+      subagentId: subagent?.id ?? '',
+      subagentName: subagent?.name ?? '',
+      subagentParentId: subagent?.parentId ?? '',
+      subagentLevel: subagent?.level ?? 0,
     );
+    store.appendMessage(message);
+    return message;
   }
 
   /// 存储消息 → 引擎视图。
