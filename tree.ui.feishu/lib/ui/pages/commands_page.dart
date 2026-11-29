@@ -8,9 +8,10 @@ class CommandsPage extends StatelessWidget {
 
   static const List<(String, String)> commands = <(String, String)>[
     ('/help', '查看可用命令'),
+    ('/agents', '卡片选择 agent（下拉只显示名字）'),
+    ('/sessions', '卡片切换会话（最近 10 个，可加载更早 / 新建）'),
     ('/new [标题]', '为当前 agent 新建一个会话'),
-    ('/agents', '列出可选 agent（当前项带 →）'),
-    ('/agent <id|名字>', '切换 agent（下次消息会新开会话）'),
+    ('/agent <名字>', '文本方式切换 agent（卡片回调不可用时兜底）'),
     ('/stop', '取消当前正在跑的一轮'),
     ('/status', '查看当前 agent、会话与执行状态'),
     ('/bind <6位码>', '首次绑定本会话（悬浮球 → 安全页生成）'),

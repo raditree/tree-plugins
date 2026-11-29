@@ -86,7 +86,7 @@ class _PendingQuestion {
 ///
 /// 职责（S3/S4）：
 /// 1. **鉴权**：未绑定会话只认 `/bind <绑定码>`；绑定后校验 open_id；
-/// 2. **命令**：/help /new /agents /agent /stop /status /unbind；
+/// 2. **命令**：/help /new /agents /sessions /agent /stop /status /unbind；
 /// 3. **消息流**：转发给 agent，先发占位消息，本轮结束**原地更新**成最终答复；
 /// 4. **保活**：工作中按 `keepaliveSeconds` 原地更新同一条"已工作 xxx min"；
 /// 5. **提问**：`ask_user_question` 推到飞书，用户回复即作答。
@@ -401,11 +401,22 @@ class RemoteService extends ChangeNotifier {
     await bindings.put(binding);
     clearBindCode();
     onBindingsChanged?.call();
+    // 文案里只出现 agent 名字（不暴露 id；查不到就只提示去 /agents 看）。
+    String agentLine = '还没有选择 agent，发送 /agents 选择。';
+    if (config.agentId.isNotEmpty) {
+      String name = '';
+      try {
+        name = _agentNameOf(await gateway.agents(), config.agentId);
+      } catch (_) {
+        // 读不到列表不影响绑定结果，退回中性文案。
+      }
+      agentLine = name.isEmpty
+          ? '已选择 agent（发送 /agents 查看或切换）。'
+          : '当前 agent：$name';
+    }
     await _send(
       message.chatId,
-      '绑定成功。\n'
-      '${config.agentId.isEmpty ? '还没有选择 agent，发送 /agents 选择。' : '当前 agent：${config.agentId}'}\n'
-      '发送 /help 查看命令。',
+      '绑定成功。\n$agentLine\n发送 /help 查看命令。',
     );
   }
 
@@ -536,7 +547,7 @@ class RemoteService extends ChangeNotifier {
     String query,
   ) async {
     if (query.isEmpty) {
-      await _send(chatId, '用法：/agent <id|名字>（先发送 /agents 查看）');
+      await _send(chatId, '用法：/agent <名字>（先发送 /agents 打开选择卡）');
       return;
     }
     try {
