@@ -191,9 +191,21 @@ void main() {
       reason: '历史恢复用量：跳过临时员工的消息',
     );
     expect(
-      panel.contains('visible: (ChatMessage m) => !m.isSubagentMessage,'),
+      panel.contains('mainOnly: true,'),
       isTrue,
-      reason: '中栏只渲染主 agent 的消息（按 visible 过滤，临时员工零高度）',
+      reason: '中栏取页一律带 view=main（数据面排掉临时员工行，2026-11-29）',
+    );
+    expect(
+      panel.contains('visible: (ChatMessage m) => !m.isSubagentMessage,'),
+      isFalse,
+      reason:
+          '可见性谓词已退役：过滤在数据面，窗口里不再有"零高度但会断组"的行'
+          '（它会切碎折叠组，见 docs/subagent-out-of-main-feed-plan.md）',
+    );
+    expect(
+      panel.contains('SubagentTranscript.instance.ingest('),
+      isTrue,
+      reason: '实时帧按 subagent_id / id 直接落进过程分栏（不再从窗口抄）',
     );
     expect(
       panel.contains('feed: _feed,'),

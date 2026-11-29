@@ -27,6 +27,14 @@ class SubagentTranscript extends ChangeNotifier {
 
   final Map<String, List<ChatMessage>> _byId = <String, List<ChatMessage>>{};
 
+  /// `消息 id → 活对象` 索引（实时帧按 id 找它，见 [byId]）。
+  ///
+  /// 为什么必须有它：主消息流改成**数据面**过滤之后，临时员工的消息不再进
+  /// `MessageFeed`（[MessageList] 里根本没有这些行）——`msg_chunk` / `msg_end` /
+  /// `tool_end` 只能在这里找到对象。对象是**共享引用**（原地流式增长），
+  /// 所以索引只存引用、不复制内容。
+  final Map<String, ChatMessage> _messagesById = <String, ChatMessage>{};
+
   /// 已经收进来的消息 id（合并语义的去重依据，见 [sync]）。
   final Set<String> _seen = <String>{};
 
@@ -99,6 +107,7 @@ class SubagentTranscript extends ChangeNotifier {
       if (!message.isSubagentMessage) continue;
       if (_seen.add(message.id)) {
         _byId.putIfAbsent(message.subagentId, () => <ChatMessage>[]).add(message);
+        if (message.id.isNotEmpty) _messagesById[message.id] = message;
         changed = true;
       } else if (message.isStreaming) {
         // 正文还在长：界面要跟着重画
@@ -107,6 +116,43 @@ class SubagentTranscript extends ChangeNotifier {
     }
     if (changed) notifyListeners();
   }
+
+  // ── 实时帧的落地口（主消息流不再收临时员工的行之后，这里是唯一入口） ──────
+
+  /// 收一条**新**的临时员工消息（`message` / `msg_start` / `tool_start` 帧）。
+  ///
+  /// 与 [sync] 同一套判据（按 id 去重、保留先到的活对象），只是入口是单条：
+  /// 主消息流的窗口里已经**没有**这些行，面板没有别的路径能把它们交进来。
+  void ingest(ChatMessage message) {
+    if (!message.isSubagentMessage) return;
+    final String id = message.id;
+    if (id.isNotEmpty && _messagesById.containsKey(id)) {
+      // 同一 id 已经在过程里（复查先到 / 重播帧）：保留活对象，只让界面刷一次
+      notifyListeners();
+      return;
+    }
+    if (id.isEmpty) return;
+    _byId.putIfAbsent(message.subagentId, () => <ChatMessage>[]).add(message);
+    _messagesById[id] = message;
+    _seen.add(id);
+    notifyListeners();
+  }
+
+  /// 某条消息的**活对象**（`msg_chunk` / `msg_end` / `tool_end` 按 id 找它）。
+  ///
+  /// 不在过程里返回 null（调用方继续退到在途缓冲 [_detachedById]）。
+  ChatMessage? byId(String id) => id.isEmpty ? null : _messagesById[id];
+
+  /// 这条 id 是不是已经在过程里（重播去重判据用）。
+  bool has(String id) => id.isNotEmpty && _messagesById.containsKey(id);
+
+  /// 过程里的全部消息（**活引用**：在途摘存 / 详情同步按它遍历）。
+  Iterable<ChatMessage> get messages => _messagesById.values;
+
+  /// 帧内的**原地更新**（流式增量 / 工具结束）之后通知一次。
+  ///
+  /// 对象是共享引用，界面没有别的重建信号：不通知就停在旧内容上。
+  void touch() => notifyListeners();
 
   /// 合并一次**落盘复查**的结果（`GET …/subagents/{id}/transcript` 的那一段）。
   ///
@@ -136,6 +182,7 @@ class SubagentTranscript extends ChangeNotifier {
         at--;
       }
       list.insert(at, message);
+      if (message.id.isNotEmpty) _messagesById[message.id] = message;
       changed = true;
     }
     if (changed) notifyListeners();
@@ -168,6 +215,7 @@ class SubagentTranscript extends ChangeNotifier {
   void clear() {
     if (_byId.isEmpty && _seen.isEmpty && _roster.isEmpty) return;
     _byId.clear();
+    _messagesById.clear();
     _seen.clear();
     // 名册层与消息层**一起**清：名册是会话级的，「不跨会话保留」这条断言不能因为
     // "多缓存了一份落盘数据"而破（切 agent / 换会话必须看到新会话自己的入口）。

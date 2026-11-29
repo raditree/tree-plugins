@@ -564,6 +564,9 @@ class _MessagePanelState extends State<MessagePanel> {
     if (oldWidget.selectedAgent?.id != widget.selectedAgent?.id) {
       // 详情是「某个 agent 的某条消息」：换 agent 就作废，右栏不留上一个的残留
       DetailSelection.instance.clear();
+      // 在途摘存**必须早于** `SubagentTranscript.clear()`：临时员工的过程不在主消息
+      // 流窗口里了（数据面过滤），清完再摘就是整段丢——切回来那一段正文/工具卡没了。
+      _captureInFlight();
       // 临时员工只活在会话里：换 agent 时它们的"过程分栏"也一起清掉
       SubagentTranscript.instance.clear();
       // 终端绑在「当前 agent 的工作区」上：换 agent 就退出终端模式（面板 dispose
@@ -599,6 +602,8 @@ class _MessagePanelState extends State<MessagePanel> {
     } else if (oldWidget.refreshTrigger != widget.refreshTrigger) {
       // 历史被整表重拉：旧消息对象随即作废，详情跟着清
       DetailSelection.instance.clear();
+      // 同前：先摘在途（含临时员工过程），再清分栏
+      _captureInFlight();
       SubagentTranscript.instance.clear();
       setState(() {
         _clearWindow();
@@ -873,11 +878,17 @@ class _MessagePanelState extends State<MessagePanel> {
   ///
   /// 消息对象是共享引用：摘出来后增量帧仍按 id 找得到它（见 [_detachedById]），
   /// 正文继续累积；重切回来由 [_restoreInFlight] 接回窗口。
+  ///
+  /// **两个来源**：主消息流窗口 + 临时员工过程（[SubagentTranscript]）。后者不再进
+  /// 主消息流（数据面过滤），不从这里摘就会在切 agent / 整表重拉时整段丢。
   void _captureInFlight() {
     final String key = _windowKey.isNotEmpty
         ? _windowKey
         : '${widget.selectedAgent?.id ?? ''}::$_currentSessionId';
-    final List<ChatMessage> live = _feed.loadedList
+    final List<ChatMessage> live = <ChatMessage>[
+      ..._feed.loadedList,
+      ...SubagentTranscript.instance.messages,
+    ]
         .where(
           (ChatMessage m) =>
               m.id.isNotEmpty && (m.isStreaming || m.toolRunning),
@@ -906,16 +917,46 @@ class _MessagePanelState extends State<MessagePanel> {
     return null;
   }
 
+  /// 帧要更新的**活对象**：主消息流窗口 → 临时员工过程 → 在途缓冲。
+  ///
+  /// 三段的顺序就是它们的"新鲜度"：窗口里的行是当前会话的、过程里的是临时员工的、
+  /// 缓冲里的是切走期间还没落库的。
+  ChatMessage? _findLive(String id) =>
+      _feed.byId(id) ??
+      SubagentTranscript.instance.byId(id) ??
+      _detachedById(id);
+
+  /// 本端**已知的全部消息**（主消息流窗口 + 临时员工过程 + 在途缓冲）。
+  ///
+  /// 右栏详情按 id 同步快照时两个来源都要看：临时员工的行不在主消息流里，
+  /// 只查窗口会让"点开它在跑的工具 ⇒ 详情页不跟着长"（计划 §3.4）。
+  Iterable<ChatMessage> _knownMessages() sync* {
+    yield* _feed.loadedList;
+    yield* SubagentTranscript.instance.messages;
+    for (final List<ChatMessage> list in _inFlightByConversation.values) {
+      yield* list;
+    }
+  }
+
   /// 末尾页落地后：把仍然在途的缓冲消息接回窗口末尾（整键作废，不重复接）。
   ///
   /// 只接"还在写"的（isStreaming / toolRunning）；切换期间已收尾的那些核心已落库，
   /// 会随历史页一起回来（同 id 由 [MessageFeed.appendTail] 的去重口径兜底）。
   /// 若历史页里已经有同 id（封口落库赶在末尾页快照之前），同样以历史页为准。
+  ///
+  /// 临时员工的那几条接回**它自己的过程**（[SubagentTranscript.ingest]）——主消息流
+  /// 里没有它们的行。
   void _restoreInFlight(String key) {
     final List<ChatMessage>? pending = _inFlightByConversation.remove(key);
     if (pending == null || pending.isEmpty) return;
     for (final ChatMessage m in pending) {
       if (!m.isStreaming && !m.toolRunning) continue;
+      if (m.isSubagentMessage) {
+        if (!SubagentTranscript.instance.has(m.id)) {
+          SubagentTranscript.instance.ingest(m);
+        }
+        continue;
+      }
       if (_feed.containsId(m.id)) continue;
       _feed.appendTail(m);
     }
@@ -1139,8 +1180,8 @@ class _MessagePanelState extends State<MessagePanel> {
       // 历史整批重建 = 跳到最新端（`resetTail` 已经递增了一次跳底 token，
       // 这里只负责让列表重建）。
       _scrollRevision++;
-      // 临时员工的"过程分栏"跟着补全（合并语义：被淘汰的老过程也留着）
-      SubagentTranscript.instance.sync(_feed.loadedList);
+      // 临时员工的"过程分栏"再不从窗口抄了：它们的行不在主消息流里，
+      // 由实时帧直接落进 [SubagentTranscript]（见 WS 各分支）。
     });
     // 热重启恢复（计划 §4.5-3）：末尾页落地后按锚点走一次既有 `at=` 定位。
     // 不带高亮动画、不贴底（目标已在视口里时**不移动视口**，见 MessageList）。
@@ -1332,7 +1373,6 @@ class _MessagePanelState extends State<MessagePanel> {
       setState(() {
         _scrollRevision++;
       });
-      SubagentTranscript.instance.sync(_feed.loadedList);
     } catch (_) {
       if (mounted && epoch == _windowEpoch) _noteOlderGap();
     } finally {
@@ -1396,7 +1436,6 @@ class _MessagePanelState extends State<MessagePanel> {
           _scrollToRevision++;
         }
       });
-      SubagentTranscript.instance.sync(_feed.loadedList);
     } catch (_) {
       // 拉不到就停在原地（下一次拖动再试）
     }
@@ -1472,7 +1511,6 @@ class _MessagePanelState extends State<MessagePanel> {
           _replayGuard.sealAll(messages.map((ChatMessage m) => m.id));
               _scrollRevision++;
         });
-        SubagentTranscript.instance.sync(_feed.loadedList);
       } catch (e) {
         return;
       }
@@ -1611,6 +1649,12 @@ class _MessagePanelState extends State<MessagePanel> {
         debugPrint('[消息] 忽略重播的 msg_start（同 id 已存在）: ${message.id}');
         return;
       }
+      // 临时员工的行不进主消息流（数据面已经过滤掉，窗口里没有它们的位置）：
+      // 直接落进它自己的过程分栏，那边按 id 找得到同一对象。
+      if (message.isSubagentMessage) {
+        SubagentTranscript.instance.ingest(message);
+        return;
+      }
       setState(() {
         _feed.appendTail(message);
         _scrollRevision++;
@@ -1620,14 +1664,18 @@ class _MessagePanelState extends State<MessagePanel> {
       final String id = (data['id'] as String?) ?? '';
       // 在途段被摘在缓冲里（用户切去了别的 agent/会话）：id 全局唯一，按 id 直达，
       // **不受会话过滤影响**——否则这段正文就永远缺这一截（重切回来只剩半截话）。
+      // 临时员工的段同理：它的对象在过程分栏里（[_findLive] 的第二站）。
       final ChatMessage? detached = _detachedById(id);
-      if (detached == null && !_isForCurrentSession(data)) return;
+      final ChatMessage? inTranscript = SubagentTranscript.instance.byId(id);
+      if (detached == null && inTranscript == null && !_isForCurrentSession(data)) {
+        return;
+      }
       final String chunk = (data['chunk'] as String?) ?? '';
       final bool inFeed = _feed.containsId(id);
       // 单调序号（M9 去重判据）：新核心给每条 msg_chunk 带同一 id 内严格递增的
       // seq（缺字段 = 老核心 ⇒ null = 未知，退回 id 级判据），见 WsStreamSeq。
       final int? seq = WsStreamSeq.of(data);
-      final bool exists = inFeed || detached != null;
+      final bool exists = inFeed || inTranscript != null || detached != null;
       // 重播去重：已封口的 id（历史终稿 / 已 msg_end）不再追加；序号不大于已消费
       // 水位的增量 = 已经渲染过的同一片段被重播（断线补发重播的主要形态）；
       // 既不在列表也不在缓冲的孤立增量同样丢弃（既有行为）。
@@ -1648,7 +1696,13 @@ class _MessagePanelState extends State<MessagePanel> {
       // 窗口里的行交给 [MessageFeed.appendChunk]：阅读模式且这一行在视口下方时
       // 它会先把增量记进缓冲（冻结尾巴），避免把用户正在读的那一段顶走。
       if (!_feed.appendChunk(id, chunk)) {
-        detached?.appendContent(chunk);
+        if (inTranscript != null) {
+          // 临时员工的段：正文原地长在过程分栏里的那个对象上，长完通知一次
+          inTranscript.appendContent(chunk);
+          SubagentTranscript.instance.touch();
+        } else {
+          detached?.appendContent(chunk);
+        }
       }
       // 右栏详情快照原先靠这次 setState 的 build 帧后刷新（见 build 里的
       // DetailSelection.refresh）；现在没有 build 了，增量帧自己排一次（同帧去重）。
@@ -1656,7 +1710,7 @@ class _MessagePanelState extends State<MessagePanel> {
         _detailRefreshScheduled = true;
         WidgetsBinding.instance.addPostFrameCallback((_) {
           _detailRefreshScheduled = false;
-          if (mounted) DetailSelection.instance.refresh(_feed.loadedList);
+          if (mounted) DetailSelection.instance.refresh(_knownMessages());
         });
       }
       // 判据与记账成对：**放行的这一帧**就是"已消费到的高水位"。放在真正写入
@@ -1686,7 +1740,8 @@ class _MessagePanelState extends State<MessagePanel> {
         }
         _replayGuard.markConsumed(id: id, seq: sealSeq);
       }
-      final ChatMessage? target = _feed.byId(id) ?? detached;
+      final ChatMessage? inTranscript = SubagentTranscript.instance.byId(id);
+      final ChatMessage? target = _findLive(id);
       if (target != null) {
         final Map<String, dynamic>? usage =
             (data['usage'] as Map<String, dynamic>?)?.cast<String, dynamic>();
@@ -1698,13 +1753,17 @@ class _MessagePanelState extends State<MessagePanel> {
             _recordUsage(data, usage);
           }
         });
+        // 临时员工的段收尾：过程分栏里的对象已原地改完，通知一次
+        if (identical(target, inTranscript)) {
+          SubagentTranscript.instance.touch();
+        }
       }
     } else if (type == 'msg_usage') {
       if (!_isForCurrentSession(data)) return;
       final String id = (data['id'] as String?) ?? '';
       final Map<String, dynamic>? usage =
           (data['usage'] as Map<String, dynamic>?)?.cast<String, dynamic>();
-      final ChatMessage? row = _feed.byId(id);
+      final ChatMessage? row = _findLive(id);
       if (row != null) {
         setState(() {
           row.usage = usage;
@@ -1726,7 +1785,9 @@ class _MessagePanelState extends State<MessagePanel> {
       // 填到既有卡片上，是幂等的）。
       if (!_replayGuard.shouldCreateMessage(
         id: id,
-        exists: _indexOfMessage(id) >= 0 || _detachedById(id) != null,
+        exists: _indexOfMessage(id) >= 0 ||
+            SubagentTranscript.instance.has(id) ||
+            _detachedById(id) != null,
       )) {
         debugPrint('[消息] 忽略重播的 tool_start（同 id 已存在）: $id');
         return;
@@ -1751,10 +1812,15 @@ class _MessagePanelState extends State<MessagePanel> {
         subagentParentId: data['subagent_parent_id'] as String? ?? '',
         subagentLevel: (data['subagent_level'] as num?)?.toInt() ?? 0,
       );
-      setState(() {
-        _feed.appendTail(toolMsg);
-        _scrollRevision++;
-        });
+      // 临时员工调的工具：不进主消息流（窗口里没有它的行），直接进它自己的过程分栏
+      if (toolMsg.isSubagentMessage) {
+        SubagentTranscript.instance.ingest(toolMsg);
+      } else {
+        setState(() {
+          _feed.appendTail(toolMsg);
+          _scrollRevision++;
+          });
+      }
       // 工具开始执行 ⇒ 核心登记表多了一条：右栏「正在执行的 tool」页要重拉。
       // 不能只在 tool_end 通知：卡住的工具**永远等不到** tool_end（那正是要看的场景）。
       WorkspaceRefreshService.instance.notifyWorkspaceChanged(
@@ -1765,13 +1831,19 @@ class _MessagePanelState extends State<MessagePanel> {
       // 在跑的工具卡在用户切走期间结束：结果写回缓冲对象（重切回来时已落库，
       // 随历史页回来，这里只是保证对象状态正确、不再挂着"运行中"）。
       final ChatMessage? detached = _detachedById(id);
-      if (detached == null && !_isForCurrentSession(data)) return;
-      final ChatMessage? target = _feed.byId(id) ?? detached;
+      final ChatMessage? inTranscript = SubagentTranscript.instance.byId(id);
+      if (detached == null && inTranscript == null && !_isForCurrentSession(data)) {
+        return;
+      }
+      final ChatMessage? target = _findLive(id);
       if (target != null) {
         setState(() {
           target.toolRunning = false;
           target.toolResult = (data['result'] as String?) ?? '';
         });
+        if (identical(target, inTranscript)) {
+          SubagentTranscript.instance.touch();
+        }
       }
       // 工具执行结束：按工具类型增量通知右栏刷新对应区域（文件/Git/Todo）。
       // 只读类工具不触发文件区（避免每次工具结束右栏都闪一下），但**登记表一定变了**，
@@ -1910,7 +1982,8 @@ class _MessagePanelState extends State<MessagePanel> {
       final Map<dynamic, dynamic>? payload = data['data'] as Map?;
       final String qid = (payload?['id'] as String?) ?? '';
       if (qid.isNotEmpty) {
-        final ChatMessage? message = _feed.byId(qid);
+        // 临时员工发起的提问只活在它自己的视角里（不进主消息流）⇒ 也要认它
+        final ChatMessage? message = _findLive(qid);
         if (message != null) {
           setState(() {
             message.answered = true;
@@ -1923,6 +1996,7 @@ class _MessagePanelState extends State<MessagePanel> {
               }
             }
           });
+          if (message.isSubagentMessage) SubagentTranscript.instance.touch();
         }
       }
     } else if (type == 'message') {
@@ -1939,10 +2013,15 @@ class _MessagePanelState extends State<MessagePanel> {
         debugPrint('[消息] 忽略重播的 message 帧（同 id 已存在）: ${message.id}');
         return;
       }
-      setState(() {
-        _feed.appendTail(message);
-        _scrollRevision++;
-        });
+      // 临时员工的完整消息同样不进主消息流：直接进它自己的过程分栏
+      if (message.isSubagentMessage) {
+        SubagentTranscript.instance.ingest(message);
+      } else {
+        setState(() {
+          _feed.appendTail(message);
+          _scrollRevision++;
+          });
+      }
     } else if (type == 'session_created') {
       // 接收方会话保障（Task 7.2）：后端为接收 agent 新建会话后即时入列
       _handleSessionCreated(data);
@@ -1950,26 +2029,27 @@ class _MessagePanelState extends State<MessagePanel> {
       // 点位化：插件经执行站 `session.rename` 改名后，标题要即时更新
       _handleSessionRenamed(data);
     }
-    // 其余控制消息（file_sync_progress / heartbeat / error 等）忽略
+    // 其余控制消息（file_sync_progress / heartbeat / error 等）忽略。
     //
-    // 每处理完一帧就把"临时员工的过程"重算一次：它们的消息不进主消息流，而是按
-    // subagent_id 收在 [SubagentTranscript] 里，正在看某个临时员工详情的界面据此实时跟进
-    // （消息对象是共享引用，流式增量原地改内容，所以这里重算索引就够）。
-    SubagentTranscript.instance.sync(_feed.loadedList);
+    // 临时员工的过程不再从主消息流"抄一份"（数据面已把它们的行挡在窗口外）：
+    // 各帧自己按 `subagent_id` / id 落进 [SubagentTranscript]（见上面的分支）。
   }
 
   /// 消息在列表中的下标（-1 = 不存在；空 id 一律视为不存在）。
   int _indexOfMessage(String id) => id.isEmpty ? -1 : _feed.indexOfId(id);
 
   /// 本端是不是**已经有**这条消息，或者**认得**它（历史里出现过、但槽位早被淘汰，
-  /// 或被摘在在途缓冲里）。
+  /// 或被摘在在途缓冲里，或已经在临时员工的过程中）。
   ///
   /// 为什么要认得：窗口只热视口附近（"限制缓存长度"），被淘汰的 id 上重播
   /// `msg_start` / `tool_start` 会凭空多出一条气泡——正文却在历史里。封口集合是
   /// **累加**的（见 _applyTailPage / _fillWindow 的 sealAll），正好能认出它们；
   /// 在途缓冲里的那些同理（重播的 start 帧不许建第二条，正文正写在缓冲对象上）。
+  /// 临时员工的行不在主消息流窗口里（数据面过滤），只可能在 [SubagentTranscript]
+  /// 或封口集合里——漏了这一支，重播帧就会在过程分栏里长出第二条。
   bool _hasMessage(String id) =>
       _indexOfMessage(id) >= 0 ||
+      SubagentTranscript.instance.has(id) ||
       _replayGuard.isSealed(id) ||
       _detachedById(id) != null;
 
@@ -2694,7 +2774,7 @@ class _MessagePanelState extends State<MessagePanel> {
     // 为什么放帧后：改这个 notifier 会让右栏与工具/思考行重建，在 build 期间
     // 通知就成了「build 期间 setState」。它只读窗口里已加载的消息，不改中栏状态。
     WidgetsBinding.instance.addPostFrameCallback((_) {
-      if (mounted) DetailSelection.instance.refresh(_feed.loadedList);
+      if (mounted) DetailSelection.instance.refresh(_knownMessages());
     });
     final Agent? agent = widget.selectedAgent;
     // Ctrl+J：输入框那块整体换成集成终端（再按一次回来）。
@@ -3621,7 +3701,6 @@ class _MessagePanelState extends State<MessagePanel> {
         _replayGuard.sealAll(tail.map((ChatMessage m) => m.id));
           _scrollRevision++;
       });
-      SubagentTranscript.instance.sync(_feed.loadedList);
     } catch (e) {
       // 读不到就保持现状（下一次触发或兜底轮询会再试，不清空、不报错态）
       debugPrint('[消息] 末尾页重对齐失败（保持现状）：$e');
