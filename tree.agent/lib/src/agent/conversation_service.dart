@@ -1398,11 +1398,20 @@ class ConversationService {
   /// "被进程退出打断"——旧世的判据（快照说在跑）会把 done 覆盖成 failed，
   /// 用户于是同时看到完整回答和"被中断"（计划 §3.3-①）。
   ///
-  /// 因此口径是：**进程要走 ⇒ 在途轮次一律先写 failed（恰好一次）**，并把 id 记进
-  /// [_interruptedMessageIds] 作为 `_drainMessages` 的闸；新世只认台账 `inflight`。
+  /// 因此口径是：**进程要走 ⇒ 在途轮次不再写 `failed`，台账保持 `inflight`**，
+  /// 由新世的 [resumeFromSnapshot] 按历史末尾决定"接着跑 / 只补终态 / 收尾"。
   ///
-  /// [interrupted] 为 false 只用于进程内的软关停（测试收尾）：仍然会写 failed
-  /// （那一轮确实跑不完了），但不播"热重启"文案——由 [reason] 决定文案。
+  /// 为什么不再写 `failed`（2026-11-29 现场）：`agent` 调 `plugin_hot_restart` 重启
+  /// 自己，旧世在退出时把那一轮钉成 `failed`；新世只认 `inflight`/`pending`，于是
+  /// 日志里是"续跑 0 条"——刚写好的续跑能力永远轮不到它，self_update 的自我迭代
+  /// 就此断在"谁能接着跑"这一步。写死终态 = 主动放弃续跑。
+  ///
+  /// 旧注释担心的那个 bug（`dispose()` 后 `_drainMessages` 把轮次跑完写 `done`，
+  /// 旧世判据再把 `done` 覆盖成 `failed`）在新口径下不存在：新世**不改写终态**，
+  /// 看到 `done` 就跳过，看到 `inflight` 才判续跑。
+  ///
+  /// [interrupted] 为 false 只用于进程内的软关停（测试收尾 / 确实不可续）：
+  /// 仍然写 `failed` 定性。
   Future<void> shutdown({
     bool interrupted = true,
     String reason = 'process_exit_interrupted',
@@ -1416,12 +1425,13 @@ class ConversationService {
         final MessageInbox? inbox = agentInstances
             ?.existing(token.agentId)
             ?.inbox(token.sessionId);
-        if (inbox != null) {
+        // 可续的热重启：台账保持 inflight，交给新世判续跑。
+        if (inbox != null && !interrupted) {
           try {
             await _markInboxFailed(
               inbox,
               messageId,
-              interrupted ? '热重启中断：上一世在途轮次无法跨进程续跑' : '进程退出中断：该轮未收尾',
+              '进程退出中断：该轮未收尾',
             );
           } catch (error) {
             log?.call('中断收尾写台账失败（$messageId）：$error');

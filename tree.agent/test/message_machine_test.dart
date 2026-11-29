@@ -745,33 +745,55 @@ void main() {
       );
     });
 
-    test('挂起收尾定性：在途轮次先写 failed，随后正常返回也不改写 done', () async {
+    test('热重启关停：在途轮次保留 inflight，供新世续跑（不写死 failed）', () async {
+      // 2026-11-29 现场：agent 调 plugin_hot_restart 重启自己，旧世退出时把那一轮
+      // 钉成 failed；新世只认 inflight/pending ⇒ 日志"续跑 0 条"，那一轮白丢。
+      // 写死终态 = 主动放弃续跑，所以可续的热重启必须留着 inflight。
       store.ensureDefaultSession(agent.id);
-      const String id = 'msg_shutdown_race';
+      const String id = 'msg_shutdown_keep';
       engine.gate = Completer<void>();
       final Future<Map<String, dynamic>> running = service.acceptMessage(
-        task(id: id, content: '收尾竞争'),
+        task(id: id, content: '重启中'),
       );
       await waitInboxCount(1);
       await waitUntil(() => service.activeRunCount == 1, '首轮启动');
 
-      // 旧世退出：先定性（写 failed + 记闸），再取消。
       await service.shutdown(interrupted: true);
       final Map<String, InboxStatus> afterShutdown = <String, InboxStatus>{
         for (final InboxEntry entry in await inbox().readAll())
           entry.messageId: entry.status,
       };
-      expect(afterShutdown[id], InboxStatus.failed, reason: '旧世必须先写下定性');
+      expect(
+        afterShutdown[id],
+        InboxStatus.inflight,
+        reason: '热重启是可续的：写成 failed 就等于放弃续跑',
+      );
 
-      // 「跑完」发生在定性之后：`_drainMessages` 不许把它改写成 done。
       engine.gate!.complete();
       engine.gate = null;
       await running;
-      final Map<String, InboxStatus> finalStatus = <String, InboxStatus>{
+    });
+
+    test('软关停（不可续）：在途轮次仍按 failed 定性', () async {
+      store.ensureDefaultSession(agent.id);
+      const String id = 'msg_shutdown_fail';
+      engine.gate = Completer<void>();
+      final Future<Map<String, dynamic>> running = service.acceptMessage(
+        task(id: id, content: '软关停'),
+      );
+      await waitInboxCount(1);
+      await waitUntil(() => service.activeRunCount == 1, '首轮启动');
+
+      await service.shutdown(interrupted: false);
+      final Map<String, InboxStatus> afterShutdown = <String, InboxStatus>{
         for (final InboxEntry entry in await inbox().readAll())
           entry.messageId: entry.status,
       };
-      expect(finalStatus[id], isNot(InboxStatus.done));
+      expect(afterShutdown[id], InboxStatus.failed);
+
+      engine.gate!.complete();
+      engine.gate = null;
+      await running;
     });
 
     test('续跑幂等：连跑两次第二次 0 interrupted / 0 requeued，提示只播一次', () async {
