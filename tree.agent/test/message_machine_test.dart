@@ -28,12 +28,19 @@ class _GatedEngine implements AgentEngine {
   /// 每个 loop 在"这一跳跑完"之后取到的插入点内容（按内容顺序）。
   final List<List<String>> injectedInputs = <List<String>>[];
 
+  /// 每轮拿到的一次性投递清单（`AgentRunContext.promoteMessageIds`，known-issues #65）。
+  final List<List<String>> promotes = <List<String>>[];
+
   /// 同 [injectedInputs]，但取的是**送模型那一份**（`CoreMessageRef.modelText`）：
   /// NOTICE 信封只在这一份里，落库正文保持干净。
   final List<List<String>> injectedModelTexts = <List<String>>[];
 
   /// 非空时，这一轮在产出任何事件之前等它完成（模拟"正在跑"）。
   Completer<void>? gate;
+
+  /// true = 这一轮**一次插入点都不取**（模拟"本轮一个窗口都没开到"：
+  /// 模型一次生成就收尾、没有工具调用）。用来验 [_settlePendingInputs] 的 carry 语义。
+  bool skipPull = false;
 
   /// 按会话的闸门：命中时优先于 [gate]（多会话并行用例要分别卡住不同会话）。
   final Map<String, Completer<void>> gates = <String, Completer<void>>{};
@@ -45,11 +52,14 @@ class _GatedEngine implements AgentEngine {
   }) async* {
     prompts.add(context.userContent);
     histories.add(context.history);
+    // 一次性投递清单（known-issues #65）：这一轮要把哪些消息提到末尾
+    promotes.add(List<String>.of(context.promoteMessageIds));
     final Completer<void>? waiting = gates[context.sessionId] ?? gate;
     if (waiting != null) await waiting.future;
     // 下一跳之前：插入点取件（与 llm_session.dart 的 pullInputs 同一时机）
-    final AgentInputBatch batch =
-        context.pullInputs?.call() ?? const AgentInputBatch();
+    final AgentInputBatch batch = skipPull
+        ? const AgentInputBatch()
+        : (context.pullInputs?.call() ?? const AgentInputBatch());
     injectedInputs.add(<String>[
       for (final CoreMessageRef ref in batch.history) ref.content,
     ]);
@@ -864,6 +874,130 @@ void main() {
       await waitUntil(() => !service.isRunning(agent.id), '重放轮次收尾');
     });
 
+    test('积压重放：一批 direct 只跑一轮，且正文作为一次性投递提到末尾（#65）', () async {
+      // 现场（2026-11-29 RadiPPT）：热重启把内存队列带走，台账里 8 条 pending；
+      // 新世按台账重放时**一条一轮**，而第 2 条起历史末尾已经是 agent 自己的话
+      // ⇒ 那一轮没有任何新输入 ⇒ 只能吐「待命中」。8 连发的成因就在这里。
+      store.ensureDefaultSession(agent.id);
+      // 入站时已落库（正文在历史中段），之后 agent 又自己说了话（把正文埋起来）
+      store.appendMessage(
+        CoreMessage(
+          id: 'm_a',
+          agentId: agent.id,
+          sessionId: sessionId,
+          role: 'user',
+          content: '甲',
+          timestamp: 1,
+          sourceMessageId: 'msg_replay_a',
+        ),
+      );
+      store.appendMessage(
+        CoreMessage(
+          id: 'm_b',
+          agentId: agent.id,
+          sessionId: sessionId,
+          role: 'user',
+          content: '乙',
+          timestamp: 2,
+          sourceMessageId: 'msg_replay_b',
+        ),
+      );
+      store.appendMessage(
+        CoreMessage(
+          id: 'm_tail',
+          agentId: agent.id,
+          sessionId: sessionId,
+          role: 'agent',
+          content: '待命中。',
+          timestamp: 3,
+        ),
+      );
+      await inbox().appendPending(
+        task(id: 'msg_replay_a', content: '甲', createdAt: 10),
+      );
+      await inbox().appendPending(
+        task(id: 'msg_replay_b', content: '乙', createdAt: 11),
+      );
+
+      final InboxResumeReport report = await service.resumeFromSnapshot(
+        <String, dynamic>{
+          'agent_ids': <String>[agent.id],
+          'running': const <Map<String, dynamic>>[],
+        },
+      );
+      expect(report.requeued, 2, reason: '两条 pending 都要重新入队');
+      await waitUntil(
+        () => engine.prompts.isNotEmpty && !service.isRunning(agent.id),
+        '重放轮次收尾',
+      );
+
+      expect(engine.prompts.length, 1, reason: '一批 direct 只跑一轮，不是一条一轮');
+      expect(
+        engine.promotes.single,
+        <String>['msg_replay_a', 'msg_replay_b'],
+        reason: '两条正文都要作为一次性投递提到末尾（顺序 = 到达顺序）',
+      );
+      final Map<String, InboxStatus> statuses = <String, InboxStatus>{};
+      // 台账收尾在轮次返回之后（`_drainMessages` 里），这里等它落完再断言。
+      for (int i = 0; i < 100; i++) {
+        statuses
+          ..clear()
+          ..addAll(<String, InboxStatus>{
+            for (final InboxEntry entry in await inbox().readAll())
+              entry.messageId: entry.status,
+          });
+        if (statuses['msg_replay_a'] == InboxStatus.done &&
+            statuses['msg_replay_b'] == InboxStatus.done) {
+          break;
+        }
+        await Future<void>.delayed(const Duration(milliseconds: 20));
+      }
+      expect(statuses['msg_replay_a'], InboxStatus.done);
+      expect(statuses['msg_replay_b'], InboxStatus.done);
+    });
+
+    test('本轮一个窗口都没开到：待注入消息并入下一轮，不标 done 也不丢（#65）', () async {
+      // 旧实现：`_settlePendingInputs` 直接把没取走的标 `done`，注释理由是"它们已在
+      // 历史里，下一次生成会读到"——位置对，语义错：正文在历史中段，下一轮末尾仍是
+      // agent 自己的话。新口径：并入下一轮的 `promoteMessageIds`。
+      engine.skipPull = true;
+      engine.gate = Completer<void>();
+      final Future<Map<String, dynamic>> first = service.acceptMessage(
+        task(id: 'msg_carry_a', content: '一', createdAt: 100),
+      );
+      await waitUntil(() => engine.prompts.length == 1, '首轮启动');
+      await service.acceptMessage(
+        task(id: 'msg_carry_b', content: '二', createdAt: 101),
+      );
+      engine.gate!.complete();
+      engine.gate = null;
+      await first;
+      await waitUntil(() => !service.isRunning(agent.id), '首轮收尾');
+
+      Future<Map<String, InboxStatus>> statuses() async =>
+          <String, InboxStatus>{
+            for (final InboxEntry entry in await inbox().readAll())
+              entry.messageId: entry.status,
+          };
+      expect(
+        (await statuses())['msg_carry_b'],
+        isNot(InboxStatus.done),
+        reason: '一次都没投进上下文 ⇒ 不能标 done（否则这条永远不会被回应）',
+      );
+
+      engine.skipPull = false;
+      await service.acceptMessage(
+        task(id: 'msg_carry_c', content: '三', createdAt: 200),
+      );
+      expect(engine.prompts.length, 2, reason: '遗留的那条不单独占一轮');
+      expect(
+        engine.promotes.last,
+        <String>['msg_carry_b', 'msg_carry_c'],
+        reason: '上一轮遗留的 + 本轮的，一次性提到末尾（顺序 = 到达顺序）',
+      );
+      expect((await statuses())['msg_carry_b'], InboxStatus.done);
+    });
+
     test('热重启续跑：在途那一轮的工具批没走完 ⇒ 接着跑，不标 failed', () async {
       // 续跑 ≠ 重跑：已完成的工具结果都在历史里，不会被执行第二次；中途断掉的工具卡
       // 由引擎的自动修复在组装请求时收口成"失败"。所以只要历史末尾还在等下一跳，
@@ -926,6 +1060,24 @@ void main() {
         tip.content,
         contains('tree.agent 插件'),
         reason: '点名是 tree.agent 被重启——只说"插件"时模型不知道是哪个',
+      );
+      // 送模型那一份必须带 NOTICE 信封（用户 2026-11-29：这句话也要加外壳）。
+      // 落库正文保持干净——去重是按 `content.startsWith(...)` 判的，正文被包脏了
+      // 就会每次热重启都再插一条。
+      expect(tip.content.startsWith('[tree.agent 热重启续跑]'), isTrue);
+      expect(tip.contentForModel, startsWith('<NOTICE>以下消息来自系统'));
+      expect(tip.contentForModel, contains(NoticeEnvelope.notUserCommand));
+      expect(
+        tip.contentForModel,
+        contains('<SystemNotice><content>[tree.agent 热重启续跑]'),
+      );
+      final CoreMessageRef tipRef = engine.histories.last.firstWhere(
+        (CoreMessageRef r) => r.content == tip.content,
+      );
+      expect(
+        tipRef.modelText,
+        tip.contentForModel,
+        reason: '模型读到的就是带信封那份（否则"不要重试"这句还是裸的）',
       );
       expect(
         hub.frames.where(

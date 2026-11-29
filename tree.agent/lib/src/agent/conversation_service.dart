@@ -111,6 +111,10 @@ class _TurnOutcome {
 ///
 /// [epoch] 是入队时的 agent 代次：`stop` 之后旧代次的 task 一律作废（C8）；
 /// [run] 只负责跑这一轮，不负责落库/台账（那些在入站时已经做完）。
+///
+/// [run] 收一个参数：**本批一次性投递的消息 id**（`promoteMessageIds`，同一批里
+/// 所有 task 的 `envelope.messageId`）。跑这一轮的实现必须把它交给引擎，否则那些
+/// 正文会留在历史中段、这一轮就没有末尾输入（known-issues #65）。
 class _MessageJob {
   const _MessageJob({
     required this.envelope,
@@ -127,7 +131,7 @@ class _MessageJob {
   final int sequence;
 
   final int epoch;
-  final Future<void> Function() run;
+  final Future<void> Function(List<String> promoteMessageIds) run;
 }
 
 /// 一条**待注入**的入站消息（AC-3 插入点）。
@@ -403,6 +407,14 @@ class ConversationService {
   final Map<String, List<_PendingInput>> _pendingInputs =
       <String, List<_PendingInput>>{};
 
+  /// 上一轮收尾时**没来得及投进上下文**的待注入消息 id（runKey → message_id 列表）。
+  ///
+  /// 语义（2026-11-29 定稿）：这些消息入站时已落库（在历史里），但本轮一次窗口都没
+  /// 有开到它们就收尾了。旧实现直接标 `done`——那等于"这条永远不会被当成输入"
+  /// （known-issues #65 的同型病）。新口径：**并入下一轮**，作为一次性投递的
+  /// `promoteMessageIds` 提到末尾；投进去之后才收台账。
+  final Map<String, List<String>> _carryPromote = <String, List<String>>{};
+
   /// 每个在途会话**当前正在跑**的台账消息 id（runKey → message_id）。
   ///
   /// 只给热重启转储用：LLM 流与工具调用无法跨进程续，续跑时只能按 interrupted
@@ -652,6 +664,12 @@ class ConversationService {
                   sessionId: session.sessionId,
                   role: 'system',
                   content: hotRestartResumeTip,
+                  // 这条 tip **不走 [_appendInbound]**（它不经消息机投递），所以送模型
+                  // 那一份要在这里自己写：它同样是"不是用户说的、却进了上下文"的话，
+                  // 用户 2026-11-29 明确要求这类也要标出来（见 notice_envelope.dart）。
+                  contentForModel: NoticeEnvelope.systemNotice(
+                    content: hotRestartResumeTip,
+                  ),
                   timestamp: DateTime.now().millisecondsSinceEpoch,
                   messageType: 'system_message',
                   messageSubtype: 'tip',
@@ -806,7 +824,12 @@ class ConversationService {
       sessionId: session.sessionId,
       sequence: ++_jobSequence,
       epoch: _epoch[key] ?? 0,
-      run: () => _runReply(agent, session, envelope.content),
+      run: (List<String> promote) => _runReply(
+        agent,
+        session,
+        envelope.content,
+        promoteMessageIds: promote,
+      ),
     );
     (envelope.injectMode == InjectMode.direct ? _directJobs : _queueJobs)
         .putIfAbsent(key, () => <_MessageJob>[])
@@ -937,7 +960,12 @@ class ConversationService {
     final Future<void> settled = _submitInbound(
       envelope,
       session,
-      () => _runReply(agent, session, envelope.content),
+      (List<String> promote) => _runReply(
+        agent,
+        session,
+        envelope.content,
+        promoteMessageIds: promote,
+      ),
       message: appended,
       onEnqueued: () {
         if (!enqueued.isCompleted) enqueued.complete();
@@ -1221,7 +1249,12 @@ class ConversationService {
     await _submitInbound(
       envelope,
       session,
-      () => _runReply(agent, session, text),
+      (List<String> promote) => _runReply(
+        agent,
+        session,
+        text,
+        promoteMessageIds: promote,
+      ),
     );
   }
 
@@ -1395,7 +1428,7 @@ class ConversationService {
     await _submitInbound(
       envelope,
       session,
-      () => _runReply(agent, session, notice),
+      (_) => _runReply(agent, session, notice),
       message: noticeMessage,
     );
   }
@@ -1595,8 +1628,14 @@ class ConversationService {
   Future<void> _runReply(
     CoreAgent agent,
     CoreSession session,
-    String userContent,
-  ) => _runTurn(agent, session, userContent);
+    String userContent, {
+    List<String> promoteMessageIds = const <String>[],
+  }) => _runTurn(
+    agent,
+    session,
+    userContent,
+    promoteMessageIds: promoteMessageIds,
+  );
 
   /// 跑一轮生成的**唯一实现**（普通轮与临时员工轮共用同一条路径）。
   ///
@@ -1618,9 +1657,19 @@ class ConversationService {
     String? transcriptAgentId,
     List<CoreMessageRef>? history,
     bool freshContext = false,
+    List<String> promoteMessageIds = const <String>[],
   }) async {
     final String ownerId = transcriptAgentId ?? agent.id;
     final String runKey = _runKey(agent.id, session.sessionId);
+    // 上一轮收尾时没投进上下文的待注入消息（见 [_settlePendingInputs]）：并入本轮，
+    // 与本批一起**一次性**提到末尾。它们不能各自再占一轮（那正是 known-issues #65）。
+    final List<String> carried =
+        _carryPromote.remove(runKey) ?? const <String>[];
+    final List<String> promoteAll = <String>[
+      ...carried,
+      for (final String id in promoteMessageIds)
+        if (!carried.contains(id)) id,
+    ];
     final _RunToken token = _RunToken()
       ..agentId = agent.id
       ..sessionId = session.sessionId
@@ -1854,6 +1903,7 @@ class ConversationService {
       transcriptAgentId: ownerId,
       historyOverride: history,
       fresh: freshContext,
+      promoteMessageIds: promoteAll,
       // 工具层看到的取消 = **硬**取消（插话不算）："任何工具调用执行期间不被插话打断"
       isHardCancelled: () => token.hardCancelled,
       // AC-3 插入点与迭代边界终止：真实 agent 轮与**临时员工轮都接插入点**。
@@ -2076,9 +2126,23 @@ class ConversationService {
       memoryTickRequest?.call(agent.id, session.sessionId);
       autoTitleRefineRequest?.call(agent.id, session.sessionId);
     }
-    // 本轮结束仍未取走的待注入消息：它们已经在历史里（下一次生成会读到），
-    // 台账在这里收尾即可——不能留成 pending 让崩溃恢复重放。
+    // 本轮结束仍未取走的待注入消息：**不在这里收台账**（旧实现标 done，等于"这条
+    // 永远不会被当成输入"，见 known-issues #65）。改记进 `_carryPromote`，下一轮
+    // 一次性提到末尾；真正投进去之后才收。
     _settlePendingInputs(runKey, agent.id, session.sessionId);
+    // 本轮已经把它们**投进上下文**了（`promoteAll` 至少进入了历史末尾），
+    // 现在才收台账：投递成功 = `done`。
+    if (carried.isNotEmpty && failure == null && !cancelled) {
+      final MessageInbox? carryInbox = agentInstances
+          ?.existing(agent.id)
+          ?.inbox(session.sessionId);
+      for (final String messageId in carried) {
+        unawaited(_markInboxDone(carryInbox, messageId));
+      }
+    } else if (carried.isNotEmpty) {
+      // 这一轮失败/被取消：把清单放回去，下一轮再投（台账保持原样）。
+      _carryPromote.putIfAbsent(runKey, () => <String>[]).addAll(carried);
+    }
     // 本轮结束：清掉它的实时真值（下一轮会在**自己**首跳的 AgentUsage 里重新写入；
     // 预压缩不依赖它，故留着也不会误读，但及时回收避免跨轮脏值堆积）。
     _livePromptTokens.remove(runKey);
@@ -2619,14 +2683,17 @@ class ConversationService {
 
   /// 入站消息**送模型那一份**正文：非用户来源套 NOTICE 信封（空串 = 与落库正文相同）。
   ///
-  /// 判据是**来源**，不是内容：
-  /// - `role != user`（`system_message`）：System 通道本身就是"这不是用户在说话"的
-  ///   结构信号，再套一层 XML 只是噪音；
+  /// 判据是**来源**，不是内容，也**不看通道**：
   /// - 来源是用户本人：**绝不加**（用户的命令不能被降级成"仅供参考"）；
   /// - 真实 agent / 已知显示名：`<TeammateMessage>`（团队成员转达）；
   /// - 其余（system / plugin_* / 未知 id）：`<SystemNotice>`。
+  ///
+  /// `role=system`（`system_message`/tip）也照样套——用户 2026-11-29 定：只要是
+  /// "不是用户说的却进了上下文"，就得标出来，"System 通道能看出来"不算免责。
+  /// 唯一例外是**不经本函数**的那些消息：热重启续跑的说明 tip 是手搓的
+  /// [CoreMessage]（见 `hotRestartResumeTip` 的落库点），它在构造处自己写
+  /// `contentForModel`。
   String _modelContentOf(MessageEnvelope envelope, String teammateName) {
-    if (envelope.llmRole != 'user') return '';
     final MessageSource source = envelope.source;
     if (source.isUser) return '';
     final String name = teammateName.trim().isNotEmpty
@@ -2700,7 +2767,7 @@ class ConversationService {
   Future<void> _submitInbound(
     MessageEnvelope envelope,
     CoreSession session,
-    Future<void> Function() run, {
+    Future<void> Function(List<String> promoteMessageIds) run, {
     CoreMessage? message,
     void Function()? onEnqueued,
   }) async {
@@ -2750,7 +2817,7 @@ class ConversationService {
       sequence: ++_jobSequence,
       epoch: _epoch[key] ?? 0,
       // tip 不需要生成：排空时只是一次台账收尾（不产生 LLM 调用）。
-      run: envelope.isTip ? () async {} : run,
+      run: envelope.isTip ? (List<String> _) async {} : run,
     );
     (envelope.injectMode == InjectMode.direct ? _directJobs : _queueJobs)
         .putIfAbsent(key, () => <_MessageJob>[])
@@ -2785,18 +2852,35 @@ class ConversationService {
     );
   }
 
-  /// loop 收尾时把没被取走的待注入消息收尾（它们已在历史里，下一次生成会读到）。
+  /// loop 收尾时把**没被取走**的待注入消息并进下一轮。
+  ///
+  /// 旧实现直接标 `done`，注释写的是"它们已在历史里，下一次生成会读到"——这句话
+  /// 只对"位置"成立，对"是不是本轮输入"不成立：那些正文早在本轮之前就落在历史中段，
+  /// 下一轮读到的末尾仍是 agent 自己的输出，于是又是一次无输入生成
+  /// （known-issues #65 的同型病，2026-11-29 定稿改口径）。
+  ///
+  /// 新口径：**不标终态**，把它们记进 [_carryPromote]，下一轮构建上下文时作为
+  /// `promoteMessageIds` 提到末尾——真正投进去之后才收台账（见 [_runTurn] 尾部）。
   void _settlePendingInputs(String key, String agentId, String sessionId) {
     final List<_PendingInput>? pending = _pendingInputs.remove(key);
     if (pending == null || pending.isEmpty) return;
-    final MessageInbox? inbox = agentInstances
-        ?.existing(agentId)
-        ?.inbox(sessionId);
+    final List<String> carried = _carryPromote.putIfAbsent(
+      key,
+      () => <String>[],
+    );
     for (final _PendingInput item in pending) {
       // 临时员工轮没有收件箱（`messageId` 为空）：没有台账要收尾。
       if (item.messageId.isEmpty) continue;
-      unawaited(_markInboxDone(inbox, item.messageId));
+      if (!carried.contains(item.messageId)) carried.add(item.messageId);
     }
+    if (carried.isEmpty) {
+      _carryPromote.remove(key);
+      return;
+    }
+    log?.call(
+      '本轮收尾时仍有 ${carried.length} 条待注入消息：并入下一轮一次性投递'
+      '（$agentId|$sessionId）',
+    );
   }
 
   /// 保证该会话有一个排空循环在跑；已有时复用（返回同一个 Future）。
@@ -2817,63 +2901,77 @@ class ConversationService {
     return pump;
   }
 
-  /// 排空一个会话的消息队列：`direct` 优先、同类按到达顺序，逐条执行（C11）。
+  /// 排空一个会话的消息队列：`direct` 优先、同类按到达顺序，**同批一次性执行**。
+  ///
+  /// **一次性投递**（2026-11-29 用户定稿）：取到第一条 task 后，把该会话 `direct`
+  /// 队列里**此刻全部**可执行 task 并进这一轮，并把它们的消息 id 作为
+  /// `promoteMessageIds` 交给引擎——引擎会把这些正文从历史**原位置摘出来、末尾统一发**。
+  ///
+  /// 为什么必须合并成一轮：一条 task 一轮的话，第 2 条起的历史末尾已经是 agent 自己
+  /// 的输出（多半就是上一轮的「待命中」），那一轮**没有任何末尾输入**，模型只能再吐
+  /// 一句填充 —— 2026-11-29 RadiPPT 8 连发即此（known-issues #65）。
   Future<void> _drainMessages(String agentId, String sessionId) async {
     final String key = _runKey(agentId, sessionId);
     final MessageInbox? inbox = agentInstances
         ?.existing(agentId)
         ?.inbox(sessionId);
     while (true) {
-      final _MessageJob? job = _takeNext(key);
-      if (job == null) break;
-      final bool isTip = job.envelope.isTip;
-      if (!isTip && (_epoch[key] ?? 0) != job.epoch) {
-        // stop 已经作废这一代次的 task（tips 不在队列里等生成，因此保留）。
-        droppedQueuedCount++;
-        await _markInboxCancelled(inbox, job.envelope.messageId, 'stop');
-        continue;
+      final _MessageJob? head = _takeNext(key);
+      if (head == null) break;
+      // 同一批：本条 + direct 队列里剩下的全部（tip 不参与，它们不产生生成）
+      final List<_MessageJob> batch = <_MessageJob>[
+        head,
+        ..._takeRestOfDirect(key),
+      ];
+      // `stop` 作废的代次逐条勾销，其余的合成一轮跑
+      final List<_MessageJob> runnable = <_MessageJob>[];
+      for (final _MessageJob item in batch) {
+        if (!item.envelope.isTip && (_epoch[key] ?? 0) != item.epoch) {
+          droppedQueuedCount++;
+          await _markInboxCancelled(inbox, item.envelope.messageId, 'stop');
+          continue;
+        }
+        runnable.add(item);
       }
+      if (runnable.isEmpty) continue;
+      final _MessageJob job = runnable.first;
+      final bool isTip = job.envelope.isTip;
+      // 本批要"提到末尾"的消息（顺序 = 到达顺序 = runnable 顺序）
+      final List<String> promote = <String>[
+        for (final _MessageJob item in runnable)
+          if (!item.envelope.isTip) item.envelope.messageId,
+      ];
       // idle → working（状态机；同一 agent 已在跑时是幂等 no-op）。
-      // queue tip 不产生生成，**不动状态**（C2：tip 任意状态都不改变状态）。
+      // tip 不产生生成，**不动状态**（C2：tip 任意状态都不改变状态）。
       if (!isTip) {
         _markAgentState(agentId, sessionId, AgentActivityState.working);
       }
       if (inbox != null) {
-        try {
-          await inbox.markInflight(job.envelope.messageId);
-        } catch (error) {
-          log?.call('收件箱台账（inflight）写入失败：$error');
+        for (final _MessageJob item in runnable) {
+          try {
+            await inbox.markInflight(item.envelope.messageId);
+          } catch (error) {
+            log?.call('收件箱台账（inflight）写入失败：$error');
+          }
         }
       }
       // 热重启转储要能说出"在跑的是哪条台账消息"（见 suspendSnapshot）。
       _runningMessageIds[key] = job.envelope.messageId;
       bool failed = false;
       try {
-        await job.run();
+        await job.run(promote);
       } catch (error) {
         failed = true;
-        await _markInboxFailed(inbox, job.envelope.messageId, '$error');
+        for (final _MessageJob item in runnable) {
+          await _markInboxFailed(inbox, item.envelope.messageId, '$error');
+        }
         _sendError('会话任务异常：$error');
       } finally {
         _runningMessageIds.remove(key);
       }
       if (!failed) {
-        if (_suspendedMessageIds.contains(job.envelope.messageId)) {
-          // **挂起（热重启）**：这一轮还会被新世接续 ⇒ 台账保持 `inflight`，
-          // 不写任何终态。写 `done` 会让新世以为已完成；写 `cancelled` 会让
-          // 续跑永远轮不到（2026-11-29 现场：`hot_restart_interrupted`）。
-        } else if (_interruptedMessageIds.contains(job.envelope.messageId)) {
-          // 旧世已经把它定性成中断了（shutdown 先写 failed）：这一轮即便正常
-          // 返回也不能写 done——否则"完整回答 + 被中断"会同时出现。
-          await _markInboxCancelled(
-            inbox,
-            job.envelope.messageId,
-            'hot_restart_interrupted',
-          );
-        } else if ((_epoch[key] ?? 0) != job.epoch) {
-          await _markInboxCancelled(inbox, job.envelope.messageId, 'stop');
-        } else {
-          await _markInboxDone(inbox, job.envelope.messageId);
+        for (final _MessageJob item in runnable) {
+          await _settleJobInbox(key, inbox, item);
         }
       }
     }
@@ -2881,6 +2979,57 @@ class ConversationService {
     if (!isSessionRunning(agentId, sessionId)) {
       _markAgentState(agentId, sessionId, AgentActivityState.idle);
     }
+  }
+
+  /// 一轮结束后给本批里的一条 task 收台账终态。
+  ///
+  /// 顺序不能换：挂起（续跑会接）> 旧世定性中断 > 代次作废 > 正常完成。
+  Future<void> _settleJobInbox(
+    String key,
+    MessageInbox? inbox,
+    _MessageJob job,
+  ) async {
+    final String messageId = job.envelope.messageId;
+    if (_suspendedMessageIds.contains(messageId)) {
+      // **挂起（热重启）**：这一轮还会被新世接续 ⇒ 台账保持 `inflight`，
+      // 不写任何终态。写 `done` 会让新世以为已完成；写 `cancelled` 会让
+      // 续跑永远轮不到（2026-11-29 现场：`hot_restart_interrupted`）。
+      return;
+    }
+    if (_interruptedMessageIds.contains(messageId)) {
+      // 旧世已经把它定性成中断了（shutdown 先写 failed）：这一轮即便正常
+      // 返回也不能写 done——否则"完整回答 + 被中断"会同时出现。
+      await _markInboxCancelled(inbox, messageId, 'hot_restart_interrupted');
+      return;
+    }
+    if ((_epoch[key] ?? 0) != job.epoch) {
+      await _markInboxCancelled(inbox, messageId, 'stop');
+      return;
+    }
+    await _markInboxDone(inbox, messageId);
+  }
+
+  /// 取下**同一批**剩下的 direct task（tip 留在队列里：它不产生生成）。
+  List<_MessageJob> _takeRestOfDirect(String key) {
+    final List<_MessageJob>? queue = _directJobs[key];
+    if (queue == null || queue.isEmpty) return const <_MessageJob>[];
+    queue.sort(_compareJobs);
+    final List<_MessageJob> taken = <_MessageJob>[];
+    final List<_MessageJob> tips = <_MessageJob>[];
+    for (final _MessageJob job in queue) {
+      if (job.envelope.isTip) {
+        tips.add(job);
+        continue;
+      }
+      taken.add(job);
+    }
+    if (taken.isEmpty) return const <_MessageJob>[];
+    if (tips.isEmpty) {
+      _directJobs.remove(key);
+    } else {
+      _directJobs[key] = tips;
+    }
+    return taken;
   }
 
   /// 取下一条可执行 task：`direct` 队列优先，同类按 `created_at`（缺省按入队序）。
@@ -3233,6 +3382,7 @@ class ConversationService {
     bool Function()? isHardCancelled,
     AgentInputBatch Function()? pullInputs,
     bool Function()? shouldTerminate,
+    List<String> promoteMessageIds = const <String>[],
   }) {
     // 压缩会把摘要与水位线写回会话对象；重新取一次避免拿到过期快照。
     // 历史与压缩状态按**归集归属**（`transcriptAgentId`）取：临时员工的消息写进
@@ -3258,6 +3408,8 @@ class ConversationService {
       isHardCancelled: isHardCancelled,
       pullInputs: pullInputs,
       shouldTerminate: shouldTerminate,
+      // 一次性投递：本批要"提到末尾"的消息（引擎按 sourceMessageId 摘出、末尾统一发）
+      promoteMessageIds: promoteMessageIds,
       // 用户消息已在 handleUserMessage 里落库，因此这里取到的历史已含本次输入。
       // `messages()` 刻意排掉临时员工的消息：父 agent 的工具批必须保持原子。
       history:
