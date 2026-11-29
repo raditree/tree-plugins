@@ -80,9 +80,9 @@ class MessagesPage extends StatelessWidget {
           const SizedBox(height: 8),
           const HintText(
             '绑定会话在 TREE 里的执行都会自动推送到飞书（含桌面端发起、唤醒后继续跑）：\n'
-            '中途正文会单独发一条，最终答复原地更新到最后一张进度卡；\n'
-            '执行中发送 /new 会被拒绝（先 /stop 或等它结束）。\n'
-            '超过 6000 字会拆成多条追加。',
+            '所有推送都写进同一张会话卡片（最近十条消息，按位次阶梯截断）；\n'
+            '运行中也能切 agent / 切会话 / 继续发消息（旧卡收口，新卡接管推送）；\n'
+            '最终答复超过 3000 字会分片补发全文。',
           ),
           if (state.saveError.isNotEmpty) ...<Widget>[
             const SizedBox(height: 8),
