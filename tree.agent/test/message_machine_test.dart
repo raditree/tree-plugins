@@ -916,10 +916,14 @@ void main() {
       expect(
         hub.frames.where(
           (Map<String, dynamic> f) =>
-              f['type'] == WsOutboundType.message && f['kind'] == 'tip',
+              f['type'] == WsOutboundType.message &&
+              f['message_subtype'] == 'tip' &&
+              f['message_type'] == 'system_message' &&
+              f['inject_mode'] == 'direct' &&
+              f['source'] != null,
         ),
         isNotEmpty,
-        reason: 'tip 也要让界面即时看到（不用等历史重载）',
+        reason: '帧形状必须与 _broadcastInbound 的 tip 逐字对齐，否则界面按默认渲染',
       );
       expect(
         hub.frames.where(

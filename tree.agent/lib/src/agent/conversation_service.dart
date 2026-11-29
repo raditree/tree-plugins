@@ -622,27 +622,53 @@ class ConversationService {
               // 补一条 **direct tip** 再续跑：读历史的是另一个世代，它看到上一世那
               // 张「通道已关闭」会以为出故障、去重试那次重启。tip 只补上下文、
               // 不唤醒 loop（这一轮正是续跑本身），引擎按 system 消息带给模型。
-              final CoreMessage tip = CoreMessage(
-                id: CoreIds.message(),
-                agentId: agent.id,
-                sessionId: session.sessionId,
-                role: 'system',
-                content: hotRestartResumeTip,
-                timestamp: DateTime.now().millisecondsSinceEpoch,
-                messageType: 'system_message',
-                messageSubtype: 'tip',
-                injectMode: 'direct',
+              // 同一会话里相同内容的 tip 只插一次：连续热重启会把同样的说明堆成
+              // 一串，白占上下文（只回看最近 50 条，够覆盖"上一轮"）。
+              final List<CoreMessage> recent = store.messages(
+                agent.id,
+                session.sessionId,
               );
-              store.appendMessage(tip);
-              hub.broadcast(<String, dynamic>{
-                'type': WsOutboundType.message,
-                'id': tip.id,
-                'role': 'system',
-                'content': tip.content,
-                'kind': 'tip',
-                'agent_id': agent.id,
-                'session_id': session.sessionId,
-              });
+              final bool alreadyTipped = recent
+                  .skip(recent.length > 50 ? recent.length - 50 : 0)
+                  .any(
+                    (CoreMessage m) =>
+                        m.messageSubtype == 'tip' &&
+                        m.content == hotRestartResumeTip,
+                  );
+              if (!alreadyTipped) {
+                final CoreMessage tip = CoreMessage(
+                  id: CoreIds.message(),
+                  agentId: agent.id,
+                  sessionId: session.sessionId,
+                  role: 'system',
+                  content: hotRestartResumeTip,
+                  timestamp: DateTime.now().millisecondsSinceEpoch,
+                  messageType: 'system_message',
+                  messageSubtype: 'tip',
+                  injectMode: 'direct',
+                );
+                store.appendMessage(tip);
+                // 帧形状与 [_broadcastInbound] 的 `system_message/tip` 逐字对齐：
+                // 少了 message_type/subtype/inject_mode/source，界面只能按默认渲染，
+                // 这条系统提示就会被画成一条普通消息（2026-11-29 现场）。
+                hub.broadcast(<String, dynamic>{
+                  'type': WsOutboundType.message,
+                  'id': tip.id,
+                  'role': 'system',
+                  'content': tip.content,
+                  'agent_id': agent.id,
+                  'session_id': session.sessionId,
+                  'message_id': tip.id,
+                  'message_type': 'system_message',
+                  'message_subtype': 'tip',
+                  'inject_mode': 'direct',
+                  'source': <String, dynamic>{
+                    'team_id': MessageSources.innerTeam,
+                    'agent_id': MessageSources.system,
+                    'session_id': MessageSources.mainSession,
+                  },
+                });
+              }
               _enqueueResumed(agent, session, interruptedEnvelope);
               _resumedMessageIds.add(entry.messageId);
               resumed += 1;
