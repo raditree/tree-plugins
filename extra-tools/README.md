@@ -7,6 +7,9 @@
 
 1. 上线后订阅 tree.agent 自建的收集站
    `plugin.tree.agent.collect.tools`；
+   **订阅失败会退避重试**（0.5s→1s→2s→4s→封顶 5s，8 次约 28s）——收集站由
+   tree.agent 注册，核心启动时两个插件的就绪顺序不固定，只订一次就会整世不贡献工具
+   （见 `docs/known-issues.md` #56 根因 3 与下面的"事故"一节）；
 2. 收到采集请求时回 `{tools:[...]}` 五个工具定义；
 3. 模型调用这些工具时，核心经 `plugin.toolCall` 转到本插件的 `tools/call`；
 4. 本插件把调用翻译成 tree.agent 自建领域执行站
@@ -55,11 +58,25 @@ dart analyze
 agent_tools 站按命令回包并记录命令。覆盖：
 
 - hello / ping / tools/list / 未知方法；
-- 订阅收集站 → 收集站申报（回包就是 `toolSpecs()` 那一份）；
+- 订阅收集站（**前两次失败、第三次成功**，断言退避重试与两条日志）；
+- 订阅退避序列 `0.5s→1s→2s→4s→5s` 封顶（纯函数 `subscribeRetryDelay`）；
+- 收集站申报（回包就是 `toolSpecs()` 那一份）；
 - 五个工具的九次 `tools/call`（todo 四个 action + 缺省 get）翻译成
   `todo.*` / `question.ask` / `subagent.run` / `team.run` / `message.run`；
 - 参数原样透传、scope（agent/session/team）带到执行站、结果文本化；
 - 未知工具、执行站拒绝两条错误路径。
+
+## 事故：2026-11-29 整世丢五个工具（已修）
+
+核心 15:37:36 启动时本插件比 tree.agent 早约 3 秒就绪：订阅收集站回「站点不存在」，
+旧实现只订一次、失败只记一行日志 ⇒ 这一世（直到被热重启）**一个工具都不贡献**，
+而本插件 `tools/list` 为空（唯一贡献路径就是收集站），连 tree.agent 的
+`plugin.list` 兜底也拿不到。表现：模型侧 `team` / `message` / `subagent` /
+`set_todo_list` / `ask_user_question` 整组消失，**没有任何报错**（工具不是坏掉，
+是"不存在"），agent 配置里的白名单看着正常也没用。
+
+修复：订阅改后台任务 + 退避重试（对齐 mcp 0.4.2 的同类修复），日志写清第几次、
+成功即停；晚到也算成功。
 
 ## 未覆盖项
 

@@ -80,30 +80,88 @@ const int kMaxQuestionsPerCall = 10;
 
 late PluginKitServer _server;
 
-PluginKitServer buildServer({bool exitOnShutdown = true}) => PluginKitServer(
+PluginKitServer buildServer({
+  bool exitOnShutdown = true,
+  Future<void> Function(Duration)? sleep,
+}) => PluginKitServer(
   channel: PluginChannel.stdio(kPluginId),
   pluginId: kPluginId,
   displayName: kDisplayName,
-  onReady: _onReady,
+  onReady: (PluginKitServer server) => _onReady(server, sleep: sleep),
   onRequest: handleRequest,
   onToolCall: handleToolCall,
   exitOnShutdown: exitOnShutdown,
 );
 
-Future<void> _onReady(PluginKitServer server) async {
+/// 订阅重试的次数上限与退避（0.5s→1s→2s→4s→5s 封顶，共约 28s）。
+const int kSubscribeMaxAttempts = 8;
+const Duration kSubscribeRetryBase = Duration(milliseconds: 500);
+const Duration kSubscribeRetryMax = Duration(seconds: 5);
+
+/// 第 [failures] 次失败之后要等多久（纯函数：单测与自检直接钉住这条序列）。
+Duration subscribeRetryDelay(int failures) {
+  Duration delay = kSubscribeRetryBase;
+  for (int i = 1; i < failures; i++) {
+    delay *= 2;
+    if (delay >= kSubscribeRetryMax) return kSubscribeRetryMax;
+  }
+  return delay > kSubscribeRetryMax ? kSubscribeRetryMax : delay;
+}
+
+Future<void> _onReady(
+  PluginKitServer server, {
+  Future<void> Function(Duration)? sleep,
+}) async {
   _server = server;
   server.channel.log('已上线：v$kVersion（扩展工具）');
-  try {
-    final Map<String, dynamic> result = await server.channel.request(
-      M.stationSubscribe,
-      <String, dynamic>{'station_id': kCollectStation},
-    );
-    server.channel.log(
-      '订阅 tree.agent 工具收集站：${result['ok'] == true ? '成功' : result['error']}',
-    );
-  } catch (error) {
-    server.channel.log('订阅工具收集站失败：$error');
+  // 订阅放后台：收集站可能还没注册（核心启动顺序不固定），重试最长约 28s，
+  // 不该挡在 hello 的处理栈上——上线本身不等待它。
+  unawaited(subscribeCollectStation(server, sleep: sleep));
+}
+
+/// 订阅 tree.agent 的工具收集站；失败按退避重试（**晚到也算成功**）。
+///
+/// 为什么必须重试：收集站由 tree.agent 注册，核心启动时两个插件的就绪顺序不固定
+/// （2026-11-29 15:37 实测：extra-tools 早 3 秒就绪，拿到「站点不存在」）。只订一次
+/// 的话，这一世进程直到被重启前都不会再贡献工具——team / message / subagent /
+/// set_todo_list / ask_user_question 会**从模型工具表里整组消失，且没有任何报错**
+/// （工具不是坏掉，而是"不存在"）。本插件 `tools/list` 是空的（工具只经收集站贡献），
+/// 所以这条订阅是唯一路径，丢了就真的没有兜底。
+Future<void> subscribeCollectStation(
+  PluginKitServer server, {
+  int maxAttempts = kSubscribeMaxAttempts,
+  Future<void> Function(Duration)? sleep,
+}) async {
+  final Future<void> Function(Duration) wait =
+      sleep ?? ((Duration delay) => Future<void>.delayed(delay));
+  for (int attempt = 1; attempt <= maxAttempts; attempt++) {
+    try {
+      final Map<String, dynamic> result = await server.channel.request(
+        M.stationSubscribe,
+        <String, dynamic>{'station_id': kCollectStation},
+      );
+      if (result['ok'] == true) {
+        server.channel.log('订阅 tree.agent 工具收集站：成功（第 $attempt 次）');
+        return;
+      }
+      server.channel.log(
+        '订阅 tree.agent 工具收集站失败（第 $attempt/$maxAttempts 次）：'
+        '${result['error']}',
+      );
+    } catch (error) {
+      server.channel.log(
+        '订阅 tree.agent 工具收集站异常（第 $attempt/$maxAttempts 次）：$error',
+      );
+    }
+    if (attempt == maxAttempts) break;
+    final Duration delay = subscribeRetryDelay(attempt);
+    server.channel.log('${delay.inMilliseconds}ms 后重试订阅');
+    await wait(delay);
   }
+  server.channel.log(
+    '订阅 tree.agent 工具收集站：$maxAttempts 次均失败，放弃'
+    '（本轮工具表不会带扩展工具；可热重启本插件再试）',
+  );
 }
 
 /// 收集站申报：返回五个工具定义。
@@ -513,14 +571,29 @@ Map<String, dynamic> _messageSpec() => <String, dynamic>{
 /// 共用本函数：测试只断言退出码 0，具体断言全在这里（避免两份夹具漂）。
 Future<int> selfTest({void Function(String)? emit}) async {
   final SelfTest check = SelfTest(name: 'extra_tools_plugin', emit: emit);
-  final PluginKitServer server = buildServer(exitOnShutdown: false);
+  final PluginKitServer server = buildServer(
+    exitOnShutdown: false,
+    // 自检不真等 0.5s/1s/2s：把等待压到 1ms，序列本身由纯函数断言钉住。
+    sleep: (Duration delay) =>
+        Future<void>.delayed(const Duration(milliseconds: 1)),
+  );
   final FakeCore core = FakeCore(server);
   final List<Map<String, dynamic>> commands = <Map<String, dynamic>>[];
 
-  core.onMethod(
-    M.stationSubscribe,
-    (Map<String, dynamic> params) => <String, dynamic>{'ok': true},
-  );
+  // 前两次订阅按真机现象失败（「站点不存在」），第三次成功：断言的就是
+  // "核心启动顺序不固定时，晚到的订阅仍然订得上"。
+  const int kSubscribeFailuresBeforeOk = 2;
+  int subscribeAttempts = 0;
+  core.onMethod(M.stationSubscribe, (Map<String, dynamic> params) {
+    subscribeAttempts++;
+    if (subscribeAttempts <= kSubscribeFailuresBeforeOk) {
+      return <String, dynamic>{
+        'ok': false,
+        'error': '站点不存在：$kCollectStation',
+      };
+    }
+    return <String, dynamic>{'ok': true};
+  });
   core.onMethod(M.stationCommand, (Map<String, dynamic> params) {
     commands.add(params);
     final String command = asString(params['command']);
@@ -685,10 +758,45 @@ Future<int> selfTest({void Function(String)? emit}) async {
     'tools/list 为空（工具经收集站贡献，不在 tools/list 里重复申报）',
   );
 
+  // 订阅是后台任务（不阻塞上线）：等它把"失败→重试→成功"走完再断言。
+  final DateTime subscribeDeadline = DateTime.now().add(
+    const Duration(seconds: 5),
+  );
+  while (DateTime.now().isBefore(subscribeDeadline) &&
+      core.outgoing(M.stationSubscribe).length < 3) {
+    await Future<void>.delayed(const Duration(milliseconds: 5));
+  }
+
   final List<Map<String, dynamic>> subscribed = core.outgoing(
     M.stationSubscribe,
   );
-  check.check(subscribed.length, 1, 'hello 后订阅收集站一次');
+  check.check(
+    subscribed.length,
+    3,
+    'hello 后订阅收集站：前 2 次失败、第 3 次成功（共 3 次请求）',
+  );
+  final List<String> subscribeLogs = <String>[
+    for (final String line in core.logs)
+      if (line.contains('订阅 tree.agent 工具收集站')) line,
+  ];
+  check.check(
+    subscribeLogs.where((String line) => line.contains('失败（第 1/8 次）')).length,
+    1,
+    '第 1 次失败入日志（站点不存在不再静默）',
+  );
+  check.check(
+    subscribeLogs.where((String line) => line.contains('成功（第 3 次）')).length,
+    1,
+    '第 3 次成功入日志（晚到也算成功）',
+  );
+  check.check(
+    <int>[
+      for (int failures = 1; failures <= 7; failures++)
+        subscribeRetryDelay(failures).inMilliseconds,
+    ],
+    <int>[500, 1000, 2000, 4000, 5000, 5000, 5000],
+    '退避序列 0.5s→1s→2s→4s→5s 封顶',
+  );
   check.check(
     asString(
       asMap(

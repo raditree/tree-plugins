@@ -292,6 +292,29 @@ void main() {
     });
   });
 
+  group('收集站订阅退避（晚到也算成功）', () {
+    test('退避序列：0.5s→1s→2s→4s→5s，之后封顶 5s', () {
+      expect(
+        <int>[
+          for (int failures = 1; failures <= 8; failures++)
+            plugin.subscribeRetryDelay(failures).inMilliseconds,
+        ],
+        <int>[500, 1000, 2000, 4000, 5000, 5000, 5000, 5000],
+      );
+    });
+
+    test('次数上限与耗时上界：8 次、约 28s（盖住核心启动窗口）', () {
+      expect(plugin.kSubscribeMaxAttempts, 8);
+      expect(plugin.kSubscribeRetryBase, const Duration(milliseconds: 500));
+      expect(plugin.kSubscribeRetryMax, const Duration(seconds: 5));
+      int total = 0;
+      for (int failures = 1; failures < plugin.kSubscribeMaxAttempts; failures++) {
+        total += plugin.subscribeRetryDelay(failures).inMilliseconds;
+      }
+      expect(total, 500 + 1000 + 2000 + 4000 + 5000 * 3);
+    });
+  });
+
   group('collect 申报', () {
     test('只认 tree.agent 的收集站，回包是五份工具定义', () async {
       final Map<String, dynamic>? reply = await plugin.handleRequest(
