@@ -879,6 +879,125 @@ void main() {
       );
     });
   });
+
+  group('临时员工的 wake 插入点', () {
+    late Directory temp;
+    late AgentInstanceRegistry instances;
+    late MemoryStore inner;
+    late SubagentRegistry subs;
+    late SubagentStore store;
+    late _GatedEngine engine;
+    late ConversationService service;
+    late CoreAgent owner;
+    const String sessionId = TreeStore.defaultSessionId;
+
+    setUp(() {
+      temp = Directory.systemTemp.createTempSync('tree_agent_sub_inject_');
+      instances = AgentInstanceRegistry(paths: AgentDataPaths(temp.path));
+      inner = MemoryStore();
+      subs = SubagentRegistry(persistence: inner);
+      store = SubagentStore(inner: inner, registry: subs);
+      engine = _GatedEngine();
+      service = ConversationService(
+        store: store,
+        hub: _RecordingHub(),
+        settings: CoreSettings(),
+        engine: engine,
+        agentInstances: instances,
+        subagents: subs,
+        pacingEnabled: false,
+      );
+      owner = store.createAgent(name: '发起者');
+      store.createSession(owner.id, sessionId: sessionId);
+    });
+
+    tearDown(() async {
+      service.dispose();
+      await instances.disposeAll();
+      try {
+        if (temp.existsSync()) temp.deleteSync(recursive: true);
+      } on FileSystemException {
+        // Windows 上偶发的"文件仍被占用"：临时目录留给系统清理。
+      }
+    });
+
+    CoreSubagent registerSub({String name = '临时员工'}) {
+      final String id = subs.nextId();
+      final int now = DateTime.now().millisecondsSinceEpoch;
+      final CoreAgent sub = CoreAgent(
+        id: id,
+        name: name,
+        modelId: 'demo',
+        teamId: owner.id,
+        parentAgentId: owner.id,
+        level: 1,
+        reviewStatus: ReviewStatus.approved,
+        createdAt: now,
+        updatedAt: now,
+      );
+      final CoreSubagent record = CoreSubagent(
+        id: id,
+        name: name,
+        ownerAgentId: owner.id,
+        sessionId: sessionId,
+        parentId: owner.id,
+        level: 1,
+        scope: '干活',
+        agent: sub,
+        createdAt: now,
+        updatedAt: now,
+      );
+      subs.put(record);
+      return record;
+    }
+
+    Future<void> waitUntil(bool Function() predicate, String reason) async {
+      for (int i = 0; i < 2000; i++) {
+        if (predicate()) return;
+        await Future<void>.delayed(const Duration(milliseconds: 1));
+      }
+      fail('等待超时：$reason');
+    }
+
+    test('在途时通知插进它的空窗期，不另起一轮', () async {
+      // 临时员工轮没有消息机实例，它的在途插入按**自己的运行键**挂待注入项；
+      // 此前 `pullInputs` 对临时员工是 null，通知只能排到整轮之后（与主 agent
+      // 「排 37 分钟」同一个坑）。
+      final CoreSubagent record = registerSub();
+      engine.gate = Completer<void>();
+      final Future<void> turn = service.sendToSubagent(<String, dynamic>{
+        'agent_id': record.id,
+        'session_id': sessionId,
+        'content': '干活',
+      });
+      await waitUntil(
+        () => engine.prompts.contains('干活'),
+        '临时员工轮启动',
+      );
+
+      const String notice = '[terminal hook] 后台任务已结束：hook_sub';
+      await service.wake(
+        agentId: record.id,
+        sessionId: sessionId,
+        notice: notice,
+      );
+
+      engine.gate!.complete();
+      engine.gate = null;
+      await turn;
+
+      expect(
+        engine.prompts.where((String p) => p.contains('hook_sub')),
+        isEmpty,
+        reason: '通知不得作为新一轮的输入（它该插进当前轮）',
+      );
+      expect(
+        engine.injectedInputs.expand((List<String> l) => l),
+        contains(notice),
+        reason: '通知必须在临时员工轮的插入点被取走',
+      );
+    });
+  });
 }
 
 /// 只记录、不发送的 hub（与既有测试同一形态）。

@@ -1126,7 +1126,7 @@ class ConversationService {
             parentId: record.parentId,
             level: record.level,
           );
-      _sendNotice(
+      final CoreMessage noticeMessage = _sendNotice(
         agent,
         session,
         notice,
@@ -1134,8 +1134,20 @@ class ConversationService {
         subagent: tag,
         transcriptAgentId: ownerId,
       );
-      // 临时员工不走消息机的 Agent 实例（它没有自己的会话/状态机），只保留
-      // 会话级串行链；AC-2 起不再因新消息打断在途轮次。
+      // 临时员工不走消息机的 Agent 实例（它没有自己的会话/状态机），所以它的
+      // "在途插入"也不经过 `_submitInbound`：直接按**它自己的运行键**
+      // （`(sub_…, session)`，见 `_runTurn` 的 runKey）挂一条待注入项，由
+      // `_runTurn` 的 pullInputs 在工具批跑完的空窗期取走。台账 id 留空
+      // （它没有收件箱，`_markInboxDone` 会跳过）。
+      final String subKey = _runKey(agentId, session.sessionId);
+      if (_running[subKey] != null) {
+        _pendingInputs
+            .putIfAbsent(subKey, () => <_PendingInput>[])
+            .add(_PendingInput(messageId: '', ref: _toRef(noticeMessage)));
+        return;
+      }
+      // 没有在途轮次：照旧入会话串行链。这份快照**在落库之后**取，末尾就是这条
+      // 通知，所以"轮到它跑时输入已被淹没"的坑在这条路上不存在。
       final List<CoreMessageRef> history = store
           .messages(agentId, session.sessionId)
           .map(_toRef)
@@ -1645,19 +1657,19 @@ class ConversationService {
       fresh: freshContext,
       // 工具层看到的取消 = **硬**取消（插话不算）："任何工具调用执行期间不被插话打断"
       isHardCancelled: () => token.hardCancelled,
-      // AC-3 插入点与迭代边界终止：只对**真实 agent 的会话轮**接线；临时员工轮
-      // 没有消息机队列（它只走会话串行链），保持老行为。
+      // AC-3 插入点与迭代边界终止：真实 agent 轮与**临时员工轮都接插入点**。
       //
-      // 每次取件前先广播一次**空窗期信号**（`insert_point: true`）：这一刻"上一次
-      // LLM 调用及它产生的工具调用"已经全部跑完、下一跳请求还没发出——界面据此把
-      // 等待槽里那条用户消息发出来（用户 2026-11-28：「应该等该次 API 调用完及其
-      // 附带工具调用完成后再发」）。信号只表示"现在可以投递"，不改任何状态。
-      pullInputs: subagent == null
-          ? () {
-              _broadcastInsertPoint(agent.id, session.sessionId);
-              return _drainPendingInputs(runKey, agent.id, session.sessionId);
-            }
-          : null,
+      // 临时员工没有消息机的 Agent 实例（台账收尾会因 `inbox == null` 自动跳过），
+      // 但它同样需要"工具批跑完的空窗期"插入：否则它在跑长任务时，后台任务完成的
+      // 通知只能排到整轮之后（与主 agent 那次「排 37 分钟」是同一个坑）。
+      // 空窗期信号仍只对真实 agent 广播（界面按 agent 分组，临时员工没有自己的
+      // 状态机）；每次取件前先广播一次，界面据此把等待槽里的消息投递出来。
+      pullInputs: () {
+        if (subagent == null) {
+          _broadcastInsertPoint(agent.id, session.sessionId);
+        }
+        return _drainPendingInputs(runKey, agent.id, session.sessionId);
+      },
       shouldTerminate: subagent == null
           ? () => token.terminateAfterBatch
           : null,
@@ -2489,6 +2501,8 @@ class ConversationService {
         ?.existing(agentId)
         ?.inbox(sessionId);
     for (final _PendingInput item in pending) {
+      // 临时员工轮没有收件箱（`messageId` 为空）：没有台账要收尾。
+      if (item.messageId.isEmpty) continue;
       unawaited(_markInboxDone(inbox, item.messageId));
     }
     return AgentInputBatch(
@@ -2506,6 +2520,8 @@ class ConversationService {
         ?.existing(agentId)
         ?.inbox(sessionId);
     for (final _PendingInput item in pending) {
+      // 临时员工轮没有收件箱（`messageId` 为空）：没有台账要收尾。
+      if (item.messageId.isEmpty) continue;
       unawaited(_markInboxDone(inbox, item.messageId));
     }
   }
