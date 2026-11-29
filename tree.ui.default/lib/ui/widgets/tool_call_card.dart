@@ -389,7 +389,13 @@ String _readableField(String raw) {
     if (value != null && value.toString().isNotEmpty) return value.toString();
   }
   final dynamic err = parsed['error'];
-  if (err != null) return '错误: $err';
+  // **空串不是错误**：站点族（`plugin.*`）的回包形状固定带 `error` / `code` 键，
+  // 成功时它们是**空串**，如 `{"ok":true,…,"error":"","code":""}`；而这类回包又
+  // 没有 content/output/result/message/text 任何一个可读键，于是旧判据（只看非
+  // null）把**每一次成功**都渲染成 "错误: "（2026-11-29 现场：plugin_hot_restart
+  // 的详情永远只有一句"错误: "）。空串时落回原文，至少能看到真实回包。
+  final String errText = err == null ? '' : err.toString().trim();
+  if (errText.isNotEmpty) return '错误: $errText';
   return raw;
 }
 

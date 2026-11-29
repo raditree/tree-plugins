@@ -103,4 +103,32 @@ void main() {
       reason: '汉字要有回退项（Consolas 不含中文字形），与全局正文同一套中文字体',
     );
   });
+
+  group('extractReadableResult：空 error 不算错误', () {
+    test('站点回包固定带空串 error/code ⇒ 不渲染成「错误: 」', () {
+      // 2026-11-29 现场：`plugin_hot_restart` 每次成功调用，详情里只有一句「错误: 」。
+      // 回包是 {ok:true, mount_id:…, payload:{…}, error:"", code:""}——没有
+      // content/output/result/message/text 任何一个可读键，却有一个**空串** error，
+      // 旧判据只看非 null 就把它当成失败了。
+      const String raw =
+          '{"ok":true,"mount_id":"core.execute.plugin.restart",'
+          '"payload":{"ok":true},"error":"","code":""}';
+      expect(
+        extractReadableResult(raw),
+        raw,
+        reason: '空 error 不该被渲染成「错误: 」，至少要让人看到真实回包',
+      );
+    });
+
+    test('error 真有内容时才显示「错误: …」，且修掉首尾空白', () {
+      expect(
+        extractReadableResult('{"ok":false,"error":"插件不存在"}'),
+        '错误: 插件不存在',
+      );
+      expect(
+        extractReadableResult('{"ok":false,"error":"  插件不存在  "}'),
+        '错误: 插件不存在',
+      );
+    });
+  });
 }
