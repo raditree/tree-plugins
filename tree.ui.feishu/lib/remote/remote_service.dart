@@ -1576,7 +1576,10 @@ class RemoteService extends ChangeNotifier {
     final String span = minutes < 1 ? '不到 1 min' : '$minutes min';
     final int tools = turn.toolsSinceLastText;
     final String toolLine = tools <= 0 ? '还没有工具调用' : '已调用工具 $tools 次';
-    return '工作中 · 已 $span · 最近一条回复后$toolLine';
+    // 思考段的正文不进卡片，但要让用户知道"它在想"，而不是卡住了。
+    final String thinking =
+        turn.liveKind == 'thinking' && turn.live.isNotEmpty ? ' · 思考中' : '';
+    return '工作中 · 已 $span$thinking · 最近一条回复后$toolLine';
   }
 
   /// 发这张会话卡（新的一轮 / 切会话后打底）。
@@ -1658,12 +1661,17 @@ class RemoteService extends ChangeNotifier {
   }
 
   /// 卡片里要展示的消息：已落定的 + 正在流式的那一段（带光标）。
+  ///
+  /// **思考段默认不画进卡片**（`pushThinking = false`）：它只是模型的内部过程，
+  /// 若把流式思考内容渲进去，`msg_end` 时又因为不推送被丢掉，现场就是「思考内容
+  /// 突然插进来、过一会儿又消失」（用户 2026-11-29 反馈）。现在思考期间只让状态行
+  /// 显示「思考中」，正文一个字都不进卡片。
   List<CardMessage> _cardMessages(_Turn turn) {
-    final List<CardMessage> out = <CardMessage>[
-      ...turn.messages,
-    ];
+    final List<CardMessage> out = <CardMessage>[...turn.messages];
     final String live = turn.live.toString().trim();
-    if (live.isNotEmpty) {
+    final bool hideThinking =
+        turn.liveKind == 'thinking' && !configOf().pushThinking;
+    if (live.isNotEmpty && !hideThinking) {
       final String role = turn.liveKind == 'user' ? 'user' : 'agent';
       out.add(
         CardMessage(

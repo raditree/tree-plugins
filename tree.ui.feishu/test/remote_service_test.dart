@@ -460,6 +460,40 @@ void main() {
       );
     });
 
+    test('思考内容默认不进卡片，只显示「思考中」（避免插进来又消失）', () async {
+      await remote.onMessage(_msg('想一想'));
+      final String cardId = sender.lastCardId;
+      const String thinking = '这是内部推理，不该出现在卡片里';
+      frame('sess-1', <String, dynamic>{'type': 'msg_start', 'id': 't1', 'kind': 'thinking'});
+      frame('sess-1', <String, dynamic>{'type': 'msg_chunk', 'id': 't1', 'chunk': thinking});
+      // tool_start 会强制刷新卡片（msg_chunk 本身有 1.2 s 节流）。
+      frame('sess-1', <String, dynamic>{'type': 'tool_start', 'name': 'read'});
+      await Future<void>.delayed(const Duration(milliseconds: 30));
+      String text = cardText(sender.cardUpdates[cardId]!);
+      expect(text, isNot(contains(thinking)), reason: '思考正文不能画进卡片');
+      expect(text, contains('思考中'), reason: '但要让人知道它在想');
+
+      frame('sess-1', <String, dynamic>{'type': 'msg_end', 'id': 't1'});
+      await Future<void>.delayed(const Duration(milliseconds: 30));
+      text = cardText(sender.cardUpdates[cardId]!);
+      expect(text, isNot(contains(thinking)));
+      expect(text, isNot(contains('思考中')), reason: '思考结束就收起提示');
+    });
+
+    test('打开 pushThinking 后思考内容才进卡片（带 💭 前缀）', () async {
+      config = config.copyWith(pushThinking: true);
+      await remote.onMessage(_msg('想一想'));
+      final String cardId = sender.lastCardId;
+      const String thinking = '先看一眼构建脚本';
+      frame('sess-1', <String, dynamic>{'type': 'msg_start', 'id': 't1', 'kind': 'thinking'});
+      frame('sess-1', <String, dynamic>{'type': 'msg_chunk', 'id': 't1', 'chunk': thinking});
+      frame('sess-1', <String, dynamic>{'type': 'msg_end', 'id': 't1'});
+      await Future<void>.delayed(const Duration(milliseconds: 30));
+      final String text = cardText(sender.cardUpdates[cardId]!);
+      expect(text, contains('💭'));
+      expect(text, contains(thinking));
+    });
+
     test('/stop 也写卡片状态行，不发新消息', () async {
       await remote.onMessage(_msg('跑一下'));
       final String cardId = sender.lastCardId;
