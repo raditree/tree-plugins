@@ -416,6 +416,132 @@ void main() {
     expect(delivered.single['agentId'], isNot(grand));
   });
 
+  test('wait_for：把成员这一轮的最后一段正文带回（旧轮正文不掺）', () async {
+    final String worker = member(name: '干活的', approved: true);
+    const String sid = 'ses_report';
+    store.createSession(worker, sessionId: sid);
+    // 基线：上一轮任务留下的旧正文（不能被当成本次结果）
+    store.appendMessage(
+      CoreMessage(
+        id: 'm_old',
+        agentId: worker,
+        sessionId: sid,
+        role: 'agent',
+        content: '上一轮的旧结论：车道 G 还没开工',
+        timestamp: DateTime.now().millisecondsSinceEpoch,
+      ),
+    );
+    working.add(worker);
+    final Future<Map<String, dynamic>> pending = dispatcher.run(
+      top.id,
+      <String, dynamic>{
+        'action': 'wait_for',
+        'target_member_ids': worker,
+        'session_id': sid,
+      },
+    );
+    await Future<void>.delayed(const Duration(milliseconds: 30));
+    // 这一轮：思考 + 工具 + 最终正文，只有最后那条 agent 文本该被带回
+    store.appendMessage(
+      CoreMessage(
+        id: 'm_think',
+        agentId: worker,
+        sessionId: sid,
+        role: 'agent',
+        content: '先跑 verify',
+        timestamp: DateTime.now().millisecondsSinceEpoch,
+        kind: 'thinking',
+      ),
+    );
+    store.appendMessage(
+      CoreMessage(
+        id: 'm_tool',
+        agentId: worker,
+        sessionId: sid,
+        role: 'agent',
+        content: '',
+        timestamp: DateTime.now().millisecondsSinceEpoch,
+        kind: 'tool',
+        toolName: 'terminal',
+        toolResult: 'pnpm verify 绿',
+      ),
+    );
+    store.appendMessage(
+      CoreMessage(
+        id: 'm_new',
+        agentId: worker,
+        sessionId: sid,
+        role: 'agent',
+        content: '车道 G 完成：pnpm verify 绿，冒烟通过。',
+        timestamp: DateTime.now().millisecondsSinceEpoch,
+      ),
+    );
+    working.remove(worker);
+    final Map<String, dynamic> result = await pending;
+    final Map<String, dynamic> view =
+        (result['members'] as List<dynamic>).single as Map<String, dynamic>;
+    expect(view['outcome'], 'completed');
+    expect(view['report'], contains('pnpm verify 绿，冒烟通过'));
+    expect(view['report'], isNot(contains('旧结论')), reason: '基线之前的旧正文不能掺进来');
+    expect(view['report'], isNot(contains('先跑 verify')), reason: '思考不算正文');
+    expect(result.containsKey('hint'), isFalse, reason: '有正文就不用额外提示');
+  });
+
+  test('wait_for：完成但没有正文 ⇒ 如实说明并给出下一步', () async {
+    final String worker = member(name: '只调工具的', approved: true);
+    working.add(worker);
+    final Future<Map<String, dynamic>> pending = dispatcher.run(
+      top.id,
+      <String, dynamic>{'action': 'wait_for', 'target_member_ids': worker},
+    );
+    await Future<void>.delayed(const Duration(milliseconds: 30));
+    working.remove(worker);
+    final Map<String, dynamic> result = await pending;
+    final Map<String, dynamic> view =
+        (result['members'] as List<dynamic>).single as Map<String, dynamic>;
+    expect(view['outcome'], 'completed');
+    expect(view.containsKey('report'), isFalse, reason: '空正文不出键（回包要小）');
+    expect(result['hint'], contains('没有产出文本正文'));
+    expect(result['hint'], contains('send_message'));
+  });
+
+  test('wait_for：正文超限 ⇒ 首尾保留并标记 report_truncated', () async {
+    final String worker = member(name: '话痨', approved: true);
+    const String sid = 'ses_long';
+    store.createSession(worker, sessionId: sid);
+    working.add(worker);
+    final Future<Map<String, dynamic>> pending = dispatcher.run(
+      top.id,
+      <String, dynamic>{
+        'action': 'wait_for',
+        'target_member_ids': worker,
+        'session_id': sid,
+      },
+    );
+    await Future<void>.delayed(const Duration(milliseconds: 30));
+    final String head = '结论：全部绿。${'甲' * 3000}';
+    final String tail = '${'乙' * 3000}遗留项：契约 C-2 尚未同步。';
+    store.appendMessage(
+      CoreMessage(
+        id: 'm_long',
+        agentId: worker,
+        sessionId: sid,
+        role: 'agent',
+        content: '$head$tail',
+        timestamp: DateTime.now().millisecondsSinceEpoch,
+      ),
+    );
+    working.remove(worker);
+    final Map<String, dynamic> result = await pending;
+    final Map<String, dynamic> view =
+        (result['members'] as List<dynamic>).single as Map<String, dynamic>;
+    expect(view['report_truncated'], isTrue);
+    final String report = view['report'] as String;
+    expect(report, contains('结论：全部绿'), reason: '结论在第一段，要保留头');
+    expect(report, contains('遗留项：契约 C-2'), reason: '遗留项在末尾，要保留尾');
+    expect(report, contains('省略'), reason: '折叠处要写明省略了多少');
+  });
+
   test(
     'wait_for：completed / never_started；静态时长上限已取消（timeout 参数不再生效）',
     () async {

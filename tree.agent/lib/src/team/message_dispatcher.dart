@@ -145,6 +145,13 @@ class _AttachmentEndpoint {
   bool get isLocal => localRoot.isNotEmpty;
 }
 
+/// `wait_for` 带回的正文上限（字符）。
+///
+/// 为什么要有上限：一份收尾报告可能上万字，`wait_for` 的回包会整段进 leader 的上下文，
+/// 把下一轮预算烧掉。带正文的目的只是"别让调用方对着 `completed` 干猜"，所以首尾保留、
+/// 中间折叠；要全文就在派活时就要求对方 `send_message` 发。
+const int kWaitReportLimit = 4000;
+
 /// 团队消息派发（M5c）：把 leader/成员的消息投给队友，并在**派发前**过审核闸门。
 ///
 /// 与参考实现的 `TeamMessageBroker` 的关系：
@@ -153,6 +160,9 @@ class _AttachmentEndpoint {
 /// - 投递**不阻塞**（参考实现同样立即返回 `sent`）；要等结果用 `wait_for`；
 /// - **无静默回传**：成员正常完成不会自动发给任何人，只有"未就绪/模型缺失"这类
 ///   错误才会以 auto_reply 回到 agent 发送方。
+/// - **正文靠"拉"不靠"推"**：`wait_for` 会把成员在**本次等待期间**产出的最后一段正文
+///   带回调用方（见 [waitFor] 与 [kWaitReportLimit]）；除此之外没有别的自动回传——
+///   要完整交付仍然得在消息里显式要（口径写在 `message` 工具描述里）。
 ///
 /// **发送口径（M9 规约 1.1：取消静态超时，改心跳丢失判超时）**：
 /// - 派发路径**没有任何静态超时**（不存在"发送超过 N 秒就丢弃/报错"）；
@@ -356,11 +366,10 @@ class TeamMessageDispatcher {
           unknown.isEmpty &&
           !details.any((DeliveryResult d) => d.livenessLost))
         'hint': '部分目标投递失败，可稍后重试或改用 list_members 核对成员状态',
-      if (status == 'sent')
-        'hint':
-            '消息已投递，但系统不会替对方回传总结：如需对方回复，请在消息中明确要求，'
-            '对方需自行 send_message 回发；若对方回发，只在有实质新信息或需要其决策时再回复，'
-            '避免无内容的来回互发',
+      // 投递成功后**不再追加"必须要求回执"一类说教**（用户 2026-11-29 指示）：工具已经调用
+      // 完了再说"你得让对方回发"是马后炮；而且原来那句往返句式（"若对方回发…再回复"）
+      // 把"回发"写成了常规动作，读的人很容易补一个"自动"——现场就被读成"成员的结论会
+      // 自动进我的会话"。回执口径是**用之前**该知道的，因此挪进工具描述（message_tool）。
       'generated_at': _timestamp(),
     };
   }
@@ -476,6 +485,13 @@ class TeamMessageDispatcher {
   /// 为什么强调"先 working"：否则"消息还没被处理"会被误判成"已经做完了"，
   /// 这是最危险的假完成。参考实现用同一规则（START_GRACE + 只认 working→idle）。
   ///
+  /// **回状态，也回正文**（2026-11-29）：`outcome=completed` 只说"这一轮跑完了"，
+  /// 只回状态时调用方极易把完成读成"它会把结果送过来"（现场：据此以为成员末消息会
+  /// 自动注入自己的会话，于是整场干等）。所以这里把成员在**本次等待开始之后**产出的
+  /// 最后一条 agent 文本作为 `report` 带回（首尾保留，见 [kWaitReportLimit]）；
+  /// 基线之前的旧轮正文不掺进来，否则会把上一轮任务的结论当成本次结果。
+  /// 这是**拉**（调用方主动等），不是推——不存在"没人问也会自动送到"的路径。
+  ///
   /// **M9 §1.1：等待没有静态时长上限**（原来的 `timeout` 参数与 300/600 夹取已
   /// 删除），判据换成**成员活性**：
   /// 1. 连接心跳丢失（[linkLiveness] 判失活）⇒ 未完成的目标全部记「连接心跳丢失」
@@ -515,6 +531,22 @@ class TeamMessageDispatcher {
       };
     }
     final DateTime started = DateTime.now();
+    // 正文回传（见 [waitFor] 注释）：先加载成员会话缓存并记下**基线长度**——基线之后
+    // 的 agent 文本才是"这一轮"的正文。缓存加载失败不阻断状态收口（正文是附加信息）。
+    final String wantedSession = _sessionOf(args);
+    final Map<String, String> reportSessions = <String, String>{};
+    final Map<String, int> reportBaselines = <String, int>{};
+    for (final CoreAgent member in members) {
+      final String sid = _reportSessionFor(member.id, wantedSession);
+      if (sid.isEmpty) continue;
+      try {
+        await store.ensureMessagesLoaded(member.id, sid);
+      } catch (_) {
+        continue;
+      }
+      reportSessions[member.id] = sid;
+      reportBaselines[member.id] = store.messages(member.id, sid).length;
+    }
     final Set<String> seenWorking = <String>{};
     // 未响应者：memberId → 可读原因；心跳丢失者另记一个集合（outcome 不同）
     final Map<String, String> unresponsive = <String, String>{};
@@ -578,6 +610,7 @@ class TeamMessageDispatcher {
     final List<Map<String, dynamic>> lostViews = <Map<String, dynamic>>[];
     final List<String> neverStarted = <String>[];
     final List<String> completedNames = <String>[];
+    final List<String> noText = <String>[];
     for (final CoreAgent member in members) {
       final bool working = teams.workStatus(member.id) == 'working';
       final String? reason = unresponsive[member.id];
@@ -587,6 +620,13 @@ class TeamMessageDispatcher {
           : (working ? 'working' : 'completed');
       if (outcome == 'never_started') neverStarted.add(member.name);
       if (outcome == 'completed') completedNames.add(member.name);
+      // 正文（可能是空串）：取本次等待开始之后它产出的最后一条 agent 文本。
+      final String report = _reportText(
+        member.id,
+        reportSessions[member.id] ?? '',
+        reportBaselines[member.id] ?? 0,
+      );
+      if (outcome == 'completed' && report.isEmpty) noText.add(member.name);
       if (reason != null) {
         lostViews.add(<String, dynamic>{
           'member_id': member.id,
@@ -602,6 +642,9 @@ class TeamMessageDispatcher {
         'work_status': teams.workStatus(member.id),
         'outcome': outcome,
         'reason': ?reason,
+        // 正文回传：空串时**不出键**（保持回包小），超限则折叠并标记
+        if (report.isNotEmpty) 'report': _clipReport(report),
+        if (report.length > kWaitReportLimit) 'report_truncated': true,
         'log_path': memberLogPath(member.id),
       });
     }
@@ -623,6 +666,14 @@ class TeamMessageDispatcher {
         '链路或成员恢复后可以再次 wait_for，或 read 其活动日志核实进度',
       );
     }
+    // 跑完了却没有正文：如实说明（工作可能全在工具调用里），并给出两条可行下一步
+    if (noText.isNotEmpty) {
+      hints.add(
+        '以下成员这一轮没有产出文本正文（工作可能全在工具调用里）：'
+        '${noText.join('、')}。要结论就让它用 message send_message 回发，'
+        '或 read 它的 log_path 核实进度',
+      );
+    }
     return <String, dynamic>{
       'members': views,
       'total': members.length,
@@ -635,6 +686,49 @@ class TeamMessageDispatcher {
       if (hints.isNotEmpty) 'hint': hints.join('\n'),
       'generated_at': _timestamp(),
     };
+  }
+
+  // ── wait_for 的正文回传 ────────────────────────────────────────────────
+
+  /// 正文从哪个会话取。
+  ///
+  /// 优先用调用方给的会话 id：投递时 `session_id` 随消息一起走（派活落在发起这一跳的
+  /// 会话），成员就在**同一个会话 id** 里干活、回信也落回同一处。该会话在成员名下不存在
+  /// 时退到它**最近更新**的会话（用户直接给成员发过消息的情形）；一条都没有 ⇒ 空串
+  /// （只回状态，不猜）。
+  String _reportSessionFor(String memberId, String wanted) {
+    if (wanted.isNotEmpty && store.session(memberId, wanted) != null) {
+      return wanted;
+    }
+    final List<CoreSession> mine = store.sessions(memberId);
+    return mine.isEmpty ? '' : mine.first.sessionId;
+  }
+
+  /// 本次等待开始之后该成员产出的**最后一条 agent 文本**（空串 = 没有正文）。
+  ///
+  /// 排除：工具 / 思考消息、临时员工的话、`llm_hidden` 的压缩提示——那些都不是"它的
+  /// 结论"。只从 [baseline] 往后扫，因此不会把上一轮任务的旧正文当成本次结果。
+  String _reportText(String memberId, String sessionId, int baseline) {
+    if (sessionId.isEmpty) return '';
+    final List<CoreMessage> msgs = store.messages(memberId, sessionId);
+    for (int i = msgs.length - 1; i >= baseline && i >= 0; i--) {
+      final CoreMessage m = msgs[i];
+      if (m.role != 'agent' || m.isTool || m.isThinking) continue;
+      if (m.isSubagentMessage || m.llmHidden) continue;
+      final String text = m.content.trim();
+      if (text.isNotEmpty) return text;
+    }
+    return '';
+  }
+
+  /// 正文按 [kWaitReportLimit] **首尾保留**：结论通常在第一段，遗留项/待决通常在末尾。
+  String _clipReport(String text) {
+    if (text.length <= kWaitReportLimit) return text;
+    final int head = kWaitReportLimit * 3 ~/ 4;
+    final int tail = kWaitReportLimit - head;
+    return '${text.substring(0, head)}\n'
+        '…（省略 ${text.length - kWaitReportLimit} 字符；要全文请让它 send_message 发）…\n'
+        '${text.substring(text.length - tail)}';
   }
 
   // ── 投递 ─────────────────────────────────────────────────────────────
