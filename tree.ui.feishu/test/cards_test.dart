@@ -248,31 +248,82 @@ void main() {
       expect(text, contains('第 9 条'));
     });
 
-    test('非最新的旧消息按 400 字截断（最新回复另有额度）', () {
-      final Map<String, dynamic> card = sessionCard(
-        title: '会话',
-        agentName: 'a',
-        messages: <CardMessage>[
-          CardMessage(role: 'agent', text: 'x' * (kCardMessageLimit + 50)),
-          const CardMessage(role: 'agent', text: '最新一条'),
-        ],
-        statusLine: '工作中',
-      );
-      final String text = _allTextOf(card);
-      expect(text, contains('完整内容见下方消息或桌面端'));
-      expect(text, contains('最新一条'));
+    test('阶梯额度：最新 3000 / 再 3 条 800 / 再 3 条 300 / 其余 100', () {
+      expect(cardLimitForReverseIndex(0), kCardLimitNewest);
+      for (final int index in <int>[1, 2, 3]) {
+        expect(cardLimitForReverseIndex(index), kCardLimitRecent);
+      }
+      for (final int index in <int>[4, 5, 6]) {
+        expect(cardLimitForReverseIndex(index), kCardLimitOlder);
+      }
+      for (final int index in <int>[7, 8, 9]) {
+        expect(cardLimitForReverseIndex(index), kCardLimitOldest);
+      }
     });
 
-    test('最新一条 agent 回复放宽到 kCardMessageLimitLong，不再硬截断', () {
-      final String body = 'x' * (kCardMessageLimitLong - 100);
-      final Map<String, dynamic> card = sessionCard(
-        title: '会话',
-        agentName: 'a',
-        messages: <CardMessage>[CardMessage(role: 'agent', text: body)],
-        statusLine: '工作中',
+    test('截断保留前 30% + 后 70%，中间标明省略多少字', () {
+      final String body = '${'头' * 1000}${'尾' * 1000}'; // 2000 字
+      final String clipped = clipCardBody(body, 800);
+      expect(clipped, startsWith('头' * 240), reason: '头 30% = 240 字');
+      expect(clipped, endsWith('尾' * 560), reason: '尾 70% = 560 字');
+      expect(clipped, contains('省略 1200 字'));
+      expect(clipped.runes.length, lessThan(2000));
+    });
+
+    test('不超额度时不截断、不加省略标记', () {
+      final String body = '短消息' * 10;
+      expect(clipCardBody(body, 1000), body);
+    });
+
+    test('瘦身剥掉标题/围栏/加粗/链接/行内代码等符号，保留内容', () {
+      const String raw = '## 结论\n'
+          '**重点**：`flutter test` 全绿\n'
+          '```dart\n'
+          'final x = 1;\n'
+          '```\n'
+          '- 第一条\n'
+          '[看文档](https://example.com/doc)\n'
+          '> 引用一句话\n'
+          '---\n';
+      final String slim = stripMarkdownForCard(raw);
+      expect(slim, contains('结论'));
+      expect(slim, contains('重点'));
+      expect(slim, contains('flutter test'));
+      expect(slim, contains('final x = 1;'));
+      expect(slim, contains('第一条'));
+      expect(slim, contains('看文档'));
+      expect(slim, contains('引用一句话'));
+      expect(slim, isNot(contains('##')));
+      expect(slim, isNot(contains('**')));
+      expect(slim, isNot(contains('```')));
+      expect(slim, isNot(contains('https://example.com')));
+    });
+
+    test('瘦身不误伤正文里的下划线与乘号', () {
+      const String raw = '看 session_id 和 2*3 这两个例子，以及 a_b_c。';
+      expect(stripMarkdownForCard(raw), raw);
+    });
+
+    test('最早 6 条走瘦身，更靠后的条目保留原样', () {
+      final List<CardMessage> messages = <CardMessage>[
+        // 最早那条（索引 0，reverseIndex 9 → 额度 100）
+        const CardMessage(role: 'agent', text: '## 老标题\n**粗体**内容'),
+        for (int i = 1; i < 9; i++)
+          CardMessage(role: 'agent', text: '第 $i 条'),
+        // 最新那条（索引 9，不瘦身）
+        const CardMessage(role: 'agent', text: '**最新**的回复'),
+      ];
+      final String text = _allTextOf(
+        sessionCard(
+          title: '会话',
+          agentName: 'a',
+          messages: messages,
+          statusLine: '工作中',
+        ),
       );
-      expect(_allTextOf(card), contains(body));
-      expect(_allTextOf(card), isNot(contains('完整内容见下方消息或桌面端')));
+      expect(text, contains('老标题'));
+      expect(text, isNot(contains('## 老标题')), reason: '最早 6 条被瘦身');
+      expect(text, contains('**最新**的回复'), reason: '最新一条保留 Markdown');
     });
 
     test('没有消息时写明「这个会话还没有消息」，且卡片仍可用', () {

@@ -438,7 +438,7 @@ void main() {
         reason: '补发的是完整内容，不是再截断一次',
       );
       final String card = cardText(sender.cardUpdates[cardId]!);
-      expect(card, contains('完整内容见下方消息或桌面端'));
+      expect(card, contains('省略'), reason: '卡片里只放阶梯额度内的摘要');
       expect(card, contains('完整回复见上方'));
     });
 

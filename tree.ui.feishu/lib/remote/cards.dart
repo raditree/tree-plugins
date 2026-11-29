@@ -362,22 +362,38 @@ class CardMessage {
   );
 }
 
-/// 会话卡片里每条消息的正文上限（字符）。
+/// 会话卡片里每条消息的正文额度，**按「从最新往旧」的位次阶梯给**（用户 2026-11-29）：
 ///
-/// 飞书卡片整卡上限 30 KB，10 条 × [kCardMessageLimit] 需留足结构开销：中文
-/// 3 字节/字，400 字 × 10 ≈ 12 KB，安全。超出的部分由「最新一条回复」的放宽额度
-/// （[kCardMessageLimitLong]）与超长时分片补发兜住。
-const int kCardMessageLimit = 400;
+/// | 位次（0 = 最新） | 额度 |
+/// | --- | --- |
+/// | 第 1 条 | 3000 |
+/// | 第 2~4 条 | 800 |
+/// | 第 5~7 条 | 300 |
+/// | 第 8 条及更早 | 100 |
+///
+/// 合计上限 3000 + 3×800 + 3×300 + 3×100 = 6600 字（≈ 20 KB 中文），稳稳落在飞书
+/// 卡片 30 KB 硬上限之内；超出的部分由「超长最终答复分片补发」兜住。
+const int kCardLimitNewest = 3000;
+const int kCardLimitRecent = 800;
+const int kCardLimitOlder = 300;
+const int kCardLimitOldest = 100;
 
-/// **最新一条 agent 回复**的正文上限（字符）：最终答复通常很长，400 字显然不够看。
+/// 最后 6 条之外的条目做 Markdown 瘦身（用户 2026-11-29）。
 ///
-/// 3000 字中文 ≈ 9 KB，加上其余 9 条约 11 KB 与结构开销仍远低于 30 KB。超过这个
-/// 额度时，`RemoteService` 会把完整内容按飞书消息分片补发（每片 ≤ 6000 字），卡片里
-/// 只保留这段摘要。
-const int kCardMessageLimitLong = 3000;
+/// 「最早 6 条消息」= 列表前 6 条（索引 0..5）：把标题前缀、代码块围栏、加粗、链接
+/// 语法等符号剥掉，把字数花在真正的内容上。
+const int kCardSlimCount = 6;
 
 /// 会话卡片里最多展示几条消息（用户 2026-11-29：每次放最近十条）。
 const int kCardMessages = 10;
+
+/// 位次（0 = 最新）→ 正文额度。
+int cardLimitForReverseIndex(int reverseIndex) {
+  if (reverseIndex <= 0) return kCardLimitNewest;
+  if (reverseIndex <= 3) return kCardLimitRecent;
+  if (reverseIndex <= 6) return kCardLimitOlder;
+  return kCardLimitOldest;
+}
 
 /// 会话卡片：**所有推送都收敛到这一张卡**，正文是「最近 10 条消息」的列表。
 ///
@@ -405,21 +421,15 @@ Map<String, dynamic> sessionCard({
     elements.add(_md('（这个会话还没有消息）'));
   } else {
     elements.add(<String, dynamic>{'tag': 'hr'});
-    // 最新一条 agent 回复给更大的额度（最终答复往往很长，400 字看不了）。
-    int longIndex = -1;
-    for (int i = shown.length - 1; i >= 0; i--) {
-      if (shown[i].role == 'agent') {
-        longIndex = i;
-        break;
-      }
-    }
     for (int i = 0; i < shown.length; i++) {
       if (i > 0) elements.add(<String, dynamic>{'tag': 'hr'});
+      final int reverseIndex = shown.length - 1 - i;
       elements.add(
         _md(
           _renderMessage(
             shown[i],
-            limit: i == longIndex ? kCardMessageLimitLong : kCardMessageLimit,
+            limit: cardLimitForReverseIndex(reverseIndex),
+            slim: i < kCardSlimCount,
           ),
         ),
       );
@@ -468,14 +478,82 @@ Map<String, dynamic> sessionCard({
   return _card(title: title, template: template, elements: elements);
 }
 
-/// 一条消息的 markdown：`**角色** · 时间` + 正文（按 [limit] 截断）。
-String _renderMessage(CardMessage message, {int limit = kCardMessageLimit}) {
+/// 一条消息的 markdown：`**角色** · 时间` + 正文（按 [limit] 截断，[slim] 时先瘦身）。
+String _renderMessage(
+  CardMessage message, {
+  required int limit,
+  required bool slim,
+}) {
   final String when = _clock(message.timestamp);
   final String head = message.toolName.isEmpty
       ? '**${message.label}**${when.isEmpty ? '' : ' · $when'}'
       : '**${message.label}**（${message.toolName}）${when.isEmpty ? '' : ' · $when'}';
-  final String body = _clipBody(message.text, limit);
+  final String raw = slim ? stripMarkdownForCard(message.text) : message.text;
+  final String body = clipCardBody(raw, limit);
   return message.live ? '$head\n$body ▌' : '$head\n$body';
+}
+
+/// 给卡片用的 Markdown 瘦身：剥掉「排版符号」而不是内容。
+///
+/// 只处理**成对/行首**的语法（标题前缀、代码块围栏、引用、列表符号、分割线、
+/// 图片/链接语法、成对的加粗/斜体/删除线、行内代码），**不**全局删 `*` `_`——
+/// 那样会把 `session_id`、`2*3` 这类正文改坏。
+String stripMarkdownForCard(String text) {
+  String out = text;
+  // 代码块围栏（``` 或 ~~~ 开头的整行）去掉，代码内容保留。
+  out = out.replaceAll(RegExp(r'^[ \t]*(```|~~~).*$', multiLine: true), '');
+  // 标题前缀（# 到 ######）。
+  out = out.replaceAll(RegExp(r'^[ \t]{0,3}#{1,6}[ \t]*', multiLine: true), '');
+  // 引用前缀。
+  out = out.replaceAll(RegExp(r'^[ \t]{0,3}>[ \t]?', multiLine: true), '');
+  // 无序列表 / 有序列表前缀。
+  out = out.replaceAll(RegExp(r'^[ \t]{0,3}[-*+][ \t]+', multiLine: true), '');
+  out = out.replaceAll(
+    RegExp(r'^[ \t]{0,3}\d+[.)][ \t]+', multiLine: true),
+    '',
+  );
+  // 分割线 / 表格分隔行。
+  out = out.replaceAll(RegExp(r'^[ \t]*([-*_][ \t]*){3,}$', multiLine: true), '');
+  // 图片 → alt 文本；链接 → 链接文字。
+  out = out.replaceAllMapped(
+    RegExp(r'!\[([^\]]*)\]\([^)]*\)'),
+    (Match m) => m.group(1) ?? '',
+  );
+  out = out.replaceAllMapped(
+    RegExp(r'\[([^\]]*)\]\([^)]*\)'),
+    (Match m) => m.group(1) ?? '',
+  );
+  // 成对强调符号。
+  out = out.replaceAllMapped(
+    RegExp(r'\*\*([^*]+)\*\*'),
+    (Match m) => m.group(1) ?? '',
+  );
+  out = out.replaceAllMapped(
+    RegExp(r'__([^_]+)__'),
+    (Match m) => m.group(1) ?? '',
+  );
+  out = out.replaceAllMapped(
+    RegExp(r'~~([^~]+)~~'),
+    (Match m) => m.group(1) ?? '',
+  );
+  out = out.replaceAllMapped(
+    RegExp(r'(?<![\w*])\*([^*\n]+)\*(?![\w*])'),
+    (Match m) => m.group(1) ?? '',
+  );
+  out = out.replaceAllMapped(
+    RegExp(r'(?<![\w_])_([^_\n]+)_(?![\w_])'),
+    (Match m) => m.group(1) ?? '',
+  );
+  // 行内代码。
+  out = out.replaceAllMapped(
+    RegExp(r'`([^`]*)`'),
+    (Match m) => m.group(1) ?? '',
+  );
+  // 卡片里不需要的换行标签。
+  out = out.replaceAll(RegExp(r'<br\s*/?>', caseSensitive: false), '\n');
+  // 压缩多余空行。
+  out = out.replaceAll(RegExp(r'\n{3,}'), '\n\n');
+  return out.trim();
 }
 
 String _clock(int timestamp) {
@@ -485,12 +563,22 @@ String _clock(int timestamp) {
   return '${two(at.hour)}:${two(at.minute)}';
 }
 
-String _clipBody(String text, int limit) {
+/// 超长截断：保留**前 30% + 后 70%**（用户 2026-11-29 口径）。
+///
+/// 后 70% 给得更多，因为结论、报错、结论性清单几乎都在末尾——旧实现从头切一刀，
+/// 恰恰把最该看的部分切掉了。
+String clipCardBody(String text, int limit) {
   final String body = text.trim();
   final List<int> runes = body.runes.toList(growable: false);
   if (runes.length <= limit) return body;
-  return '${String.fromCharCodes(runes.take(limit))}…\n'
-      '（卡片里只放前 $limit 字；完整内容见下方消息或桌面端）';
+  final int headLen = (limit * 0.3).floor().clamp(1, limit);
+  final int tailLen = limit - headLen;
+  final String head = String.fromCharCodes(runes.take(headLen));
+  final String tail = String.fromCharCodes(
+    runes.skip(runes.length - tailLen),
+  );
+  final int omitted = runes.length - headLen - tailLen;
+  return '$head…（省略 $omitted 字）…\n$tail';
 }
 
 /// 结果卡：把用户刚操作的那张卡换成「做成了什么」。
