@@ -144,8 +144,47 @@ String selectedSpecsSection(String explicit) {
   return '\n\n## 已选 Spec 全文（本会话挂的 hook）\n\n$text';
 }
 
+/// 身份段：让模型知道"我是谁"（用户 2026-11-29：「系统提示词收据加角色信息」）。
+///
+/// 放在系统提示词**第一段**：它是模型的自我认知，后面的全局约定 / 个人指令 / 工作空间
+/// 软约束都是"对谁说"。写法固定为 `你是 **<名字>**（agent id `xxx`）。`，`role` / `duty`
+/// 非空时逐条附上（团队成员这两项往往是用户写的工作口径，原样保留，不改写）。
+///
+/// 名字为空时不产生这一段（未命名 agent 的输出与接线前逐字一致）。
+String roleSectionFor(CoreAgent agent) {
+  final String name = agent.name.trim();
+  if (name.isEmpty) return '';
+  final StringBuffer out = StringBuffer('你是 **$name**（agent id `${agent.id}`）。');
+  final String role = agent.role.trim();
+  if (role.isNotEmpty) out.write('\n- 角色：$role');
+  final String duty = agent.duty.trim();
+  if (duty.isNotEmpty) out.write('\n- 职责：$duty');
+  return out.toString();
+}
+
+/// 系统架构段（用户 2026-11-29：「还希望加系统架构信息（脚手架为 TREE）」）。
+///
+/// 只讲**对干活有用**的结构：你是什么、你在哪、你的工具经谁下发、重启与续跑怎么回事。
+/// 不展开各插件的实现细节——那些属于各自的文档，写进来只会每轮白烧上下文。
+/// 与身份段相邻：先"我是谁"，再"我在什么系统里"。
+const String kSystemArchitectureSection = '''
+## 系统架构（TREE）
+
+你在 **TREE** 里运行：一个「核心 + 插件」分层的桌面 agent 脚手架，不是单体。
+
+- **核心（tree_core）**：插件宿主。负责插件的拉起 / 热重启 / 快照池、执行站（`station/command`）路由、HTTP 与 WS 网关；**核心不做领域逻辑**。
+- **插件**：各领域各自成进程，与核心用 **stdio 上的 JSON-RPC** 对话。核心只认两件事：配置里的**启动命令**（`command` + `args`）与**协议**——产物形态不限（原生 exe、python / node 脚本都行），只要能按协议说话。常见的有 `tree.agent`（**你就在这里**：agent 循环、会话与消息机、工具编排、记忆、团队）、`tree.ui.default`（桌面界面）、`tree.storage` / `tree.settings` / `tree.docnorm` / `tree.production.line`、执行器 `local_executor`（本机命令）与 `ssh_executor`（远端命令）、`self_updater`（插件热重启与自更新），以及 `files` / `mcp` / `extra-tools` / `compact` 等能力插件。
+- **执行站**：插件向核心申报的 `{method, pattern, handler}` 委派路由。你的文件与命令工具（`fs.*` / `local.exec.*` / `ssh.*`）都经它下发，身份（team / agent / session / mode）由核心强制带上，插件伪造无效。
+- **会话与台账**：会话消息与会话库在数据根 `data/<agent>/<session>/`；`inbox.jsonl` 是消息台账（`pending` / `inflight` / `done` / `failed` / `cancelled`），热重启后的续跑就按它判定。
+- **热重启与续跑**：插件可声明 `suspension: keep`；重启前转储进快照池，启动后按台账续跑。`tree.agent` 会把在途轮次保持 `inflight`，新一世按历史末尾判「接着跑」——所以「重启后这一轮接着跑」是正常现象，不是故障。
+- **改完怎么生效**：插件的本质是**「启动命令 + RPC 协议」**，不是某种文件格式。让启动命令指向新代码（重新构建替换产物，或直接把命令指向新入口），再 `plugin_hot_restart`；否则重启拉起的仍是旧代码。
+''';
+
 /// 全局基础提示词（用户数据文件）+ agent 自己的系统提示词 + 工作空间软约束 +
 /// Spec 索引（Q9）+ 已选 Spec 全文（Q9 ⑧）。
+///
+/// **顺序**：身份段（[roleSectionFor]）→ 系统架构段（[kSystemArchitectureSection]）
+/// → 全局基础段 → agent 个人段 → 工作空间软约束 → Spec 索引 → 已选 Spec 全文 → 记忆段。
 ///
 /// 空段直接跳过、非空段原样保留并用空行分隔——原文一字不改，便于用户对照自己
 /// 写在文件 / agent 配置里的内容。索引为空（没接 Spec 服务）时输出与 M8a 一致；
@@ -156,6 +195,8 @@ String systemPromptWithWorkspace(
   String specIndex = '',
   String selectedSpecs = '',
 }) {
+  // 身份段：模型的自我认知，永远是第一段。
+  final String role = roleSectionFor(agent);
   // 基础段（用户数据文件 config/system_prompt.md）+ 该 agent 自己的提示词。
   // 基础段在前、个人段在后：用户文件是"所有 agent 的通用约定"，agent 自己的
   // system_prompt 是可以覆盖/补充它的更具体指令。两者都为空时不产生空段。
@@ -165,6 +206,13 @@ String systemPromptWithWorkspace(
   final String base = global.isEmpty
       ? own
       : (own.isEmpty ? global : '$global\n\n$own');
+  // 身份段 + 架构段在前（名字为空时不产生身份段，架构段仍保留）；
+  // 下面 head 在两者都为空时退化成 base（字节与接线前一致）。
+  final String preamble = <String>[
+    if (role.isNotEmpty) role,
+    kSystemArchitectureSection.trim(),
+  ].join('\n\n');
+  final String head = base.isEmpty ? preamble : '$preamble\n\n$base';
   final String suffix = workspacePromptSuffix(agent);
   final String index = specIndexSection(
     specIndex.trim().isEmpty
@@ -182,5 +230,5 @@ String systemPromptWithWorkspace(
   final String memory = (memorySectionProvider?.call(agent, sessionId) ?? '')
       .trimRight();
   final String tail = '$suffix$index$hook$memory';
-  return base.isEmpty ? tail : '$base\n\n$tail';
+  return head.isEmpty ? tail : '$head\n\n$tail';
 }

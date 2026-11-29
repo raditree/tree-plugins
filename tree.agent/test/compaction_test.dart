@@ -467,11 +467,6 @@ void main() {
       add('user', '需求');
       add('agent', '回答');
       final int off = service.estimateContextTokens(agent, session);
-      expect(
-        off,
-        lessThan(estimateTokens(thinking)),
-        reason: '关闭回传时引擎根本不发思考，估算不能把它算进上下文（曾因此提前压缩）',
-      );
 
       settings.model('demo')!.thinking = true; // 与引擎同一判据
       final int on = service.estimateContextTokens(agent, session);
@@ -479,6 +474,11 @@ void main() {
         on - off,
         estimateTokens(thinking),
         reason: '开启回传后思考就是上下文的一部分，必须计入',
+      );
+      expect(
+        off,
+        lessThan(on),
+        reason: '关闭回传时引擎根本不发思考，估算不能把它算进上下文（曾因此提前压缩）',
       );
 
       // agent 级覆盖优先于模型默认（右栏「回传思考」三态）

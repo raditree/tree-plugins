@@ -87,13 +87,41 @@ void main() {
     test('追加不覆盖用户自己的提示词；空/空白提示词只留约束段', () {
       final CoreAgent agent = makeAgent()..systemPrompt = '你是助手。';
       final String appended = systemPromptWithWorkspace(agent);
-      expect(appended, startsWith('你是助手。'));
+      expect(appended, contains('你是助手。'));
+      expect(
+        appended.indexOf('你是助手。'),
+        greaterThan(appended.indexOf('## 系统架构（TREE）')),
+        reason: '顺序：身份段 → 系统架构段 → 个人指令',
+      );
       expect(appended, contains('## 工作空间'));
 
       agent.systemPrompt = '   ';
       final String onlyConstraint = systemPromptWithWorkspace(agent);
-      expect(onlyConstraint, startsWith('## 工作空间'));
+      expect(onlyConstraint, contains('## 工作空间'));
       expect(onlyConstraint, isNot(contains('   \n')));
+    });
+
+    test('身份段：名字/role/duty 进系统提示词，且是第一段（收据里也带）', () {
+      final CoreAgent agent = makeAgent()
+        ..role = '实现者'
+        ..duty = '负责代码落地与验证';
+      final String text = systemPromptWithWorkspace(agent);
+      expect(
+        text,
+        startsWith('你是 **工作空间用例**（agent id `${agent.id}`）。'),
+        reason: '第一段就是"你是谁"：模型先知道自己的身份，再读约定与软约束',
+      );
+      expect(text, contains('- 角色：实现者'));
+      expect(text, contains('- 职责：负责代码落地与验证'));
+      expect(text, contains('## 系统架构（TREE）'), reason: '架构段紧随身份段');
+
+      // 未命名 agent：不产生身份段（不产出"你是 ****"这种半句）
+      agent.name = '   ';
+      expect(
+        systemPromptWithWorkspace(agent),
+        startsWith('## 系统架构（TREE）'),
+        reason: '名字为空时只跳过身份段，架构段照旧',
+      );
     });
 
     test('Q9：Spec 索引随提示词注入（provider / 显式参数），默认不注入', () {
@@ -107,7 +135,11 @@ void main() {
       final String wired = systemPromptWithWorkspace(agent);
       expect(wired, contains('## Spec 索引（任务型规范）'));
       expect(wired, contains('`general-task`'));
-      expect(wired, startsWith('## 工作空间'), reason: '索引追加在软约束之后');
+      expect(
+        wired.indexOf('## Spec 索引（任务型规范）'),
+        greaterThan(wired.indexOf('## 工作空间')),
+        reason: '索引追加在软约束之后',
+      );
 
       // 显式参数优先于 provider（调用方已经算好索引时用）
       final String explicit = systemPromptWithWorkspace(
@@ -172,7 +204,12 @@ void main() {
 
       systemPromptFileProvider = (CoreAgent _) => '全局约定';
       final String text = systemPromptWithWorkspace(agent);
-      expect(text, startsWith('全局约定'));
+      expect(text, contains('全局约定'));
+      expect(
+        text.indexOf('全局约定'),
+        greaterThan(text.indexOf('## 系统架构（TREE）')),
+        reason: '身份段与架构段在最前，全局约定在其后',
+      );
       expect(text, contains('个人指令'));
       expect(
         text.indexOf('全局约定'),
@@ -183,11 +220,11 @@ void main() {
 
       // 只有基础段时也成立
       agent.systemPrompt = '';
-      expect(systemPromptWithWorkspace(agent), startsWith('全局约定'));
+      expect(systemPromptWithWorkspace(agent), contains('全局约定'));
 
       // provider 空白 = 不注入（不产生空章节）
       systemPromptFileProvider = (CoreAgent _) => '   ';
-      expect(systemPromptWithWorkspace(agent), startsWith('## 工作空间'));
+      expect(systemPromptWithWorkspace(agent), contains('## 工作空间'));
     });
   });
 
