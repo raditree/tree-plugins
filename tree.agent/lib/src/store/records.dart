@@ -966,7 +966,15 @@ abstract final class MessageKinds {
   static const String thinking = 'thinking';
   static const String tool = 'tool';
 
-  /// hook 提示 / 系统发言：引擎按 user 翻译，且**不喂模型**（llm_hidden）。
+  /// 提问卡片（`kind == 'ask_user_question'` 时 `questions`/`options` 有效）。
+  ///
+  /// 它**不是**引擎的"新输入"：用户作答作为工具结果回灌，卡片本身不进模型上下文。
+  static const String askUserQuestion = 'ask_user_question';
+
+  /// hook 提示 / 系统发言：引擎按 **user** 翻译（见 [CoreMessage.isNotice]）。
+  ///
+  /// 是否真喂给模型由 `llm_hidden` 决定：hook 唤醒这类"新输入"会进上下文；
+  /// 停止提示 / 重试进度 / 压缩提示等系统发言带 `llm_hidden`，整条跳过。
   static const String notice = 'notice';
 
   /// 交给临时员工的任务（它自己那一轮的输入；发起者的上下文里**没有**它）。

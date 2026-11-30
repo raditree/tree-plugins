@@ -1426,16 +1426,21 @@ void main() {
       }
     });
 
-    CoreSubagent registerSub({String name = '临时员工'}) {
+    CoreSubagent registerSub({
+      String name = '临时员工',
+      String? parentId,
+      int level = 1,
+    }) {
       final String id = subs.nextId();
       final int now = DateTime.now().millisecondsSinceEpoch;
+      final String parent = parentId ?? owner.id;
       final CoreAgent sub = CoreAgent(
         id: id,
         name: name,
         modelId: 'demo',
         teamId: owner.id,
-        parentAgentId: owner.id,
-        level: 1,
+        parentAgentId: parent,
+        level: level,
         reviewStatus: ReviewStatus.approved,
         createdAt: now,
         updatedAt: now,
@@ -1445,8 +1450,8 @@ void main() {
         name: name,
         ownerAgentId: owner.id,
         sessionId: sessionId,
-        parentId: owner.id,
-        level: 1,
+        parentId: parent,
+        level: level,
         scope: '干活',
         agent: sub,
         createdAt: now,
@@ -1501,6 +1506,81 @@ void main() {
         contains(notice),
         reason: '通知必须在临时员工轮的插入点被取走',
       );
+    });
+
+    test('后台完成报告：按 subagent_report 落库并唤醒发起者（直属）', () async {
+      final CoreSubagent child = registerSub(name: '子');
+      final SubagentTag tag = SubagentTag(
+        id: child.id,
+        name: child.name,
+        parentId: child.parentId,
+        level: child.level,
+      );
+      const String notice = '【临时员工「子」完成报告】\n活干完了';
+      await service.wake(
+        agentId: owner.id,
+        sessionId: sessionId,
+        notice: notice,
+        subagent: tag,
+      );
+      await waitUntil(() => engine.prompts.isNotEmpty, '发起者被唤醒');
+
+      final CoreMessage report = store
+          .messages(owner.id, sessionId)
+          .lastWhere((CoreMessage m) => m.isSubagentReport);
+      expect(report.kind, MessageKinds.subagentReport);
+      expect(report.role, 'agent');
+      expect(report.subagentId, child.id, reason: '报告归到子名下');
+      expect(engine.prompts.last, contains('完成报告'));
+    });
+
+    test('嵌套派发：上级读得到直接下级的完成报告，自己的报告不进自己的历史', () async {
+      final CoreSubagent mid = registerSub(name: '上级');
+      final CoreSubagent leaf = registerSub(
+        name: '下级',
+        parentId: mid.id,
+        level: 2,
+      );
+      final SubagentTag leafTag = SubagentTag(
+        id: leaf.id,
+        name: leaf.name,
+        parentId: leaf.parentId,
+        level: leaf.level,
+      );
+      const String notice = '【临时员工「下级」完成报告】\n做完了';
+      await service.wake(
+        agentId: mid.id,
+        sessionId: sessionId,
+        notice: notice,
+        subagent: leafTag,
+      );
+      await waitUntil(() => engine.prompts.isNotEmpty, '上级被唤醒');
+
+      final List<CoreMessage> midHistory = store.messages(mid.id, sessionId);
+      expect(
+        midHistory.where(
+          (CoreMessage m) => m.isSubagentReport && m.subagentId == leaf.id,
+        ),
+        isNotEmpty,
+        reason: '上级必须读到直接下级的完成报告',
+      );
+      expect(
+        midHistory.where(
+          (CoreMessage m) => m.isSubagentReport && m.subagentId == mid.id,
+        ),
+        isEmpty,
+        reason: '自己的报告不进自己的历史',
+      );
+      expect(
+        midHistory.where(
+          (CoreMessage m) =>
+              m.kind == MessageKinds.notice && m.subagentId == leaf.id,
+        ),
+        isEmpty,
+        reason: '下级完成报告必须用 subagent_report，不能退回 notice',
+      );
+      // 这一轮的身份是**上级自己**：输出与帧都归它，不是下级。
+      expect(engine.prompts.last, contains('完成报告'));
     });
   });
 }

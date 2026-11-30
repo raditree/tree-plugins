@@ -115,7 +115,7 @@ class QuestionBroker {
         role: 'agent',
         content: request.question,
         timestamp: now,
-        kind: 'ask_user_question',
+        kind: MessageKinds.askUserQuestion,
         options: request.options,
         // 卡片消息自带完整问题表（记录仍是作答状态与答案的真源）
         questions: request.questions

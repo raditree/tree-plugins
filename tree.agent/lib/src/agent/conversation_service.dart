@@ -1325,23 +1325,27 @@ class ConversationService {
     if (agent == null || session == null) return;
     await store.ensureMessagesLoaded(ownerId, session.sessionId);
     if (record != null) {
-      // 完成提示是**它自己的输入**（不是给发起者的"完成报告"）：用 `notice` 而不是
-      // `subagent_report`——后者会被它自己的历史排掉（`SubagentStore.messages` 按标记
-      // 取且排除报告类），于是它这一轮读不到"任务干完了"。
-      final SubagentTag tag =
-          subagent ??
-          SubagentTag(
-            id: record.id,
-            name: record.name,
-            parentId: record.parentId,
-            level: record.level,
-          );
+      // 被唤醒者自己的标记（这一轮的运行身份）与**报告来源**的标记要分开：
+      // - 下级完成 → 上级（`subagent != null`）：报告按 `subagent_report` 落库，
+      //   带**下级**标记（UI 归到下级名下），上级历史由 `SubagentStore.messages`
+      //   放行直接下级的报告，于是它这一轮读得到"活干完了"；
+      // - terminal hook 唤醒子自己（`subagent == null`）：提示是**它自己的输入**，
+      //   用 `notice`（`subagent_report` 会被它自己的历史排掉）。
+      final SubagentTag selfTag = SubagentTag(
+        id: record.id,
+        name: record.name,
+        parentId: record.parentId,
+        level: record.level,
+      );
+      final SubagentTag reportTag = subagent ?? selfTag;
       final CoreMessage noticeMessage = _sendNotice(
         agent,
         session,
         notice,
-        kind: MessageKinds.notice,
-        subagent: tag,
+        kind: subagent == null
+            ? MessageKinds.notice
+            : MessageKinds.subagentReport,
+        subagent: reportTag,
         transcriptAgentId: ownerId,
       );
       // 临时员工不走消息机的 Agent 实例（它没有自己的会话/状态机），所以它的
@@ -1369,7 +1373,8 @@ class ConversationService {
           agent,
           session,
           notice,
-          subagent: tag,
+          // 本轮身份 = 被唤醒者自己（不是报告来源的下级）：输出、帧与运行键都归它。
+          subagent: selfTag,
           transcriptAgentId: ownerId,
           history: history,
           freshContext: true,
@@ -2412,8 +2417,13 @@ class ConversationService {
       });
       return;
     }
+    // 唤醒**发起者**（`parentId`；直属时等于会话主人），不是会话主人本身：
+    // 嵌套派发时报告必须回到召它的那只员工，否则上级永远不知道下级干完了。
+    final String initiator = record.parentId.trim().isNotEmpty
+        ? record.parentId.trim()
+        : record.ownerAgentId;
     await wake(
-      agentId: record.ownerAgentId,
+      agentId: initiator,
       sessionId: record.sessionId,
       notice: SubagentService.noticeText(record, result),
       subagent: tag,

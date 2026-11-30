@@ -251,13 +251,18 @@ class SubagentStore implements TreeStore {
         ? _record(agentId)
         : null;
     if (record == null) return inner.messages(agentId, sessionId);
-    // 临时员工的历史 = 会话消息流里**它自己**那一段（复用时"历史延续"读的就是它）
+    // 临时员工的历史 = 会话消息流里**它自己**那一段（复用时"历史延续"读的就是它），
+    // **加上**直接下级发给它的完成报告（嵌套派发时上级必须知道下级干完了）。
+    //
+    // 自己的完成报告仍然排除：那是它发给上级的，重复读只会自相矛盾；下级的过程
+    // 消息（text/thinking/tool）也不放行——上级的上下文同样要保持工具批原子。
     return List<CoreMessage>.unmodifiable(
       inner
           .sessionMessages(record.ownerAgentId, sessionId)
           .where(
-            (CoreMessage m) =>
-                m.subagentId == agentId && !m.isSubagentReport,
+            (CoreMessage m) => m.subagentId == agentId
+                ? !m.isSubagentReport
+                : (m.isSubagentReport && m.subagentParentId == agentId),
           ),
     );
   }

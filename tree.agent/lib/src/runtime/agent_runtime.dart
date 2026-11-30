@@ -294,9 +294,15 @@ class AgentRuntime {
     subagentService.runner = conversation.runSubagent;
     subagentService.onFinished =
         (String owner, String session, String notice, SubagentTag tag) {
+          // 唤醒的是**发起者**（`tag.parentId`：真实 agent 或上级临时员工），不是子自己。
+          // 传 `tag.id` 会把报告当成子自己的输入，父永远收不到（迁移接线的笔误）。
+          // 空 parentId 只可能出现在损坏记录上，兜底回会话主人。
+          final String initiator = tag.parentId.trim().isNotEmpty
+              ? tag.parentId.trim()
+              : owner;
           unawaited(
             conversation.wake(
-              agentId: tag.id,
+              agentId: initiator,
               sessionId: session,
               notice: notice,
               subagent: tag,
