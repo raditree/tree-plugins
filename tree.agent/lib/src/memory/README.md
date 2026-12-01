@@ -23,7 +23,7 @@
 | `memory_db.dart` | `MemoryDb`（CRUD / version 自增 / 归档保留原层级 / config）+ `MemoryDbRegistry`（每 agent 一库的句柄缓存） |
 | `memory_migrator.dart` | `MemoryMigrator`：旧 `.self/memory.md` 按 `##` 章节导入 + 幂等标记 + legacy 系统提示词备份 |
 | `memory_delegate.dart` | 9 条 REST 委派 handler（M2）：列表 / 增删改 / 混合检索（M6）/ 配置 / 管道状态 / **快照查看器（M4，只读）** |
-| `memory_tool.dart` | `memory` 模型工具（M4/M6/M7）：`in`（直写 + 回附相似条目）/ `update`（按 id 修正，可改层级）/ `merge`（合并为新 id，源条目归档）/ `merge_show`（全量相似扫描，只读）/ `recall`（level、tags、归档、混合检索；**行首带 `id:` 与记录时间**）/ `forget`（带 reason）/ `archive` / `restore` / `overview`；写入时生成当前模型向量 |
+| `memory_tool.dart` | `memory` 模型工具（M4/M6/M7）：`in`（直写 + 回附相似条目）/ `update`（按 id 修正，可改层级）/ `merge`（合并为新 id，**须给合并后 content**，源条目归档）/ `merge_show`（全量相似扫描，只读）/ `recall`（level、tags、归档、混合检索；**行首带 `id:` 与记录时间**）/ `forget`（带 reason）/ `archive` / `restore` / `overview`；写入时生成当前模型向量 |
 | `memory_section.dart` | 系统提示词「记忆」段（M4，D1/D9）：L0 预算裁剪 + L1/L2 TOP N；**每条行首带记忆 id**（模型据此 `forget`/`archive`/`restore`）；`splitPromptSections` / `memorySectionOfPrompt` 供快照查看器 |
 | `memory_vectors.dart` | 相似度与排序工具（M3/M6）：余弦 / Jaccard / tag 重叠（D8 判据单一真源）+ 混合检索排序 |
 | `memory_pipeline_types.dart` | 管道注入契约（M3）：`MemoryLlm` / `MemoryEmbedder` / `PipelineMessage` / `PipelineTickResult` |
@@ -66,9 +66,10 @@
   `2026-11-28 记录，2026-11-30 更新`。注入段、`recall`、`merge_show` 三处共用；UI 按同格式渲染。
 - **不再阻塞式查重（D17）**：`in` 直接落库，写完对既有 active 条目做一次相似扫描，
   Top 3 连同 `id` 回给模型；REST `POST /memory` 回包同样带 `similar`。
-- **`merge`**：≥2 条合并为**新 id**；来源取并集（同会话最高分）、importance/confidence/relevance
-  取最大、createdAt 取最早、level 取最高（可显式指定）、type 取众数、tag/keywords 取并集；
-  源条目全部归档（`reason=merged:<newId>`，可 `restore` 回溯）。
+- **`merge`**：≥2 条合并为**新 id**；**必须同时给出合并后的 `content`**（统一表述，禁止拼接源条目原文，
+  否则每合一次长一截）；`title` 缺省沿用 importance 最高的来源标题。来源取并集（同会话最高分）、
+  importance/confidence/relevance 取最大、createdAt 取最早、level 取最高（可显式指定）、type 取众数、
+  tag/keywords 取并集；源条目全部归档（`reason=merged:<newId>`，可 `restore` 回溯）；缺 `content` 整批拒绝。
 - **`merge_show`**：全量两两扫描 active 条目，按相似簇输出（只读）。相似度同 D8：
   库内已有同模型向量走 cosine（`cluster.similarity`），缺向量回退 Jaccard
   （`cluster.lexicalJaccard`）；不额外调用 embedding。

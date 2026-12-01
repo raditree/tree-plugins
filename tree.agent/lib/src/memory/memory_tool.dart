@@ -4,7 +4,8 @@
 /// - `in`：写入一条记忆（L0 用户明确要求 / L2 普通）。**直接落库**，写完做一次
 ///   相似度扫描，把 Top 3 相似条目连同 id 回给模型（自行决定 update / merge）。
 /// - `update`：按 id 修正（可改层级），version 自增、旧版进 L4（D18）。
-/// - `merge`：把 ≥2 条合并为**新 id**，被合并条目全部归档（D17）。
+/// - `merge`：把 ≥2 条合并为**新 id**，被合并条目全部归档；**必须给出合并后的
+///   content**（统一表述，不允许拼接原文，否则会越合越长）（D17）。
 /// - `merge_show`：对全部 active 条目做只读相似扫描，按相似簇输出（主动整理）。
 /// - `recall`：检索（有查询向量走 cosine + lexical + score 混合；无模型回退 lexical；
 ///   `include_archive` 可召回 L4）。
@@ -44,7 +45,8 @@ ToolSpec memoryToolSpec() => ToolSpec(
       description:
           '跨会话长期记忆：`in` 写入（一点一条，直接落库并回附相似条目）/ '
           '`update` 修正（按 id，可改层级，version 自增）/ '
-          '`merge` 合并多条（生成新条目，被合并条目归档）/ `merge_show` 全量相似扫描（只读）/ '
+          '`merge` 合并多条（**必须给出合并后的 title/content**，生成新条目，源条目归档）/ '
+          '`merge_show` 全量相似扫描（只读）/ '
           '`recall` 检索（缺省 lexical，可含归档）/ '
           '`forget` 移入归档 / `archive` `restore` 切换状态 / `overview` 读会话摘要。'
           '`recall` / `merge_show` / `in` 的每条结果以 `id:<记忆id>` 开头——'
@@ -72,7 +74,10 @@ ToolSpec memoryToolSpec() => ToolSpec(
             'description': 'in / update 的层级（L0=用户明确要求长期记住）；recall 时作为层级过滤',
           },
           'title': <String, dynamic>{'type': 'string'},
-          'content': <String, dynamic>{'type': 'string'},
+          'content': <String, dynamic>{
+            'type': 'string',
+            'description': 'in/update 的正文；**merge 时必填**——必须是合并后的统一表述，不能拼接原文',
+          },
           'tag': <String, dynamic>{
             'type': 'array',
             'items': <String, dynamic>{'type': 'string'},
@@ -405,16 +410,20 @@ Future<String> _merge(
       : _unionTags(sources);
   if (tag.isEmpty) return 'tag 不能为空（schema 要求至少一个）';
 
-  String clip(String text, int max) =>
-      text.length <= max ? text : '${text.substring(0, max)}…';
-
-  final String title = arguments.containsKey('title')
-      ? _str(arguments['title'])
-      : clip(_distinctJoin(sources.map((MemoryRecord r) => r.title), ' / '), 120);
-  final String content = arguments.containsKey('content')
-      ? _str(arguments['content'])
-      : clip(_distinctJoin(sources.map((MemoryRecord r) => r.content), '\n\n'), 4000);
-  if (title.isEmpty && content.isEmpty) return '合并后的 title / content 不能都为空';
+  // 合并后的表述必须由调用方给出：默认拼接会让内容随合并次数线性变长（D17 修订）。
+  final String content = _str(arguments['content']);
+  if (content.isEmpty) {
+    return 'memory merge 需要 content：请给出这些条目的统一表述（不允许拼接原文）';
+  }
+  String title = _str(arguments['title']);
+  if (title.isEmpty) {
+    // title 缺省沿用信息量最高的来源标题（单条，不拼接）。
+    MemoryRecord anchor = sources.first;
+    for (final MemoryRecord r in sources) {
+      if (r.importance > anchor.importance) anchor = r;
+    }
+    title = anchor.title;
+  }
 
   final String baseId = 'mem_${now}_${(now % 0xFFFF).toRadixString(16)}';
   String newId = baseId;
@@ -439,7 +448,7 @@ Future<String> _merge(
     tag: tag,
     version: 1,
     title: title,
-    content: content.isEmpty ? title : content,
+    content: content,
     importance: sources
         .map((MemoryRecord r) => r.importance)
         .reduce((double a, double b) => a > b ? a : b),
@@ -528,7 +537,8 @@ Future<String> _mergeShow(
     }
   }
   out.writeln();
-  out.writeln('确认重复后用 `merge`（ids=[…]）合并；只想改一条用 `update`。');
+  out.writeln('确认重复后用 `merge`（ids=[…] + content=合并后的统一表述）合并；'
+      '只想改一条用 `update`。');
   return out.toString().trimRight();
 }
 
@@ -699,18 +709,6 @@ List<String> _unionStrings(Iterable<List<String>> lists) {
 /// tag 取并集（合并时缺省）。
 List<String> _unionTags(List<MemoryRecord> sources) =>
     _unionStrings(sources.map((MemoryRecord r) => r.tag));
-
-/// 去重后用 [separator] 连接（标题/正文合并用）。
-String _distinctJoin(Iterable<String> values, String separator) {
-  final List<String> out = <String>[];
-  final Set<String> seen = <String>{};
-  for (final String value in values) {
-    final String text = value.trim();
-    if (text.isEmpty || !seen.add(text)) continue;
-    out.add(text);
-  }
-  return out.join(separator);
-}
 
 /// 来源取并集：同一会话保留最高分那条（与管道 D10 口径一致）。
 List<MemorySource> _mergeSources(List<MemoryRecord> sources) {

@@ -191,6 +191,8 @@ void main() {
       final String merged = await run(<String, dynamic>{
         'action': 'merge',
         'ids': ids,
+        'title': '甲乙合并',
+        'content': '甲乙合并后的统一表述',
       });
       expect(merged, contains('已合并 2 条'));
       final List<MemoryRecord> active = await db.readAll();
@@ -199,9 +201,34 @@ void main() {
       expect(ids, isNot(contains(record.id)));
       expect(record.level, MemoryLevel.l0, reason: '层级取最高');
       expect(record.tag, containsAll(<String>['x', 'y']), reason: 'tag 取并集');
-      expect(record.title, contains('A'));
-      expect(record.title, contains('B'));
+      expect(record.title, '甲乙合并');
+      expect(record.content, '甲乙合并后的统一表述',
+          reason: '合并内容必须由调用方给出，不做原文拼接');
       expect((await db.readArchive()).length, 2, reason: '源条目全部归档');
+    });
+
+    test('merge 必须给合并后的 content，拒绝时不动库', () async {
+      await run(<String, dynamic>{
+        'action': 'in',
+        'title': 'A',
+        'content': '甲内容',
+        'tag': <String>['x'],
+      });
+      await run(<String, dynamic>{
+        'action': 'in',
+        'title': 'B',
+        'content': '乙内容',
+        'tag': <String>['y'],
+      });
+      final List<String> ids =
+          (await db.readAll()).map((MemoryRecord r) => r.id).toList();
+      final String result = await run(<String, dynamic>{
+        'action': 'merge',
+        'ids': ids,
+      });
+      expect(result, contains('需要 content'));
+      expect((await db.readAll()).length, 2);
+      expect((await db.readArchive()).isEmpty, isTrue);
     });
 
     test('merge 缺一条就整批拒绝', () async {
