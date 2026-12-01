@@ -73,6 +73,7 @@ class MemoryRecord {
     this.originalLevel,
     this.status = MemoryStatus.active,
     this.needsReview = false,
+    this.origins = const <String>[],
   }) : embeddings = Map<String, List<double>>.unmodifiable(embeddings);
 
   final String id;
@@ -99,6 +100,12 @@ class MemoryRecord {
   final MemoryLevel? originalLevel;
   final MemoryStatus status;
   final bool needsReview;
+
+  /// 合并过的条目的**父级记忆 id** 列表（D20）；普通条目为空。只记一层，不递归。
+  ///
+  /// 只存 id：两种表述已写进 [content] 并带日期，旧 version 在 L4 归档里；这里只需
+  /// 在回溯 / 审查时按 id 回指父级，不重复存正文（省 token）。
+  final List<String> origins;
 
   /// 取某个模型的向量；没有则 null（由管道回填 / 检索回退 lexical）。
   List<double>? embeddingFor(String modelId) => embeddings[modelId];
@@ -128,6 +135,7 @@ class MemoryRecord {
         originalLevel: originalLevel,
         status: status,
         needsReview: needsReview,
+        origins: origins,
       );
 
   /// 去重后的来源会话数（D10 第一条件）。
@@ -222,6 +230,7 @@ class MemoryRecord {
         if (originalLevel != null) 'original_level': levelName(originalLevel!),
         'status': status.name,
         if (needsReview) 'needs_review': true,
+        if (origins.isNotEmpty) 'origins': origins,
       };
 
   /// 从 JSON 还原；tag/type/version 缺失或非法 ⇒ 返回 null（损坏条目，调用方记日志跳过）。
@@ -305,6 +314,15 @@ class MemoryRecord {
       originalLevel: originalLevel,
       status: status,
       needsReview: json['needs_review'] == true,
+      origins: <String>[
+        // 兼容早期把 origin 写成对象的形态：只取 id，其余字段丢弃。
+        for (final Object? item
+            in json['origins'] as List<dynamic>? ?? const <dynamic>[])
+          if (item is Map)
+            '${item['id'] ?? ''}'.trim()
+          else
+            '$item'.trim(),
+      ]..removeWhere((String id) => id.isEmpty),
     );
   }
 

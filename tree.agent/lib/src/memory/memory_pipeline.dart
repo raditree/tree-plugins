@@ -1,4 +1,4 @@
-/// 记忆异步管道（AGENT-MEM M3 / D13）：L3 摘要 → L2 提取 → 去重/修正/合并
+/// 记忆异步管道（AGENT-MEM M3 / D13 / D19 / D20）：L3 摘要 → L2 提取 → 去重/合并
 /// → 当前模型向量回填 → L1 提升 → 衰减归档。
 ///
 /// 设计要点：
@@ -7,10 +7,14 @@
 /// - **不阻塞对话**：生产侧在消息落库后异步调用 `tick`，失败只记 `pipeline.log`
 ///   （红线：不留静默失败）。
 /// - **单飞**：同一 `agentId|sessionId` 同时只跑一个 tick。
-/// - **降级**：无 embedding 模型 / embedding 失败 ⇒ 去重回退 lexical（Jaccard），
-///   结果标 `degraded`，不静默丢失。
-/// - **D8 去重**：tag 交集 ≥ 阈值 且 同 type 且 相似度 ≥ 阈值 ⇒ 同题；同题再判
-///   内容相同（合并来源）或不同（修正：version+1，旧进 L4）。
+/// - **水位落盘**（D19）：水位先读内存，其次读 `overview.json` 的 `msg_watermark`，
+///   重启后不会从 0 重扫整段会话。
+/// - **增量提取**（D19）：L2 只吃本轮新消息，并把已有记忆标题给模型做避重。
+/// - **降级**：无 embedding 模型 / embedding 失败 ⇒ 去重回退 lexical
+///   （`max(Jaccard, 2-gram Dice)`），结果标 `degraded`，不静默丢失。
+/// - **D20 去重**：向量回填**先于**去重；tag / type 只作并列加权（漂移不该阻止合并）；
+///   归一化完全相同必合并；同题但内容不同 ⇒ 保留两种表述（新在前、旧的带日期在后），
+///   旧 version 进 L4，`needsReview=true`，`origins` 记父级 id。
 /// - **D10 可复用**：L2 来源 ≥ `minSources` 且 `Σ来源score > minScoreSum` ⇒ 提升 L1。
 /// - **衰减**：score < 归档阈值 ⇒ 进 L4（不硬删）；L0 frozen 永不归档。
 library;
@@ -87,12 +91,23 @@ class MemoryPipeline {
       final MemoryConfig config = configOverride ?? await db.readConfig();
       final String currentModelId =
           embeddingModelIdOf?.call(config).trim() ?? '';
-      final int watermark = _watermarks[key] ?? 0;
+
+      // ── 0) 先读 previous L3（D19）：水位优先取内存，其次取 overview.json。
+      // 旧实现只用内存水位，重启后恒为 0 ⇒ 每次重启都把整段会话重扫重抽一遍，
+      // 是重复条目暴涨的主因之一。
+      final L3Summary? previous = await _readL3(agentId, sessionId);
+      final int watermark = _watermarks[key] ?? previous?.watermark ?? 0;
       final List<PipelineMessage> messages =
           await readMessages(agentId, sessionId, watermark);
 
+      // ── 0.5) 当前模型缺失向量回填（D20：先于去重）────────────────
+      // 不先回填，同一条记忆在"有向量 / 没向量"两轮里会走不同判据（cosine vs 词法），
+      // 阈值一换就可能判不同题，重复就此产生。
+      final ({int embedded, bool degraded}) backfill =
+          await _backfillEmbeddings(await db.readAll(), currentModelId);
+      bool degraded = backfill.degraded;
+
       // ── 1) L3 滚动摘要 ────────────────────────────────────────────
-      final L3Summary? previous = await _readL3(agentId, sessionId);
       final L3Summary? next = await L3Summarizer(llm: llm).summarize(
         agentId: agentId,
         sessionId: sessionId,
@@ -100,7 +115,6 @@ class MemoryPipeline {
         messages: messages,
       );
       bool l3Updated = false;
-      bool degraded = false;
       if (next != null && next.outline.trim().isNotEmpty) {
         l3Updated = previous?.outline != next.outline;
         if (l3Updated) {
@@ -122,15 +136,18 @@ class MemoryPipeline {
       }
       final String outline = next?.outline.trim() ?? '';
 
-      // ── 2) L2 提取（无摘要则跳过；衰减/归档仍要跑）────────────────
+      // ── 2) L2 提取（只吃本轮新消息；无摘要则跳过；衰减/归档仍要跑）──
       final _Stats stats = _Stats();
       int extractedCount = 0;
       if (outline.isNotEmpty) {
+        final List<String> existingTitles =
+            _existingTitles(await db.readAll());
         final ({List<ExtractedCandidate> items, String error}) extracted =
             await L2Extractor(llm: llm).extract(
           agentId: agentId,
           sessionId: sessionId,
-          outline: outline,
+          messages: messages,
+          existingTitles: existingTitles,
         );
         if (extracted.error.isNotEmpty) {
           errors.add(extracted.error);
@@ -182,17 +199,11 @@ class MemoryPipeline {
         }
       }
 
-      // ── 4) 当前模型缺失向量回填（D13）────────────────────────────
+      // ── 3) L1 提升（D10）────────────────────────────────────────
       final List<MemoryRecord> afterExtract = await db.readAll();
-      final ({int embedded, bool degraded}) backfill =
-          await _backfillEmbeddings(afterExtract, currentModelId);
-      degraded = degraded || backfill.degraded;
+      final int promoted = await _promoteReusable(afterExtract, config);
 
-      // ── 5) L1 提升（D10）────────────────────────────────────────
-      final List<MemoryRecord> afterBackfill = await db.readAll();
-      final int promoted = await _promoteReusable(afterBackfill, config);
-
-      // ── 6) 衰减归档 ──────────────────────────────────────────────
+      // ── 4) 衰减归档 ──────────────────────────────────────────────
       final List<MemoryRecord> afterPromote = await db.readAll();
       final int archived = await _archiveFaded(afterPromote, config);
 
@@ -289,15 +300,17 @@ class MemoryPipeline {
       return;
     }
 
-    // 内容不同 ⇒ 修正（新版本 + 旧进 L4）。
+    // 内容不同 ⇒ **不覆盖**：新表述在前、旧表述带日期在后（D20 用户底线）。
+    // 即使相似度极高，两条叙述都可能是有意为之的改主意，必须两种都留；
+    // 旧 version 进 L4 归档，`origins` 记父级 id 供回溯 / 审查。
     final MemoryRecord corrected = MemoryRecord(
       id: same.id,
       level: same.level,
       type: _typeOf(candidate.type),
-      tag: candidate.tag,
+      tag: _unionTags(same.tag, candidate.tag),
       version: same.version, // put(asCorrection) +1
       title: candidate.title,
-      content: candidate.content,
+      content: '${candidate.content}\n\n${_previousStatement(same)}',
       importance: _max(same.importance, candidate.importance),
       confidence: candidate.confidence,
       relevance: same.relevance,
@@ -305,17 +318,16 @@ class MemoryPipeline {
       createdAt: same.createdAt,
       updatedAt: now,
       lastDecayAt: now,
-      keywords:
-          candidate.keywords.isEmpty ? same.keywords : candidate.keywords,
-      recallConditions: candidate.recallConditions.isEmpty
-          ? same.recallConditions
-          : candidate.recallConditions,
+      keywords: _unionTexts(same.keywords, candidate.keywords),
+      recallConditions:
+          _unionTexts(same.recallConditions, candidate.recallConditions),
       // 正文变了 ⇒ 所有模型的旧向量都失效；只保留当前模型的新向量（D13）。
       embeddings: candidateEmbedding != null && embeddingModelId.isNotEmpty
           ? <String, List<double>>{embeddingModelId: candidateEmbedding}
           : const <String, List<double>>{},
       status: MemoryStatus.active,
-      needsReview: true, // 修正过的条目 UI 标"需复核"
+      needsReview: true, // 两种表述并存 ⇒ 标"需复核"由人 / 模型裁决
+      origins: _originIdsOf(<String>[same.id], previous: same.origins),
     );
     await db.put(corrected, asCorrection: true);
     stats.corrected++;
@@ -328,36 +340,51 @@ class MemoryPipeline {
     List<MemoryRecord> existing,
     MemoryConfig config,
   ) {
+    final MemoryType candidateType = _typeOf(candidate.type);
+    final String candidateTitle = _normalize(candidate.title);
+    final String candidateContent = _normalize(candidate.content);
     MemoryRecord? best;
     double bestScore = 0;
     for (final MemoryRecord r in existing) {
       if (r.status != MemoryStatus.active) continue;
-      // D8 前置筛选：tag 交集 + 同 type。
-      if (tagOverlap(r.tag, candidate.tag) < config.cluster.tagOverlapMin) {
-        continue;
+
+      // 归一化后标题 + 正文**完全相等** ⇒ 必合并，不看阈值（D20）。
+      // 重复写入最常见的形态就是"逐字重复"，这类绝不该因 tag/type 漂移漏判。
+      if (_normalize(r.title) == candidateTitle &&
+          _normalize(r.content) == candidateContent) {
+        return r;
       }
-      if (r.type != _typeOf(candidate.type)) continue;
+
       final ({double value, bool vector}) sim = _similarity(
         r,
         candidate,
         candidateEmbedding,
         embeddingModelId,
       );
-      // 阈值分两档：有同模型向量用 cosine 阈值（0.82），否则用 Jaccard（0.6）。
+      // 阈值分两档：有同模型向量用 cosine 阈值（0.82），否则用词法（0.6）。
       final double threshold =
           sim.vector ? config.cluster.similarity : config.cluster.lexicalJaccard;
-      if (sim.value >= threshold && sim.value > bestScore) {
+      if (sim.value < threshold) continue;
+      // tag / type 只是**并列加权**（D20）：原来当硬门，tag 一变就整条漏判，
+      // 结果同一件事被反复新建。现在只影响"多个候选都过阈值时选谁"。
+      final double score = sim.value +
+          (r.type == candidateType ? 0.02 : 0) +
+          (tagOverlap(r.tag, candidate.tag) >= config.cluster.tagOverlapMin &&
+                  config.cluster.tagOverlapMin > 0
+              ? 0.01
+              : 0);
+      if (score > bestScore) {
         best = r;
-        bestScore = sim.value;
+        bestScore = score;
       }
     }
     return best;
   }
 
-  /// 相似度：`vector=true` 表示走余弦（调用方据此选阈值），否则 Jaccard。
+  /// 相似度：`vector=true` 表示走余弦（调用方据此选阈值），否则词法。
   ///
-  /// 只有候选与旧条目都持有**当前模型**的向量时才走余弦；任一缺失即回退
-  /// [MemoryConfig.cluster.lexicalJaccard]，不把缺失向量当 0 参与比较。
+  /// 只有候选与旧条目都持有**当前模型**的向量时才走余弦；任一缺失即回退词法
+  /// （`max(Jaccard, 2-gram Dice)`，D20），不把缺失向量当 0 参与比较。
   ({double value, bool vector}) _similarity(
     MemoryRecord existing,
     ExtractedCandidate candidate,
@@ -372,7 +399,10 @@ class MemoryPipeline {
         return (value: cosine(existingVector, candidateEmbedding), vector: true);
       }
     }
-    final double score = jaccard(existing.content, candidate.content);
+    final double score = lexicalSimilarity(
+      _embeddingTextOf(existing.title, existing.content),
+      _embeddingTextOf(candidate.title, candidate.content),
+    );
     return (value: score, vector: false);
   }
 
@@ -468,6 +498,7 @@ class MemoryPipeline {
         originalLevel: r.originalLevel,
         status: MemoryStatus.active,
         needsReview: r.needsReview,
+        origins: r.origins,
       );
       // 提升不是"修正"：**不写 archive**（否则每次提升都在 L4 留一份旧 L2 垃圾）。
       // asCorrection=false 直接覆盖同 id 的 active 条目，version 不变。
@@ -558,6 +589,63 @@ class MemoryPipeline {
 
   static double _max(double a, double b) => a > b ? a : b;
 
+  /// 交给 L2 的「已有记忆标题」清单（D19）：按最近更新取前 [maxTitles] 条。
+  ///
+  /// 只给标题不给正文：目的是避重而不是喂全库，控制在几十行以内省 token。
+  static const int maxTitles = 80;
+
+  static List<String> _existingTitles(List<MemoryRecord> all) {
+    final List<MemoryRecord> active = <MemoryRecord>[
+      for (final MemoryRecord r in all)
+        if (r.status == MemoryStatus.active && r.title.trim().isNotEmpty) r,
+    ]..sort((MemoryRecord a, MemoryRecord b) =>
+        b.updatedAt.compareTo(a.updatedAt));
+    return <String>[
+      for (final MemoryRecord r in active.take(maxTitles)) r.title.trim(),
+    ];
+  }
+
+  /// 旧表述段（D20）：带日期，供与新表述并存。
+  static const int _maxPriorChars = 800;
+
+  static String _previousStatement(MemoryRecord r) {
+    final String body = r.content.trim();
+    final String clipped = body.length <= _maxPriorChars
+        ? body
+        : '${body.substring(0, _maxPriorChars)}…（完整表述见归档 v${r.version}）';
+    final int at = r.updatedAt > 0 ? r.updatedAt : r.createdAt;
+    final String date = memoryDateOf(at);
+    return '此前表述（${date.isEmpty ? '时间未知' : date}）：\n$clipped';
+  }
+
+  /// 合并 origins：只记**父级 id**（不展开父级自己的 origins），去重保序。
+  static List<String> _originIdsOf(
+    List<String> parents, {
+    List<String> previous = const <String>[],
+  }) {
+    final List<String> out = <String>[...previous];
+    for (final String id in parents) {
+      final String value = id.trim();
+      if (value.isNotEmpty && !out.contains(value)) out.add(value);
+    }
+    return out;
+  }
+
+  static List<String> _unionTags(List<String> a, List<String> b) =>
+      _unionTexts(a, b);
+
+  /// 两个字符串列表取并集（去空、大小写不敏感去重、保序）。
+  static List<String> _unionTexts(List<String> a, List<String> b) {
+    final List<String> out = <String>[];
+    final Set<String> seen = <String>{};
+    for (final String item in <String>[...a, ...b]) {
+      final String text = item.trim();
+      if (text.isEmpty || !seen.add(text.toLowerCase())) continue;
+      out.add(text);
+    }
+    return out;
+  }
+
   static MemoryRecord _withExtraSource(
     MemoryRecord r,
     String sessionId,
@@ -589,6 +677,7 @@ class MemoryPipeline {
         originalLevel: r.originalLevel,
         status: r.status,
         needsReview: r.needsReview,
+        origins: r.origins,
       );
 
   static List<MemorySource> _mergeSources(

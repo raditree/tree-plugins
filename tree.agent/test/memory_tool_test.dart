@@ -207,6 +207,93 @@ void main() {
       expect((await db.readArchive()).length, 2, reason: '源条目全部归档');
     });
 
+    test('merge 的 origins 只记直接来源 id（不深挖），recall 带「来源」行（D20）', () async {
+      await run(<String, dynamic>{
+        'action': 'in',
+        'title': 'A',
+        'content': '甲内容',
+        'tag': <String>['x'],
+      });
+      await run(<String, dynamic>{
+        'action': 'in',
+        'title': 'B',
+        'content': '乙内容',
+        'tag': <String>['y'],
+      });
+      final List<String> firstIds =
+          (await db.readAll()).map((MemoryRecord r) => r.id).toList();
+      await run(<String, dynamic>{
+        'action': 'merge',
+        'ids': firstIds,
+        'title': '甲乙',
+        'content': '甲乙统一表述',
+      });
+      final MemoryRecord first = (await db.readAll()).single;
+      expect(first.origins, firstIds, reason: 'origins = 父级 id 列表');
+
+      // 再合一次：origins 只写这一层的来源，不展开 first 自己的 origins。
+      await run(<String, dynamic>{
+        'action': 'in',
+        'title': 'C',
+        'content': '丙内容',
+        'tag': <String>['z'],
+      });
+      final String cid = (await db.readAll())
+          .firstWhere((MemoryRecord r) => r.title == 'C')
+          .id;
+      await run(<String, dynamic>{
+        'action': 'merge',
+        'ids': <String>[first.id, cid],
+        'title': '甲乙丙',
+        'content': '甲乙丙统一表述',
+      });
+      final MemoryRecord second = (await db.readAll()).single;
+      expect(second.origins, <String>[first.id, cid]);
+      expect(second.origins.any(firstIds.contains), isFalse,
+          reason: '不递归展开父级的 origins');
+
+      final String recalled = await run(<String, dynamic>{
+        'action': 'recall',
+        'query': '统一表述',
+      });
+      expect(recalled, contains('来源：${first.id}、$cid'));
+    });
+
+    test('merge conflict=true 保留双方原始表述并带日期（D20 底线）', () async {
+      now = DateTime(2026, 11, 28, 9).millisecondsSinceEpoch;
+      await run(<String, dynamic>{
+        'action': 'in',
+        'title': '配色偏好',
+        'content': '用户偏好深色配色',
+        'tag': <String>['preference'],
+      });
+      now = DateTime(2026, 12, 1, 9).millisecondsSinceEpoch;
+      await run(<String, dynamic>{
+        'action': 'in',
+        'title': '配色偏好',
+        'content': '用户现在偏好浅色配色',
+        'tag': <String>['preference'],
+      });
+      final List<String> ids =
+          (await db.readAll()).map((MemoryRecord r) => r.id).toList();
+      final String merged = await run(<String, dynamic>{
+        'action': 'merge',
+        'ids': ids,
+        'title': '配色偏好',
+        'content': '配色偏好存在两种表述',
+        'conflict': true,
+      });
+      expect(merged, contains('已合并 2 条'));
+      final MemoryRecord record = (await db.readAll()).single;
+      expect(record.content, contains('配色偏好存在两种表述'));
+      expect(record.content, contains('原始表述（2026-11-28'));
+      expect(record.content, contains('用户偏好深色配色'));
+      expect(record.content, contains('原始表述（2026-12-01'));
+      expect(record.content, contains('用户现在偏好浅色配色'));
+      expect(record.needsReview, isTrue, reason: '冲突合并需复核');
+      expect(record.origins, unorderedEquals(ids));
+    });
+
     test('merge 必须给合并后的 content，拒绝时不动库', () async {
       await run(<String, dynamic>{
         'action': 'in',

@@ -68,6 +68,66 @@ double jaccardSets(Set<String> a, Set<String> b) {
   return union == 0 ? 0 : inter / union;
 }
 
+/// 归一化文本：小写 + 去掉空白与标点（只留字母 / 数字 / 汉字）。
+///
+/// 2-gram 与"完全相等"判据都基于它，于是"换标点 / 加空格 / 大小写"这类
+/// 无信息量的差异不会让重复条目逃过合并。
+String normalizeText(String text) {
+  final StringBuffer out = StringBuffer();
+  for (final int rune in text.toLowerCase().runes) {
+    if (_isWordRune(rune)) out.write(String.fromCharCode(rune));
+  }
+  return out.toString();
+}
+
+/// 汉字 / 字母 / 数字 → 保留；空白与中英标点 → 丢掉。
+bool _isWordRune(int rune) {
+  if (rune < 128) {
+    return (rune >= 48 && rune <= 57) ||
+        (rune >= 97 && rune <= 122) ||
+        (rune >= 65 && rune <= 90);
+  }
+  const String punctuation = '，。、；：！？“”‘’（）《》【】〈〉—…·「」『』';
+  final String ch = String.fromCharCode(rune);
+  if (ch.trim().isEmpty) return false;
+  return !punctuation.contains(ch);
+}
+
+/// 归一化文本的 2-gram 集合（相邻两字滑窗）。
+Set<String> bigramsOf(String text) {
+  final String normalized = normalizeText(text);
+  final List<int> runes = normalized.runes.toList(growable: false);
+  if (runes.length < 2) {
+    return normalized.isEmpty ? <String>{} : <String>{normalized};
+  }
+  return <String>{
+    for (int i = 0; i + 1 < runes.length; i++)
+      '${String.fromCharCode(runes[i])}${String.fromCharCode(runes[i + 1])}',
+  };
+}
+
+/// 2-gram Dice：`2|A∩B| / (|A|+|B|)`。
+///
+/// 补 Jaccard 的盲区：Jaccard 的分母是**并集**，长短句一对比就被撑大——
+/// 同一件事换个说法（中文短句很常见）会掉到 0.5 以下漏判。Dice 只看两边的
+/// 总量，对"几乎逐字相同"更敏感，正好覆盖管道重复写入的典型形态。
+double dice(String a, String b) => diceSets(bigramsOf(a), bigramsOf(b));
+
+double diceSets(Set<String> a, Set<String> b) {
+  if (a.isEmpty || b.isEmpty) return 0;
+  int inter = 0;
+  for (final String t in a) {
+    if (b.contains(t)) inter++;
+  }
+  final int total = a.length + b.length;
+  return total == 0 ? 0 : 2 * inter / total;
+}
+
+/// 词法相似度（D20）：`max(Jaccard, 2-gram Dice)`，阈值仍用
+/// [ClusterConfig.lexicalJaccard]，不新增配置项。
+double lexicalSimilarity(String a, String b) =>
+    math.max(jaccard(a, b), dice(a, b));
+
 /// 两个 tag 列表的交集大小（D8 聚类前置筛选）。
 int tagOverlap(List<String> a, List<String> b) {
   if (a.isEmpty || b.isEmpty) return 0;
@@ -117,7 +177,7 @@ double memoryLexicalRank({required double lexical, required double score}) {
     }
   }
   return (
-    value: jaccard(_similarText(a), _similarText(b)),
+    value: lexicalSimilarity(_similarText(a), _similarText(b)),
     vector: false,
   );
 }

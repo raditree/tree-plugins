@@ -27,12 +27,16 @@ class _FakeLlm {
   int summaryCalls = 0;
   int extractCalls = 0;
 
+  /// 每次调用收到的 prompt（D19：断言"只吃新增量 + 带已有标题"）。
+  final List<String> prompts = <String>[];
+
   Future<LlmOutcome> call({
     required String prompt,
     String? system,
     bool json = false,
     int? maxTokens,
   }) async {
+    prompts.add(prompt);
     if (json) {
       extractCalls++;
       if (failExtract) return const LlmOutcome.fail('提取挂了');
@@ -506,6 +510,261 @@ void main() {
       );
       expect(result!.outline, '旧摘要');
       expect(llm.summaryCalls, 0);
+    });
+  });
+
+  // ── M8 防回归（D19 水位/增量、D20 去重/矛盾合并）────────────────────
+  group('D19 水位与增量', () {
+    test('重启（新实例）后水位从 overview.json 恢复，不重扫旧消息', () async {
+      final _FakeLlm llm = _FakeLlm(
+        summaryText: '摘要',
+        extractItems: <Map<String, dynamic>>[
+          <String, dynamic>{
+            'title': '深色主题',
+            'content': '用户偏好深色配色',
+            'tag': <String>['preference'],
+            'type': 'preference',
+            'importance': 0.8,
+            'confidence': 0.8,
+          },
+        ],
+      );
+      final List<PipelineMessage> messages = <PipelineMessage>[_msg(1, 'a')];
+      await pipeline(llm, messages: messages)
+          .tick(agentId: 'agent1', sessionId: 's1');
+      expect(llm.extractCalls, 1);
+
+      // 换一个新实例 = 进程重启：内存水位清零，只能从 overview.json 读。
+      final PipelineTickResult r2 = await pipeline(llm, messages: messages)
+          .tick(agentId: 'agent1', sessionId: 's1');
+      expect(r2.digested, 0, reason: '水位已落盘，旧消息不该再进管道');
+      expect(llm.extractCalls, 1, reason: '没有新增量 ⇒ 不该再提取一次');
+      expect((await db.readAll()).length, 1);
+    });
+
+    test('同一批消息两轮 tick 不新增条目', () async {
+      final _FakeLlm llm = _FakeLlm(
+        summaryText: '摘要',
+        extractItems: <Map<String, dynamic>>[
+          <String, dynamic>{
+            'title': '约定',
+            'content': '项目统一用 dart',
+            'tag': <String>['convention'],
+            'type': 'decision',
+            'importance': 0.8,
+            'confidence': 0.8,
+          },
+        ],
+      );
+      final MemoryPipeline p =
+          pipeline(llm, messages: <PipelineMessage>[_msg(1, 'a')]);
+      await p.tick(agentId: 'agent1', sessionId: 's1');
+      now = 2000000;
+      final PipelineTickResult r2 =
+          await p.tick(agentId: 'agent1', sessionId: 's1');
+      expect(r2.extracted, 0);
+      expect(r2.created, 0);
+      expect((await db.readAll()).length, 1);
+    });
+
+    test('L2 只吃增量，并把已有记忆标题给模型避重', () async {
+      final _FakeLlm llm = _FakeLlm(
+        summaryText: '摘要',
+        extractItems: <Map<String, dynamic>>[
+          <String, dynamic>{
+            'title': '深色主题',
+            'content': '用户偏好深色配色',
+            'tag': <String>['preference'],
+            'type': 'preference',
+            'importance': 0.8,
+            'confidence': 0.8,
+          },
+        ],
+      );
+      final MemoryPipeline p =
+          pipeline(llm, messages: <PipelineMessage>[_msg(1, '我喜欢深色主题')]);
+      await p.tick(agentId: 'agent1', sessionId: 's1');
+
+      // 第二轮：只有 seq=2 是新消息。
+      final MemoryPipeline p2 = pipeline(
+        llm,
+        messages: <PipelineMessage>[
+          _msg(1, '我喜欢深色主题'),
+          _msg(2, '我改用浅色'),
+        ],
+      );
+      await p2.tick(agentId: 'agent1', sessionId: 's1');
+      final String prompt = llm.prompts.last;
+      expect(prompt, contains('我改用浅色'));
+      expect(prompt, isNot(contains('我喜欢深色主题')),
+          reason: '旧消息已消化，不该再喂给提取器');
+      expect(prompt, contains('已有记忆标题'));
+      expect(prompt, contains('深色主题'), reason: '已有标题要交给模型避重');
+      expect(prompt, contains('tag 词表'));
+    });
+  });
+
+  group('D20 去重加固与矛盾合并', () {
+    test('tag / type 漂移不影响精确去重（旧实现会新建重复）', () async {
+      final _FakeLlm llm = _FakeLlm(summaryText: '摘要');
+      llm.extractItems = <Map<String, dynamic>>[
+        <String, dynamic>{
+          'title': '深色主题',
+          'content': '用户偏好深色配色',
+          'tag': <String>['preference'],
+          'type': 'preference',
+          'importance': 0.8,
+          'confidence': 0.8,
+        },
+      ];
+      await pipeline(llm, messages: <PipelineMessage>[_msg(1, 'a')])
+          .tick(agentId: 'agent1', sessionId: 's1');
+
+      // 同一个事实：tag 与 type 都漂了。
+      llm.extractItems = <Map<String, dynamic>>[
+        <String, dynamic>{
+          'title': '深色主题',
+          'content': '用户偏好深色配色',
+          'tag': <String>['ui'],
+          'type': 'fact',
+          'importance': 0.6,
+          'confidence': 0.6,
+        },
+      ];
+      now = 2000000;
+      final PipelineTickResult r2 =
+          await pipeline(llm, messages: <PipelineMessage>[_msg(2, 'b')])
+              .tick(agentId: 'agent1', sessionId: 's2');
+      expect(r2.merged, 1);
+      expect(r2.created, 0);
+      expect((await db.readAll()).length, 1);
+    });
+
+    test('无 embedding 时措辞微调仍判同题（2-gram Dice 兜底 Jaccard）', () async {
+      final _FakeLlm llm = _FakeLlm(summaryText: '摘要');
+      llm.extractItems = <Map<String, dynamic>>[
+        <String, dynamic>{
+          'title': '深色主题',
+          'content': '用户偏好深色主题，界面要暗色',
+          'tag': <String>['preference'],
+          'type': 'preference',
+          'importance': 0.8,
+          'confidence': 0.8,
+        },
+      ];
+      // 无 embedding 模型 ⇒ 走词法。
+      MemoryPipeline noEmbed(_FakeLlm l, List<PipelineMessage> messages) =>
+          MemoryPipeline(
+            db: db,
+            readMessages: (String a, String s, int w) async =>
+                messages.where((PipelineMessage m) => m.seq > w).toList(),
+            llm: l.call,
+            embedder: (List<String> inputs) async =>
+                throw Exception('没有 embedding 模型'),
+            clock: () => now,
+          );
+      await noEmbed(llm, <PipelineMessage>[_msg(1, 'a')])
+          .tick(agentId: 'agent1', sessionId: 's1');
+
+      // 短句：Jaccard 只有 ~0.57（低于 0.6），Dice 0.73 才兜得住。
+      llm.extractItems = <Map<String, dynamic>>[
+        <String, dynamic>{
+          'title': '深色主题',
+          'content': '用户偏好深色主题',
+          'tag': <String>['preference'],
+          'type': 'preference',
+          'importance': 0.8,
+          'confidence': 0.8,
+        },
+      ];
+      now = 2000000;
+      final PipelineTickResult r2 =
+          await noEmbed(llm, <PipelineMessage>[_msg(2, 'b')])
+              .tick(agentId: 'agent1', sessionId: 's2');
+      expect(r2.corrected, 1, reason: '应判同题并做矛盾合并，而不是新建');
+      expect((await db.readAll()).length, 1);
+    });
+
+    test('矛盾合并保留两种表述 + 日期，旧版进 L4，origins 记父级 id', () async {
+      final _FakeLlm llm = _FakeLlm(summaryText: '摘要');
+      llm.extractItems = <Map<String, dynamic>>[
+        <String, dynamic>{
+          'title': '配色偏好',
+          'content': '用户偏好深色配色方案',
+          'tag': <String>['preference'],
+          'type': 'preference',
+          'importance': 0.8,
+          'confidence': 0.8,
+        },
+      ];
+      // 旧表述记录于 11-20，改主意发生在 12-01 ⇒ 两种表述各自的日期必须都在。
+      now = DateTime(2026, 11, 20, 9).millisecondsSinceEpoch;
+      await pipeline(llm, messages: <PipelineMessage>[_msg(1, 'a')])
+          .tick(agentId: 'agent1', sessionId: 's1');
+      final String id = (await db.readAll()).single.id;
+
+      llm.extractItems = <Map<String, dynamic>>[
+        <String, dynamic>{
+          'title': '配色偏好',
+          'content': '用户现在偏好浅色配色方案',
+          'tag': <String>['preference'],
+          'type': 'preference',
+          'importance': 0.95,
+          'confidence': 0.9,
+        },
+      ];
+      now = DateTime(2026, 12, 1, 10).millisecondsSinceEpoch;
+      final PipelineTickResult r2 =
+          await pipeline(llm, messages: <PipelineMessage>[_msg(2, 'b')])
+              .tick(agentId: 'agent1', sessionId: 's1');
+      expect(r2.corrected, 1);
+
+      final MemoryRecord record = (await db.readAll()).single;
+      expect(record.id, id);
+      expect(record.version, 2);
+      expect(record.content, contains('用户现在偏好浅色配色方案'),
+          reason: '新表述在前');
+      expect(record.content, contains('此前表述（2026-11-20）'));
+      expect(record.content, contains('用户偏好深色配色方案'),
+          reason: '旧表述必须保留，不许被覆盖');
+      expect(record.needsReview, isTrue);
+      expect(record.origins, <String>[id], reason: 'origins 只记父级 id');
+
+      final List<MemoryRecord> archive = await db.readArchive();
+      expect(archive.length, 1);
+      expect(archive.first.content, '用户偏好深色配色方案');
+    });
+
+    test('精确重复（空白 / 大小写差异）必合并', () async {
+      final _FakeLlm llm = _FakeLlm(summaryText: '摘要');
+      llm.extractItems = <Map<String, dynamic>>[
+        <String, dynamic>{
+          'title': 'Dart 约定',
+          'content': '项目统一用 Dart',
+          'tag': <String>['convention'],
+          'type': 'decision',
+          'importance': 0.8,
+          'confidence': 0.8,
+        },
+      ];
+      await pipeline(llm, messages: <PipelineMessage>[_msg(1, 'a')])
+          .tick(agentId: 'agent1', sessionId: 's1');
+      llm.extractItems = <Map<String, dynamic>>[
+        <String, dynamic>{
+          'title': 'dart   约定',
+          'content': '项目统一用  dart ',
+          'tag': <String>['x'],
+          'type': 'fact',
+          'importance': 0.8,
+          'confidence': 0.8,
+        },
+      ];
+      now = 2000000;
+      final PipelineTickResult r2 =
+          await pipeline(llm, messages: <PipelineMessage>[_msg(2, 'b')])
+              .tick(agentId: 'agent1', sessionId: 's2');
+      expect(r2.merged, 1);
+      expect((await db.readAll()).length, 1);
     });
   });
 }

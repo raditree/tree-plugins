@@ -174,6 +174,7 @@ class MemoryDb {
         embeddings: record.embeddings,
         status: MemoryStatus.archived,
         needsReview: record.needsReview || reason.isNotEmpty,
+        origins: record.origins,
       );
       await _archive.record('$id::v${record.version}::${record.updatedAt}').put(
         txn,
@@ -236,6 +237,7 @@ class MemoryDb {
         embeddings: record.embeddings,
         status: MemoryStatus.active,
         needsReview: record.needsReview,
+        origins: record.origins,
       );
       await _records.record(restored.id).put(txn, restored.toJson());
       await _archive.record(archiveKey).delete(txn);
@@ -281,6 +283,7 @@ class MemoryDb {
         originalLevel: record.originalLevel,
         status: record.status,
         needsReview: record.needsReview,
+        origins: record.origins,
       );
 }
 

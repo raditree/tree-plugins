@@ -45,9 +45,10 @@ ToolSpec memoryToolSpec() => ToolSpec(
       description:
           '跨会话长期记忆：`in` 写入（一点一条，直接落库并回附相似条目）/ '
           '`update` 修正（按 id，可改层级，version 自增）/ '
-          '`merge` 合并多条（**必须给出合并后的 title/content**，生成新条目，源条目归档）/ '
+          '`merge` 合并多条（**必须给出合并后的 title/content**，生成新条目，源条目归档；'
+          '两条叙述矛盾时加 `conflict:true` 保留双方原始表述）/ '
           '`merge_show` 全量相似扫描（只读）/ '
-          '`recall` 检索（缺省 lexical，可含归档）/ '
+          '`recall` 检索（缺省 lexical，可含归档；合并过的条目会带 `来源：` 父级 id）/ '
           '`forget` 移入归档 / `archive` `restore` 切换状态 / `overview` 读会话摘要。'
           '`recall` / `merge_show` / `in` 的每条结果以 `id:<记忆id>` 开头——'
           '`update` / `merge` / `forget` / `archive` / `restore` 要的 id 就取这一串，不要自己编。',
@@ -117,6 +118,11 @@ ToolSpec memoryToolSpec() => ToolSpec(
           'min_similarity': <String, dynamic>{
             'type': 'number',
             'description': 'merge_show 的相似度阈值（0~1；缺省按向量/词法两档配置）',
+          },
+          'conflict': <String, dynamic>{
+            'type': 'boolean',
+            'description': 'merge 时置 true：各来源的原始表述按日期一并保留'
+                '（用于两条叙述互相矛盾、不能只留一种的情形）',
           },
           'reason': <String, dynamic>{
             'type': 'string',
@@ -353,6 +359,7 @@ Future<String> _update(
     originalLevel: existing.originalLevel,
     status: existing.status,
     needsReview: existing.needsReview,
+    origins: existing.origins,
   );
   final MemoryRecord written = await db.put(corrected, asCorrection: true);
   return '已更新（${written.level.name} v${written.version} · ${written.id} · '
@@ -411,9 +418,14 @@ Future<String> _merge(
   if (tag.isEmpty) return 'tag 不能为空（schema 要求至少一个）';
 
   // 合并后的表述必须由调用方给出：默认拼接会让内容随合并次数线性变长（D17 修订）。
-  final String content = _str(arguments['content']);
+  String content = _str(arguments['content']);
   if (content.isEmpty) {
     return 'memory merge 需要 content：请给出这些条目的统一表述（不允许拼接原文）';
+  }
+  // conflict=true（D20）：各来源的原始表述必须保留，按日期追加在统一表述之后。
+  final bool conflict = arguments['conflict'] == true;
+  if (conflict) {
+    content = _withDatedStatements(content, sources);
   }
   String title = _str(arguments['title']);
   if (title.isEmpty) {
@@ -469,6 +481,12 @@ Future<String> _merge(
     recallConditions:
         _unionStrings(sources.map((MemoryRecord r) => r.recallConditions)),
     embeddings: embeddings,
+    origins: <String>[
+      for (final MemoryRecord r in sources)
+        if (r.id.trim().isNotEmpty) r.id.trim(),
+    ],
+    // 合并保留冲突表述 ⇒ 标需复核；只是按统一表述合并则不必。
+    needsReview: conflict,
   );
   final MemoryRecord written = await db.put(merged);
 
@@ -611,6 +629,15 @@ Future<String> _recall(
     out.writeln('- id:${h.r.id} ${memoryTimeLabel(h.r)} [${h.r.level.name}] '
         '${h.r.title}：${_clip(h.r.content)}'
         '（rank ${h.rank.toStringAsFixed(2)}）$archived');
+    // 合并过的条目带**父级 id**（D20）：只在合并 / 修正时写、不递归，够回溯即可。
+    // 跳过与自身相同的 id——in-place 修正的父级就是自己，列出来没有信息量。
+    final List<String> parents = <String>[
+      for (final String id in h.r.origins)
+        if (id != h.r.id) id,
+    ];
+    if (parents.isNotEmpty) {
+      out.writeln('  来源：${parents.join('、')}');
+    }
   }
   return out.toString().trimRight();
 }
@@ -654,6 +681,24 @@ Future<String> _overview(MemoryDb db, String agentId, String sessionId) async {
   } catch (_) {
     return '（该会话暂无摘要）';
   }
+}
+
+/// 把各来源的原始表述按日期追加到统一表述之后（D20 `conflict:true`）。
+///
+/// 只写**这一层**来源（不展开它们自己的 origins / 此前表述段），所以不会随合并次数
+/// 线性变长；日期取各自的 `updatedAt`（没有则 `createdAt`）。
+String _withDatedStatements(String content, List<MemoryRecord> sources) {
+  final List<MemoryRecord> ordered = <MemoryRecord>[...sources]
+    ..sort((MemoryRecord a, MemoryRecord b) =>
+        a.createdAt.compareTo(b.createdAt));
+  final StringBuffer out = StringBuffer(content.trim());
+  for (final MemoryRecord r in ordered) {
+    final int at = r.updatedAt > 0 ? r.updatedAt : r.createdAt;
+    final String date = memoryDateOf(at);
+    out.write('\n\n原始表述（${date.isEmpty ? '时间未知' : date} · ${r.id}）：\n');
+    out.write(r.content.trim());
+  }
+  return out.toString();
 }
 
 // ── 小工具 ───────────────────────────────────────────────────────────────
