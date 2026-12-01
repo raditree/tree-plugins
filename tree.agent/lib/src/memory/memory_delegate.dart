@@ -122,14 +122,31 @@ Future<MemoryReply?> handleMemoryRoute({
       if (tagRaw is List && tagRaw.isNotEmpty) {
         tag = <String>[for (final Object? t in tagRaw) _str(t)];
       }
+      // D18：与工具 update 同语义，允许改层级（只开放 L0/L1/L2，归档走 DELETE）。
+      MemoryLevel? level;
+      if (body.containsKey('level')) {
+        level = _levelFrom(_str(body['level']));
+        if (level == null) {
+          return _err(400, 'invalid_arguments', 'level 非法：${body['level']}');
+        }
+        if (level == MemoryLevel.l3 || level == MemoryLevel.l4) {
+          return _err(400, 'invalid_arguments', 'level 只支持 L0/L1/L2');
+        }
+      }
       final String nextTitle =
           body.containsKey('title') ? _str(body['title']) : existing.title;
       final String nextContent = body.containsKey('content')
           ? _str(body['content'])
           : existing.content;
+      if (nextTitle.isEmpty && nextContent.isEmpty) {
+        return _err(400, 'invalid_arguments', 'title / content 不能同时为空');
+      }
+      final int now = DateTime.now().millisecondsSinceEpoch;
       // 文本变了 ⇒ 旧向量（所有模型槽）都失效：只保留按当前模型重算的一份（D13）。
       Map<String, List<double>> embeddings = existing.embeddings;
-      if (body.containsKey('title') || body.containsKey('content')) {
+      final bool textChanged =
+          body.containsKey('title') || body.containsKey('content');
+      if (textChanged) {
         final ({String modelId, List<double>? vector}) embedded =
             await AgentRuntime.forDataDir(dataDir)
                 .embedMemoryText(agentId, _embeddingText(nextTitle, nextContent));
@@ -139,7 +156,7 @@ Future<MemoryReply?> handleMemoryRoute({
       }
       final MemoryRecord corrected = MemoryRecord(
         id: existing.id,
-        level: existing.level,
+        level: level ?? existing.level,
         type: type ?? existing.type,
         tag: tag ?? existing.tag,
         version: existing.version, // put(asCorrection) 会 +1
@@ -150,12 +167,16 @@ Future<MemoryReply?> handleMemoryRoute({
         relevance: _numOr(body['relevance'], existing.relevance, 0, 1) ?? existing.relevance,
         source: existing.source,
         createdAt: existing.createdAt,
-        updatedAt: DateTime.now().millisecondsSinceEpoch,
-        lastDecayAt: existing.lastDecayAt,
+        updatedAt: now,
+        lastDecayAt: textChanged ? now : existing.lastDecayAt, // D14：修正即续命
         keywords: body['keywords'] is List
             ? <String>[for (final Object? k in body['keywords'] as List) _str(k)]
             : existing.keywords,
-        recallConditions: existing.recallConditions,
+        recallConditions: body['recall_conditions'] is List
+            ? <String>[
+                for (final Object? k in body['recall_conditions'] as List) _str(k),
+              ]
+            : existing.recallConditions,
         embeddings: embeddings,
         originalLevel: existing.originalLevel,
         status: existing.status,
@@ -351,6 +372,8 @@ Future<MemoryReply?> handleMemoryRoute({
       final int now = DateTime.now().millisecondsSinceEpoch;
       final String title = _str(body['title']);
       final String content = _str(body['content']);
+      // D17：手动新建同样"直写 + 回附相似"，与工具 `in` 同口径。
+      final List<MemoryRecord> existing = await db.readAll();
       // 手动新建也生成当前模型向量（D13）；失败不阻断写入，由管道回填。
       final ({String modelId, List<double>? vector}) embedded =
           await AgentRuntime.forDataDir(dataDir)
@@ -381,10 +404,30 @@ Future<MemoryReply?> handleMemoryRoute({
             : const <String, List<double>>{},
       );
       final MemoryRecord written = await db.put(record);
+      final List<MemorySimilarHit> similar = similarMemories(
+        reference: written,
+        records: existing,
+        embeddingModelId: embedded.modelId,
+        vectorThreshold: cfg.cluster.similarity,
+        lexicalThreshold: cfg.cluster.lexicalJaccard,
+      );
       return _json(200, <String, dynamic>{
         'ok': true,
         'record': written.toJson(),
         'score': written.score(cfg),
+        if (similar.isNotEmpty)
+          'similar': <Map<String, dynamic>>[
+            for (final MemorySimilarHit hit in similar)
+              <String, dynamic>{
+                'id': hit.record.id,
+                'title': hit.record.title,
+                'level': hit.record.level.name,
+                'created_at': hit.record.createdAt,
+                'updated_at': hit.record.updatedAt,
+                'similarity': double.parse(hit.similarity.toStringAsFixed(4)),
+                'mode': hit.vector ? 'vector' : 'lexical',
+              },
+          ],
       });
     }
     return _err(405, 'method_not_allowed', '$method $path 不支持');
@@ -525,8 +568,12 @@ String? _validateNew(Map<String, dynamic> body) {
   if (body.containsKey('type') && _typeFrom(body['type'] as String?) == null) {
     return 'type 非法：${body['type']}';
   }
-  if (body.containsKey('level') && _levelFrom(_str(body['level'])) == null) {
-    return 'level 非法：${body['level']}';
+  if (body.containsKey('level')) {
+    final MemoryLevel? level = _levelFrom(_str(body['level']));
+    if (level == null) return 'level 非法：${body['level']}';
+    if (level == MemoryLevel.l3 || level == MemoryLevel.l4) {
+      return 'level 只支持 L0/L1/L2';
+    }
   }
   return null;
 }

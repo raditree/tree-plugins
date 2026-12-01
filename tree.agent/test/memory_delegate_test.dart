@@ -50,7 +50,7 @@ void main() {
     if (dir.existsSync()) dir.deleteSync(recursive: true);
   });
 
-  test('POST /memory 新建 → GET /memory 列表可见', () async {
+  test('POST /memory 新建 → GET /memory 列表可见；重复内容回附 similar（D17）', () async {
     final Map<String, dynamic> created = await _call(
       'POST',
       '/api/agents/$agentId/memory',
@@ -70,6 +70,25 @@ void main() {
     final String id = (body['record'] as Map)['id'] as String;
     expect(id, isNotEmpty);
 
+    // 同样的内容再建一次：不再阻塞，但回包必须带 similar（模型据此 update/merge）。
+    final Map<String, dynamic> duplicate = await _call(
+      'POST',
+      '/api/agents/$agentId/memory',
+      dataDir,
+      params: <String, String>{'agentId': agentId},
+      body: <String, dynamic>{
+        'title': '测试偏好',
+        'content': '用深色主题',
+        'tag': <String>['preference'],
+        'type': 'preference',
+      },
+    );
+    expect(_status(duplicate), 200);
+    final List<dynamic> similar = _body(duplicate)['similar'] as List<dynamic>;
+    expect(similar, isNotEmpty);
+    expect((similar.first as Map)['id'], id);
+    expect((similar.first as Map)['mode'], 'lexical');
+
     final Map<String, dynamic> list = await _call(
       'GET',
       '/api/agents/$agentId/memory',
@@ -77,10 +96,10 @@ void main() {
       params: <String, String>{'agentId': agentId},
     );
     expect(_status(list), 200);
-    expect((_body(list)['records'] as List).length, 1);
+    expect((_body(list)['records'] as List).length, 2);
   });
 
-  test('PATCH /memory/{id} 修正：version 自增、旧版进归档', () async {
+  test('PATCH /memory/{id} 修正：version 自增、旧版进归档、可改层级（D18）', () async {
     final Map<String, dynamic> created = await _call(
       'POST',
       '/api/agents/$agentId/memory',
@@ -95,12 +114,13 @@ void main() {
       '/api/agents/$agentId/memory/$id',
       dataDir,
       params: <String, String>{'agentId': agentId, 'memoryId': id},
-      body: <String, dynamic>{'title': '新', 'content': 'y'},
+      body: <String, dynamic>{'title': '新', 'content': 'y', 'level': 'L0'},
     );
     expect(_status(patched), 200);
     final Map record = _body(patched)['record'] as Map;
     expect(record['version'], 2);
     expect(record['title'], '新');
+    expect(record['level'], 'l0');
 
     final Map<String, dynamic> status = await _call(
       'GET',

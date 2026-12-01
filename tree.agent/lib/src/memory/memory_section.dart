@@ -182,10 +182,12 @@ String memorySectionOfPrompt(String prompt) {
   return prompt.substring(start).trim();
 }
 
-/// 一条记忆压成单行注入文本：`<id> [tag] title — content`（content 截断防超长条目）。
+/// 一条记忆压成单行注入文本：`<id>（时间） [tag] title — content`（content 截断防超长条目）。
 ///
-/// 为什么行首带 id：模型从这里看到既有记忆，而 `forget` / `archive` / `restore`
-/// 只认 id。不带 id 的话模型只能再猜一次 recall 的 query 去换 id，链路容易断。
+/// 为什么行首带 id：模型从这里看到既有记忆，而 `forget` / `archive` / `restore` /
+/// `update` / `merge` 只认 id。不带 id 的话模型只能再猜一次 recall 的 query 去换 id。
+/// 为什么带时间（D16）：模型需要判断"这条记忆有多旧"，避免把过期结论当现状；
+/// 时间未知（0）时不编造，保持原格式。
 String _oneLine(MemoryRecord r) {
   final String tags = r.tag.isEmpty ? '' : '[${r.tag.join('/')}] ';
   final String content = r.content.replaceAll(RegExp(r'\s+'), ' ').trim();
@@ -195,5 +197,7 @@ String _oneLine(MemoryRecord r) {
   final String body = title.isEmpty
       ? clipped
       : (clipped.isEmpty ? title : '$title — $clipped');
-  return '${r.id} $tags$body'.trim();
+  final String time = memoryTimeLabel(r);
+  final String head = time.isEmpty ? r.id : '${r.id}（$time）';
+  return '$head $tags$body'.trim();
 }

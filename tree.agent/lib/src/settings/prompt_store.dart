@@ -187,7 +187,7 @@ const String defaultSystemPromptSeed = r'''你是当前任务的专业执行者�
 - **外部能力**：mcp（已注入的 mcp__服务__工具 直接调用；其余经 mcp help 发现、call 兜底）
 - **协同**：team（建队 / 名册 / 档案与分工）+ message（send_message 派活与沟通、broadcast 直属广播、wait_for 等交付） + `subagent`（会话内的临时员工：独立子任务并行，见下「临时员工（subagent）使用策略」）
 - **任务管理**：set_todo_list（拆解与跟踪进度）
-- **记忆**：memory（in 写入 / recall 检索 / forget 归档；写入前先 recall 去重，L0 仅在用户明确要求长期记住时使用）
+- **记忆**：memory（in 写入并回附相似条目 / update 修正 / merge 合并 / merge_show 全量相似扫描 / recall 检索 / forget 归档；L0 仅在用户明确要求长期记住时使用）
 - **人机协作**：ask_user_question（关键决策与高危操作确认）
 
 ## 临时员工（subagent）使用策略

@@ -1,13 +1,17 @@
-/// `memory` 模型工具的声明与执行（AGENT-MEM M4）。
+/// `memory` 模型工具的声明与执行（AGENT-MEM M4 / M7）。
 ///
-/// 工具语义（方案 §6）：
-/// - `in`：写入一条记忆（L0 用户明确要求 / L2 普通）。要求先 `recall` 去重（草案口径）；
-///   这里**不强拦**（模型可能已在同轮 recall），但命中高相似时回提示让模型决定覆盖还是放弃。
+/// 工具语义（方案 §6 / §11.3）：
+/// - `in`：写入一条记忆（L0 用户明确要求 / L2 普通）。**直接落库**，写完做一次
+///   相似度扫描，把 Top 3 相似条目连同 id 回给模型（自行决定 update / merge）。
+/// - `update`：按 id 修正（可改层级），version 自增、旧版进 L4（D18）。
+/// - `merge`：把 ≥2 条合并为**新 id**，被合并条目全部归档（D17）。
+/// - `merge_show`：对全部 active 条目做只读相似扫描，按相似簇输出（主动整理）。
 /// - `recall`：检索（有查询向量走 cosine + lexical + score 混合；无模型回退 lexical；
 ///   `include_archive` 可召回 L4）。
 /// - `forget`：移入 L4（不硬删）。
 /// - `archive` / `restore`：状态切换。
 /// - `overview`：读 L3 摘要正文（给模型自省）。
+/// - 所有结果行都带 `id:` 与记录时间（D16），模型据此直接操作。
 ///
 /// 执行落点复用 [MemoryDb]，与 REST 同一存储。声明由 `station_tool_runner._buildSpecs`
 /// 通过 `memoryRunner != null` 挂上（见 M4 接线）。
@@ -38,22 +42,34 @@ typedef MemoryTextEmbedder = Future<({String modelId, List<double>? vector})>
 ToolSpec memoryToolSpec() => ToolSpec(
       name: kMemoryToolName,
       description:
-          '跨会话长期记忆：`in` 写入（一点一条）/ `recall` 检索（缺省 lexical，可含归档）/ '
+          '跨会话长期记忆：`in` 写入（一点一条，直接落库并回附相似条目）/ '
+          '`update` 修正（按 id，可改层级，version 自增）/ '
+          '`merge` 合并多条（生成新条目，被合并条目归档）/ `merge_show` 全量相似扫描（只读）/ '
+          '`recall` 检索（缺省 lexical，可含归档）/ '
           '`forget` 移入归档 / `archive` `restore` 切换状态 / `overview` 读会话摘要。'
-          '写入前先 recall 查是否已有相关记忆，避免重复。'
-          '`recall` 每条结果以 `id:<记忆id>` 开头——`forget` / `archive` / `restore` '
-          '要的 id 就取这一串，不要自己编。',
+          '`recall` / `merge_show` / `in` 的每条结果以 `id:<记忆id>` 开头——'
+          '`update` / `merge` / `forget` / `archive` / `restore` 要的 id 就取这一串，不要自己编。',
       parameters: <String, dynamic>{
         'type': 'object',
         'properties': <String, dynamic>{
           'action': <String, dynamic>{
             'type': 'string',
-            'enum': <String>['in', 'recall', 'forget', 'archive', 'restore', 'overview'],
+            'enum': <String>[
+              'in',
+              'recall',
+              'update',
+              'merge',
+              'merge_show',
+              'forget',
+              'archive',
+              'restore',
+              'overview',
+            ],
           },
           'level': <String, dynamic>{
             'type': 'string',
             'enum': <String>['L0', 'L1', 'L2'],
-            'description': 'in 的层级（L0=用户明确要求长期记住）；recall 时作为层级过滤',
+            'description': 'in / update 的层级（L0=用户明确要求长期记住）；recall 时作为层级过滤',
           },
           'title': <String, dynamic>{'type': 'string'},
           'content': <String, dynamic>{'type': 'string'},
@@ -71,6 +87,11 @@ ToolSpec memoryToolSpec() => ToolSpec(
             'type': 'array',
             'items': <String, dynamic>{'type': 'string'},
           },
+          'recall_conditions': <String, dynamic>{
+            'type': 'array',
+            'items': <String, dynamic>{'type': 'string'},
+            'description': '什么情况下该召回这条记忆',
+          },
           'query': <String, dynamic>{'type': 'string', 'description': 'recall 的检索词'},
           'top_k': <String, dynamic>{'type': 'integer'},
           'include_archive': <String, dynamic>{'type': 'boolean'},
@@ -81,7 +102,16 @@ ToolSpec memoryToolSpec() => ToolSpec(
           },
           'id': <String, dynamic>{
             'type': 'string',
-            'description': 'forget/archive/restore 的目标（取自 recall 结果行首的 `id:`）',
+            'description': 'update/forget/archive/restore 的目标（取自结果行首的 `id:`）',
+          },
+          'ids': <String, dynamic>{
+            'type': 'array',
+            'items': <String, dynamic>{'type': 'string'},
+            'description': 'merge 的目标（≥2 条，取自结果行首的 `id:`）',
+          },
+          'min_similarity': <String, dynamic>{
+            'type': 'number',
+            'description': 'merge_show 的相似度阈值（0~1；缺省按向量/词法两档配置）',
           },
           'reason': <String, dynamic>{
             'type': 'string',
@@ -108,6 +138,12 @@ Future<String> runMemoryTool({
   switch (action) {
     case 'in':
       return _in(db, config, agentId, sessionId, arguments, now, textEmbedder);
+    case 'update':
+      return _update(db, arguments, now, textEmbedder);
+    case 'merge':
+      return _merge(db, arguments, sessionId, now, textEmbedder);
+    case 'merge_show':
+      return _mergeShow(db, config, arguments);
     case 'recall':
       return _recall(db, config, arguments, now, textEmbedder);
     case 'forget':
@@ -119,7 +155,8 @@ Future<String> runMemoryTool({
     case 'overview':
       return _overview(db, agentId, sessionId);
     default:
-      return 'memory 需要 action（in/recall/forget/archive/restore/overview），收到：$action';
+      return 'memory 需要 action（in/update/merge/merge_show/recall/forget/archive/restore/overview），'
+          '收到：$action';
   }
 }
 
@@ -145,17 +182,8 @@ Future<String> _in(
       : _unit(arguments['importance'], 0.7);
   final double confidence = _unit(arguments['confidence'], config.confidenceDefault);
 
-  // 先查重（草案口径：in 前先 recall）：高相似就提示模型，不静默覆盖。
-  final List<MemoryRecord> all = await db.readAll();
-  for (final MemoryRecord r in all) {
-    if (r.status != MemoryStatus.active) continue;
-    if (tagOverlap(r.tag, tag) < config.cluster.tagOverlapMin) continue;
-    if (jaccard(r.content, content.isEmpty ? title : content) >=
-        config.cluster.lexicalJaccard) {
-      return '已有相关记忆（${r.id}：${r.title}）。'
-          '若是同一件事，用 REST 编辑它；确实不同再换 title/tag 重试。';
-    }
-  }
+  // D17：不再阻塞式查重——先直接落库，写完把相似条目回给模型（自行 update / merge）。
+  final List<MemoryRecord> existing = await db.readAll();
 
   // id 冲突加位重试（方案 §2.2）：同一毫秒内连写两条时时间戳相同，
   // 不加位会静默覆盖上一条（固定时钟的单测最先暴露这一点）。
@@ -202,7 +230,306 @@ Future<String> _in(
         : const <String, List<double>>{},
   );
   final MemoryRecord written = await db.put(record);
-  return '已记住（${written.level.name} · ${written.id}）：${written.title}';
+
+  final List<MemorySimilarHit> similar = similarMemories(
+    reference: written,
+    records: existing,
+    embeddingModelId: embeddingModelId,
+    vectorThreshold: config.cluster.similarity,
+    lexicalThreshold: config.cluster.lexicalJaccard,
+  );
+
+  final StringBuffer out = StringBuffer(
+    '已记住（${written.level.name} · ${written.id} · ${memoryTimeLabel(written)}）：${written.title}',
+  );
+  if (similar.isNotEmpty) {
+    out.writeln();
+    out.writeln();
+    out.writeln('可能重复的已有记忆（同一条用 update 修正，多条用 merge 合并；确实不同则忽略）：');
+    for (final MemorySimilarHit hit in similar) {
+      out.writeln(_similarLine(hit));
+    }
+  }
+  return out.toString().trimRight();
+}
+
+Future<String> _update(
+  MemoryDb db,
+  Map<String, dynamic> arguments,
+  int now,
+  MemoryTextEmbedder? textEmbedder,
+) async {
+  final String id = _str(arguments['id']);
+  if (id.isEmpty) return 'memory update 需要 id';
+  final MemoryRecord? existing = await db.get(id);
+  if (existing == null) return '记忆不存在：$id';
+  if (existing.status != MemoryStatus.active) {
+    return '记忆已归档（$id），先 restore 再修改';
+  }
+
+  const List<String> fields = <String>[
+    'title',
+    'content',
+    'tag',
+    'type',
+    'level',
+    'importance',
+    'confidence',
+    'keywords',
+    'recall_conditions',
+  ];
+  if (!fields.any(arguments.containsKey)) {
+    return 'memory update 需要至少一个可改字段（${fields.join('/')}）';
+  }
+
+  final String title =
+      arguments.containsKey('title') ? _str(arguments['title']) : existing.title;
+  final String content = arguments.containsKey('content')
+      ? _str(arguments['content'])
+      : existing.content;
+  if (title.isEmpty && content.isEmpty) return 'title / content 不能同时为空';
+
+  MemoryType? type;
+  if (arguments.containsKey('type')) {
+    type = _typeOrNull(arguments['type']);
+    if (type == null) return 'type 非法：${arguments['type']}';
+  }
+
+  MemoryLevel level = existing.level;
+  if (arguments.containsKey('level')) {
+    final MemoryLevel? parsed = _levelOrNull(arguments['level']);
+    if (parsed == null) return 'level 非法（只支持 L0/L1/L2）：${arguments['level']}';
+    level = parsed;
+  }
+
+  List<String>? tag;
+  if (arguments.containsKey('tag')) {
+    tag = _stringList(arguments['tag']);
+    if (tag.isEmpty) return 'tag 不能为空（schema 要求至少一个）';
+  }
+
+  // 正文变了 ⇒ 旧向量（所有模型槽）都失效：只保留当前模型重算的一份（D13）。
+  Map<String, List<double>> embeddings = existing.embeddings;
+  if (arguments.containsKey('title') || arguments.containsKey('content')) {
+    embeddings = const <String, List<double>>{};
+    if (textEmbedder != null) {
+      final ({String modelId, List<double>? vector}) embedded =
+          await textEmbedder(_embeddingText(title, content));
+      if (embedded.vector != null && embedded.modelId.isNotEmpty) {
+        embeddings = <String, List<double>>{
+          embedded.modelId: embedded.vector!,
+        };
+      }
+    }
+  }
+
+  final MemoryRecord corrected = MemoryRecord(
+    id: existing.id,
+    level: level,
+    type: type ?? existing.type,
+    tag: tag ?? existing.tag,
+    version: existing.version, // put(asCorrection) 会 +1
+    title: title,
+    content: content,
+    importance: _numOr(arguments['importance'], existing.importance),
+    confidence: _numOr(arguments['confidence'], existing.confidence),
+    relevance: existing.relevance,
+    source: existing.source,
+    createdAt: existing.createdAt,
+    updatedAt: now,
+    lastDecayAt: now, // D14：修正即续命
+    keywords: arguments.containsKey('keywords')
+        ? _stringList(arguments['keywords'])
+        : existing.keywords,
+    recallConditions: arguments.containsKey('recall_conditions')
+        ? _stringList(arguments['recall_conditions'])
+        : existing.recallConditions,
+    embeddings: embeddings,
+    originalLevel: existing.originalLevel,
+    status: existing.status,
+    needsReview: existing.needsReview,
+  );
+  final MemoryRecord written = await db.put(corrected, asCorrection: true);
+  return '已更新（${written.level.name} v${written.version} · ${written.id} · '
+      '${memoryTimeLabel(written)}）：${written.title}';
+}
+
+Future<String> _merge(
+  MemoryDb db,
+  Map<String, dynamic> arguments,
+  String sessionId,
+  int now,
+  MemoryTextEmbedder? textEmbedder,
+) async {
+  final List<String> ids = _stringList(arguments['ids']);
+  final List<String> unique = <String>[];
+  for (final String id in ids) {
+    if (!unique.contains(id)) unique.add(id);
+  }
+  if (unique.length < 2) {
+    return 'memory merge 需要 ids（至少 2 条记忆 id）';
+  }
+
+  // 先全量校验再动库：缺一条就整批拒绝，避免"合并了一半"。
+  final List<MemoryRecord> sources = <MemoryRecord>[];
+  for (final String id in unique) {
+    final MemoryRecord? record = await db.get(id);
+    if (record == null) return '记忆不存在：$id（未做任何修改）';
+    if (record.status != MemoryStatus.active) {
+      return '记忆已归档：$id（未做任何修改，先 restore）';
+    }
+    sources.add(record);
+  }
+  sources.sort((MemoryRecord a, MemoryRecord b) =>
+      b.updatedAt.compareTo(a.updatedAt));
+
+  MemoryLevel level = sources.first.level;
+  for (final MemoryRecord r in sources) {
+    if (_levelRank(r.level) < _levelRank(level)) level = r.level;
+  }
+  if (arguments.containsKey('level')) {
+    final MemoryLevel? parsed = _levelOrNull(arguments['level']);
+    if (parsed == null) return 'level 非法（只支持 L0/L1/L2）：${arguments['level']}';
+    level = parsed;
+  }
+
+  MemoryType type = _majorityType(sources);
+  if (arguments.containsKey('type')) {
+    final MemoryType? parsed = _typeOrNull(arguments['type']);
+    if (parsed == null) return 'type 非法：${arguments['type']}';
+    type = parsed;
+  }
+
+  final List<String> tag = arguments.containsKey('tag')
+      ? _stringList(arguments['tag'])
+      : _unionTags(sources);
+  if (tag.isEmpty) return 'tag 不能为空（schema 要求至少一个）';
+
+  String clip(String text, int max) =>
+      text.length <= max ? text : '${text.substring(0, max)}…';
+
+  final String title = arguments.containsKey('title')
+      ? _str(arguments['title'])
+      : clip(_distinctJoin(sources.map((MemoryRecord r) => r.title), ' / '), 120);
+  final String content = arguments.containsKey('content')
+      ? _str(arguments['content'])
+      : clip(_distinctJoin(sources.map((MemoryRecord r) => r.content), '\n\n'), 4000);
+  if (title.isEmpty && content.isEmpty) return '合并后的 title / content 不能都为空';
+
+  final String baseId = 'mem_${now}_${(now % 0xFFFF).toRadixString(16)}';
+  String newId = baseId;
+  for (int suffix = 1; await db.get(newId) != null; suffix++) {
+    newId = '${baseId}_m$suffix';
+  }
+
+  Map<String, List<double>> embeddings = const <String, List<double>>{};
+  if (textEmbedder != null) {
+    final ({String modelId, List<double>? vector}) embedded =
+        await textEmbedder(_embeddingText(title, content));
+    if (embedded.vector != null && embedded.modelId.isNotEmpty) {
+      embeddings = <String, List<double>>{embedded.modelId: embedded.vector!};
+    }
+  }
+
+  final List<MemorySource> mergedSources = _mergeSources(sources);
+  final MemoryRecord merged = MemoryRecord(
+    id: newId,
+    level: level,
+    type: type,
+    tag: tag,
+    version: 1,
+    title: title,
+    content: content.isEmpty ? title : content,
+    importance: sources
+        .map((MemoryRecord r) => r.importance)
+        .reduce((double a, double b) => a > b ? a : b),
+    confidence: sources
+        .map((MemoryRecord r) => r.confidence)
+        .reduce((double a, double b) => a > b ? a : b),
+    relevance: sources
+        .map((MemoryRecord r) => r.relevance)
+        .reduce((double a, double b) => a > b ? a : b),
+    source: mergedSources,
+    createdAt: sources
+        .map((MemoryRecord r) => r.createdAt)
+        .where((int at) => at > 0)
+        .fold<int>(0, (int a, int b) => a == 0 || b < a ? b : a),
+    updatedAt: now,
+    lastDecayAt: now,
+    keywords: _unionStrings(sources.map((MemoryRecord r) => r.keywords)),
+    recallConditions:
+        _unionStrings(sources.map((MemoryRecord r) => r.recallConditions)),
+    embeddings: embeddings,
+  );
+  final MemoryRecord written = await db.put(merged);
+
+  final List<String> failures = <String>[];
+  for (final MemoryRecord source in sources) {
+    final bool ok = await db.archive(source.id, reason: 'merged:${written.id}');
+    if (!ok) failures.add(source.id);
+  }
+
+  final StringBuffer out = StringBuffer(
+    '已合并 ${sources.length} 条 → ${written.id}（${written.level.name} · '
+    '${memoryTimeLabel(written)}）：${written.title}',
+  );
+  out.writeln();
+  out.writeln('已归档：${sources.map((MemoryRecord r) => r.id).join('、')}'
+      '（reason=merged:${written.id}，可 restore 回溯；此次 session=$sessionId）');
+  if (failures.isNotEmpty) {
+    out.writeln('归档失败（新条目已写入，需人工处理）：${failures.join('、')}');
+  }
+  return out.toString().trimRight();
+}
+
+Future<String> _mergeShow(
+  MemoryDb db,
+  MemoryConfig config,
+  Map<String, dynamic> arguments,
+) async {
+  final double? minSimilarity = arguments['min_similarity'] is num
+      ? (arguments['min_similarity'] as num).toDouble().clamp(0.0, 1.0)
+      : null;
+  final int topK = _int(arguments['top_k'], 20, 1, 100);
+  final List<MemoryRecord> all = await db.readAll();
+  // 库内已有向量以哪个模型为准：取出现最多的槽（不额外调 embedding）。
+  final String modelId = _dominantEmbeddingModel(all);
+  final List<MemorySimilarGroup> groups = groupSimilarMemories(
+    records: all,
+    embeddingModelId: modelId,
+    vectorThreshold: config.cluster.similarity,
+    lexicalThreshold: config.cluster.lexicalJaccard,
+    minSimilarity: minSimilarity,
+  );
+  final int activeCount =
+      all.where((MemoryRecord r) => r.status == MemoryStatus.active).length;
+  final String thresholdText = minSimilarity != null
+      ? '统一阈值 ${minSimilarity.toStringAsFixed(2)}'
+      : '向量 ${config.cluster.similarity.toStringAsFixed(2)} / '
+          '词法 ${config.cluster.lexicalJaccard.toStringAsFixed(2)}';
+  if (groups.isEmpty) {
+    return '没有相似簇（扫描 $activeCount 条 active；$thresholdText）。';
+  }
+
+  final StringBuffer out = StringBuffer(
+    '相似簇（扫描 $activeCount 条 active；$thresholdText；'
+    '共 ${groups.length} 组，列出前 ${groups.length > topK ? topK : groups.length} 组）：',
+  );
+  int index = 0;
+  for (final MemorySimilarGroup group in groups.take(topK)) {
+    index++;
+    out.writeln();
+    out.writeln('$index. ${group.records.length} 条（最高相似 '
+        '${group.topSimilarity.toStringAsFixed(2)}，'
+        '${group.vector ? '向量' : '词法'}）');
+    for (final MemoryRecord r in group.records) {
+      out.writeln('- id:${r.id} ${memoryTimeLabel(r)} [${r.level.name}] '
+          '${r.title}：${_clip(r.content)}');
+    }
+  }
+  out.writeln();
+  out.writeln('确认重复后用 `merge`（ids=[…]）合并；只想改一条用 `update`。');
+  return out.toString().trimRight();
 }
 
 Future<String> _recall(
@@ -271,8 +598,9 @@ Future<String> _recall(
     // 看到既有记忆 id 的地方（`in` 只回当轮新写入的那条）。缺 id ⇒ 链路断在这里。
     final String archived =
         h.r.status == MemoryStatus.archived ? '（已归档）' : '';
-    out.writeln('- id:${h.r.id} [${h.r.level.name}] ${h.r.title}：'
-        '${_clip(h.r.content)}（rank ${h.rank.toStringAsFixed(2)}）$archived');
+    out.writeln('- id:${h.r.id} ${memoryTimeLabel(h.r)} [${h.r.level.name}] '
+        '${h.r.title}：${_clip(h.r.content)}'
+        '（rank ${h.rank.toStringAsFixed(2)}）$archived');
   }
   return out.toString().trimRight();
 }
@@ -320,7 +648,106 @@ Future<String> _overview(MemoryDb db, String agentId, String sessionId) async {
 
 // ── 小工具 ───────────────────────────────────────────────────────────────
 
+/// 一条相似命中压成单行：`- id:… 时间 [层级] 标题（相似 0.87，向量）`。
+String _similarLine(MemorySimilarHit hit) {
+  final MemoryRecord r = hit.record;
+  final String mode = hit.vector ? '向量' : '词法';
+  return '- id:${r.id} ${memoryTimeLabel(r)} [${r.level.name}] ${r.title}'
+      '（相似 ${hit.similarity.toStringAsFixed(2)}，$mode）';
+}
+
+/// 合并时的层级排序：数字越小层级越高（L0 最高）。
+int _levelRank(MemoryLevel level) => switch (level) {
+      MemoryLevel.l0 => 0,
+      MemoryLevel.l1 => 1,
+      MemoryLevel.l2 => 2,
+      MemoryLevel.l3 => 3,
+      MemoryLevel.l4 => 4,
+    };
+
+/// 众数 type（并列取先出现者；调用方已按 updatedAt 倒序）。
+MemoryType _majorityType(List<MemoryRecord> sources) {
+  final Map<MemoryType, int> counts = <MemoryType, int>{};
+  for (final MemoryRecord r in sources) {
+    counts[r.type] = (counts[r.type] ?? 0) + 1;
+  }
+  MemoryType best = sources.first.type;
+  int bestCount = 0;
+  counts.forEach((MemoryType type, int count) {
+    if (count > bestCount) {
+      best = type;
+      bestCount = count;
+    }
+  });
+  return best;
+}
+
+/// 多个字符串列表取并集（去空、大小写不敏感去重、保序）。
+List<String> _unionStrings(Iterable<List<String>> lists) {
+  final List<String> out = <String>[];
+  final Set<String> seen = <String>{};
+  for (final List<String> list in lists) {
+    for (final String item in list) {
+      final String text = item.trim();
+      if (text.isEmpty || !seen.add(text.toLowerCase())) continue;
+      out.add(text);
+    }
+  }
+  return out;
+}
+
+/// tag 取并集（合并时缺省）。
+List<String> _unionTags(List<MemoryRecord> sources) =>
+    _unionStrings(sources.map((MemoryRecord r) => r.tag));
+
+/// 去重后用 [separator] 连接（标题/正文合并用）。
+String _distinctJoin(Iterable<String> values, String separator) {
+  final List<String> out = <String>[];
+  final Set<String> seen = <String>{};
+  for (final String value in values) {
+    final String text = value.trim();
+    if (text.isEmpty || !seen.add(text)) continue;
+    out.add(text);
+  }
+  return out.join(separator);
+}
+
+/// 来源取并集：同一会话保留最高分那条（与管道 D10 口径一致）。
+List<MemorySource> _mergeSources(List<MemoryRecord> sources) {
+  final Map<String, MemorySource> best = <String, MemorySource>{};
+  for (final MemoryRecord r in sources) {
+    for (final MemorySource s in r.source) {
+      final MemorySource? prev = best[s.sessionId];
+      if (prev == null || s.score > prev.score) best[s.sessionId] = s;
+    }
+  }
+  return best.values.toList(growable: false);
+}
+
+/// `merge_show` 用哪个 embedding 槽：库内出现最多的模型 id（不额外调用模型）。
+String _dominantEmbeddingModel(List<MemoryRecord> records) {
+  final Map<String, int> counts = <String, int>{};
+  for (final MemoryRecord r in records) {
+    for (final String key in r.embeddings.keys) {
+      if (key.isEmpty) continue;
+      counts[key] = (counts[key] ?? 0) + 1;
+    }
+  }
+  String best = '';
+  int bestCount = 0;
+  counts.forEach((String key, int count) {
+    if (count > bestCount) {
+      best = key;
+      bestCount = count;
+    }
+  });
+  return best;
+}
+
 String _str(Object? v) => (v ?? '').toString().trim();
+
+double _numOr(Object? raw, double fallback) =>
+    (raw is num && raw >= 0 && raw <= 1) ? raw.toDouble() : fallback;
 
 List<String> _stringList(Object? raw, {List<String> fallback = const <String>[]}) {
   if (raw is! List || raw.isEmpty) return fallback;
@@ -343,12 +770,14 @@ MemoryLevel? _levelOrNull(Object? raw) {
   return null;
 }
 
-MemoryType _type(Object? raw) {
+MemoryType _type(Object? raw) => _typeOrNull(raw) ?? MemoryType.fact;
+
+MemoryType? _typeOrNull(Object? raw) {
   final String s = _str(raw);
   for (final MemoryType t in MemoryType.values) {
     if (t.name == s) return t;
   }
-  return MemoryType.fact;
+  return null;
 }
 
 double _unit(Object? raw, double fallback) {

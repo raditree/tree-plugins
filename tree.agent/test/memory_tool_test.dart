@@ -86,7 +86,142 @@ void main() {
       expect(recalled, contains('深色主题'));
     });
 
-    test('in 前查重：高相似内容提示已有记忆，不重复写', () async {
+    test('in 直接落库，回包附相似条目（D17）', () async {
+      Future<({String modelId, List<double>? vector})> embed(String text) async =>
+          (modelId: 'embed-a', vector: <double>[1, 0]);
+      await run(
+        <String, dynamic>{
+          'action': 'in',
+          'title': '深色主题',
+          'content': '用户偏好深色配色方案',
+          'tag': <String>['preference'],
+          'type': 'preference',
+        },
+        embedder: embed,
+      );
+      final String dup = await run(
+        <String, dynamic>{
+          'action': 'in',
+          'title': '深色主题',
+          'content': '用户偏好深色配色方案',
+          'tag': <String>['preference'],
+          'type': 'preference',
+        },
+        embedder: embed,
+      );
+      // 不再阻塞：两条都落库，但第二条回包必须把第一条的 id 交给模型。
+      expect(dup, contains('已记住'));
+      expect(dup, contains('可能重复'));
+      expect(dup, contains('id:mem_'));
+      expect(dup, contains('向量'));
+      expect((await db.readAll()).length, 2);
+    });
+
+    test('update 修正：version 自增、旧版归档、可改层级（D18）', () async {
+      await run(<String, dynamic>{
+        'action': 'in',
+        'title': '旧标题',
+        'content': '旧内容',
+        'tag': <String>['t'],
+        'level': 'L2',
+      });
+      final String id = (await db.readAll()).single.id;
+      final String updated = await run(<String, dynamic>{
+        'action': 'update',
+        'id': id,
+        'title': '新标题',
+        'content': '新内容',
+        'level': 'L0',
+      });
+      expect(updated, contains('已更新'));
+      final MemoryRecord record = (await db.readAll()).single;
+      expect(record.id, id);
+      expect(record.title, '新标题');
+      expect(record.level, MemoryLevel.l0);
+      expect(record.version, 2);
+      expect((await db.readArchive()).length, 1, reason: '旧 version 进 L4');
+    });
+
+    test('update 拒绝：缺 id / 已归档 / 空 tag / 非法 level', () async {
+      expect(
+        await run(<String, dynamic>{'action': 'update', 'title': 'x'}),
+        contains('需要 id'),
+      );
+      await run(<String, dynamic>{
+        'action': 'in',
+        'title': '会被归档',
+        'content': '内容 arch_update',
+        'tag': <String>['t'],
+      });
+      final String id = (await db.readAll()).single.id;
+      await run(<String, dynamic>{'action': 'forget', 'id': id, 'reason': '测试'});
+      expect(
+        await run(<String, dynamic>{'action': 'update', 'id': id, 'title': 'x'}),
+        contains('先 restore'),
+      );
+      await run(<String, dynamic>{'action': 'restore', 'id': id});
+      expect(
+        await run(<String, dynamic>{'action': 'update', 'id': id, 'tag': <String>[]}),
+        contains('tag 不能为空'),
+      );
+      expect(
+        await run(<String, dynamic>{'action': 'update', 'id': id, 'level': 'L9'}),
+        contains('level 非法'),
+      );
+    });
+
+    test('merge 生成新 id，被合并条目全部归档（D17）', () async {
+      await run(<String, dynamic>{
+        'action': 'in',
+        'title': 'A',
+        'content': '甲内容',
+        'tag': <String>['x'],
+        'type': 'fact',
+      });
+      await run(<String, dynamic>{
+        'action': 'in',
+        'title': 'B',
+        'content': '乙内容',
+        'tag': <String>['y'],
+        'type': 'preference',
+        'level': 'L0',
+      });
+      final List<String> ids =
+          (await db.readAll()).map((MemoryRecord r) => r.id).toList();
+      final String merged = await run(<String, dynamic>{
+        'action': 'merge',
+        'ids': ids,
+      });
+      expect(merged, contains('已合并 2 条'));
+      final List<MemoryRecord> active = await db.readAll();
+      expect(active.length, 1);
+      final MemoryRecord record = active.single;
+      expect(ids, isNot(contains(record.id)));
+      expect(record.level, MemoryLevel.l0, reason: '层级取最高');
+      expect(record.tag, containsAll(<String>['x', 'y']), reason: 'tag 取并集');
+      expect(record.title, contains('A'));
+      expect(record.title, contains('B'));
+      expect((await db.readArchive()).length, 2, reason: '源条目全部归档');
+    });
+
+    test('merge 缺一条就整批拒绝', () async {
+      await run(<String, dynamic>{
+        'action': 'in',
+        'title': 'A',
+        'content': '甲',
+        'tag': <String>['x'],
+      });
+      final String id = (await db.readAll()).single.id;
+      final String result = await run(<String, dynamic>{
+        'action': 'merge',
+        'ids': <String>[id, 'mem_missing'],
+      });
+      expect(result, contains('记忆不存在'));
+      expect((await db.readAll()).length, 1);
+      expect((await db.readArchive()).isEmpty, isTrue);
+    });
+
+    test('merge_show 全量扫描相似簇（只读）', () async {
       await run(<String, dynamic>{
         'action': 'in',
         'title': '深色主题',
@@ -94,15 +229,39 @@ void main() {
         'tag': <String>['preference'],
         'type': 'preference',
       });
-      final String dup = await run(<String, dynamic>{
+      await run(<String, dynamic>{
         'action': 'in',
         'title': '深色主题',
         'content': '用户偏好深色配色方案',
         'tag': <String>['preference'],
         'type': 'preference',
       });
-      expect(dup, contains('已有相关记忆'));
-      expect((await db.readAll()).length, 1);
+      final String shown = await run(<String, dynamic>{'action': 'merge_show'});
+      expect(shown, contains('相似簇'));
+      expect(shown, contains('词法'));
+      expect(shown, contains('id:mem_'));
+      expect(shown, contains('merge'));
+      expect((await db.readAll()).length, 2, reason: 'merge_show 只读');
+    });
+
+    test('merge_show 阈值过滤后无簇', () async {
+      await run(<String, dynamic>{
+        'action': 'in',
+        'title': '完全不同甲',
+        'content': '内容一二三',
+        'tag': <String>['a'],
+      });
+      await run(<String, dynamic>{
+        'action': 'in',
+        'title': '毫不相干乙',
+        'content': '别的字',
+        'tag': <String>['b'],
+      });
+      final String shown = await run(<String, dynamic>{
+        'action': 'merge_show',
+        'min_similarity': 0.99,
+      });
+      expect(shown, contains('没有相似簇'));
     });
 
     test('L0 写入 importance 置 1.0（显式长期记忆）', () async {
@@ -248,6 +407,25 @@ void main() {
       expect((await db.readAll()).length, 1);
     });
 
+    test('recall 行带记录时间（D16）', () async {
+      now = 1735689600000;
+      await run(<String, dynamic>{
+        'action': 'in',
+        'title': '时间测试',
+        'content': '时间内容',
+        'tag': <String>['t'],
+      });
+      final String recalled = await run(<String, dynamic>{
+        'action': 'recall',
+        'query': '时间',
+      });
+      expect(
+        recalled,
+        contains(RegExp(r'id:mem_\S+ \d{4}-\d{2}-\d{2}')),
+        reason: 'recall 每条要带记录日期，模型才能判断新鲜度',
+      );
+    });
+
     test('未知 action 回可读错误', () async {
       final String r = await run(<String, dynamic>{'action': 'bogus'});
       expect(r, contains('需要 action'));
@@ -261,6 +439,7 @@ void main() {
       double importance = 0.8,
       double confidence = 0.8,
       int createdAt = 0,
+      int? updatedAt,
       String content = '内容',
       List<String> tag = const <String>['t'],
     }) =>
@@ -276,8 +455,34 @@ void main() {
           confidence: confidence,
           source: <MemorySource>[MemorySource(sessionId: 's1', score: 0.5)],
           createdAt: createdAt,
-          updatedAt: createdAt,
+          updatedAt: updatedAt ?? createdAt,
         );
+
+    test('注入行带记录时间：同日只给日期，跨日再带更新（D16）', () {
+      final int created = DateTime(2026, 11, 28, 9).millisecondsSinceEpoch;
+      final int updated = DateTime(2026, 11, 30, 9).millisecondsSinceEpoch;
+      final String section = buildMemorySection(
+        records: <MemoryRecord>[
+          rec(
+            id: 'm1',
+            level: MemoryLevel.l2,
+            createdAt: created,
+            updatedAt: created,
+          ),
+          rec(
+            id: 'm2',
+            level: MemoryLevel.l2,
+            createdAt: created,
+            updatedAt: updated,
+          ),
+        ],
+        config: const MemoryConfig(),
+        tokenScale: 2.0,
+        clock: () => updated,
+      );
+      expect(section, contains('- m1（2026-11-28）'));
+      expect(section, contains('- m2（2026-11-28 记录，2026-11-30 更新）'));
+    });
 
     test('空条目不注入', () {
       final String section = buildMemorySection(

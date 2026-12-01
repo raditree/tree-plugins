@@ -1,8 +1,9 @@
-# 分级记忆库（memory/，AGENT-MEM M1~M6）
+# 分级记忆库（memory/，AGENT-MEM M1~M7）
 
-> 方案：桌面仓 `docs/pluginization/agent-memory-upgrade-plan.md`（M6 见 §11.2）。
+> 方案：桌面仓 `docs/pluginization/agent-memory-upgrade-plan.md`（M6 见 §11.2，M7 见 §11.3）。
 > 已落地：M1 存储骨架 / M2 REST + 配置 / M3 异步管道 / M4 `memory` 工具 + 快照段注入 /
-> M5 agent 配置页 / M6 衰减口径、embedding 分槽与层级恢复修复。
+> M5 agent 配置页 / M6 衰减口径、embedding 分槽与层级恢复修复 /
+> M7 `update`·`merge`·`merge_show`、直写式 `in` 与记忆时间展示。
 
 ## 职责
 
@@ -22,7 +23,7 @@
 | `memory_db.dart` | `MemoryDb`（CRUD / version 自增 / 归档保留原层级 / config）+ `MemoryDbRegistry`（每 agent 一库的句柄缓存） |
 | `memory_migrator.dart` | `MemoryMigrator`：旧 `.self/memory.md` 按 `##` 章节导入 + 幂等标记 + legacy 系统提示词备份 |
 | `memory_delegate.dart` | 9 条 REST 委派 handler（M2）：列表 / 增删改 / 混合检索（M6）/ 配置 / 管道状态 / **快照查看器（M4，只读）** |
-| `memory_tool.dart` | `memory` 模型工具（M4/M6）：`in` / `recall`（level、tags、归档、混合检索；**每条结果行首带 `id:`**）/ `forget`（带 reason）/ `archive` / `restore` / `overview`；写入时生成当前模型向量 |
+| `memory_tool.dart` | `memory` 模型工具（M4/M6/M7）：`in`（直写 + 回附相似条目）/ `update`（按 id 修正，可改层级）/ `merge`（合并为新 id，源条目归档）/ `merge_show`（全量相似扫描，只读）/ `recall`（level、tags、归档、混合检索；**行首带 `id:` 与记录时间**）/ `forget`（带 reason）/ `archive` / `restore` / `overview`；写入时生成当前模型向量 |
 | `memory_section.dart` | 系统提示词「记忆」段（M4，D1/D9）：L0 预算裁剪 + L1/L2 TOP N；**每条行首带记忆 id**（模型据此 `forget`/`archive`/`restore`）；`splitPromptSections` / `memorySectionOfPrompt` 供快照查看器 |
 | `memory_vectors.dart` | 相似度与排序工具（M3/M6）：余弦 / Jaccard / tag 重叠（D8 判据单一真源）+ 混合检索排序 |
 | `memory_pipeline_types.dart` | 管道注入契约（M3）：`MemoryLlm` / `MemoryEmbedder` / `PipelineMessage` / `PipelineTickResult` |
@@ -58,6 +59,22 @@
 - **活跃即续命**：同内容合并、L1 提升、正文修正都会把 `lastDecayAt` 刷成当前时间。
 - **归档保留原层级**：归档时写 `original_level`，`restore` 缺省恢复到它（旧数据回退 L2）。
 - **已知剩余项**：见桌面仓 `docs/known-issues.md` #55。
+
+## M7 工具面治理（D16~D18，2026-12-01）
+
+- **时间口径（D16）**：`memoryTimeLabel` 统一输出 `2026-11-28`；更新日与创建日不同时
+  `2026-11-28 记录，2026-11-30 更新`。注入段、`recall`、`merge_show` 三处共用；UI 按同格式渲染。
+- **不再阻塞式查重（D17）**：`in` 直接落库，写完对既有 active 条目做一次相似扫描，
+  Top 3 连同 `id` 回给模型；REST `POST /memory` 回包同样带 `similar`。
+- **`merge`**：≥2 条合并为**新 id**；来源取并集（同会话最高分）、importance/confidence/relevance
+  取最大、createdAt 取最早、level 取最高（可显式指定）、type 取众数、tag/keywords 取并集；
+  源条目全部归档（`reason=merged:<newId>`，可 `restore` 回溯）。
+- **`merge_show`**：全量两两扫描 active 条目，按相似簇输出（只读）。相似度同 D8：
+  库内已有同模型向量走 cosine（`cluster.similarity`），缺向量回退 Jaccard
+  （`cluster.lexicalJaccard`）；不额外调用 embedding。
+- **`update`（D18）**：与 REST `PATCH` 同语义，可改 `level`（只开放 L0/L1/L2）；
+  version 自增、旧版进 L4、`lastDecayAt` 刷新；归档条目必须先 `restore`；
+  拒绝空 tag 与 title/content 同时为空。
 
 ## 不变量（assertions）
 

@@ -332,5 +332,27 @@ class MemoryRecord {
 /// 条目状态：active / archived（L4 是归档层，但 active 条目被修正时也进 archived）。
 enum MemoryStatus { active, archived }
 
+/// 记忆时间的统一展示口径（D16）：绝对日期，仅当更新日与创建日不同时带「更新」。
+///
+/// 注入段 / `recall` / `merge_show` 三处共用，避免各自格式化漂移；
+/// UI 是独立包，按同一格式自行渲染（`agent_memory_panel.dart`）。
+String memoryTimeLabel(MemoryRecord record) {
+  final String created = memoryDateOf(record.createdAt);
+  final String updated = memoryDateOf(record.updatedAt);
+  if (created.isEmpty) return updated.isEmpty ? '' : '$updated 更新';
+  if (updated.isEmpty || updated == created) return created;
+  return '$created 记录，$updated 更新';
+}
+
+/// 毫秒时间戳 → `YYYY-MM-DD`（本地时区）；0 / 负数 ⇒ 空串（未知时间不编造）。
+String memoryDateOf(int millis) {
+  if (millis <= 0) return '';
+  final DateTime t = DateTime.fromMillisecondsSinceEpoch(millis);
+  final String month = t.month.toString().padLeft(2, '0');
+  final String day = t.day.toString().padLeft(2, '0');
+  return '${t.year.toString().padLeft(4, '0')}-$month-$day';
+}
+
+
 /// `2^exponent`（指数衰减因子，exponent = -age_days / half_life ≤ 0）。
 double _pow2(double exponent) => math.pow(2, exponent).toDouble();

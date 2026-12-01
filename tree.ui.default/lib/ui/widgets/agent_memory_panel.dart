@@ -788,6 +788,24 @@ class _AgentMemoryPanelState extends State<AgentMemoryPanel> {
     );
   }
 
+  /// 记录时间（D16）：与插件侧 `memoryTimeLabel` 同格式；更新时间不同日才显示。
+  String _memoryTimeText(Map<String, dynamic> record) {
+    String dateOf(Object? raw) {
+      final int millis = raw is num ? raw.toInt() : 0;
+      if (millis <= 0) return '';
+      final DateTime t = DateTime.fromMillisecondsSinceEpoch(millis);
+      final String month = t.month.toString().padLeft(2, '0');
+      final String day = t.day.toString().padLeft(2, '0');
+      return '${t.year.toString().padLeft(4, '0')}-$month-$day';
+    }
+
+    final String created = dateOf(record['created_at']);
+    final String updated = dateOf(record['updated_at']);
+    if (created.isEmpty) return updated.isEmpty ? '' : '更新 $updated';
+    if (updated.isEmpty || updated == created) return '记录 $created';
+    return '记录 $created · 更新 $updated';
+  }
+
   Widget _buildRecordCard(
     ColorScheme cs,
     Map<String, dynamic> record, {
@@ -802,6 +820,7 @@ class _AgentMemoryPanelState extends State<AgentMemoryPanel> {
     final bool needsReview = record['needs_review'] == true;
     final String level = '${record['level'] ?? ''}';
     final String type = '${record['type'] ?? ''}';
+    final String timeText = _memoryTimeText(record);
     return Container(
       margin: const EdgeInsets.only(top: 6),
       padding: const EdgeInsets.all(8),
@@ -867,6 +886,14 @@ class _AgentMemoryPanelState extends State<AgentMemoryPanel> {
               ],
             ],
           ),
+          if (timeText.isNotEmpty)
+            Padding(
+              padding: const EdgeInsets.only(top: 2),
+              child: Text(
+                timeText,
+                style: TextStyle(fontSize: 10, color: cs.outline),
+              ),
+            ),
           if (title.isNotEmpty && content.isNotEmpty)
             Padding(
               padding: const EdgeInsets.only(top: 2),
@@ -1152,39 +1179,37 @@ class _MemoryEditDialogState extends State<_MemoryEditDialog> {
                           setState(() => _type = value ?? 'fact'),
                     ),
                   ),
-                  if (!editing) ...<Widget>[
-                    const SizedBox(width: 8),
-                    Expanded(
-                      child: DropdownButtonFormField<String>(
-                        key: const ValueKey<String>('memory-edit-level'),
-                        initialValue: _level == 'L0' || _level == 'L1'
-                            ? _level
-                            : 'L2',
-                        isExpanded: true,
-                        decoration: const InputDecoration(
-                          labelText: 'level',
-                          isDense: true,
-                          border: OutlineInputBorder(),
-                        ),
-                        items: const <DropdownMenuItem<String>>[
-                          DropdownMenuItem<String>(
-                            value: 'L0',
-                            child: Text('L0 显式长期'),
-                          ),
-                          DropdownMenuItem<String>(
-                            value: 'L1',
-                            child: Text('L1 长期共享'),
-                          ),
-                          DropdownMenuItem<String>(
-                            value: 'L2',
-                            child: Text('L2 会话记忆'),
-                          ),
-                        ],
-                        onChanged: (String? value) =>
-                            setState(() => _level = value ?? 'L2'),
+                  const SizedBox(width: 8),
+                  Expanded(
+                    child: DropdownButtonFormField<String>(
+                      key: const ValueKey<String>('memory-edit-level'),
+                      initialValue: _level == 'L0' || _level == 'L1'
+                          ? _level
+                          : 'L2',
+                      isExpanded: true,
+                      decoration: const InputDecoration(
+                        labelText: 'level',
+                        isDense: true,
+                        border: OutlineInputBorder(),
                       ),
+                      items: const <DropdownMenuItem<String>>[
+                        DropdownMenuItem<String>(
+                          value: 'L0',
+                          child: Text('L0 显式长期'),
+                        ),
+                        DropdownMenuItem<String>(
+                          value: 'L1',
+                          child: Text('L1 长期共享'),
+                        ),
+                        DropdownMenuItem<String>(
+                          value: 'L2',
+                          child: Text('L2 会话记忆'),
+                        ),
+                      ],
+                      onChanged: (String? value) =>
+                          setState(() => _level = value ?? 'L2'),
                     ),
-                  ],
+                  ),
                 ],
               ),
               const SizedBox(height: 8),
@@ -1229,7 +1254,8 @@ class _MemoryEditDialogState extends State<_MemoryEditDialog> {
               'tag': tags.isEmpty ? <String>['manual'] : tags,
               'type': _type,
               'importance': _importance,
-              if (!editing) 'level': _level,
+              // D18：编辑也允许改层级（与工具 update / REST PATCH 同语义）。
+              'level': _level,
             };
             Navigator.of(context).pop(body);
           },

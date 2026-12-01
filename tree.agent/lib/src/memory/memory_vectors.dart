@@ -6,6 +6,8 @@ library;
 
 import 'dart:math' as math;
 
+import 'memory_record.dart';
+
 /// 两条向量的余弦相似度；任一为零向量 / 维度不等 ⇒ 0（视为不相似）。
 double cosine(List<double> a, List<double> b) {
   if (a.isEmpty || b.isEmpty || a.length != b.length) return 0;
@@ -95,3 +97,170 @@ double memoryLexicalRank({required double lexical, required double score}) {
   final double s = score.clamp(0.0, 1.0);
   return l * 0.60 + s * 0.40;
 }
+
+// ── 相似判定与相似簇（D8 / D17）────────────────────────────────────────────
+
+/// 两条记忆的相似度：同模型向量优先 cosine，缺向量回退正文 Jaccard（D8）。
+///
+/// `vector` 标记实际走的是哪条路径，调用方据此选阈值（`cluster.similarity`
+/// vs `cluster.lexicalJaccard`）并在回包里说明，避免"看着像词法却按余弦阈值"。
+({double value, bool vector}) memorySimilarity(
+  MemoryRecord a,
+  MemoryRecord b,
+  String embeddingModelId,
+) {
+  if (embeddingModelId.isNotEmpty) {
+    final List<double>? va = a.embeddingFor(embeddingModelId);
+    final List<double>? vb = b.embeddingFor(embeddingModelId);
+    if (va != null && vb != null && va.length == vb.length && va.isNotEmpty) {
+      return (value: cosine(va, vb), vector: true);
+    }
+  }
+  return (
+    value: jaccard(_similarText(a), _similarText(b)),
+    vector: false,
+  );
+}
+
+/// 相似度用的正文口径：标题 + 正文 + 关键词（与检索的 lexical 字段大体同源）。
+String _similarText(MemoryRecord r) =>
+    '${r.title}\n${r.content}\n${r.keywords.join(' ')}';
+
+/// 一条相似命中（`in` 回包提示 / 相似簇成员共用）。
+class MemorySimilarHit {
+  const MemorySimilarHit({
+    required this.record,
+    required this.similarity,
+    required this.vector,
+  });
+
+  final MemoryRecord record;
+  final double similarity;
+
+  /// true = 余弦，false = Jaccard。
+  final bool vector;
+}
+
+/// 以 [reference] 为基准，从 [records] 里找最相似的 Top N（只读，不改库）。
+///
+/// 排除自身与非 active 条目；阈值按实际走的路径取（向量 / 词法）。
+List<MemorySimilarHit> similarMemories({
+  required MemoryRecord reference,
+  required List<MemoryRecord> records,
+  required String embeddingModelId,
+  required double vectorThreshold,
+  required double lexicalThreshold,
+  int topK = 3,
+}) {
+  final List<MemorySimilarHit> hits = <MemorySimilarHit>[];
+  for (final MemoryRecord r in records) {
+    if (r.id == reference.id || r.status != MemoryStatus.active) continue;
+    final ({double value, bool vector}) sim =
+        memorySimilarity(reference, r, embeddingModelId);
+    final double threshold = sim.vector ? vectorThreshold : lexicalThreshold;
+    if (sim.value < threshold) continue;
+    hits.add(MemorySimilarHit(
+      record: r,
+      similarity: sim.value,
+      vector: sim.vector,
+    ));
+  }
+  hits.sort((MemorySimilarHit a, MemorySimilarHit b) =>
+      b.similarity.compareTo(a.similarity));
+  return hits.take(topK).toList(growable: false);
+}
+
+/// 一个相似簇（`merge_show` 的输出单元）。
+class MemorySimilarGroup {
+  const MemorySimilarGroup({
+    required this.records,
+    required this.topSimilarity,
+    required this.vector,
+  });
+
+  final List<MemoryRecord> records;
+
+  /// 簇内最高的一对相似度。
+  final double topSimilarity;
+
+  /// 该最高相似度是否来自向量。
+  final bool vector;
+}
+
+/// 全量两两扫描，按相似度阈值聚成簇（并查集），只回 ≥2 条的簇。
+///
+/// [minSimilarity] 非空时覆盖两档默认阈值（人工整理时想放宽/收紧）。
+/// 纯函数：不调 embedding、不读写库；[embeddingModelId] 缺向量时自动回退词法。
+List<MemorySimilarGroup> groupSimilarMemories({
+  required List<MemoryRecord> records,
+  required String embeddingModelId,
+  required double vectorThreshold,
+  required double lexicalThreshold,
+  double? minSimilarity,
+}) {
+  final List<MemoryRecord> active = records
+      .where((MemoryRecord r) => r.status == MemoryStatus.active)
+      .toList(growable: false);
+  if (active.length < 2) return const <MemorySimilarGroup>[];
+
+  final List<int> parent = List<int>.generate(active.length, (int i) => i);
+  int find(int x) {
+    while (parent[x] != x) {
+      parent[x] = parent[parent[x]];
+      x = parent[x];
+    }
+    return x;
+  }
+
+  final List<({int i, int j, double sim, bool vector})> links =
+      <({int i, int j, double sim, bool vector})>[];
+  for (int i = 0; i < active.length; i++) {
+    for (int j = i + 1; j < active.length; j++) {
+      final ({double value, bool vector}) sim =
+          memorySimilarity(active[i], active[j], embeddingModelId);
+      final double threshold =
+          minSimilarity ?? (sim.vector ? vectorThreshold : lexicalThreshold);
+      if (sim.value < threshold) continue;
+      links.add((i: i, j: j, sim: sim.value, vector: sim.vector));
+      final int ri = find(i);
+      final int rj = find(j);
+      if (ri != rj) parent[rj] = ri;
+    }
+  }
+  if (links.isEmpty) return const <MemorySimilarGroup>[];
+
+  final Map<int, List<int>> members = <int, List<int>>{};
+  for (int i = 0; i < active.length; i++) {
+    members.putIfAbsent(find(i), () => <int>[]).add(i);
+  }
+  final Map<int, double> best = <int, double>{};
+  final Map<int, bool> bestVector = <int, bool>{};
+  for (final ({int i, int j, double sim, bool vector}) link in links) {
+    final int root = find(link.i);
+    if (link.sim > (best[root] ?? -1)) {
+      best[root] = link.sim;
+      bestVector[root] = link.vector;
+    }
+  }
+
+  final List<MemorySimilarGroup> groups = <MemorySimilarGroup>[];
+  for (final MapEntry<int, List<int>> entry in members.entries) {
+    if (entry.value.length < 2) continue;
+    groups.add(MemorySimilarGroup(
+      records: <MemoryRecord>[
+        for (final int i in entry.value) active[i],
+      ]..sort((MemoryRecord a, MemoryRecord b) =>
+          b.updatedAt.compareTo(a.updatedAt)),
+      topSimilarity: best[entry.key] ?? 0,
+      vector: bestVector[entry.key] ?? false,
+    ));
+  }
+  groups.sort((MemorySimilarGroup a, MemorySimilarGroup b) {
+    final int bySize = b.records.length.compareTo(a.records.length);
+    return bySize != 0
+        ? bySize
+        : b.topSimilarity.compareTo(a.topSimilarity);
+  });
+  return groups;
+}
+
