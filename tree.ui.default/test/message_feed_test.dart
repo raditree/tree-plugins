@@ -30,8 +30,8 @@ void main() {
       expect(feed.rows.length, 40);
       expect(feed.newestIndex, 199);
       expect(feed.oldestIndex, 160);
-      expect(feed.rows.first.message.id, 'm199');
-      expect(feed.rows.last.message.id, 'm160');
+      expect(feed.rows.first.message!.id, 'm199');
+      expect(feed.rows.last.message!.id, 'm160');
       expect(feed.total, 200);
       expect(feed.atTail, isTrue);
       expect(feed.hasOlder, isTrue);
@@ -66,7 +66,7 @@ void main() {
       final MessageFeed feed = feedOf(pageOf(0, 3), total: 3);
       feed.appendTail(msg('m3'));
       expect(feed.newestIndex, 3);
-      expect(feed.rows.first.message.id, 'm3');
+      expect(feed.rows.first.message!.id, 'm3');
       expect(feed.total, 4);
       expect(feed.atTail, isTrue);
       expect(feed.indexOfId('m3'), 0);
@@ -137,7 +137,7 @@ void main() {
       expect(feed.oldestIndex, 109);
       expect(identical(feed.rows.first, newestBefore), isTrue,
           reason: '已有行不能被重建：反向列表靠它零补偿');
-      expect(feed.rows.last.message.id, 'm109');
+      expect(feed.rows.last.message!.id, 'm109');
       expect(feed.hasOlder, isTrue);
     });
 

@@ -144,6 +144,39 @@ class HistoryPage {
   final int offset;
 }
 
+/// 一次**单元**分页的结果（见 [ApiService.getConversationUnits]）。
+///
+/// `units` 是最旧在前的原始 JSON（`kind == run` 的摘要项 / `kind == message`
+/// 的消息项）；`total` / `offset` / `has_more` 都以**单元**计。
+class ConversationUnitPage {
+  const ConversationUnitPage({
+    required this.units,
+    required this.total,
+    required this.offset,
+    required this.hasMore,
+  });
+
+  final List<Map<String, dynamic>> units;
+  final int total;
+  final int offset;
+  final bool hasMore;
+}
+
+/// 一次**折叠组组员**分页的结果（见 [ApiService.getRunMembers]）。
+class ConversationRunPage {
+  const ConversationRunPage({
+    required this.members,
+    required this.total,
+    required this.offset,
+    required this.hasMore,
+  });
+
+  final List<Map<String, dynamic>> members;
+  final int total;
+  final int offset;
+  final bool hasMore;
+}
+
 class ApiService {
   /// 核心进程基址（形如 `http://127.0.0.1:54321`）。
   ///
@@ -665,6 +698,101 @@ class ApiService {
       hasMore: data['has_more'] == true,
       total: (data['total'] as num?)?.toInt() ?? messages.length,
       offset: (data['offset'] as num?)?.toInt() ?? 0,
+    );
+  }
+
+  /// 拉**显示单元**分页（`GET /api/conversations/{agentId}/units`）。
+  ///
+  /// 单元 = 一条普通消息，或一段连续工具/思考折叠组（`kind == run` + 摘要）。
+  /// `total` / `offset` / `has_more` 以单元计；`before` 是上一页最旧单元的
+  /// `unit_id`（`run:a-b` / `msg:<id>`）。
+  ///
+  /// **端点不存在时返回 null**（404 / 405 / 501，或 200 但响应里没有 `units`）：
+  /// 调用方据此一次性回退 old raw 端点——老核心 / 测试假核心都走这条路，
+  /// 不需要落盘开关。其它失败（网络 / 5xx）照常抛出。
+  static Future<ConversationUnitPage?> getConversationUnits(
+    String agentId, {
+    String sessionId = 'session_default',
+    int limit = 0,
+    String before = '',
+    int? from,
+    String atId = '',
+    bool mainOnly = false,
+  }) async {
+    final Map<String, dynamic> data;
+    try {
+      data = await _getJson(
+        '/api/conversations/$agentId/units',
+        query: <String, String>{
+          'session_id': sessionId,
+          if (limit > 0) 'limit': '$limit',
+          if (before.isNotEmpty) 'before': before,
+          if (from != null) 'from': '$from',
+          if (atId.isNotEmpty) 'at': atId,
+          if (mainOnly) 'view': 'main',
+        },
+      );
+    } on ApiHttpException catch (e) {
+      if (e.statusCode == 404 || e.statusCode == 405 || e.statusCode == 501) {
+        return null;
+      }
+      rethrow;
+    }
+    final Object? raw = data['units'];
+    if (raw is! List<dynamic>) return null;
+    return ConversationUnitPage(
+      units: <Map<String, dynamic>>[
+        for (final dynamic e in raw)
+          if (e is Map<dynamic, dynamic>)
+            Map<String, dynamic>.from(e)
+          else
+            const <String, dynamic>{},
+      ]..removeWhere((Map<String, dynamic> e) => e.isEmpty),
+      total: (data['total'] as num?)?.toInt() ?? raw.length,
+      offset: (data['offset'] as num?)?.toInt() ?? 0,
+      hasMore: data['has_more'] == true,
+    );
+  }
+
+  /// 按 run 的 seq 区间拉**组员显示行**（`GET /api/conversations/{agentId}/runs/{runId}`）。
+  ///
+  /// [runId] 形如 `run:<fromSeq>-<toSeq>`（单元摘要里的 `unit_id`）；分页按
+  /// `offset` / `limit`，`has_more` 表示后面还有。端点不存在时返回 null。
+  static Future<ConversationRunPage?> getRunMembers(
+    String agentId,
+    String runId, {
+    String sessionId = 'session_default',
+    int offset = 0,
+    int limit = 0,
+    bool mainOnly = false,
+  }) async {
+    final Map<String, dynamic> data;
+    try {
+      data = await _getJson(
+        '/api/conversations/$agentId/runs/${Uri.encodeComponent(runId)}',
+        query: <String, String>{
+          'session_id': sessionId,
+          if (offset > 0) 'offset': '$offset',
+          if (limit > 0) 'limit': '$limit',
+          if (mainOnly) 'view': 'main',
+        },
+      );
+    } on ApiHttpException catch (e) {
+      if (e.statusCode == 404 || e.statusCode == 405 || e.statusCode == 501) {
+        return null;
+      }
+      rethrow;
+    }
+    final Object? raw = data['members'];
+    if (raw is! List<dynamic>) return null;
+    return ConversationRunPage(
+      members: <Map<String, dynamic>>[
+        for (final dynamic e in raw)
+          if (e is Map<dynamic, dynamic>) Map<String, dynamic>.from(e),
+      ],
+      total: (data['total'] as num?)?.toInt() ?? raw.length,
+      offset: (data['offset'] as num?)?.toInt() ?? 0,
+      hasMore: data['has_more'] == true,
     );
   }
 

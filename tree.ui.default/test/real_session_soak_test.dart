@@ -148,7 +148,7 @@ void main() {
     await probe.pump(note: 'before');
 
     final int startRows = feed.rows.length;
-    final String newestId = feed.rows.first.message.id;
+    final String newestId = feed.rows.first.message!.id;
 
     // ① 向更旧方向连续滚轮（模拟鼠标；反向列表里"向上滚"= pixels 增大）
     int wheels = 0;

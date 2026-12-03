@@ -196,15 +196,112 @@ const int kInitialDisplayRows = 200;
 /// 反向列表不会"从 0 顺序布局全表"，所以内存不是主风险。
 const int kMessageFeedMaxRows = 2000;
 
+/// 单元模式下窗口里最多保留多少个**单元**（一单元 = 一条消息或一个折叠组）。
+///
+/// 单元的粒度比显示行大（一个 run 单元可能含几十条工具行），所以上限比
+/// [kMessageFeedMaxRows] 小一个量级；与 [kMessageWindowRadius] 一起约束窗口。
+const int kMessageFeedMaxUnits = 400;
+
+/// 一个折叠组（run）的摘要：unit 端点的 `kind == run` 那一项。
+///
+/// 折叠态只需要计数与 seq 区间；组员显示行按 [runId] 由
+/// `GET /api/conversations/{agentId}/runs/{runId}` 按需拉（Task 4）。
+/// 组员缓存**挂在摘要上**（不建全局缓存）：窗口淘汰该单元时缓存一起走。
+class RunSummary {
+  RunSummary({
+    required this.runId,
+    required this.fromSeq,
+    required this.toSeq,
+    required this.toolCount,
+    required this.thinkingCount,
+    required this.messageCount,
+    required this.toolCountsByName,
+    required this.anchorId,
+  });
+
+  /// 单元 id（`run:<fromSeq>-<toSeq>`），与后端 `unit_id` 同源。
+  final String runId;
+
+  final int fromSeq;
+  final int toSeq;
+
+  /// 组内工具条数（不含思考）。
+  final int toolCount;
+
+  /// 组内思考段条数。
+  final int thinkingCount;
+
+  /// 组内显示行总数（工具 + 思考）。
+  final int messageCount;
+
+  /// 按工具原始名计数；渲染侧转成中文短名再合并。
+  final Map<String, int> toolCountsByName;
+
+  /// 控制条锚点（组首那条消息 id），展开/定位用。
+  final String anchorId;
+
+  /// 已拉回的组员显示行（**最旧在前**，与服务端 seq 升序一致）。
+  final List<ChatMessage> members = <ChatMessage>[];
+
+  /// 组员分页状态（Task 4：按需加载）。
+  bool membersLoaded = false;
+  bool membersHasMore = false;
+  bool membersLoading = false;
+  String membersError = '';
+  int membersTotal = 0;
+
+  factory RunSummary.fromJson(Map<String, dynamic> json) {
+    final Map<String, int> counts = <String, int>{};
+    final Object? raw = json['tool_counts_by_name'];
+    if (raw is Map<dynamic, dynamic>) {
+      for (final MapEntry<dynamic, dynamic> e in raw.entries) {
+        counts['${e.key}'] = (e.value as num?)?.toInt() ?? 0;
+      }
+    }
+    return RunSummary(
+      runId: json['unit_id'] as String? ?? json['run_id'] as String? ?? '',
+      fromSeq: (json['from_seq'] as num?)?.toInt() ?? 0,
+      toSeq: (json['to_seq'] as num?)?.toInt() ?? 0,
+      toolCount: (json['tool_count'] as num?)?.toInt() ?? 0,
+      thinkingCount: (json['thinking_count'] as num?)?.toInt() ?? 0,
+      messageCount: (json['message_count'] as num?)?.toInt() ?? 0,
+      toolCountsByName: counts,
+      anchorId: json['anchor_id'] as String? ?? '',
+    );
+  }
+}
+
 /// 反向窗口里的一行：消息 + 它在**整份历史**里的全局下标。
+///
+/// - raw 模式：一行 = 一条显示行（[message] 非空），[globalIndex] = 原始行下标；
+/// - unit 模式：[run] 非空的行是一个折叠组单元（[message] 为空），
+///   [globalIndex] = **单元**下标；普通消息单元仍然带 [message]。
 class FeedRow {
-  FeedRow({required this.message, required this.globalIndex});
+  FeedRow({
+    required this.message,
+    required this.globalIndex,
+    this.run,
+    this.unitId = '',
+    this.span = 1,
+  });
 
   /// 消息对象（原地可变的流式正文 / 工具状态都写在它上面）。
-  ChatMessage message;
+  ChatMessage? message;
 
-  /// 全局下标（0 = 最旧那条；越大越新）。
+  /// 全局下标（raw 模式 = 显示行下标；unit 模式 = 单元下标）。
   final int globalIndex;
+
+  /// 折叠组摘要（unit 模式下的 run 单元；其余为 null）。
+  final RunSummary? run;
+
+  /// unit 模式下这一行的单元 id（`msg:<id>` / `run:a-b`）。
+  final String unitId;
+
+  /// 这一行覆盖的原始显示行数（run = 组员数；消息 = 1）。
+  final int span;
+
+  /// 按 id 索引用的 id（run 单元取锚点 id）。
+  String get indexedId => message?.id ?? run?.anchorId ?? '';
 }
 
 /// 见文件头：最新在前的连续窗口 + 尾巴缓冲。
@@ -215,6 +312,20 @@ class MessageFeed {
   final Map<String, String> _pendingChunks = <String, String>{};
 
   int _serverTotal = 0;
+
+  /// 当前窗口是否由**单元**组成（主消息流走 `/units`；队友窗口/回退走 raw）。
+  bool _unitMode = false;
+
+  /// 是否单元模式（列表据此选择 `_visualRows` 投影）。
+  bool get unitMode => _unitMode;
+
+  /// 单元模式下窗口里最旧的单元 id（`before=` 游标；raw 模式为空）。
+  String get oldestUnitId =>
+      _unitMode && _rows.isNotEmpty ? _rows.last.unitId : '';
+
+  /// 单元模式下窗口里最新的单元 id（排障 / 断点用）。
+  String get newestUnitId =>
+      _unitMode && _rows.isNotEmpty ? _rows.first.unitId : '';
 
   /// 视口里第一条的**局部**下标（-1 = 还没量出来）。冻结判据用它。
   int _visibleFirstLocal = -1;
@@ -310,14 +421,17 @@ class MessageFeed {
 
   /// 已渲染 + 缓冲的全部消息（**最旧在前**，旧 `loadedList` 口径）。
   List<ChatMessage> get loadedList => <ChatMessage>[
-        for (int i = _rows.length - 1; i >= 0; i--) _rows[i].message,
-        for (int i = _buffered.length - 1; i >= 0; i--) _buffered[i].message,
+        for (int i = _rows.length - 1; i >= 0; i--)
+          if (_rows[i].message != null) _rows[i].message!,
+        for (int i = _buffered.length - 1; i >= 0; i--)
+          if (_buffered[i].message != null) _buffered[i].message!,
       ];
 
   /// 插到最新端（局部下标 0）并登记 id。
   void _insertNewest(FeedRow row) {
     _rows.insert(0, row);
-    if (row.message.id.isNotEmpty) _byId[row.message.id] = row;
+    final String? id = row.message?.id;
+    if (id != null && id.isNotEmpty) _byId[id] = row;
   }
 
   /// 窗口最新端之后的下一个全局下标（缓冲按它顺延）。
@@ -367,6 +481,7 @@ class MessageFeed {
     // 新窗口的视口还没量过：先认为它在原点，列表下一帧就会报真值。
     _viewportAtOrigin = true;
     exhausted = false;
+    _unitMode = false;
     resetStamp++;
   }
 
@@ -414,11 +529,54 @@ class MessageFeed {
         : (messages.isEmpty || offset <= 0);
   }
 
-  /// 末尾追加一条新消息（实时帧）。
+  /// **单元模式**的末尾页：窗口换成这一页单元（首屏 / 回到底部 / 重载末尾共用）。
+  ///
+  /// [units] 按**最旧在前**排列（与服务端页序一致），每行的 [FeedRow.globalIndex]
+  /// 必须是 `offset + 页内下标`（单元下标）。`total` / `offset` / `has_more` 都以
+  /// 单元计；跨页的 run 由服务端整段摘要，客户端不再重算边界。
+  void resetTailUnits({
+    required int offset,
+    required int total,
+    required List<FeedRow> units,
+    bool? hasMore,
+  }) {
+    clear();
+    _unitMode = true;
+    _serverTotal = total;
+    for (final FeedRow row in units) {
+      _insertNewest(row);
+    }
+    exhausted = hasMore != null
+        ? !hasMore
+        : (units.isEmpty || offset <= 0);
+    jumpStamp++;
+  }
+
+  /// 定位重锚（单元模式）：窗口换成含目标的那一页（不贴底）。
+  void resetAroundUnits({
+    required int offset,
+    required int total,
+    required List<FeedRow> units,
+    bool? hasMore,
+  }) {
+    clear();
+    _unitMode = true;
+    _serverTotal = total;
+    for (final FeedRow row in units) {
+      _insertNewest(row);
+    }
+    exhausted = hasMore != null
+        ? !hasMore
+        : (units.isEmpty || offset <= 0);
+  }
   ///
   /// 跟随：直接插到最前；阅读：进缓冲（否则会把用户正在读的那一段顶走）。
   void appendTail(ChatMessage message) {
-    final FeedRow row = FeedRow(message: message, globalIndex: _nextGlobal);
+    final FeedRow row = FeedRow(
+      message: message,
+      globalIndex: _nextGlobal,
+      unitId: 'msg:${message.id}',
+    );
     if (!following) {
       _buffered.insert(0, row);
       if (message.id.isNotEmpty) _byId[message.id] = row;
@@ -451,9 +609,40 @@ class MessageFeed {
       final FeedRow row = FeedRow(
         message: messages[i],
         globalIndex: offset + i,
+        unitId: 'msg:${messages[i].id}',
       );
       _rows.add(row);
-      if (row.message.id.isNotEmpty) _byId[row.message.id] = row;
+      if (row.message!.id.isNotEmpty) _byId[row.message!.id] = row;
+    }
+    clearGap();
+    if (oldestIndex <= 0) {
+      exhausted = true;
+    } else if (hasMore != null) {
+      exhausted = !hasMore;
+    }
+    return true;
+  }
+
+  /// **单元模式**的向上补页：连续性与 raw 同口径（单元下标接得上才收）。
+  ///
+  /// [units] 按**最旧在前**，`globalIndex` = `offset + 页内下标`。
+  bool appendOlderUnits({
+    required int offset,
+    required int total,
+    required List<FeedRow> units,
+    bool? hasMore,
+  }) {
+    _serverTotal = math.max(_serverTotal, total);
+    if (units.isEmpty) {
+      exhausted = true;
+      return true;
+    }
+    if (_rows.isEmpty) return false;
+    if (offset + units.length != oldestIndex) return false;
+    for (int i = units.length - 1; i >= 0; i--) {
+      _rows.add(units[i]);
+      final String? id = units[i].message?.id;
+      if (id != null && id.isNotEmpty) _byId[id] = units[i];
     }
     clearGap();
     if (oldestIndex <= 0) {
@@ -471,7 +660,8 @@ class MessageFeed {
     required int total,
     required List<ChatMessage> messages,
   }) {
-    _serverTotal = math.max(_serverTotal, total);
+    // unit 模式的 `total` 是单元数，raw 的 `total` 是显示行数：两套分母不能相加。
+    if (!_unitMode) _serverTotal = math.max(_serverTotal, total);
     for (final ChatMessage message in messages) {
       final FeedRow? row = _byId[message.id];
       if (row == null) continue;
@@ -486,18 +676,18 @@ class MessageFeed {
   /// 增量记到 [_pendingChunks]，等那一段进入视口或回到尾部时再合并。
   bool appendChunk(String id, String chunk) {
     final FeedRow? row = _byId[id];
-    if (row == null) return false;
+    if (row == null || row.message == null) return false;
     final int local = _rows.indexOf(row);
     if (local < 0) {
       // 尾巴缓冲里的新消息：直接写对象（没有渲染，不会位移）
-      row.message.appendContent(chunk);
+      row.message!.appendContent(chunk);
       return true;
     }
     if (!following && _visibleFirstLocal >= 0 && local < _visibleFirstLocal) {
       _pendingChunks[id] = (_pendingChunks[id] ?? '') + chunk;
       return true;
     }
-    row.message.appendContent(chunk);
+    row.message!.appendContent(chunk);
     return true;
   }
 
@@ -515,10 +705,11 @@ class MessageFeed {
   void _applyPendingFrom(int firstLocal) {
     if (_pendingChunks.isEmpty) return;
     for (int i = firstLocal; i < _rows.length; i++) {
-      final String id = _rows[i].message.id;
+      final String id = _rows[i].message?.id ?? '';
+      if (id.isEmpty) continue;
       final String? pending = _pendingChunks.remove(id);
       if (pending != null && pending.isNotEmpty) {
-        _rows[i].message.appendContent(pending);
+        _rows[i].message!.appendContent(pending);
       }
     }
   }
@@ -546,15 +737,18 @@ class MessageFeed {
     int removed = 0;
     while (_rows.length > keep) {
       final FeedRow row = _rows.removeLast();
-      if (idOf(row) != null) _byId.remove(row.message.id);
+      final String? id = idOf(row);
+      if (id != null) _byId.remove(id);
       removed++;
     }
     return removed;
   }
 
-  /// 行是否有 id（空 id 的消息不进索引）。
-  static String? idOf(FeedRow row) =>
-      row.message.id.isEmpty ? null : row.message.id;
+  /// 行是否有 id（空 id 的消息与 run 单元不进索引）。
+  static String? idOf(FeedRow row) {
+    final String id = row.message?.id ?? '';
+    return id.isEmpty ? null : id;
+  }
 
   @override
   String toString() =>

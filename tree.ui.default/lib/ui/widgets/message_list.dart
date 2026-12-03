@@ -92,6 +92,13 @@ class MessageList extends StatelessWidget {
   /// 定位触发号：外部递增触发滚动定位（与 [scrollToMessageId] 配合）
   final int scrollToRevision;
 
+  /// 定位目标落在某个折叠组**内部**时要展开的组（unit 模式）。
+  ///
+  /// 面板用 `at=` 把含目标的那一页拉回来后，会把"目标所在 run"在这里告诉列表：
+  /// 列表发现目标 id 不在投影里就先展开该组（组员已由面板拉好），再继续定位。
+  /// 为空 = 目标本身就在投影里（普通消息），或不需要展开。
+  final String? revealRunId;
+
   /// 更旧的一端进入视口（末尾哨兵被构建）时请求面板补页。
   final VoidCallback? onNeedOlder;
 
@@ -106,6 +113,9 @@ class MessageList extends StatelessWidget {
 
   /// 展开中的折叠组的**全局槽位区间**（每项 `[组首, 组尾+1)`）。
   final ValueChanged<List<MessageRange>>? onExpandedRunsChanged;
+
+  /// 展开一个 **unit 模式**的折叠组时按需拉组员（raw 模式不使用）。
+  final Future<void> Function(RunSummary run)? onLoadRun;
 
   /// 「回到底部」：窗口不在尾部时请面板重载末尾一段（null = 只能原地跳）。
   final VoidCallback? onReloadTail;
@@ -132,11 +142,13 @@ class MessageList extends StatelessWidget {
     this.onAskAnswer,
     this.scrollToMessageId,
     this.scrollToRevision = 0,
+    this.revealRunId,
     this.onNeedOlder,
     this.loadingOlder = false,
     this.onSeekOutsideWindow,
     this.onWindowChanged,
     this.onExpandedRunsChanged,
+    this.onLoadRun,
     this.onReloadTail,
     this.trailingCards = const <Widget>[],
     this.loading = false,
@@ -153,11 +165,13 @@ class MessageList extends StatelessWidget {
       onAskAnswer: onAskAnswer,
       scrollToMessageId: scrollToMessageId,
       scrollToRevision: scrollToRevision,
+      revealRunId: revealRunId,
       onNeedOlder: onNeedOlder,
       loadingOlder: loadingOlder,
       onSeekOutsideWindow: onSeekOutsideWindow,
       onWindowChanged: onWindowChanged,
       onExpandedRunsChanged: onExpandedRunsChanged,
+      onLoadRun: onLoadRun,
       onReloadTail: onReloadTail,
       trailingCards: trailingCards,
       loading: loading,
@@ -175,11 +189,13 @@ class _MessageListView extends StatefulWidget {
   final void Function(String messageId, List<String> answers)? onAskAnswer;
   final String? scrollToMessageId;
   final int scrollToRevision;
+  final String? revealRunId;
   final VoidCallback? onNeedOlder;
   final bool loadingOlder;
   final void Function(int globalIndex)? onSeekOutsideWindow;
   final void Function(int first, int last, int rendered)? onWindowChanged;
   final ValueChanged<List<MessageRange>>? onExpandedRunsChanged;
+  final Future<void> Function(RunSummary run)? onLoadRun;
   final VoidCallback? onReloadTail;
   final List<Widget> trailingCards;
   final bool loading;
@@ -193,11 +209,13 @@ class _MessageListView extends StatefulWidget {
     this.onAskAnswer,
     this.scrollToMessageId,
     this.scrollToRevision = 0,
+    this.revealRunId,
     this.onNeedOlder,
     this.loadingOlder = false,
     this.onSeekOutsideWindow,
     this.onWindowChanged,
     this.onExpandedRunsChanged,
+    this.onLoadRun,
     this.onReloadTail,
     this.trailingCards = const <Widget>[],
     this.loading = false,
@@ -214,6 +232,9 @@ const int kMaxExpandedRuns = 2;
 
 /// agent 工作期间，底部**这么多张**工具/思考卡片豁免折叠。
 const int kWorkingTailExempt = 5;
+
+/// unit 模式里"加载中 / 重试 / 加载更多"那一行的高度。
+const double _visualStatusHeight = 32;
 
 /// 向上预取的像素门槛：视口**更旧侧**还剩不到这么多屏就请求下一页（S6 / D3-A）。
 ///
@@ -422,9 +443,34 @@ class _MessageListViewState extends State<_MessageListView>
 
   MessageFeed get _feed => widget.feed;
 
+  bool get _unitMode => _feed.unitMode;
+
   int get _cardCount => widget.trailingCards.length;
 
-  int get _itemCount => _cardCount + _feed.rows.length + 1;
+  /// unit 模式下展开的折叠组（键 = run 单元 id / 本地组合的组首消息 id）。
+  final Set<String> _expandedRunIds = <String>{};
+
+  /// unit 模式的**视觉行**投影缓存（折叠组只占 1 行；展开时插入组员行）。
+  List<_VisualRow>? _visualCache;
+  int _visualEpoch = 0;
+  int _visualCacheEpoch = -1;
+
+  void _invalidateVisualRows() {
+    _visualEpoch++;
+    _runCache.clear();
+  }
+
+  List<_VisualRow> get _visualRows {
+    final List<_VisualRow>? cached = _visualCache;
+    if (cached != null && _visualCacheEpoch == _visualEpoch) return cached;
+    final List<_VisualRow> rows = _buildVisualRows();
+    _visualCache = rows;
+    _visualCacheEpoch = _visualEpoch;
+    return rows;
+  }
+
+  int get _itemCount =>
+      _cardCount + (_unitMode ? _visualRows.length : _feed.rows.length) + 1;
 
   @override
   void initState() {
@@ -440,8 +486,15 @@ class _MessageListViewState extends State<_MessageListView>
       _expandedAnchorIds
         ..clear()
         ..addAll(expanded.where((String id) => id.isNotEmpty));
+      _expandedRunIds
+        ..clear()
+        ..addAll(expanded.where((String id) => id.isNotEmpty));
     }
-    ExpandedRunsViewState.take = () => List<String>.of(_expandedAnchorIds);
+    ExpandedRunsViewState.take = () => <String>[
+          ..._expandedAnchorIds,
+          for (final String id in _expandedRunIds)
+            if (!_expandedAnchorIds.contains(id)) id,
+        ];
     // 展开态是**行高**的输入：一变就把高度账作废（见 `_onExpandStoreChanged`）
     RowExpandStore.instance.addListener(_onExpandStoreChanged);
     _rebuildWorkingTailExempt();
@@ -455,7 +508,7 @@ class _MessageListViewState extends State<_MessageListView>
     _lastJumpStamp = _feed.jumpStamp;
     if (oldWidget.working != widget.working ||
         oldWidget.revision != widget.revision) {
-      _runCache.clear();
+      _invalidateVisualRows();
       _rebuildWorkingTailExempt();
       _publishExpandedRuns();
     }
@@ -552,6 +605,37 @@ class _MessageListViewState extends State<_MessageListView>
     _builtFirst = -1;
     _builtLast = -1;
     if (firstLocal < 0 || lastLocal < firstLocal) return;
+    final int dir = pos != null && pos.userScrollDirection == ScrollDirection.reverse
+        ? 1
+        : (pos != null && pos.userScrollDirection == ScrollDirection.forward
+            ? -1
+            : 0);
+    if (_unitMode) {
+      final List<_VisualRow> rows = _visualRows;
+      if (rows.isEmpty) return;
+      final int newestVisual = firstLocal.clamp(0, rows.length - 1);
+      final int oldestVisual = lastLocal.clamp(0, rows.length - 1);
+      _feed.setVisibleFirstLocal(_feedLocalOfVisual(newestVisual));
+      final MessageRange? vis = _visibleFeedLocalRange(newestVisual, oldestVisual);
+      if (vis != null) _lastVisibleRange = vis;
+      final int first = rows[oldestVisual].globalIndex;
+      final int last = rows[newestVisual].globalIndex;
+      final int total = math.max(_feed.total, last + 1);
+      final MessageWindowCoordinate next = MessageWindowCoordinate(
+        first: first,
+        last: last,
+        total: total,
+        scrollDirection: dir,
+        rendered: visible?.rendered,
+      );
+      if (next != _coordinate.value) {
+        _coordinate.value = next;
+        widget.onWindowChanged?.call(first, last, visible?.rendered ?? 0);
+      }
+      _considerPrefetchOlderUnit(oldestVisual, pos?.viewportDimension ?? 0);
+      _pumpSeekCorrection();
+      return;
+    }
     _feed.setVisibleFirstLocal(firstLocal);
     // 记一份可见区间（局部下标）：豁免降级只动视口**上方**的行
     _lastVisibleRange = MessageRange(firstLocal, lastLocal + 1);
@@ -564,11 +648,6 @@ class _MessageListViewState extends State<_MessageListView>
     final int first = oldestGlobal;
     final int last = newestGlobal;
     final int total = math.max(_feed.total, last + 1);
-    final int dir = pos != null && pos.userScrollDirection == ScrollDirection.reverse
-        ? 1
-        : (pos != null && pos.userScrollDirection == ScrollDirection.forward
-            ? -1
-            : 0);
     final MessageWindowCoordinate next = MessageWindowCoordinate(
       first: first,
       last: last,
@@ -586,6 +665,35 @@ class _MessageListViewState extends State<_MessageListView>
       pos?.viewportDimension ?? 0,
     );
     _pumpSeekCorrection();
+  }
+
+  /// unit 模式：视觉下标 → 对应的 feed 局部下标（组员/控制条映射到其单元行）。
+  int _feedLocalOfVisual(int visual) {
+    final List<_VisualRow> rows = _visualRows;
+    if (rows.isEmpty) return -1;
+    final int v = visual.clamp(0, rows.length - 1);
+    final int local = rows[v].local;
+    if (local >= 0 && local < _feed.rows.length) return local;
+    // 组员行：用控制条所在单元的下标（滚轮冻结以单元为粒度足够）
+    for (int i = v; i >= 0; i--) {
+      if (rows[i].local >= 0) return rows[i].local;
+    }
+    return 0;
+  }
+
+  /// unit 模式：可见视觉区间 → feed 局部区间（豁免降级用；没有消息行时为 null）。
+  MessageRange? _visibleFeedLocalRange(int newestVisual, int oldestVisual) {
+    final List<_VisualRow> rows = _visualRows;
+    int first = -1;
+    int last = -1;
+    for (int i = oldestVisual; i >= newestVisual && i >= 0; i--) {
+      final int local = rows[i].local;
+      if (local < 0) continue;
+      if (first < 0 || local > first) first = local;
+      if (last < 0 || local < last) last = local;
+    }
+    if (first < 0 || last < 0) return null;
+    return MessageRange(last, first + 1);
   }
 
   /// 真正**显示在视口里**的行（局部下标）：不含缓存区、不含零高度行。
@@ -614,15 +722,19 @@ class _MessageListViewState extends State<_MessageListView>
       item = target.childAfter(item);
     }
     if (first == null || last == null) return null;
-    if (_feed.rows.isEmpty) return null;
+    if (_modelRowCount == 0) return null;
     return (
       range: MessageRange(
-        (first - _cardCount).clamp(0, _feed.rows.length - 1),
-        ((last - _cardCount) + 1).clamp(1, _feed.rows.length),
+        (first - _cardCount).clamp(0, _modelRowCount - 1),
+        ((last - _cardCount) + 1).clamp(1, _modelRowCount),
       ),
       rendered: rendered,
     );
   }
+
+  /// 当前子项模型的条数（raw = 显示行；unit = 视觉行）。
+  int get _modelRowCount =>
+      _unitMode ? _visualRows.length : _feed.rows.length;
 
   /// SliverList 实际持有的子项区间（兜底口径）。
   MessageRange? _builtLocalRangeFromRenderTree() {
@@ -645,10 +757,10 @@ class _MessageListViewState extends State<_MessageListView>
       item = target.childAfter(item);
     }
     if (first == null || last == null) return null;
-    if (_feed.rows.isEmpty) return null;
+    if (_modelRowCount == 0) return null;
     return MessageRange(
-      (first - _cardCount).clamp(0, _feed.rows.length - 1),
-      ((last - _cardCount) + 1).clamp(1, _feed.rows.length),
+      (first - _cardCount).clamp(0, _modelRowCount - 1),
+      ((last - _cardCount) + 1).clamp(1, _modelRowCount),
     );
   }
 
@@ -731,6 +843,7 @@ class _MessageListViewState extends State<_MessageListView>
   /// 组员零高度），两处改动要同步。
   double _predictOlderRemainder(int lastVisibleLocal, double width, double cap) {
     if (width <= 0 || cap <= 0) return 0;
+    if (_unitMode) return _predictOlderRemainderVisual(lastVisibleLocal, width, cap);
     final MdStyles styles = MdStyles.of(
       context,
       fontSize: 14,
@@ -748,7 +861,8 @@ class _MessageListViewState extends State<_MessageListView>
         }
         if (_isExpandedRun(head, i)) {
           for (int j = i; j > lastVisibleLocal; j--) {
-            final ChatMessage m = _feed.rows[j].message;
+            final ChatMessage? m = _feed.rows[j].message;
+            if (m == null) continue;
             sum += _predictedRowHeight(j, width, styles) +
                 RowMetrics.gapOf(RowMetrics.kindOf(m));
             if (sum >= cap) break;
@@ -759,12 +873,66 @@ class _MessageListViewState extends State<_MessageListView>
         i = head - 1;
         continue;
       }
-      final ChatMessage m = _feed.rows[i].message;
+      final ChatMessage? m = _feed.rows[i].message;
+      if (m == null) {
+        i--;
+        continue;
+      }
       sum += _predictedRowHeight(i, width, styles) +
           RowMetrics.gapOf(RowMetrics.kindOf(m));
       i--;
     }
     return sum;
+  }
+
+  /// unit 模式的更旧侧余量：从最旧视觉行反向累加。
+  double _predictOlderRemainderVisual(
+    int lastVisibleVisual,
+    double width,
+    double cap,
+  ) {
+    final MdStyles styles = MdStyles.of(
+      context,
+      fontSize: 14,
+      height: 1.55,
+      weight: FontWeight.w500,
+    );
+    final List<_VisualRow> rows = _visualRows;
+    double sum = 0;
+    int i = rows.length - 1;
+    while (i > lastVisibleVisual && i >= 0 && sum < cap) {
+      final _VisualRow v = rows[i];
+      final ChatMessage? m = v.message;
+      if (m == null) {
+        sum += v.isControl
+            ? RowMetrics.timelineRowHeight() +
+                RowMetrics.gapOf(RowKind.collapseRun)
+            : _visualStatusHeight;
+      } else {
+        sum += _predictedHeightOf(m, width, styles) +
+            RowMetrics.gapOf(RowMetrics.kindOf(m));
+      }
+      i--;
+    }
+    return sum;
+  }
+
+  /// unit 模式的预取判据：与 raw 同源，只是换视觉下标。
+  void _considerPrefetchOlderUnit(int oldestVisual, double viewport) {
+    final VoidCallback? request = widget.onNeedOlder;
+    if (request == null) return;
+    if (!_feed.hasOlder || widget.loadingOlder || _feed.hasGap) return;
+    if (viewport <= 0) return;
+    final RenderSliverList? list = _sliverListFromRenderTree();
+    if (list == null || !list.attached) return;
+    final double cap = viewport * kOlderPrefetchScreens;
+    final double remaining = _predictOlderRemainderVisual(
+      oldestVisual,
+      list.constraints.crossAxisExtent,
+      cap,
+    );
+    if (remaining >= cap) return;
+    request();
   }
 
   /// 帧后判一次"该不该预取更旧的一页"（像素口径，S6 / D3-A）。
@@ -794,6 +962,7 @@ class _MessageListViewState extends State<_MessageListView>
   /// 于是全部走实测 ⇒ 补白是精确的。
   double _predictContentHeight(double width) {
     if (width <= 0) return 0;
+    if (_unitMode) return _predictVisualContentHeight(width);
     final MdStyles styles = MdStyles.of(
       context,
       fontSize: 14,
@@ -815,8 +984,11 @@ class _MessageListViewState extends State<_MessageListView>
         }
         if (_isExpandedRun(head, tail)) {
           for (int i = head; i <= tail; i++) {
+            final ChatMessage? m = _feed.rows[i].message;
             sum += _predictedRowHeight(i, width, styles) +
-                RowMetrics.gapOf(RowMetrics.kindOf(_feed.rows[i].message));
+                (m == null
+                    ? RowMetrics.gapOf(RowKind.collapseRun)
+                    : RowMetrics.gapOf(RowMetrics.kindOf(m)));
           }
         }
         // 控制条挂在组尾（与 `_buildItem` 一致）：收起 / 展开都占一行
@@ -825,7 +997,11 @@ class _MessageListViewState extends State<_MessageListView>
         local = tail + 1;
         continue;
       }
-      final ChatMessage message = _feed.rows[local].message;
+      final ChatMessage? message = _feed.rows[local].message;
+      if (message == null) {
+        local++;
+        continue;
+      }
       sum += _predictedRowHeight(local, width, styles) +
           RowMetrics.gapOf(RowMetrics.kindOf(message));
       // 用户消息底部那条"身份条"（整轮回复的起始标记）也算进内容高——
@@ -840,6 +1016,46 @@ class _MessageListViewState extends State<_MessageListView>
     return sum;
   }
 
+  /// unit 模式的内容高：直接按视觉行累加（折叠组/展开组员都是一行）。
+  double _predictVisualContentHeight(double width) {
+    final MdStyles styles = MdStyles.of(
+      context,
+      fontSize: 14,
+      height: 1.55,
+      weight: FontWeight.w500,
+    );
+    final List<_VisualRow> rows = _visualRows;
+    double sum = 0;
+    for (int i = 0; i < rows.length; i++) {
+      final _VisualRow v = rows[i];
+      final ChatMessage? message = v.message;
+      if (message == null) {
+        sum += v.isControl
+            ? RowMetrics.timelineRowHeight() +
+                RowMetrics.gapOf(RowKind.collapseRun)
+            : _visualStatusHeight;
+        continue;
+      }
+      sum += _predictedHeightOf(message, width, styles) +
+          RowMetrics.gapOf(RowMetrics.kindOf(message));
+      if (message.isUser && _measuredHeights[message.id] == null) {
+        final ChatMessage? next = _nextVisualMessage(i);
+        if (next != null && !next.isUser) sum += RowStyle.turnHeaderHeight;
+      }
+    }
+    return sum;
+  }
+
+  /// 视觉行里更旧方向（下标更大）最近的一条消息（身份条判定用）。
+  ChatMessage? _nextVisualMessage(int visual) {
+    final List<_VisualRow> rows = _visualRows;
+    for (int i = visual + 1; i < rows.length; i++) {
+      final ChatMessage? m = rows[i].message;
+      if (m != null) return m;
+    }
+    return null;
+  }
+
   /// 一行的预测高度（不含行间留白）：实测优先，其次标尺（带缓存）。
   ///
   /// **缓存键必须把"影响行高的一切"都算进去**（S7 / 用户 2026-11-28「滚到某处就
@@ -847,7 +1063,19 @@ class _MessageListViewState extends State<_MessageListView>
   /// 少一个键就会在**未构建行**（只能靠账本估）上返回陈旧的小值 ⇒ 整窗高度被低估
   /// ⇒ `maxScrollExtent` 偏小 ⇒ 滚到那一带就上不去（且位置固定、跨包不变）。
   double _predictedRowHeight(int local, double width, MdStyles styles) {
-    final ChatMessage message = _feed.rows[local].message;
+    final ChatMessage? message = _feed.at(local);
+    if (message == null) {
+      return RowMetrics.timelineRowHeight() + RowMetrics.gapOf(RowKind.collapseRun);
+    }
+    return _predictedHeightOf(message, width, styles);
+  }
+
+  /// 一条消息的预测高度（不含行间留白）：实测优先，其次标尺（带缓存）。
+  double _predictedHeightOf(
+    ChatMessage message,
+    double width,
+    MdStyles styles,
+  ) {
     final double? measured = _measuredHeights[message.id];
     if (measured != null && measured > 0.5) {
       return measured - RowMetrics.gapOf(RowMetrics.kindOf(message));
@@ -897,6 +1125,7 @@ class _MessageListViewState extends State<_MessageListView>
 
   /// 帧后量已构建行的高度（供落点估算）。
   bool _measureBuiltHeights() {
+    if (_unitMode) return _measureBuiltVisualHeights();
     final RenderSliverList? list = _sliverListFromRenderTree();
     if (list == null || !list.attached) return false;
     bool changed = false;
@@ -915,6 +1144,41 @@ class _MessageListViewState extends State<_MessageListView>
               changed = true;
             }
             _measuredHeights[message.id] = item.size.height;
+          }
+        }
+      }
+      item = list.childAfter(item);
+    }
+    return changed;
+  }
+
+  /// unit 模式：按**视觉行**记高度（控制条用 run id 作键）。
+  bool _measureBuiltVisualHeights() {
+    final RenderSliverList? list = _sliverListFromRenderTree();
+    if (list == null || !list.attached) return false;
+    final List<_VisualRow> rows = _visualRows;
+    bool changed = false;
+    RenderBox? item = list.firstChild;
+    while (item != null) {
+      final double? at = list.childScrollOffset(item);
+      final ParentData? data = item.parentData;
+      if (at != null && data is SliverMultiBoxAdaptorParentData) {
+        final int? index = data.index;
+        if (index != null) {
+          final int visual = index - _cardCount;
+          if (visual >= 0 && visual < rows.length) {
+            final _VisualRow v = rows[visual];
+            final String key = v.message?.id ??
+                (v.isControl
+                    ? 'run:${v.run?.runId ?? ''}'
+                    : 'status:${v.run?.runId ?? ''}');
+            if (key.isNotEmpty) {
+              final double? old = _measuredHeights[key];
+              if (old == null || (old - item.size.height).abs() > 0.5) {
+                changed = true;
+              }
+              _measuredHeights[key] = item.size.height;
+            }
           }
         }
       }
@@ -948,6 +1212,36 @@ class _MessageListViewState extends State<_MessageListView>
     double sum = 0;
     for (int i = 0; i <= local && i < _feed.rows.length; i++) {
       sum += _heightOfLocal(i, avg);
+    }
+    return math.max(0, sum - viewport);
+  }
+
+  /// unit 模式：一个视觉行的高度（实测优先，其次标尺/均值）。
+  double _heightOfVisual(int visual, double average) {
+    final List<_VisualRow> rows = _visualRows;
+    if (visual < 0 || visual >= rows.length) return average;
+    final _VisualRow v = rows[visual];
+    final String key = v.message?.id ??
+        (v.isControl
+            ? 'run:${v.run?.runId ?? ''}'
+            : 'status:${v.run?.runId ?? ''}');
+    final double? measured = key.isEmpty ? null : _measuredHeights[key];
+    if (measured != null && measured > 0) return measured;
+    if (v.isControl) {
+      return RowMetrics.timelineRowHeight() +
+          RowMetrics.gapOf(RowKind.collapseRun);
+    }
+    if (v.message == null) return _visualStatusHeight;
+    return average;
+  }
+
+  /// 让某个**视觉下标**顶边对齐视口顶所需的像素。
+  double _pixelsForVisualTop(int visual, double viewport) {
+    final double avg = _averageHeight();
+    final List<_VisualRow> rows = _visualRows;
+    double sum = 0;
+    for (int i = 0; i <= visual && i < rows.length; i++) {
+      sum += _heightOfVisual(i, avg);
     }
     return math.max(0, sum - viewport);
   }
@@ -1020,7 +1314,8 @@ class _MessageListViewState extends State<_MessageListView>
   /// 这条行能不能进折叠组：可折叠 **且** 没被"工作期底部豁免"点名。
   bool _groupableAt(int local) {
     if (!_groupableRaw(local)) return false;
-    final ChatMessage m = _feed.rows[local].message;
+    final ChatMessage? m = _feed.rows[local].message;
+    if (m == null) return false;
     return !_workingTailExemptIds.contains(m.id);
   }
 
@@ -1046,7 +1341,7 @@ class _MessageListViewState extends State<_MessageListView>
     for (int i = 0; i < _feed.rows.length && need > 0; i++) {
       if (_hidden(i)) continue;
       if (!_groupableRaw(i)) continue;
-      final String id = _feed.rows[i].message.id;
+      final String id = _feed.rows[i].message?.id ?? '';
       if (id.isEmpty) continue;
       if (want.add(id)) need--;
     }
@@ -1069,7 +1364,8 @@ class _MessageListViewState extends State<_MessageListView>
       for (final int local in order.reversed) {
         if (want.length <= cap) break;
         if (local < 0 || local >= _feed.rows.length) continue;
-        want.remove(_feed.rows[local].message.id);
+        final String id = _feed.rows[local].message?.id ?? '';
+        if (id.isNotEmpty) want.remove(id);
       }
     }
     _workingTailExemptIds
@@ -1101,7 +1397,8 @@ class _MessageListViewState extends State<_MessageListView>
     for (int i = head; i <= tail; i++) {
       // 隐藏行对组**透明**：不计数（展开时也看不见它们）
       if (_hidden(i)) continue;
-      final ChatMessage m = _feed.rows[i].message;
+      final ChatMessage? m = _feed.rows[i].message;
+      if (m == null) continue;
       if (m.kind == 'thinking') {
         thinkingCount++;
         continue;
@@ -1113,12 +1410,141 @@ class _MessageListViewState extends State<_MessageListView>
     return _RunInfo(
       head: head,
       tail: tail,
-      runId: _feed.rows[head].message.id,
+      runId: _feed.rows[head].message?.id ?? '',
       collapsed: !_isExpandedRun(head, tail),
       toolCount: toolCount,
       thinkingCount: thinkingCount,
       toolCountsByLabel: toolCountsByLabel,
     );
+  }
+
+  /// unit 模式的视觉投影：**视觉下标 0 = 最新**，折叠组只占 1 行。
+  ///
+  /// 展开的 run：组员按「最新 → 最旧」排在控制条**前面**（反向列表里 = 屏幕下方），
+  /// 于是控制条钉在组的最上面、组员向下摊开（与 raw 模式同一视觉效果）。
+  List<_VisualRow> _buildVisualRows() {
+    if (!_unitMode) return const <_VisualRow>[];
+    final List<_VisualRow> out = <_VisualRow>[];
+    final List<FeedRow> rows = _feed.rows;
+    for (int i = 0; i < rows.length; i++) {
+      final FeedRow row = rows[i];
+      final RunSummary? run = row.run;
+      if (run != null) {
+        final bool expanded = _expandedRunIds.contains(run.runId);
+        if (expanded) {
+          // members 最旧在前；视觉列表最新在前 ⇒ 反向插入控制条之前
+          for (int m = run.members.length - 1; m >= 0; m--) {
+            out.add(_VisualRow.member(
+              message: run.members[m],
+              run: run,
+              globalIndex: row.globalIndex,
+            ));
+          }
+          if (run.membersLoading) {
+            out.add(_VisualRow.status(
+              run: run,
+              globalIndex: row.globalIndex,
+              status: _VisualStatus.loading,
+            ));
+          } else if (run.membersError.isNotEmpty) {
+            out.add(_VisualRow.status(
+              run: run,
+              globalIndex: row.globalIndex,
+              status: _VisualStatus.error,
+            ));
+          } else if (run.membersHasMore) {
+            out.add(_VisualRow.status(
+              run: run,
+              globalIndex: row.globalIndex,
+              status: _VisualStatus.more,
+            ));
+          }
+        }
+        out.add(_VisualRow.control(
+          run: run,
+          globalIndex: row.globalIndex,
+          expanded: expanded,
+          local: i,
+        ));
+        continue;
+      }
+      final ChatMessage? message = row.message;
+      if (message == null) continue;
+      if (_hidden(i)) continue;
+      // **实时尾部本地折叠**：服务端已把历史合成 run 单元，但实时到达的连续
+      // 工具/思考行仍是一条条 message 单元（要等下一次历史重拉才成组）。这里用
+      // 与 raw 模式同一套边界口径（`_groupableRaw` / `_workingTailExemptIds`）
+      // 现场合成一个 run，展开/收起走 `_expandedRunIds`，组员直接用已加载的行。
+      if (_groupableAt(i)) {
+        final _RunInfo? info = _runAt(i);
+        if (info != null && info.runId.isNotEmpty) {
+          if (i != info.head) continue; // 组内更旧的行由组首统一输出
+          final RunSummary local = _localRunSummary(info);
+          final bool expanded = _expandedRunIds.contains(local.runId);
+          if (expanded) {
+            // 视觉列表最新在前：组首（更新）先出，控制条最后出（钉在组的上方）
+            for (int m = info.head; m <= info.tail; m++) {
+              final ChatMessage? member = _feed.at(m);
+              if (member == null || _hidden(m)) continue;
+              out.add(_VisualRow.member(
+                message: member,
+                run: local,
+                globalIndex: rows[m].globalIndex,
+                local: m,
+              ));
+            }
+          }
+          out.add(_VisualRow.control(
+            run: local,
+            globalIndex: rows[info.head].globalIndex,
+            expanded: expanded,
+            local: info.head,
+          ));
+          i = info.tail;
+          continue;
+        }
+      }
+      out.add(_VisualRow.message(
+        message: message,
+        globalIndex: row.globalIndex,
+        local: i,
+      ));
+    }
+    return out;
+  }
+
+  /// 由 raw 边界信息合成一个**本地 run 摘要**（实时尾部折叠组）。
+  ///
+  /// 组员已经在窗口里，因此标记 `membersLoaded`：展开时不会再打服务端请求
+  /// （`_toggleUnitRun` 只在未加载时才调 [MessageList.onLoadRun]）。
+  RunSummary _localRunSummary(_RunInfo info) {
+    int toolCount = 0;
+    int thinkingCount = 0;
+    final Map<String, int> counts = <String, int>{};
+    for (int i = info.head; i <= info.tail; i++) {
+      if (_hidden(i)) continue;
+      final ChatMessage? m = _feed.at(i);
+      if (m == null) continue;
+      if (m.kind == 'thinking') {
+        thinkingCount++;
+        continue;
+      }
+      toolCount++;
+      final String name = m.toolName ?? '';
+      counts[name] = (counts[name] ?? 0) + 1;
+    }
+    final RunSummary summary = RunSummary(
+      runId: info.runId,
+      fromSeq: 0,
+      toSeq: 0,
+      toolCount: toolCount,
+      thinkingCount: thinkingCount,
+      messageCount: toolCount + thinkingCount,
+      toolCountsByName: counts,
+      anchorId: info.runId,
+    );
+    summary.membersLoaded = true;
+    return summary;
   }
 
   /// 从 [from] 往**更旧**（下标 +1）方向，跳过隐藏行后第一个行下标（-1 = 到头）。
@@ -1171,6 +1597,35 @@ class _MessageListViewState extends State<_MessageListView>
 
   /// 把展开组的**全局**区间报给面板（裁剪时整段钉住）。
   void _publishExpandedRuns() {
+    if (_unitMode) {
+      final Set<String> alive = <String>{
+        for (final _VisualRow v in _visualRows)
+          if (v.isControl && v.run != null) v.run!.runId,
+      };
+      _expandedRunIds.removeWhere((String id) => !alive.contains(id));
+      // 一个展开组在视觉投影里可能跨多个**单元**（实时尾部本地合成的组）：
+      // 区间取组内所有行（控制条 + 组员）的最小/最大全局下标，整段钉住。
+      final Map<String, MessageRange> byRun = <String, MessageRange>{};
+      for (final _VisualRow v in _visualRows) {
+        final String? id = v.run?.runId;
+        if (id == null || !_expandedRunIds.contains(id)) continue;
+        final MessageRange one = MessageRange(v.globalIndex, v.globalIndex + 1);
+        final MessageRange? prev = byRun[id];
+        byRun[id] = prev == null
+            ? one
+            : MessageRange(
+                math.min(prev.from, one.from),
+                math.max(prev.to, one.to),
+              );
+      }
+      final List<MessageRange> ranges = byRun.values.toList(growable: false);
+      if (_listEquals(ranges, _reportedExpandedRuns)) return;
+      _reportedExpandedRuns = ranges;
+      widget.onExpandedRunsChanged?.call(
+        List<MessageRange>.unmodifiable(ranges),
+      );
+      return;
+    }
     _expandedAnchorIds.removeWhere(
       (String id) => _feed.indexOfId(id) < 0 || !_groupableAt(_feed.indexOfId(id)),
     );
@@ -1220,6 +1675,77 @@ class _MessageListViewState extends State<_MessageListView>
     // 这里再明确要一次，免得"组在视口外、还没构建"时沿用旧范围）
     _sliverListFromRenderTree()?.markNeedsLayout();
     _publishExpandedRuns();
+  }
+
+  /// unit 模式：展开/收起一个 run 单元（组员按需拉）。
+  void _toggleUnitRun(RunSummary run) {
+    final bool expand = !_expandedRunIds.contains(run.runId);
+    _armVisualRunAnchor(run);
+    setState(() {
+      if (expand) {
+        _expandedRunIds.add(run.runId);
+        while (_expandedRunIds.length > kMaxExpandedRuns) {
+          _expandedRunIds.remove(_expandedRunIds.first);
+        }
+      } else {
+        _expandedRunIds.remove(run.runId);
+      }
+    });
+    _invalidateVisualRows();
+    _sliverListFromRenderTree()?.markNeedsLayout();
+    _publishExpandedRuns();
+    if (expand && !run.membersLoaded && !run.membersLoading) {
+      widget.onLoadRun?.call(run);
+    }
+  }
+
+  /// unit 模式的锚点事务：钉住**控制条自己**（展开后它的视觉下标会变）。
+  ///
+  /// 与 [_armVisualAnchor] 的区别：那个假设被点行**下标不变**（消息行原地长高）；
+  /// run 展开时组员插在控制条**下面**（视觉下标更小），控制条自己的下标会前移
+  /// `+组员数`。所以这里在布局期按 `runId` **重新找**控制条，量它自己的
+  /// `childScrollOffset` 增量（= 它下面新长出来的整段高度），补偿后控制条与
+  /// 它上方的内容都不动。
+  void _armVisualRunAnchor(RunSummary run) {
+    if (!_controller.hasClients) return;
+    final int oldVisual = _visualRows.indexWhere(
+      (_VisualRow v) => v.isControl && v.run?.runId == run.runId,
+    );
+    if (oldVisual < 0) return;
+    final double? oldOffset = _childOffset(oldVisual + _cardCount);
+    if (oldOffset == null) return;
+    final double base = _controller.position.pixels;
+    _controller.anchorBasePixels = base;
+    _controller.resolveAnchorDelta = () {
+      final int nowVisual = _visualRows.indexWhere(
+        (_VisualRow v) => v.isControl && v.run?.runId == run.runId,
+      );
+      if (nowVisual < 0) return null;
+      final double? now = _childOffset(nowVisual + _cardCount);
+      return now == null ? null : now - oldOffset;
+    };
+  }
+
+  /// unit 模式的锚点事务：钉住控制条自身（展开后它在视觉下标上的位置会前移）。
+  void _armVisualAnchor(int visual) {
+    if (!_controller.hasClients) return;
+    int renderIndex = visual + 1 + _cardCount;
+    double? at = _childOffset(renderIndex);
+    if (at == null) {
+      final List<_VisualRow> rows = _visualRows;
+      for (int i = visual + 1; i < rows.length && at == null; i++) {
+        at = _childOffset(i + _cardCount);
+        if (at != null) renderIndex = i + _cardCount;
+      }
+    }
+    if (at == null) return;
+    final double oldOffset = at;
+    final double base = _controller.position.pixels;
+    _controller.anchorBasePixels = base;
+    _controller.resolveAnchorDelta = () {
+      final double? now = _childOffset(renderIndex);
+      return now == null ? null : now - oldOffset;
+    };
   }
 
   /// 布防：记下"控制条（挂在组尾那一格）**更旧侧**第一行"的当前位置。 控制条本身在组尾卡片**前面**，它的屏上顶边 = 组尾那一格的顶边；组尾那一格的
@@ -1355,6 +1881,41 @@ class _MessageListViewState extends State<_MessageListView>
       _jumpTo(pos.minScrollExtent);
       return;
     }
+    if (_unitMode) {
+      final List<_VisualRow> rows = _visualRows;
+      int visual = -1;
+      // 优先落在单元自己的控制条上（展开组员的 globalIndex 与控制条相同）
+      for (int i = 0; i < rows.length; i++) {
+        if (rows[i].isControl && rows[i].globalIndex == global) {
+          visual = i;
+          break;
+        }
+      }
+      if (visual < 0) {
+        for (int i = 0; i < rows.length; i++) {
+          if (rows[i].globalIndex == global) {
+            visual = i;
+            break;
+          }
+        }
+      }
+      if (visual < 0) {
+        // 最近的一个（视觉序里 globalIndex 递减）
+        for (int i = 0; i < rows.length; i++) {
+          if (rows[i].globalIndex <= global) {
+            visual = i;
+            break;
+          }
+        }
+      }
+      if (visual < 0) {
+        widget.onSeekOutsideWindow?.call(global);
+        _jumpTo(pos.maxScrollExtent);
+        return;
+      }
+      _jumpTo(_pixelsForVisualTop(visual, pos.viewportDimension));
+      return;
+    }
     final int local = _feed.localOfGlobal(global);
     if (local < 0) {
       // 窗口外：请面板用 from= 重锚一页（先跳到最旧端，让哨兵也去补页）
@@ -1400,6 +1961,62 @@ class _MessageListViewState extends State<_MessageListView>
 
   /// 定位到某条消息（目标必须已在窗口里；面板负责先把那一页拉回来）。
   void _scrollToMessage(String id) {
+    if (_unitMode) {
+      int visual = _visualIndexOfMessage(id);
+      if (visual < 0) {
+        // 目标在某个折叠组**内部**（面板用 `at=` 拉回的页面里只有 run 摘要）：
+        // 先展开该组（组员已由面板拉好），重建投影后再来一次定位。
+        final String reveal = widget.revealRunId ?? '';
+        if (reveal.isNotEmpty && !_expandedRunIds.contains(reveal)) {
+          setState(() {
+            _expandedRunIds.add(reveal);
+            while (_expandedRunIds.length > kMaxExpandedRuns) {
+              _expandedRunIds.remove(_expandedRunIds.first);
+            }
+          });
+          _invalidateVisualRows();
+          _publishExpandedRuns();
+          _sliverListFromRenderTree()?.markNeedsLayout();
+          _scrollRetries++;
+          if (_scrollRetries <= 3) {
+            WidgetsBinding.instance.addPostFrameCallback((_) {
+              if (mounted) _scrollToMessage(id);
+            });
+          }
+          return;
+        }
+        // 组员没进投影（还没拉到 / 加载失败）：至少定位到该组的控制条。
+        if (reveal.isNotEmpty) visual = _visualIndexOfMessage(reveal);
+      }
+      if (visual < 0) return;
+      final _VisualRow v = _visualRows[visual];
+      final String keyId = v.message?.id ?? v.run?.anchorId ?? '';
+      final GlobalKey? key = keyId.isEmpty ? null : _itemKeys[keyId];
+      final BuildContext? ctx = key?.currentContext;
+      if (ctx != null) {
+        if (!_isLocalFullyVisible(visual + _cardCount)) {
+          Scrollable.ensureVisible(
+            ctx,
+            alignment: 0.2,
+            duration: Duration.zero,
+          );
+        }
+        _highlightMessage(keyId);
+        return;
+      }
+      if (_scrollRetries >= 2 || !_controller.hasClients) return;
+      _scrollRetries++;
+      final ScrollPosition pos = _controller.position;
+      _jumpTo(
+        (_pixelsForVisualTop(visual, pos.viewportDimension) -
+                pos.viewportDimension * 0.2)
+            .clamp(pos.minScrollExtent, pos.maxScrollExtent),
+      );
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (mounted) _scrollToMessage(id);
+      });
+      return;
+    }
     final int local = _feed.indexOfId(id);
     if (local < 0) return;
     final GlobalKey? key = _itemKeys[id];
@@ -1429,6 +2046,20 @@ class _MessageListViewState extends State<_MessageListView>
     WidgetsBinding.instance.addPostFrameCallback((_) {
       if (mounted) _scrollToMessage(id);
     });
+  }
+
+  /// unit 模式：按消息 id / run id / anchor id 找视觉行下标（-1 = 不在窗口里）。
+  int _visualIndexOfMessage(String id) {
+    if (id.isEmpty) return -1;
+    final List<_VisualRow> rows = _visualRows;
+    for (int i = 0; i < rows.length; i++) {
+      final _VisualRow v = rows[i];
+      if (v.message?.id == id) return i;
+      if (v.isControl && (v.run?.runId == id || v.run?.anchorId == id)) {
+        return i;
+      }
+    }
+    return -1;
   }
 
   /// 这一格（渲染下标）是否**完整**落在视口里（帧后口径，与 `_visibleLocalRangeFromRenderTree` 同源）。
@@ -1471,7 +2102,8 @@ class _MessageListViewState extends State<_MessageListView>
   /// 清掉已经不在窗口里的 GlobalKey（只增不减的话是一份隐性内存）。
   void _pruneItemKeys() {    if (_itemKeys.length <= _itemKeysLimit) return;
     final Set<String> alive = <String>{
-      for (final FeedRow row in _feed.rows) row.message.id,
+      for (final FeedRow row in _feed.rows)
+        if (row.message != null) row.message!.id,
     };
     _itemKeys.removeWhere((String id, GlobalKey _) => !alive.contains(id));
   }
@@ -1590,11 +2222,20 @@ class _MessageListViewState extends State<_MessageListView>
       );
     }
     final int local = index - _cardCount;
+    if (_unitMode) {
+      final List<_VisualRow> rows = _visualRows;
+      if (local >= rows.length) return _buildOlderSentinel();
+      if (_builtFirst < 0 || index < _builtFirst) _builtFirst = index;
+      if (index > _builtLast) _builtLast = index;
+      _scheduleCoordinateFlush();
+      return _buildVisualItem(context, rows[local]);
+    }
     if (local >= _feed.rows.length) return _buildOlderSentinel();
     if (_builtFirst < 0 || index < _builtFirst) _builtFirst = index;
     if (index > _builtLast) _builtLast = index;
     _scheduleCoordinateFlush();
-    final ChatMessage message = _feed.rows[local].message;
+    final ChatMessage? message = _feed.rows[local].message;
+    if (message == null) return const SizedBox.shrink();
     final bool Function(ChatMessage message)? visible = widget.visible;
     if (visible != null && !visible(message)) {
       return const SizedBox.shrink();
@@ -1634,6 +2275,93 @@ class _MessageListViewState extends State<_MessageListView>
         ),
         if (!run.collapsed) TimelineIndent(child: card),
       ],
+    );
+  }
+
+  /// unit 模式的一个视觉行：控制条 / 组员 / 普通消息 / 加载态。
+  Widget _buildVisualItem(BuildContext context, _VisualRow v) {
+    final ChatMessage? message = v.message;
+    if (v.isControl) {
+      final RunSummary run = v.run!;
+      final Map<String, int> byLabel = <String, int>{};
+      for (final MapEntry<String, int> e in run.toolCountsByName.entries) {
+        final String label = toolLabel(e.key);
+        byLabel[label] = (byLabel[label] ?? 0) + e.value;
+      }
+      return Padding(
+        padding: const EdgeInsets.only(bottom: 4),
+        child: CollapsedRunRow(
+          key: ValueKey<String>('collapsed-run-${run.runId}'),
+          toolCount: run.toolCount,
+          thinkingCount: run.thinkingCount,
+          toolCountsByLabel: byLabel,
+          expanded: _expandedRunIds.contains(run.runId),
+          onTap: () => _toggleUnitRun(run),
+        ),
+      );
+    }
+    if (message == null) return _buildVisualStatus(context, v);
+    final Widget card = _buildMessageCardForRow(
+      context,
+      v,
+      message,
+      older: _olderVisualMessage(v),
+      newer: _newerVisualMessage(v),
+    );
+    return v.isMember ? TimelineIndent(child: card) : card;
+  }
+
+  /// 组员加载中 / 失败重试 / 还有更多。
+  Widget _buildVisualStatus(BuildContext context, _VisualRow v) {
+    final ColorScheme cs = Theme.of(context).colorScheme;
+    final RunSummary? run = v.run;
+    final String text;
+    switch (v.status) {
+      case _VisualStatus.loading:
+        text = '正在加载组员…';
+      case _VisualStatus.error:
+        text = '组员加载失败，点击重试';
+      case _VisualStatus.more:
+        text = '加载更多组员';
+      case _VisualStatus.none:
+        return const SizedBox.shrink();
+    }
+    final Widget child = Padding(
+      padding: const EdgeInsets.symmetric(vertical: 4),
+      child: Row(
+        children: <Widget>[
+          Icon(
+            v.status == _VisualStatus.loading
+                ? Icons.sync
+                : (v.status == _VisualStatus.error
+                    ? Icons.error_outline
+                    : Icons.expand_more),
+            size: 14,
+            color: cs.onSurfaceVariant,
+          ),
+          const SizedBox(width: 6),
+          Text(
+            text,
+            style: TextStyle(fontSize: 11, color: cs.onSurfaceVariant),
+          ),
+        ],
+      ),
+    );
+    if (v.status == _VisualStatus.loading || run == null) {
+      return TimelineIndent(child: child);
+    }
+    return TimelineIndent(
+      child: InkWell(
+        borderRadius: BorderRadius.circular(AppRadius.sm),
+        onTap: () {
+          if (v.status == _VisualStatus.error) {
+            run.membersError = '';
+            run.membersLoaded = false;
+          }
+          widget.onLoadRun?.call(run);
+        },
+        child: child,
+      ),
     );
   }
 
@@ -1705,9 +2433,32 @@ class _MessageListViewState extends State<_MessageListView>
   /// 往上（**时间上更新**：局部下标更小）找最近一条进主消息流的消息。
   ChatMessage? _nextVisible(int local) {    final bool Function(ChatMessage message)? visible = widget.visible;
     for (int i = local - 1; i >= 0; i--) {
-      final ChatMessage next = _feed.rows[i].message;
+      final ChatMessage? next = _feed.rows[i].message;
+      if (next == null) continue;
       if (visible != null && !visible(next)) continue;
       return next;
+    }
+    return null;
+  }
+
+  /// 视觉行更旧方向（下标更大）最近的消息。
+  ChatMessage? _olderVisualMessage(_VisualRow row) {
+    final List<_VisualRow> rows = _visualRows;
+    final int at = rows.indexOf(row);
+    for (int i = at + 1; at >= 0 && i < rows.length; i++) {
+      final ChatMessage? m = rows[i].message;
+      if (m != null) return m;
+    }
+    return null;
+  }
+
+  /// 视觉行更新方向（下标更小）最近的消息。
+  ChatMessage? _newerVisualMessage(_VisualRow row) {
+    final List<_VisualRow> rows = _visualRows;
+    final int at = rows.indexOf(row);
+    for (int i = at - 1; i >= 0; i--) {
+      final ChatMessage? m = rows[i].message;
+      if (m != null) return m;
     }
     return null;
   }
@@ -1731,6 +2482,42 @@ class _MessageListViewState extends State<_MessageListView>
     // 时间上的前一条 = 局部下标更大的那一条（反向列表）
     final ChatMessage? previous =
         local + 1 < _feed.rows.length ? _feed.rows[local + 1].message : null;
+    return _buildMessageCardCore(
+      context,
+      message,
+      previous: previous,
+      next: _nextVisible(local),
+      onToggle: () => _armAnchor(local),
+    );
+  }
+
+  /// unit 模式的视觉行卡片（previous/newer 来自视觉投影）。
+  Widget _buildMessageCardForRow(
+    BuildContext context,
+    _VisualRow row,
+    ChatMessage message, {
+    ChatMessage? older,
+    ChatMessage? newer,
+  }) {
+    final int visual = _visualRows.indexOf(row);
+    return _buildMessageCardCore(
+      context,
+      message,
+      previous: older,
+      next: newer,
+      onToggle: () {
+        if (visual >= 0) _armVisualAnchor(visual);
+      },
+    );
+  }
+
+  Widget _buildMessageCardCore(
+    BuildContext context,
+    ChatMessage message, {
+    required ChatMessage? previous,
+    required ChatMessage? next,
+    required VoidCallback onToggle,
+  }) {
     final bool showSubagentTag =
         message.isSubagentMessage &&
         (previous == null || previous.subagentId != message.subagentId);
@@ -1752,7 +2539,7 @@ class _MessageListViewState extends State<_MessageListView>
           message: message,
           onAnswer: widget.onAskAnswer,
           // 展开/收起前布防锚点：反向列表里 item 变高会往上顶，补 pixels 才是向下展开
-          onWillToggle: () => _armAnchor(local),
+          onWillToggle: onToggle,
         ),
       );
     } else if (message.kind == 'notice') {
@@ -1760,7 +2547,7 @@ class _MessageListViewState extends State<_MessageListView>
         padding: const EdgeInsets.only(bottom: 8),
         child: HookNoticeCard(
           message: message,
-          onWillToggle: () => _armAnchor(local),
+          onWillToggle: onToggle,
         ),
       );
     } else {
@@ -1771,7 +2558,6 @@ class _MessageListViewState extends State<_MessageListView>
       // 用户消息格的底部顶一条身份条 = 整轮 assistant 回复的起始位置。
       // 时间上的下一条（局部下标更小）确实是 agent 时才顶。
       if (message.isUser) {
-        final ChatMessage? next = _nextVisible(local);
         if (next != null && !next.isUser) {
           child = Column(
             crossAxisAlignment: CrossAxisAlignment.stretch,
@@ -1933,4 +2719,64 @@ class _RunInfo {
   final int toolCount;
   final int thinkingCount;
   final Map<String, int> toolCountsByLabel;
+}
+
+/// unit 模式视觉行里"非消息"那一行的种类。
+enum _VisualStatus { none, loading, error, more }
+
+/// unit 模式的一个视觉行（一个 ListView 子项）。
+class _VisualRow {
+  _VisualRow.message({
+    required this.message,
+    required this.globalIndex,
+    required this.local,
+  })  : run = null,
+        isControl = false,
+        isMember = false,
+        expanded = false,
+        status = _VisualStatus.none;
+
+  _VisualRow.member({
+    required this.message,
+    required this.run,
+    required this.globalIndex,
+    this.local = -1,
+  })  : isControl = false,
+        isMember = true,
+        expanded = true,
+        status = _VisualStatus.none;
+
+  _VisualRow.control({
+    required this.run,
+    required this.globalIndex,
+    required this.expanded,
+    required this.local,
+  })  : message = null,
+        isControl = true,
+        isMember = false,
+        status = _VisualStatus.none;
+
+  _VisualRow.status({
+    required this.run,
+    required this.globalIndex,
+    required this.status,
+  })  : message = null,
+        local = -1,
+        isControl = false,
+        isMember = true,
+        expanded = true;
+
+  final ChatMessage? message;
+  final RunSummary? run;
+
+  /// 滑块坐标（unit 模式下 = 单元下标；组员/控制条同属一个单元）。
+  final int globalIndex;
+
+  /// 对应的 feed 行下标（组员/状态行为 -1）。
+  final int local;
+
+  final bool isControl;
+  final bool isMember;
+  final bool expanded;
+  final _VisualStatus status;
 }

@@ -234,6 +234,12 @@ class _MessagePanelState extends State<MessagePanel> {
   /// 定位目标消息 id（透传给 MessageList）
   String? _scrollToMessageId;
 
+  /// 定位目标落在折叠组内部时要展开的组 id（透传给 MessageList）。
+  ///
+  /// unit 模式下 `at=` 只回 run 摘要，目标组员要按需翻页拉；面板找到那个组后
+  /// 在这里告诉列表"先展开再定位"，为空 = 目标本身就在投影里。
+  String? _revealRunId;
+
   /// 处于 working 状态的 agent 集合（用于标题栏显示状态与停止按钮）
   final Set<String> _workingAgents = <String>{};
 
@@ -355,6 +361,15 @@ class _MessagePanelState extends State<MessagePanel> {
   /// 一次拉多少条历史（**长会话只加载末尾一段**：用户 2026-10-04「会话太长时导入不能
   /// 直接划到底部；懒加载，长会话仅加载末尾一段」）。它就是窗口的页大小（= [kMessageWindowRadius]，见那里的口径）。
   static const int _historyPageSize = kMessageWindowRadius;
+
+  /// 主消息流优先走**单元**端点（`/units`）；端点不存在时一次性回退 raw。
+  ///
+  /// 只探测一次、不落盘：老核心 / 测试假核心的 `/units` 回 200 但没有 `units` 键，
+  /// [ApiService.getConversationUnits] 会返回 null，这里据此把窗口切回显示行模型。
+  bool _useUnits = true;
+
+  /// 单元模式首屏一次拉多少单元（与显示行的首屏条数同量级）。
+  static const int _unitInitialLimit = kInitialDisplayRows;
 
   /// 展开中的折叠组的**全局**区间（[MessageList.onExpandedRunsChanged] 报上来的，
   /// 至多两个）。裁剪旧侧时必须整段钉住——否则组边界被切断，展开态丢失、整组塌回
@@ -810,7 +825,14 @@ class _MessagePanelState extends State<MessagePanel> {
         // 并发预取（见 [_loadHistory]）已经把同一份末尾页装好了就别再清一次
         // ——清了还要重拉 + 又贴一次底。
         final String chosenId = _currentSession?.sessionId ?? 'session_default';
-        if (_tailApplied != '$agentId::$chosenId') _clearWindow();
+        final String chosenKey = '$agentId::$chosenId';
+        // 同一份末尾页正在路上时**不清窗**：清了会把代次推走，那一发回来就被丢弃，
+        // 界面停在空窗（`/units` 探测多一跳时尤其容易命中）。会话换了才作废。
+        final bool tailInFlightSame =
+            _tailInFlight != null &&
+            _tailInFlight!.key == chosenKey &&
+            _tailInFlight!.epoch == _windowEpoch;
+        if (_tailApplied != chosenKey && !tailInFlightSame) _clearWindow();
       });
       // 记录该 agent 本次实际生效的会话，供下次切换回来恢复
       _lastSessionByAgent[agentId] = _currentSessionId;
@@ -871,6 +893,8 @@ class _MessagePanelState extends State<MessagePanel> {
     _replayedSubagentIds.clear();
     // 展开组区间是**上一份窗口**的下标，换会话/agent 后不能用于淘汰钉住
     _expandedRunsKeep = const <MessageRange>[];
+    // 定位用的展开目标同样是上一份窗口的产物
+    _revealRunId = null;
     _windowKey = '';
   }
 
@@ -1050,6 +1074,181 @@ class _MessagePanelState extends State<MessagePanel> {
         mainOnly: true,
       );
 
+  /// 末尾页：优先单元端点，端点不存在时回退显示行端点（只回退一次）。
+  Future<({ConversationUnitPage? units, HistoryPage? raw})> _fetchTailAny(
+    String agentId,
+    String sessionId,
+  ) async {
+    if (_useUnits) {
+      final ConversationUnitPage? units =
+          await ApiService.getConversationUnits(
+        agentId,
+        sessionId: sessionId,
+        limit: _unitInitialLimit,
+        mainOnly: true,
+      );
+      if (units != null) return (units: units, raw: null);
+      _useUnits = false;
+    }
+    final HistoryPage page = await _fetchTail(agentId, sessionId);
+    return (units: null, raw: page);
+  }
+  static List<ChatMessage> _messageUnitsOf(ConversationUnitPage page) {
+    final List<ChatMessage> out = <ChatMessage>[];
+    for (final Map<String, dynamic> unit in page.units) {
+      if ('${unit['kind'] ?? 'message'}' == 'run') continue;
+      final Object? raw = unit['message'];
+      if (raw is Map<dynamic, dynamic>) {
+        out.add(ChatMessage.fromJson(Map<String, dynamic>.from(raw)));
+      }
+    }
+    return out;
+  }
+
+  /// 单元 JSON → feed 行（最旧在前，`globalIndex = offset + 页内下标`）。
+  static List<FeedRow> _unitRowsOf(ConversationUnitPage page) {
+    final List<FeedRow> out = <FeedRow>[];
+    for (int i = 0; i < page.units.length; i++) {
+      final Map<String, dynamic> unit = page.units[i];
+      final String kind = '${unit['kind'] ?? 'message'}';
+      final int global = page.offset + i;
+      if (kind == 'run') {
+        final RunSummary run = RunSummary.fromJson(unit);
+        out.add(FeedRow(
+          message: null,
+          globalIndex: global,
+          run: run,
+          unitId: run.runId,
+          span: run.messageCount,
+        ));
+        continue;
+      }
+      final Object? raw = unit['message'];
+      if (raw is! Map<dynamic, dynamic>) continue;
+      final ChatMessage message =
+          ChatMessage.fromJson(Map<String, dynamic>.from(raw));
+      final String unitId = '${unit['unit_id'] ?? ''}';
+      out.add(FeedRow(
+        message: message,
+        globalIndex: global,
+        unitId: unitId.isEmpty ? 'msg:${message.id}' : unitId,
+      ));
+    }
+    return out;
+  }
+
+  /// 按 run 单元**按需**拉组员（展开时调用；缓存挂在 [RunSummary] 上）。
+  Future<void> _loadRunMembers(RunSummary run) async {
+    if (run.membersLoading) return;
+    final Agent? agent = widget.selectedAgent;
+    if (agent == null) return;
+    final String sessionId = _currentSessionId;
+    final int epoch = _windowEpoch;
+    run.membersLoading = true;
+    run.membersError = '';
+    if (mounted) {
+      setState(() {
+        _scrollRevision++;
+      });
+    }
+    try {
+      final ConversationRunPage? page = await ApiService.getRunMembers(
+        agent.id,
+        run.runId,
+        sessionId: sessionId,
+        offset: run.members.length,
+        limit: 200,
+        mainOnly: true,
+      );
+      if (!mounted || epoch != _windowEpoch) return;
+      if (page == null) {
+        run.membersError = '端点不支持';
+        return;
+      }
+      final List<ChatMessage> next =
+          page.members.map(ChatMessage.fromJson).toList(growable: false);
+      run.members.addAll(next);
+      run.membersTotal = page.total;
+      run.membersHasMore = page.hasMore;
+      run.membersLoaded = !page.hasMore;
+      _replayGuard.sealAll(next.map((ChatMessage m) => m.id));
+      setState(() {
+        _scrollRevision++;
+      });
+    } catch (e) {
+      if (mounted && epoch == _windowEpoch) {
+        run.membersError = _readableError(e);
+        setState(() {
+          _scrollRevision++;
+        });
+      }
+    } finally {
+      run.membersLoading = false;
+      if (mounted && epoch == _windowEpoch) {
+        setState(() {
+          _scrollRevision++;
+        });
+      }
+    }
+  }
+
+  /// 目标消息落在某个 run 单元内部时，找出那个组并把组员拉进它的摘要（Task 4.4）。
+  ///
+  /// `at=` 返回的页面以目标单元为中心，但 run 摘要只带 seq 区间、不带组员 id：
+  /// 按"离页中心最近"的顺序逐组翻组员页，命中即止。组员直接挂在 [RunSummary]
+  /// 上（与展开时同一个缓存），列表随后展开即可看到目标行。
+  ///
+  /// 都没命中时退回页中心那个 run 的控制条（至少定位到组，不空跳）。
+  Future<String?> _resolveRunForMessage(
+    String agentId,
+    String sessionId,
+    int epoch,
+    String id,
+  ) async {
+    final List<FeedRow> rows = List<FeedRow>.of(_feed.rows);
+    if (rows.isEmpty) return null;
+    final double center = (rows.length - 1) / 2;
+    final List<({int index, RunSummary run})> runs =
+        <({int index, RunSummary run})>[
+      for (int i = 0; i < rows.length; i++)
+        if (rows[i].run != null) (index: i, run: rows[i].run!),
+    ]..sort(
+        (a, b) =>
+            (a.index - center).abs().compareTo((b.index - center).abs()),
+      );
+    final RunSummary? centerRun = rows[(rows.length - 1) ~/ 2].run;
+    for (final ({int index, RunSummary run}) candidate in runs) {
+      final RunSummary run = candidate.run;
+      if (run.members.any((ChatMessage m) => m.id == id)) return run.runId;
+      if (run.membersLoaded) continue;
+      int offset = run.members.length;
+      while (true) {
+        final ConversationRunPage? page = await ApiService.getRunMembers(
+          agentId,
+          run.runId,
+          sessionId: sessionId,
+          offset: offset,
+          limit: 200,
+          mainOnly: true,
+        );
+        if (!mounted || epoch != _windowEpoch) return null;
+        if (sessionId != _currentSessionId) return null;
+        if (page == null) break;
+        final List<ChatMessage> next =
+            page.members.map(ChatMessage.fromJson).toList(growable: false);
+        run.members.addAll(next);
+        run.membersTotal = page.total;
+        run.membersHasMore = page.hasMore;
+        run.membersLoaded = !page.hasMore;
+        _replayGuard.sealAll(next.map((ChatMessage m) => m.id));
+        if (next.any((ChatMessage m) => m.id == id)) return run.runId;
+        if (!page.hasMore || next.isEmpty) break;
+        offset = run.members.length;
+      }
+    }
+    return centerRun?.runId;
+  }
+
   /// 从后端拉取当前 agent/会话的**显示行末尾段**，作为窗口的起点。
   ///
   /// 显示/详细两分（规格 §3.1.4）：列表端点回的是轻量显示行（preview + 小字段），
@@ -1078,18 +1277,27 @@ class _MessagePanelState extends State<MessagePanel> {
     if (_tailApplied == key && _feed.isNotEmpty) return;
     _tailInFlight = (key: key, epoch: epoch);
     try {
-      final HistoryPage page = await _fetchTail(agent.id, sid);
+      final ({ConversationUnitPage? units, HistoryPage? raw}) fetched =
+          await _fetchTailAny(agent.id, sid);
       if (!mounted) return;
       // 窗口可能在等待期间被整表作废（切 agent / 切会话）：只认同一代 + 同一个 agent
       if (epoch != _windowEpoch) return;
       if (agent.id != (widget.selectedAgent?.id ?? '')) return;
-      final List<ChatMessage> tail = page.messages
-          .map(ChatMessage.fromJson)
-          .toList(growable: false);
+      final ConversationUnitPage? units = fetched.units;
+      final HistoryPage? page = fetched.raw;
+      final List<ChatMessage> tail = units != null
+          ? _messageUnitsOf(units)
+          : page!.messages.map(ChatMessage.fromJson).toList(growable: false);
       final String? pendingScroll = _pendingScrollId;
       // 成功即摘掉上一轮的失败态（同一次 setState 由 _applyTailPage 承担）
       _historyError = '';
-      _applyTailPage(page, tail, sessionId: sid, agent: agent);
+      _applyTailPage(
+        page,
+        tail,
+        units: units,
+        sessionId: sid,
+        agent: agent,
+      );
       // 临时员工的**入口列表**取自**落盘名册**（用户 2026-10-03）：它是权威来源，
       // 不随消息窗口的加载 / 淘汰抖动（见 [SubagentTranscript.setRoster]）。
       unawaited(_loadSubagentRoster(agent.id, sid, epoch: epoch));
@@ -1150,18 +1358,28 @@ class _MessagePanelState extends State<MessagePanel> {
   /// 窗口里只留这一页（[MessageFeed.resetTail]）：于是"回到最新"是确定性的——
   /// 反向列表的 `pixels = 0` 就是最新端，不靠任何高度估算。
   void _applyTailPage(
-    HistoryPage page,
+    HistoryPage? page,
     List<ChatMessage> tail, {
+    ConversationUnitPage? units,
     required String sessionId,
     required Agent agent,
   }) {
     setState(() {
-      _feed.resetTail(
-        offset: page.offset,
-        total: page.total,
-        messages: tail,
-        hasMore: page.hasMore,
-      );
+      if (units != null) {
+        _feed.resetTailUnits(
+          offset: units.offset,
+          total: units.total,
+          units: _unitRowsOf(units),
+          hasMore: units.hasMore,
+        );
+      } else {
+        _feed.resetTail(
+          offset: page!.offset,
+          total: page.total,
+          messages: tail,
+          hasMore: page.hasMore,
+        );
+      }
       _olderFailures = 0;
       _olderRetry?.cancel();
       _olderRetry = null;
@@ -1190,6 +1408,7 @@ class _MessagePanelState extends State<MessagePanel> {
     if (anchor.isNotEmpty) {
       if (_feed.containsId(anchor)) {
         setState(() {
+          _revealRunId = null;
           _scrollToMessageId = anchor;
           _scrollToRevision++;
         });
@@ -1293,12 +1512,20 @@ class _MessagePanelState extends State<MessagePanel> {
     final String sessionId = _currentSessionId;
     final int epoch = _windowEpoch;
     try {
-      final HistoryPage page = await _fetchTail(agent.id, sessionId);
+      final ({ConversationUnitPage? units, HistoryPage? raw}) fetched =
+          await _fetchTailAny(agent.id, sessionId);
       if (!mounted || epoch != _windowEpoch) return;
       if (sessionId != _currentSessionId) return;
+      final ConversationUnitPage? units = fetched.units;
+      final HistoryPage? page = fetched.raw;
       _applyTailPage(
         page,
-        page.messages.map(ChatMessage.fromJson).toList(growable: false),
+        units != null
+            ? _messageUnitsOf(units)
+            : page!.messages
+                .map(ChatMessage.fromJson)
+                .toList(growable: false),
+        units: units,
         sessionId: sessionId,
         agent: agent,
       );
@@ -1340,7 +1567,11 @@ class _MessagePanelState extends State<MessagePanel> {
     if (!_feed.hasOlder) return;
     final String sessionId = _currentSessionId;
     final int epoch = _windowEpoch;
-    final String beforeId = _feed.rows.last.message.id;
+    if (_feed.unitMode) {
+      await _loadOlderUnits(agent, sessionId, epoch);
+      return;
+    }
+    final String beforeId = _feed.rows.last.message?.id ?? '';
     if (beforeId.isEmpty) return;
     _loadingOlder = true;
     if (mounted) setState(() {});
@@ -1381,6 +1612,62 @@ class _MessagePanelState extends State<MessagePanel> {
     }
   }
 
+  /// unit 模式的向上补页：`before=` 用最旧**单元** id（不再用消息 id）。
+  Future<void> _loadOlderUnits(
+    Agent agent,
+    String sessionId,
+    int epoch,
+  ) async {
+    final String before = _feed.oldestUnitId;
+    if (before.isEmpty) return;
+    _loadingOlder = true;
+    if (mounted) setState(() {});
+    try {
+      final ConversationUnitPage? page = await ApiService.getConversationUnits(
+        agent.id,
+        sessionId: sessionId,
+        before: before,
+        limit: _historyPageSize,
+        mainOnly: true,
+      );
+      if (!mounted || epoch != _windowEpoch) return;
+      if (agent.id != (widget.selectedAgent?.id ?? '')) return;
+      if (sessionId != _currentSessionId) return;
+      if (page == null) {
+        _useUnits = false;
+        _noteOlderGap();
+        return;
+      }
+      final List<FeedRow> units = _unitRowsOf(page);
+      final bool ok = _feed.appendOlderUnits(
+        offset: page.offset,
+        total: page.total,
+        units: units,
+        hasMore: page.hasMore,
+      );
+      if (!ok) {
+        _noteOlderGap();
+        return;
+      }
+      _olderFailures = 0;
+      _olderRetry?.cancel();
+      _olderRetry = null;
+      _replayGuard.sealAll(
+        units
+            .map((FeedRow row) => row.message?.id ?? '')
+            .where((String id) => id.isNotEmpty),
+      );
+      setState(() {
+        _scrollRevision++;
+      });
+    } catch (_) {
+      if (mounted && epoch == _windowEpoch) _noteOlderGap();
+    } finally {
+      _loadingOlder = false;
+      if (mounted) setState(() {});
+    }
+  }
+
   /// 补页失败：**保留窗口**，只记缺口 + 排一次退避重试（不重载、不跳底）。
   void _noteOlderGap() {
     _feed.markGap();
@@ -1408,6 +1695,39 @@ class _MessagePanelState extends State<MessagePanel> {
     final String sessionId = _currentSessionId;
     final int epoch = _windowEpoch;
     try {
+      if (_useUnits) {
+        final ConversationUnitPage? units =
+            await ApiService.getConversationUnits(
+          agent.id,
+          sessionId: sessionId,
+          from: global,
+          limit: _historyPageSize,
+          mainOnly: true,
+        );
+        if (!mounted || epoch != _windowEpoch) return;
+        if (sessionId != _currentSessionId) return;
+        if (units == null) {
+          _useUnits = false;
+        } else {
+          final List<FeedRow> rows = _unitRowsOf(units);
+          if (rows.isEmpty) return;
+          setState(() {
+            _feed.resetAroundUnits(
+              offset: units.offset,
+              total: units.total,
+              units: rows,
+              hasMore: units.hasMore,
+            );
+            _replayGuard.sealAll(
+              rows
+                  .map((FeedRow row) => row.message?.id ?? '')
+                  .where((String mid) => mid.isNotEmpty),
+            );
+            _scrollRevision++;
+          });
+          return;
+        }
+      }
       final HistoryPage page = await _fetchPage(
         agentId: agent.id,
         sessionId: sessionId,
@@ -1432,6 +1752,7 @@ class _MessagePanelState extends State<MessagePanel> {
         _replayGuard.sealAll(messages.map((ChatMessage m) => m.id));
           _scrollRevision++;
         if (targetId.isNotEmpty) {
+          _revealRunId = null;
           _scrollToMessageId = targetId;
           _scrollToRevision++;
         }
@@ -1470,7 +1791,11 @@ class _MessagePanelState extends State<MessagePanel> {
     }
     if (keepGlobal < 0) keepGlobal = 0;
     if (keepGlobal > newest) keepGlobal = newest;
-    final int keepRows = newest - keepGlobal + 1;
+    int keepRows = newest - keepGlobal + 1;
+    // unit 模式：真正执行窗口的**硬上限**（单元数）；视口附近的都保留。
+    if (_feed.unitMode && keepRows > kMessageFeedMaxUnits) {
+      keepRows = kMessageFeedMaxUnits;
+    }
     final int removed = _feed.trimOlder(keepRows);
     if (removed == 0) return;
     setState(() {
@@ -1488,6 +1813,57 @@ class _MessagePanelState extends State<MessagePanel> {
     final int epoch = _windowEpoch;
     if (!_feed.containsId(id)) {
       try {
+        if (_useUnits) {
+          final ConversationUnitPage? units =
+              await ApiService.getConversationUnits(
+            agent.id,
+            sessionId: sessionId,
+            atId: id,
+            limit: _historyPageSize,
+            mainOnly: true,
+          );
+          if (!mounted || epoch != _windowEpoch) return;
+          if (sessionId != _currentSessionId) return;
+          if (units == null) {
+            _useUnits = false;
+          } else {
+            final List<FeedRow> rows = _unitRowsOf(units);
+            setState(() {
+              _feed.resetAroundUnits(
+                offset: units.offset,
+                total: units.total,
+                units: rows,
+                hasMore: units.hasMore,
+              );
+              _replayGuard.sealAll(
+                rows
+                    .map((FeedRow row) => row.message?.id ?? '')
+                    .where((String mid) => mid.isNotEmpty),
+              );
+              _scrollRevision++;
+            });
+            if (!mounted) return;
+            // 目标若是普通消息单元，直接定位；否则它落在某个 run 内部——先把
+            // 那个组的组员拉到摘要上（`at=` 只回摘要），再让列表展开 + 定位。
+            String? reveal;
+            if (!_feed.containsId(id)) {
+              reveal = await _resolveRunForMessage(
+                agent.id,
+                sessionId,
+                epoch,
+                id,
+              );
+              if (!mounted || epoch != _windowEpoch) return;
+              if (sessionId != _currentSessionId) return;
+            }
+            setState(() {
+              _revealRunId = reveal;
+              _scrollToMessageId = id;
+              _scrollToRevision++;
+            });
+            return;
+          }
+        }
         final HistoryPage page = await _fetchPage(
           agentId: agent.id,
           sessionId: sessionId,
@@ -1517,6 +1893,7 @@ class _MessagePanelState extends State<MessagePanel> {
     }
     if (!mounted) return;
     setState(() {
+      _revealRunId = null;
       _scrollToMessageId = id;
       _scrollToRevision++;
     });
@@ -1840,6 +2217,8 @@ class _MessagePanelState extends State<MessagePanel> {
         setState(() {
           target.toolRunning = false;
           target.toolResult = (data['result'] as String?) ?? '';
+          // 完成态是可折叠的判据（`toolRunning`）：unit 模式的本地折叠组要重算
+          _scrollRevision++;
         });
         if (identical(target, inTranscript)) {
           SubagentTranscript.instance.touch();
@@ -2921,6 +3300,8 @@ class _MessagePanelState extends State<MessagePanel> {
                         // 只记字段、不 setState（回调在列表的布局之前发出）
                         onExpandedRunsChanged: (List<MessageRange> ranges) =>
                             _expandedRunsKeep = ranges,
+                        // unit 模式：展开 run 单元时按需拉组员（缓存挂在摘要上）
+                        onLoadRun: _loadRunMembers,
                         // agent 工作中：底部 5 张工具/思考卡片豁免折叠（按**当前会话**判）
                         working: _sessionWorking(agent.id, _currentSessionId),
                         // 「回到底部」= 重载末尾一段（用户 2026-10-04）
@@ -2928,6 +3309,8 @@ class _MessagePanelState extends State<MessagePanel> {
                         onAskAnswer: _handleAskAnswer,
                         scrollToMessageId: _scrollToMessageId,
                         scrollToRevision: _scrollToRevision,
+                        // 目标落在折叠组内部时先展开该组再定位（组员已在摘要里）
+                        revealRunId: _revealRunId,
                       );
                     },
                   ),
@@ -2938,6 +3321,10 @@ class _MessagePanelState extends State<MessagePanel> {
                   height: _terminalHeight,
                   child: TerminalPanel(
                     agentId: agent.id,
+                    // 团队归属（成员回指团队 TOP）随建会话一起交给执行器插件：
+                    // 终端输出经核心广播站投递，核心要求消息信封能自证归属，
+                    // 缺了它终端能开但一个字都收不到（2026-12-03 现场）。
+                    teamId: agent.teamScopeId,
                     ssh: _sshEnabled,
                     onToggle: _toggleTerminal,
                     onClose: _toggleTerminal,

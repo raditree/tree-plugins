@@ -105,7 +105,7 @@ void main() {
     double bestDelta = double.infinity;
     final double middle = viewport * 0.5;
     for (final FeedRow row in feed.rows) {
-      final ChatMessage m = row.message;
+      final ChatMessage m = row.message!;
       if (m.kind != 'text' || m.content.isEmpty) continue;
       final Finder finder = find.text(m.content);
       if (finder.evaluate().isEmpty) continue;
@@ -128,7 +128,7 @@ void main() {
     double maxY = 480,
   }) {
     for (final FeedRow row in feed.rows) {
-      final ChatMessage m = row.message;
+      final ChatMessage m = row.message!;
       if (m.kind != 'text' || m.content.isEmpty) continue;
       final Finder finder = find.text(m.content);
       if (finder.evaluate().isEmpty) continue;
@@ -756,7 +756,7 @@ void main() {
     expect(pos.pixels, closeTo(0, 0.5), reason: '测试前提：定位前在最新端');
 
     // 目标：窗口里偏旧的一段（在视口外，必须真的滚过去）。
-    final ChatMessage target = feed.rows[80].message;
+    final ChatMessage target = feed.rows[80].message!;
     final ScrollProbe probe = ScrollProbe(tester: tester, position: () => pos);
     await probe.pump(note: 'before');
 
