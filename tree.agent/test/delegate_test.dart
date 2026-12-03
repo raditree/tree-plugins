@@ -1504,6 +1504,117 @@ void main() {
     });
   });
 
+  group('GET /api/conversations/{agentId}/units 与 /runs/{runId}', () {
+    test('unit 分页回摘要；run 组员按需分页；非法 runId 回 400', () async {
+      await _seedAgent(paths);
+      final ConversationDb db = await ConversationDbRegistry.open(
+        TreePaths(paths.root),
+        'agt',
+      );
+      await db.appendMessage(
+        CoreMessage(
+          id: 'u1',
+          agentId: 'agt',
+          sessionId: 'session_default',
+          role: 'user',
+          content: '开始',
+          timestamp: 1,
+        ),
+      );
+      for (int i = 1; i <= 4; i++) {
+        await db.appendMessage(
+          CoreMessage(
+            id: 't$i',
+            agentId: 'agt',
+            sessionId: 'session_default',
+            role: 'agent',
+            content: '',
+            timestamp: 1 + i,
+            kind: 'tool',
+            toolName: 'read',
+          ),
+        );
+      }
+      await db.appendMessage(
+        CoreMessage(
+          id: 'a1',
+          agentId: 'agt',
+          sessionId: 'session_default',
+          role: 'agent',
+          content: '结束',
+          timestamp: 10,
+        ),
+      );
+
+      final Map<String, dynamic> unitsReply = await _call(
+        'GET',
+        '/api/conversations/agt/units',
+        paths,
+        params: <String, String>{'agentId': 'agt'},
+        query: <String, String>{'session_id': 'session_default', 'limit': '2'},
+      );
+      expect(unitsReply['status'], 200);
+      final Map<String, dynamic> unitsBody = _bodyOf(unitsReply);
+      expect(unitsBody['total'], 3);
+      expect(unitsBody['offset'], 1);
+      expect(unitsBody['has_more'], isTrue);
+      final List<Map<String, dynamic>> units =
+          (unitsBody['units'] as List<dynamic>).cast<Map<String, dynamic>>();
+      expect(units.map((Map<String, dynamic> u) => u['kind']), <String>[
+        'run',
+        'message',
+      ]);
+      expect(units.first['message_count'], 4);
+      expect(units.first['tool_count'], 4);
+      expect(units.first['tool_counts_by_name'], <String, int>{'read': 4});
+
+      final Map<String, dynamic> olderReply = await _call(
+        'GET',
+        '/api/conversations/agt/units',
+        paths,
+        params: <String, String>{'agentId': 'agt'},
+        query: <String, String>{
+          'session_id': 'session_default',
+          'limit': '2',
+          'before': '${units.first['unit_id']}',
+        },
+      );
+      expect(olderReply['status'], 200);
+      expect(_bodyOf(olderReply)['offset'], 0);
+
+      final Map<String, dynamic> runReply = await _call(
+        'GET',
+        '/api/conversations/agt/runs/run:2-5',
+        paths,
+        params: <String, String>{'agentId': 'agt', 'runId': 'run:2-5'},
+        query: <String, String>{'session_id': 'session_default', 'limit': '2'},
+      );
+      expect(runReply['status'], 200);
+      final Map<String, dynamic> runBody = _bodyOf(runReply);
+      expect(runBody['total'], 4);
+      expect(runBody['has_more'], isTrue);
+      expect(
+        (runBody['members'] as List<dynamic>)
+            .cast<Map<String, dynamic>>()
+            .map((Map<String, dynamic> m) => m['id']),
+        <String>['t1', 't2'],
+      );
+
+      final Map<String, dynamic> badReply = await _call(
+        'GET',
+        '/api/conversations/agt/runs/bad',
+        paths,
+        params: <String, String>{'agentId': 'agt', 'runId': 'bad'},
+      );
+      expect(badReply['status'], 400);
+      expect('${_bodyOf(badReply)['detail']}', contains('runId 非法'));
+
+      await ConversationDbRegistry.close(
+        ConversationDbRegistry.pathFor(TreePaths(paths.root), 'agt'),
+      );
+    });
+  });
+
   group('委派回包字节预算', () {
     test('超过 768 KiB 的 body 落盘走 result_path，路径在插件命名空间内', () async {
       await _seedAgent(paths);

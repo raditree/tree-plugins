@@ -54,6 +54,10 @@ const String modelMetaPattern =
     '/api/models/{modelId}/meta'; // P8：端点元数据（价格 / 思考档位）
 const String conversationsPattern =
     '/api/conversations/{agentId}'; // 会话历史 #1（会话/历史组）
+const String conversationUnitsPattern =
+    '/api/conversations/{agentId}/units'; // 折叠组摘要单元（分页）
+const String conversationRunPattern =
+    '/api/conversations/{agentId}/runs/{runId}'; // 展开组员显示行（按需）
 const String messageDetailPattern =
     '/api/conversations/{agentId}/messages/{messageId}'; // F1 新增：单条消息详情（点击即查）
 const String teammatesPattern =
@@ -970,11 +974,7 @@ Future<Map<String, dynamic>> _dispatchDelegate(
     // 老前端不带 ⇒ 行为与改动前逐字一致。
     final bool force = body['force'] == true;
     final Map<String, dynamic>? summary = AgentRuntime.forDataDir(paths.root)
-        .cancel(
-          agentId,
-          sessionId: _str(body['session_id']),
-          force: force,
-        );
+        .cancel(agentId, sessionId: _str(body['session_id']), force: force);
     if (summary == null) {
       return _jsonReply(404, <String, dynamic>{'detail': '未知 agent：$agentId'});
     }
@@ -1419,6 +1419,69 @@ Future<Map<String, dynamic>> _dispatchDelegate(
         from: int.tryParse(_queryString(query, 'from')),
         at: _queryString(query, 'at').trim(),
         mainOnly: view == 'main',
+      ),
+    );
+  }
+
+  // 折叠组摘要单元（分页）：连续工具/思考合并成 run，折叠态只回摘要。
+  if (method == 'GET' && _matches(conversationUnitsPattern, path)) {
+    final String agentId = _str(params['agentId']);
+    if (readAgentRecord(paths, agentId) == null) {
+      return _jsonReply(404, <String, dynamic>{'detail': 'agent 不存在'});
+    }
+    final String rawSession = _queryString(query, 'session_id');
+    final String view = _queryString(query, 'view').trim().toLowerCase();
+    final ConversationDb db = await ConversationDbRegistry.open(
+      TreePaths(paths.root),
+      agentId,
+    );
+    return _jsonReply(
+      200,
+      await conversationUnits(
+        db,
+        paths,
+        agentId,
+        sessionId: rawSession.isEmpty ? 'session_default' : rawSession,
+        limit: int.tryParse(_queryString(query, 'limit')) ?? 0,
+        before: _queryString(query, 'before').trim(),
+        from: int.tryParse(_queryString(query, 'from')),
+        at: _queryString(query, 'at').trim(),
+        mainOnly: view == 'main',
+      ),
+    );
+  }
+
+  // 展开组员显示行：按 run:<fromSeq>-<toSeq> 分页；参数/结果全文仍走详情端点。
+  if (method == 'GET' && _matches(conversationRunPattern, path)) {
+    final String agentId = _str(params['agentId']);
+    if (readAgentRecord(paths, agentId) == null) {
+      return _jsonReply(404, <String, dynamic>{'detail': 'agent 不存在'});
+    }
+    final String runId = _str(params['runId']);
+    final ({int fromSeq, int toSeq})? range = parseRunRange(runId);
+    if (range == null) {
+      return _jsonReply(400, <String, dynamic>{
+        'detail': 'runId 非法，应为 run:<fromSeq>-<toSeq>',
+      });
+    }
+    final String rawSession = _queryString(query, 'session_id');
+    final String view = _queryString(query, 'view').trim().toLowerCase();
+    final ConversationDb db = await ConversationDbRegistry.open(
+      TreePaths(paths.root),
+      agentId,
+    );
+    return _jsonReply(
+      200,
+      await conversationRunMembers(
+        db,
+        paths,
+        agentId,
+        sessionId: rawSession.isEmpty ? 'session_default' : rawSession,
+        fromSeq: range.fromSeq,
+        toSeq: range.toSeq,
+        mainOnly: view == 'main',
+        offset: int.tryParse(_queryString(query, 'offset')) ?? 0,
+        limit: int.tryParse(_queryString(query, 'limit')) ?? 0,
       ),
     );
   }
