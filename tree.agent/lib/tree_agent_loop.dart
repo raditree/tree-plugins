@@ -22,6 +22,8 @@ import 'src/delegate.dart'
         autoTitleSettingsPattern,
         cancelPattern,
         conversationsPattern,
+        conversationRunPattern,
+        conversationUnitsPattern,
         messageDetailPattern,
         messagesPattern,
         modelMetaPattern,
@@ -169,6 +171,9 @@ const List<Map<String, String>> kDeclaredRoutes = <Map<String, String>>[
   <String, String>{'method': 'GET', 'pattern': agentsPattern},
   <String, String>{'method': 'GET', 'pattern': agentsStatePattern},
   <String, String>{'method': 'GET', 'pattern': conversationsPattern},
+  // 折叠组单元分页 + 展开组员按需（unit 模式；核心按申报表委派）。
+  <String, String>{'method': 'GET', 'pattern': conversationUnitsPattern},
+  <String, String>{'method': 'GET', 'pattern': conversationRunPattern},
   <String, String>{'method': 'GET', 'pattern': messageDetailPattern},
   <String, String>{'method': 'GET', 'pattern': agentDetailPattern},
   <String, String>{'method': 'GET', 'pattern': sessionsPattern},

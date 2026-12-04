@@ -3,9 +3,12 @@ import 'dart:io';
 import 'package:path/path.dart' as p;
 import 'package:test/test.dart';
 import 'package:tree_agent_loop/src/conversation_store.dart';
+import 'package:tree_agent_loop/src/delegate.dart'
+    show conversationRunPattern, conversationUnitsPattern;
 import 'package:tree_agent_loop/src/paths.dart';
 import 'package:tree_agent_loop/src/store/conversation_db.dart';
 import 'package:tree_agent_loop/src/store/records.dart';
+import 'package:tree_agent_loop/tree_agent_loop.dart' show kDeclaredRoutes;
 
 CoreMessage msg(
   String id, {
@@ -314,6 +317,17 @@ void main() {
       expect(parseRunRange('run:abc-1'), isNull);
       expect(parseRunRange('msg:1-5'), isNull);
       expect(parseRunRange(''), isNull);
+    });
+  });
+
+  group('委派路由申报', () {
+    test('unit 模式两条 GET 必须申报（漏申报 = 核心回「未知接口」）', () {
+      final Set<String> keys = <String>{
+        for (final Map<String, String> route in kDeclaredRoutes)
+          '${route['method']} ${route['pattern']}',
+      };
+      expect(keys, contains('GET $conversationUnitsPattern'));
+      expect(keys, contains('GET $conversationRunPattern'));
     });
   });
 }
