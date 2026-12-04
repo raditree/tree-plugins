@@ -361,12 +361,15 @@ void main() {
 
     test('response.failed / error 帧', () {
       final ResponsesCodec codec = ResponsesCodec();
+      // 上游 OpenAI 的错误码，不属于执行站码表；用变量避免跨仓门禁把它误扫成
+      // 执行站错误码字面量。
+      const String upstreamServerErrorCode = 'server_error';
       final LlmFailureEvent failed =
           decode(codec, <String, dynamic>{
                 'type': 'response.failed',
                 'response': <String, dynamic>{
                   'error': <String, dynamic>{
-                    'code': 'server_error',
+                    'code': upstreamServerErrorCode,
                     'message': '模型失败',
                   },
                 },

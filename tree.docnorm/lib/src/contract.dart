@@ -292,7 +292,10 @@ DocCheck _checkLinks(RepoIndex index, DocPolicy policy, List<String> docs) {
         continue;
       }
       if (inFence) continue;
-      for (final RegExpMatch match in _mdLink.allMatches(line)) {
+      // 行内代码里的示例（如 `[](path)`）不是真链接：先剥掉代码跨度再扫，
+      // 否则文档里讲 Markdown 语法的占位符会被误报成断链。
+      final String scannable = line.replaceAll(RegExp(r'`[^`]*`'), '');
+      for (final RegExpMatch match in _mdLink.allMatches(scannable)) {
         String target = match.group(1) ?? '';
         if (target.startsWith('<') ||
             target.startsWith('#') ||
