@@ -684,17 +684,21 @@ class LlmRequest {
   final bool includeReasoning;
 
   /// 复制一份请求并换一个会话亲和标识。
-  LlmRequest withSessionId(String sessionId) => LlmRequest(
-    model: model,
-    messages: messages,
-    tools: tools,
-    maxOutputTokens: maxOutputTokens,
-    reasoningEffort: reasoningEffort,
-    temperature: temperature,
-    extra: extra,
-    sessionId: sessionId,
-    includeReasoning: includeReasoning,
-  );
+  ///
+  /// [includeReasoning] 非空时一并覆盖：中转站 / 插件重建请求（`tryFromWire`）
+  /// 不认这个非线协议字段，会话在改写点之后必须把它重新挂回去。
+  LlmRequest withSessionId(String sessionId, {bool? includeReasoning}) =>
+      LlmRequest(
+        model: model,
+        messages: messages,
+        tools: tools,
+        maxOutputTokens: maxOutputTokens,
+        reasoningEffort: reasoningEffort,
+        temperature: temperature,
+        extra: extra,
+        sessionId: sessionId,
+        includeReasoning: includeReasoning ?? this.includeReasoning,
+      );
 
   /// 估算输入 token（用于上下文裁剪与 usage 兜底）。
   ///
