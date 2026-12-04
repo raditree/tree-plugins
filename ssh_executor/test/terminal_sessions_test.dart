@@ -45,19 +45,25 @@ void main() {
 
   late _FakeAgent agent;
   late List<Map<String, dynamic>> published;
+
+  /// 每帧带出去的 team_id（广播信封的**归属证明**；缺了核心会整帧拒投）。
+  late List<String> publishedTeams;
   late SshTerminalSessions sessions;
 
   setUp(() {
     agent = _FakeAgent();
     published = <Map<String, dynamic>>[];
+    publishedTeams = <String>[];
     sessions = SshTerminalSessions(
       requestAgent: agent.call,
       leaseOfId: (String id) => id == lease.leaseId ? lease : null,
       leaseOfHost: (String host, String username) =>
           host == lease.host ? lease : null,
-      publish: (String topic, Map<String, dynamic> payload) async {
-        published.add(<String, dynamic>{'topic': topic, ...payload});
-      },
+      publish:
+          (String topic, Map<String, dynamic> payload, String teamId) async {
+            publishedTeams.add(teamId);
+            published.add(<String, dynamic>{'topic': topic, ...payload});
+          },
     );
   });
 
@@ -137,6 +143,7 @@ void main() {
     await sessions.open(
       sessionId: 'term_5',
       body: <String, dynamic>{'ssh_lease_id': 'lease-1'},
+      teamId: 'team-ssh',
     );
 
     sessions.handleEvent(<String, dynamic>{
@@ -157,6 +164,9 @@ void main() {
     expect(published[1]['topic'], 'terminal.term_5.exit');
     expect(published[1]['type'], 'terminal_exit');
     expect(published[1]['exit_code'], 7);
+    // 输出帧与退出帧都要带同一个 team_id：核心的广播站闸门要求消息能自证归属，
+    // 少了它整帧被拒（bug 现场：终端能开、屏幕永远空白、连"已退出"都收不到）。
+    expect(publishedTeams, <String>['team-ssh', 'team-ssh']);
     expect(sessions.count, 0);
   });
 

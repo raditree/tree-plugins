@@ -827,9 +827,7 @@ class _ConPtySession implements PtySession {
 
     // ① 关输入写端：子进程从伪终端读到 EOF。
     inputWrite = _closeHandle(inputWrite);
-    // ② 关伪终端：输出写端随之关闭，读 isolate 拿到 EOF 自然收工。
-    _releasePseudoConsole();
-    // ③ 进程还活着就给它一点时间自己退出；仍不退出才终止（关掉终端标签不留孤儿 cmd.exe）。
+    // ② 进程还活着就给它一点时间自己退出；仍不退出才终止（关掉终端标签不留孤儿 cmd.exe）。
     if (!exited) {
       await _waitExited(const Duration(milliseconds: 500));
     }
@@ -842,20 +840,30 @@ class _ConPtySession implements PtySession {
       _finish(1);
     }
 
-    // ④ 读 isolate：正常已在 EOF 时退出；等不到就主动 kill（阻塞在原生 ReadFile 上的
-    //    isolate 只能这样收，句柄关闭后它本来也会立刻返回）。
+    // ③ **先关输出读句柄，再收 isolate**：读 isolate 阻塞在原生 `ReadFile` 上，
+    //    只有句柄被关掉它才会返回。顺序反了（先 `Isolate.kill` 后关句柄）时，VM 会
+    //    对一个"跑在阻塞 FFI 上"的 isolate **无限重试**（日志里
+    //    `Attempt:N waiting for isolate _ptyReadLoop to check in` 能刷一整天），
+    //    插件主 isolate 被这条死循环拖死 ⇒ 心跳丢失 ⇒ UI 建终端会话收到 504
+    //    （2026-12-04 现场：三万个会话都没卡，一次关标签卡了一夜）。
+    outputRead = _closeHandle(outputRead);
+    // ④ 关伪终端：输出写端随之关闭，读 isolate 拿到 EOF 自然收工。
+    _releasePseudoConsole();
+
+    // ⑤ 等读 isolate 收工（有界）。等不到只用「下一个事件点」收尾，**不用
+    //    `Isolate.immediate`**：它会等一个跑在阻塞 FFI 上的 isolate 真的停下，
+    //    永远等不到，且日志刷屏。
     if (!readerDone.isCompleted) {
       try {
-        await readerDone.future.timeout(const Duration(seconds: 2));
+        await readerDone.future.timeout(const Duration(milliseconds: 500));
       } on TimeoutException {
-        log?.call('[pty] 读取 isolate 未在 2s 内退出，已强制结束');
+        log?.call('[pty] 读取 isolate 未在 500ms 内收工（已放行，不阻塞关闭）');
       }
     }
-    readerIsolate?.kill(priority: Isolate.immediate);
+    readerIsolate?.kill(priority: Isolate.beforeNextEvent);
     readerIsolate = null;
 
-    // ⑤ 句柄与流收尾。
-    outputRead = _closeHandle(outputRead);
+    // ⑥ 句柄与流收尾。
     exitTimer?.cancel();
     exitTimer = null;
     if (exitSlot != nullptr) {

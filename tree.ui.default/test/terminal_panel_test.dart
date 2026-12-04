@@ -42,6 +42,7 @@ class FakeTransport implements TerminalTransport {
   Future<Map<String, dynamic>> open({
     required String sessionId,
     required String agentId,
+    required String teamId,
     required int columns,
     required int rows,
   }) async {
@@ -50,6 +51,9 @@ class FakeTransport implements TerminalTransport {
       'type': TerminalInboundType.open,
       TerminalFrame.terminalId: sessionId,
       TerminalFrame.agentId: agentId,
+      // 团队归属是广播信封的归属证明（缺了核心整帧拒投）：这里如实记下来，
+      // 让用例能断言"面板真的把团队交下去了"。
+      'team_id': teamId,
       TerminalFrame.columns: columns,
       TerminalFrame.rows: rows,
     });
@@ -126,6 +130,7 @@ void main() {
     WidgetTester tester, {
     VoidCallback? onToggle,
     VoidCallback? onClose,
+    String teamId = 'team-a1',
   }) async {
     await tester.pumpWidget(MaterialApp(
       home: Scaffold(
@@ -134,6 +139,7 @@ void main() {
           height: 320,
           child: TerminalPanel(
             agentId: 'a1',
+            teamId: teamId,
             ssh: false,
             transport: ws,
             onToggle: onToggle ?? () {},
@@ -466,6 +472,18 @@ void main() {
     expect(ws.lastOf(TerminalInboundType.close)![TerminalFrame.terminalId], id);
   });
 
+  testWidgets('建会话必须把团队归属交下去（team_id 是广播信封的归属证明）', (
+    WidgetTester tester,
+  ) async {
+    // 现场（2026-12-03）：面板建会话时没带 team，执行器插件的输出被核心广播站
+    // 以「消息缺少 team_id」整帧拒投 ⇒ 终端能打开、屏幕永远空白、敲键无反应。
+    // 这条用例钉住"团队从面板一路流到建会话请求里"。
+    await pumpPanel(tester, teamId: 'team-top-9');
+    final Map<String, dynamic>? open = ws.lastOf(TerminalInboundType.open);
+    expect(open, isNotNull, reason: '面板展开后应当建会话');
+    expect(open!['team_id'], 'team-top-9');
+  });
+
   testWidgets('布局变化发 terminal_resize', (WidgetTester tester) async {
     await pumpPanel(tester);
     final String id = openedId(tester);
@@ -477,6 +495,7 @@ void main() {
           height: 600,
           child: TerminalPanel(
             agentId: 'a1',
+            teamId: 'team-a1',
             ssh: false,
             transport: ws,
             onToggle: () {},

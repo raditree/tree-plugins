@@ -133,6 +133,12 @@ class PluginLoop {
   /// 终端输出站 id（`station/register` 回包写入；空 = 未注册）。
   String _terminalStationId = '';
 
+  /// 终端输出被核心拒投的**上一次原因**（同一原因只记一条，避免每帧刷屏）。
+  String _terminalDropReason = '';
+
+  /// 被拒帧累计（只进日志、不参与判定）。
+  int _terminalDroppedFrames = 0;
+
   /// 终端会话数（诊断 / 测试）。
   int get terminalCount => _terminals.count;
 
@@ -583,23 +589,69 @@ class PluginLoop {
   Future<void> _publishTerminal(
     String topic,
     Map<String, dynamic> payload,
+    String teamId,
   ) async {
     if (_terminalStationId.isEmpty) {
-      log?.call('终端输出站未注册，丢弃一帧：$topic');
+      _noteTerminalDrop('终端输出站未注册（station/register 没成功）');
       return;
     }
+    final Map<String, dynamic> response;
     try {
-      await _requestCore(PluginMethods.stationTrigger, <String, dynamic>{
+      response = await _requestCore(PluginMethods.stationTrigger, <String, dynamic>{
         'station_id': _terminalStationId,
         'topic': topic,
         'payload': payload,
         'meta': <String, dynamic>{'plugin_id': kPluginId},
-        // SSH 终端固定 ssh；UI 订阅是通配，不因此丢帧。
-        'scope': <String, dynamic>{'mode_key': 'ssh'},
+        // SSH 终端固定 ssh；**team_id 是归属证明**——核心的投递闸门要求消息信封
+        // 能自证归属，缺了它整帧被拒（现象：终端能开、屏幕永远空白）。
+        'scope': <String, dynamic>{
+          'mode_key': 'ssh',
+          if (teamId.isNotEmpty) 'team_id': teamId,
+        },
       });
     } catch (error) {
-      log?.call('终端输出投递失败（$topic）：$error');
+      _noteTerminalDrop('投递请求失败：$error');
+      return;
     }
+    _noteTerminalDelivery(_resultOf(response));
+  }
+
+  /// 投递结果的**可观测面**：只把"真的被拒"说出来——没有订阅者不算错误。
+  void _noteTerminalDelivery(Map<String, dynamic> reply) {
+    final Map<String, dynamic> result = reply['result'] is Map
+        ? (reply['result'] as Map).map((dynamic k, dynamic v) => MapEntry('$k', v))
+        : <String, dynamic>{};
+    final List<String> skipped = <String>[
+      for (final dynamic item in (result['skipped'] as List<dynamic>? ?? const []))
+        '$item',
+    ];
+    final String reason = reply['ok'] == false
+        ? '${reply['error'] ?? ''}'.trim()
+        : skipped.join('；');
+    if (reason.isEmpty) {
+      _noteTerminalRecovered();
+      return;
+    }
+    _noteTerminalDrop(reason);
+  }
+
+  void _noteTerminalDrop(String reason) {
+    _terminalDroppedFrames += 1;
+    if (reason == _terminalDropReason) return; // 同一原因只记一条（不刷屏）
+    _terminalDropReason = reason;
+    log?.call(
+      '终端输出被核心拒投（第 $_terminalDroppedFrames 帧起）：$reason\n'
+      '⇒ 界面会一直空白：广播信封必须能证明归属（team_id），检查建会话时是否带了 team_id',
+    );
+  }
+
+  void _noteTerminalRecovered() {
+    if (_terminalDropReason.isEmpty) return;
+    log?.call(
+      '终端输出已恢复投递（此前 $_terminalDroppedFrames 帧被拒：$_terminalDropReason）',
+    );
+    _terminalDropReason = '';
+    _terminalDroppedFrames = 0;
   }
 
   /// `api/delegate`：终端会话的 REST 面（核心只转发，不解释终端语义）。
@@ -615,7 +667,19 @@ class PluginLoop {
         final String id = requested.isEmpty
             ? 'term_${DateTime.now().microsecondsSinceEpoch}'
             : requested;
-        return _json(200, await _terminals.open(sessionId: id, body: body));
+        final String teamId = _resolveTeam(envelope, body);
+        if (teamId.isEmpty) {
+          // 不静默：没有归属证明时终端**能开**，但每帧输出都会被核心拒投，
+          // 界面表现为"打开后永远空白、敲键无反应"——把原因当场说出来。
+          log?.call(
+            '建 SSH 终端会话 $id 时没有 team_id：终端能打开，但输出会被核心拒投'
+            '（调用方需在 query / body 里带 team_id）',
+          );
+        }
+        return _json(
+          200,
+          await _terminals.open(sessionId: id, body: body, teamId: teamId),
+        );
       }
       final RegExpMatch? match = RegExp(
         r'^/api/terminal/ssh/sessions/([^/]+)(/input|/cancel|/resize)?$',
@@ -658,6 +722,30 @@ class PluginLoop {
     } catch (error) {
       return _json(500, <String, dynamic>{'detail': '终端会话失败：$error'});
     }
+  }
+
+  /// 团队归属（广播信封的**归属证明**）：信封顶层 `team_id`（核心按 query 原样透传）
+  /// → 信封 `scope.team_id` → 请求体 `team_id`。
+  ///
+  /// 都没有就返回空：插件不持有 agent/team 领域数据，猜一个只会把输出投到错的 team，
+  /// 不如让核心按 fail-closed 拒投、并由调用方补上（日志里会说明）。
+  static String _resolveTeam(
+    Map<String, dynamic> envelope,
+    Map<String, dynamic> body,
+  ) {
+    final Object? scope = envelope['scope'];
+    final Map<String, dynamic> scopeMap = scope is Map
+        ? scope.map((dynamic k, dynamic v) => MapEntry('$k', v))
+        : <String, dynamic>{};
+    for (final Object? raw in <Object?>[
+      envelope['team_id'],
+      scopeMap['team_id'],
+      body['team_id'],
+    ]) {
+      final String trimmed = '${raw ?? ''}'.trim();
+      if (trimmed.isNotEmpty) return trimmed;
+    }
+    return '';
   }
 
   static Map<String, dynamic> _bodyOf(Map<String, dynamic> envelope) {

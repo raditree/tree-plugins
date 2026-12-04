@@ -40,11 +40,17 @@ const String kTerminalReadme =
 
 /// 一条在跑的终端会话。
 class _TerminalSession {
-  _TerminalSession(this.sessionId, this.pty, this.subscription);
+  _TerminalSession(this.sessionId, this.pty, this.subscription, this.teamId);
 
   final String sessionId;
   final PtySession pty;
   final StreamSubscription<List<int>> subscription;
+
+  /// 会话所属团队（广播信封的归属证明）。
+  ///
+  /// 空 = 证明不了归属 ⇒ 核心的投递闸门会把整帧拒掉（`skipped_scope`），
+  /// 订阅者一帧都收不到；所以这个值随会话一起记，每帧都带。
+  final String teamId;
   bool closed = false;
 }
 
@@ -52,8 +58,16 @@ class _TerminalSession {
 class TerminalSessions {
   TerminalSessions({required this.publish, this.log});
 
-  /// (topic, payload) → 经 `station/trigger` 投到自建广播站。
-  final Future<void> Function(String topic, Map<String, dynamic> payload)
+  /// (topic, payload, teamId) → 经 `station/trigger` 投到自建广播站。
+  ///
+  /// [teamId] 必须随每一帧带上：核心的投递闸门（`StationIsolation.checkMessageScope`）
+  /// 要求消息信封能自证归属，只带 `mode_key` 的帧会被整条拒掉（站点只涨
+  /// `skipped_scope`、`board_seq` 不动，订阅者一帧都收不到）。
+  final Future<void> Function(
+    String topic,
+    Map<String, dynamic> payload,
+    String teamId,
+  )
   publish;
   final void Function(String message)? log;
 
@@ -62,12 +76,16 @@ class TerminalSessions {
   int get count => _sessions.length;
 
   /// 建会话。`cwd` 为空时用数据根（调用方通常传 workspace 绝对路径）。
+  ///
+  /// [teamId] 由调用方（核心透传的委派信封）给：插件不持有 agent/team 领域数据，
+  /// 猜不出团队归属，而广播信封**必须**能证明归属，否则输出会被核心拒投。
   Future<Map<String, dynamic>> open({
     required String sessionId,
     String cwd = '',
     String shell = '',
     int columns = 80,
     int rows = 24,
+    String teamId = '',
   }) async {
     if (sessionId.trim().isEmpty) {
       throw StateError('session_id 不能为空');
@@ -93,13 +111,13 @@ class TerminalSessions {
             'type': 'terminal_output',
             'terminal_id': sessionId,
             'bytes': base64Encode(bytes),
-          }),
+          }, teamId),
         );
       },
       onDone: () => _finish(sessionId, '输出流已结束'),
       onError: (Object error) => _finish(sessionId, error.toString()),
     );
-    session = _TerminalSession(sessionId, pty, sub);
+    session = _TerminalSession(sessionId, pty, sub, teamId);
     _sessions[sessionId] = session;
     unawaited(
       pty.exitCode.then((int code) {
@@ -108,7 +126,7 @@ class TerminalSessions {
             'type': 'terminal_exit',
             'terminal_id': sessionId,
             'exit_code': code,
-          }),
+          }, teamId),
         );
         _sessions.remove(sessionId);
       }),

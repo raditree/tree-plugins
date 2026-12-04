@@ -34,6 +34,15 @@ TerminalSessions? _terminals;
 /// 终端输出站 id（`station/register` 回包写入；空 = 未注册）。
 String _terminalStationId = '';
 
+/// 插件日志口（`_onReady` 里接上 `server.channel.log`）。
+void Function(String message)? _log;
+
+/// 终端输出被核心拒投的**上一次原因**（同一原因只记一条，避免每帧刷屏）。
+String _terminalDropReason = '';
+
+/// 被拒帧累计（只进日志、不参与判定）。
+int _terminalDroppedFrames = 0;
+
 PluginKitServer buildServer({bool exitOnShutdown = true}) => PluginKitServer(
   channel: PluginChannel.stdio(kPluginId),
   pluginId: kPluginId,
@@ -45,6 +54,7 @@ PluginKitServer buildServer({bool exitOnShutdown = true}) => PluginKitServer(
 );
 
 Future<void> _onReady(PluginKitServer server) async {
+  _log = server.channel.log;
   server.channel.log('已上线：v$kVersion（本机执行器，L-24）');
   try {
     final Map<String, dynamic> result = await server.channel.request(
@@ -85,16 +95,30 @@ Future<void> _onReady(PluginKitServer server) async {
   }
   _terminals = TerminalSessions(
     log: server.channel.log,
-    publish: (String topic, Map<String, dynamic> payload) async {
-      if (_terminalStationId.isEmpty) return;
-      await server.channel.request(M.stationTrigger, <String, dynamic>{
-        'station_id': _terminalStationId,
-        'topic': topic,
-        'payload': payload,
-        'meta': <String, dynamic>{'plugin_id': kPluginId},
-        // 本机终端固定 local；UI 订阅是通配，不因此丢帧。
-        'scope': <String, dynamic>{'mode_key': 'local'},
-      });
+    publish: (String topic, Map<String, dynamic> payload, String teamId) async {
+      if (_terminalStationId.isEmpty) {
+        _noteTerminalDrop('终端输出站未注册（station/register 没成功）');
+        return;
+      }
+      final Map<String, dynamic> reply;
+      try {
+        reply = await server.channel.request(M.stationTrigger, <String, dynamic>{
+          'station_id': _terminalStationId,
+          'topic': topic,
+          'payload': payload,
+          'meta': <String, dynamic>{'plugin_id': kPluginId},
+          // 本机终端固定 local；**team_id 是归属证明**——核心的投递闸门要求消息
+          // 信封能自证归属，缺了它整帧被拒（见 _noteTerminalDelivery）。
+          'scope': <String, dynamic>{
+            'mode_key': 'local',
+            if (teamId.isNotEmpty) 'team_id': teamId,
+          },
+        });
+      } catch (error) {
+        _noteTerminalDrop('投递请求失败：$error');
+        return;
+      }
+      _noteTerminalDelivery(reply);
     },
   );
 }
@@ -148,12 +172,22 @@ Future<Map<String, dynamic>> _delegate(Map<String, dynamic> envelope) async {
       final String id = asString(body['session_id']).trim().isEmpty
           ? 'term_${DateTime.now().microsecondsSinceEpoch}'
           : asString(body['session_id']).trim();
+      final String teamId = _resolveTeam(envelope, body);
+      if (teamId.isEmpty) {
+        // 不静默：没有归属证明时终端**能开**，但每一帧输出都会被核心拒投，
+        // 界面表现为"打开后永远空白、敲键无反应"——把原因当场说出来。
+        _log?.call(
+          '建终端会话 $id 时没有 team_id：终端能打开，但输出会被核心拒投'
+          '（调用方需在 query / body 里带 team_id）',
+        );
+      }
       final Map<String, dynamic> opened = await terminals.open(
         sessionId: id,
         cwd: _resolveCwd(envelope, body),
         shell: asString(body['shell']),
         columns: (body['columns'] as num?)?.toInt() ?? 80,
         rows: (body['rows'] as num?)?.toInt() ?? 24,
+        teamId: teamId,
       );
       return _json(200, opened);
     }
@@ -221,8 +255,67 @@ String _resolveCwd(
   return '';
 }
 
-Map<String, dynamic> _bodyOf(Map<String, dynamic> envelope) {
-  final Object? raw = envelope['body'];
+/// 团队归属（广播信封的**归属证明**）：信封顶层 `team_id`（核心按 query 原样透传）
+/// → 信封 `scope.team_id` → 请求体 `team_id`。
+///
+/// 都没有就返回空：插件不持有 agent/team 领域数据，猜一个只会把输出投到错的 team，
+/// 不如让核心按 fail-closed 拒投、并由调用方补上（日志里会说明）。
+String _resolveTeam(
+  Map<String, dynamic> envelope,
+  Map<String, dynamic> body,
+) {
+  for (final String raw in <String>[
+    asString(envelope['team_id']),
+    asString(asMap(envelope['scope'])['team_id']),
+    asString(body['team_id']),
+  ]) {
+    final String trimmed = raw.trim();
+    if (trimmed.isNotEmpty) return trimmed;
+  }
+  return '';
+}
+
+/// 投递结果的**可观测面**：只把"真的被拒"说出来——没有订阅者不算错误。
+///
+/// 核心回包形如 `{ok, result: {delivered, skipped: [...]}}`：`skipped` 非空表示
+/// 有订阅者因归属 / 禁用被跳过（终端这种情况就是"屏幕永远空白"），`ok` 为 false
+/// 表示整条广播被拒（`广播被拒：消息缺少 team_id…`）。
+void _noteTerminalDelivery(Map<String, dynamic> reply) {
+  final Map<String, dynamic> result = asMap(reply['result']);
+  final List<String> skipped = <String>[
+    for (final dynamic item in (result['skipped'] as List<dynamic>? ?? const []))
+      '$item',
+  ];
+  final String reason = reply['ok'] == false
+      ? asString(reply['error'])
+      : skipped.join('；');
+  if (reason.trim().isEmpty) {
+    _noteTerminalRecovered();
+    return;
+  }
+  _noteTerminalDrop(reason);
+}
+
+void _noteTerminalDrop(String reason) {
+  _terminalDroppedFrames += 1;
+  if (reason == _terminalDropReason) return; // 同一原因只记一条（不刷屏）
+  _terminalDropReason = reason;
+  _log?.call(
+    '终端输出被核心拒投（第 $_terminalDroppedFrames 帧起）：$reason\n'
+    '⇒ 界面会一直空白：广播信封必须能证明归属（team_id），检查建会话时是否带了 team_id',
+  );
+}
+
+void _noteTerminalRecovered() {
+  if (_terminalDropReason.isEmpty) return;
+  _log?.call(
+    '终端输出已恢复投递（此前 $_terminalDroppedFrames 帧被拒：$_terminalDropReason）',
+  );
+  _terminalDropReason = '';
+  _terminalDroppedFrames = 0;
+}
+
+Map<String, dynamic> _bodyOf(Map<String, dynamic> envelope) {  final Object? raw = envelope['body'];
   if (raw is Map) {
     return raw.map(
       (dynamic k, dynamic v) => MapEntry(k.toString(), v),
@@ -562,10 +655,16 @@ Future<int> selfTest() async {
 
     // L-26：终端会话（REST 建会话 / 输入 / resize / cancel / close）+ 广播站推输出。
     final List<Map<String, dynamic>> frames = <Map<String, dynamic>>[];
+    // 每帧带出去的 team_id：这是广播信封的**归属证明**，缺了核心会整帧拒投
+    // （bug 现场：终端能开、屏幕永远空白）——所以自检要钉住它真的从 open 流到 publish。
+    final List<String> publishedTeams = <String>[];
+    const String selftestTeam = 'team_selftest';
     final TerminalSessions terminals = TerminalSessions(
-      publish: (String topic, Map<String, dynamic> payload) async {
-        frames.add(<String, dynamic>{'topic': topic, ...payload});
-      },
+      publish:
+          (String topic, Map<String, dynamic> payload, String teamId) async {
+            publishedTeams.add(teamId);
+            frames.add(<String, dynamic>{'topic': topic, ...payload});
+          },
     );
     Future<bool> waitFor(bool Function() predicate) async {
       final DateTime deadline = DateTime.now().add(const Duration(seconds: 15));
@@ -592,6 +691,7 @@ Future<int> selfTest() async {
       shell: Platform.isWindows ? 'cmd.exe' : '/bin/sh',
       columns: 90,
       rows: 30,
+      teamId: selftestTeam,
     );
     check.check(opened['session_id'], 'selftest', '终端会话已建成');
     check.check(opened['cwd'], temp.path, '终端会话工作目录');
@@ -606,6 +706,11 @@ Future<int> selfTest() async {
     check.that(
       frames.any((Map<String, dynamic> f) => '${f['topic']}' == 'terminal.selftest.output'),
       '输出 topic 为 terminal.<session_id>.output',
+    );
+    check.that(
+      publishedTeams.isNotEmpty &&
+          publishedTeams.every((String team) => team == selftestTeam),
+      '每一帧都带上 team_id（广播信封的归属证明，缺了核心会整帧拒投）',
     );
     await terminals.resize('selftest', 100, 40);
     check.check(terminals.count, 1, 'resize 后会话仍在');

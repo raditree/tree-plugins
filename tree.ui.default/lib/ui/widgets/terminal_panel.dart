@@ -31,6 +31,7 @@ class TerminalPanel extends StatefulWidget {
   const TerminalPanel({
     super.key,
     required this.agentId,
+    required this.teamId,
     required this.ssh,
     required this.onToggle,
     this.onClose,
@@ -40,6 +41,13 @@ class TerminalPanel extends StatefulWidget {
 
   /// 在哪个 agent 的工作区里起 shell（local 用工作目录 / ssh 用已建立的租约）
   final String agentId;
+
+  /// 这个 agent 的**团队归属**（顶层 agent = 自身 id，成员 = 所属团队 TOP）。
+  ///
+  /// 执行器插件的输出经核心广播站投递，而核心要求消息信封能自证归属
+  /// （`team_id` 非空）；插件不持有团队数据，所以只能由界面在**建会话时**交下去。
+  /// 空串 = 归属未知 ⇒ 终端能开但**收不到任何输出**（插件与核心都会留痕）。
+  final String teamId;
 
   /// **有效执行模式**（由外层按团队合成口径算好：成员跟随团队 TOP）。
   ///
@@ -433,6 +441,7 @@ class TerminalPanelState extends State<TerminalPanel> {
       final Map<String, dynamic> opened = await _transport.open(
         sessionId: id,
         agentId: widget.agentId,
+        teamId: widget.teamId,
         columns: columns,
         rows: rows,
       );

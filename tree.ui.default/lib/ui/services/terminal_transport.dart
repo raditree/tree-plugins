@@ -15,9 +15,14 @@ abstract interface class TerminalTransport {
   Stream<Map<String, dynamic>> get frames;
 
   /// 建会话；返回执行器回显的 `cwd` / `shell` 等。
+  ///
+  /// [teamId] 是**广播信封的归属证明**：执行器插件的输出经核心广播站投递，
+  /// 核心要求消息能自证归属（`team_id` 非空），缺了就整帧拒投——现象是
+  /// "终端能打开、屏幕永远空白、敲键无反应"。插件自己不持有团队数据，只能由这里给。
   Future<Map<String, dynamic>> open({
     required String sessionId,
     required String agentId,
+    required String teamId,
     required int columns,
     required int rows,
   });
@@ -77,6 +82,7 @@ class CoreTerminalTransport implements TerminalTransport {
   Future<Map<String, dynamic>> open({
     required String sessionId,
     required String agentId,
+    required String teamId,
     required int columns,
     required int rows,
   }) async {
@@ -103,9 +109,13 @@ class CoreTerminalTransport implements TerminalTransport {
     }
 
     final String workspaceDir = (agent['workspace_dir'] ?? '').toString().trim();
+    final String team = teamId.trim();
     final String query = Uri(
       queryParameters: <String, String>{
         'agent_id': agentId,
+        // 团队归属走 query：核心按**原样透传**把它放进委派信封，插件再用它当
+        // 广播信封的归属证明（缺了它终端输出会被核心整帧拒投）。
+        if (team.isNotEmpty) 'team_id': team,
         if (!sshMode && workspaceDir.isNotEmpty) 'workspace_dir': workspaceDir,
       },
     ).query;

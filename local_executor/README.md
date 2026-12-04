@@ -32,6 +32,32 @@
 命令名带 `local.` 前缀是**必须的**：核心 `station/command` 按命令名**全局**查执行站，
 `ssh_executor` 用同后缀的 `ssh.*`，无前缀的同名会被核心拒绝。
 
+## 终端会话（L-26：REST 管会话 + 广播站推输出）
+
+Ctrl+J 的集成终端不是"一次性命令"：它要双向字节流、能改尺寸、能收 Ctrl+C。本插件在
+`terminal_sessions.dart` 里持有 PTY 句柄（后端在 `lib/src/pty/`：Windows 走 ConPTY，POSIX 借系统
+`script`，见各文件头部取舍），会话生命周期由 REST 管，输出经**自建广播站**推给 UI：
+
+| 动作 | 路由 / topic |
+| --- | --- |
+| 建会话 | `POST /api/terminal/local/sessions`（query 可带 `team_id` / `workspace_dir`；body 可带 `session_id` / `shell` / `columns` / `rows`） |
+| 输入 / 取消 / 改尺寸 | `POST .../{sessionId}/input` / `/cancel` / `/resize` |
+| 关闭 | `DELETE .../{sessionId}` |
+| 输出推送 | 广播站 `plugin.local_executor.broadcast.terminal`，topic `terminal.<session_id>.output` / `.exit` |
+
+**不变量（2026-12-03 加）：每一帧广播的 `scope` 都必须带 `team_id`。**
+核心的投递闸门（`StationIsolation.checkMessageScope`）要求消息信封能自证归属，只带 `mode_key`
+的帧会被**整帧拒投**——站点只涨 `skipped_scope`、`board_seq` 不动，订阅者一帧都收不到，界面表现为
+"终端能打开、标题有、屏幕永远空白、敲键无反应"。插件不持有 agent/team 数据，`team_id` 只能由调用方给
+（优先级：委派信封顶层 `team_id` → `scope.team_id` → 请求体）；**建会话时没有 `team_id` 会打一条告警**，
+投递被拒时也会按"同因去重"记一条并指出正解，不允许静默（这条是 2026-12-03 真机事故的直接原因）。
+
+**不变量（ConPTY 关闭顺序）**：`close()` 必须**先关输出读句柄、再收读取 isolate**。读 isolate 阻塞在
+原生 `ReadFile` 上，只有句柄被关掉它才会返回；顺序反了（先 `Isolate.kill(immediate)`、后关句柄）会让
+Dart VM 对一个跑在阻塞 FFI 上的 isolate **无限重试**（`Attempt:N waiting for isolate _ptyReadLoop to
+check in` 刷屏），插件主 isolate 被拖死 ⇒ 心跳丢失 ⇒ UI 建会话收到 **504**（2026-12-04 现场：卡了一夜，
+日志刷了 6.9 万行）。收 isolate 用 `Isolate.beforeNextEvent`，且关句柄后最多等 500ms。
+
 ## 安全边界
 
 - `dir` 必须是已存在的绝对目录；`path` 必须是相对路径，规范化后不得越界；
@@ -42,8 +68,11 @@
 
 ## 限制
 
-- 无 PTY（普通子进程，非交互终端）；后台 hook 已支持（start/status/cancel + 日志）；同步命令超过 timeout_seconds 会软超时转后台（不杀进程）。
-- SSH 远端执行不在本插件（归 ssh_executor 的 `ssh.*`）。
+- **PTY 只有 ConPTY（Windows）与系统 `script`（POSIX）两条后端**：ConPTY 不是逐字节透传（它自己维护屏幕缓冲、
+  把输出重新编码成 VT 序列）；POSIX 的 `script` 分支**改不了尺寸**（拿不到 pty 主设备 fd，只记日志不抛）。
+  拿不到后端时抛可读错误，**不静默降级**成无 TTY 的一次性执行。
+- 后台 hook 已支持（start/status/cancel + 日志）；同步命令超过 timeout_seconds 会软超时转后台（不杀进程）。
+- SSH 远端执行 / 远端 PTY 不在本插件（归 ssh_executor 的 `ssh.*` 与它的终端会话表）。
 
 ## 自检
 

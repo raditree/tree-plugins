@@ -116,6 +116,13 @@ SSH 执行器新架构里的**「中转站」**（`ssh_executor`，**binary 型�
     `TunnelUiPanel.refresh()`（300ms 节流合并）。面板动作的**判据在 `params['event']` 上**
     （`{"method":"event","params":{"event":"plugin_ui_action"}}`）——写成 `method == 'plugin_ui_action'`
     永远不命中且不报错（`docs/plugin-development.md` §10 常见坑 ⑥，用例里有一条钉子）。
+17. **终端输出广播的每一帧都带 `team_id`**（2026-12-03 加）：`SshTerminalSessions` 把远端 `shell.data` /
+    `shell.exit` 转成广播帧时，`scope` 除 `mode_key: ssh` 外**必须**带上该会话的 `team_id`
+    （来源：委派信封顶层 `team_id` → `scope.team_id` → 请求体）。核心的投递闸门
+    （`StationIsolation.checkMessageScope`）要求消息信封能自证归属，少了它整帧被拒——站点只涨
+    `skipped_scope`、`board_seq` 不动，UI 一帧都收不到，表现为"终端能打开、屏幕永远空白"（也收不到
+    `terminal_exit`）。插件不持有 agent/team 数据 ⇒ 建会话时没有 `team_id` 必须留痕告警，投递被拒按同因
+    去重记一条（不静默、不刷屏）。
 
 ## 与协议文档的补充决定（本插件侧）
 

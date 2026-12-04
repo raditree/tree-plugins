@@ -58,11 +58,15 @@ class _SshTerminal {
     required this.sessionId,
     required this.connId,
     required this.shellId,
+    required this.teamId,
   });
 
   final String sessionId;
   final String connId;
   final String shellId;
+
+  /// 会话所属团队（广播信封的归属证明；空 = 证明不了，核心会整帧拒投）。
+  final String teamId;
 }
 
 /// SSH 终端会话表（单实例；id 由调用方给，插件不猜业务身份）。
@@ -89,8 +93,15 @@ class SshTerminalSessions {
   /// 按 host（+可选 username）找最近登记的租约（找不到 = null）。
   final SshLeaseTarget? Function(String host, String username) leaseOfHost;
 
-  /// (topic, payload) → 经 `station/trigger` 投到自建广播站。
-  final Future<void> Function(String topic, Map<String, dynamic> payload)
+  /// (topic, payload, teamId) → 经 `station/trigger` 投到自建广播站。
+  ///
+  /// [teamId] 必须随每一帧带上：核心的投递闸门要求消息信封能自证归属，只带
+  /// `mode_key` 的帧会被整条拒掉（订阅者一帧都收不到、界面永远空白）。
+  final Future<void> Function(
+    String topic,
+    Map<String, dynamic> payload,
+    String teamId,
+  )
   publish;
 
   final void Function(String message)? log;
@@ -106,9 +117,13 @@ class SshTerminalSessions {
   bool ownsShell(String shellId) => _byShell.containsKey(shellId.trim());
 
   /// 建会话。`body` 见 `_resolveLease`（`ssh_lease_id` 或 `host`+`username`）。
+  ///
+  /// [teamId] 由调用方（核心透传的委派信封）给：插件不持有 agent/team 领域数据，
+  /// 猜不出团队归属，而广播信封**必须**能证明归属，否则输出会被核心拒投。
   Future<Map<String, dynamic>> open({
     required String sessionId,
     required Map<String, dynamic> body,
+    String teamId = '',
   }) async {
     if (sessionId.trim().isEmpty) {
       throw SshTerminalError(400, 'session_id 不能为空');
@@ -146,6 +161,7 @@ class SshTerminalSessions {
       sessionId: sessionId,
       connId: lease.connId,
       shellId: shellId,
+      teamId: teamId,
     );
     _byShell[shellId] = sessionId;
     log?.call('SSH 终端会话建立：$sessionId → ${lease.host}（shell $shellId）');
@@ -227,11 +243,14 @@ class SshTerminalSessions {
           'type': 'terminal_output',
           'terminal_id': sessionId,
           'bytes': '$data',
-        }),
+        }, _sessions[sessionId]?.teamId ?? ''),
       );
       return;
     }
     if (kind == TunnelEventKind.shellExit) {
+      // 退出帧也要带归属：它走同一条广播站闸门，少了 team_id 一样被整帧拒投，
+      // 界面就永远收不到「已退出」。
+      final String teamId = _sessions[sessionId]?.teamId ?? '';
       _byShell.remove(shellId);
       _sessions.remove(sessionId);
       unawaited(
@@ -239,7 +258,7 @@ class SshTerminalSessions {
           'type': 'terminal_exit',
           'terminal_id': sessionId,
           'exit_code': (event['exit_code'] as num?)?.toInt() ?? 0,
-        }),
+        }, teamId),
       );
     }
   }
