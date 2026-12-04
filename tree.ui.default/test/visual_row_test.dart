@@ -7,6 +7,8 @@ import 'package:tree_ui_default/ui/widgets/collapsed_run_row.dart';
 import 'package:tree_ui_default/ui/widgets/message_list.dart';
 import 'package:tree_ui_default/ui/widgets/tool_call_card.dart';
 
+import 'scroll_probe.dart';
+
 /// unit 模式的视觉行投影（规格 Task 3）：
 /// - 折叠组只占 **1 个**列表子项（500 条工具不建 500 个空盒子）；
 /// - 单元分页按 `unit_id` 连续，`total` / `offset` 以单元计；
@@ -287,7 +289,7 @@ void main() {
     );
   });
 
-  testWidgets('展开 50 条工具：每 20 条一条分段线', (
+  testWidgets('展开 50 条工具：一次只摊 20 条，每 20 条一条分段线', (
     WidgetTester tester,
   ) async {
     tester.view.physicalSize = const Size(1000, 2400);
@@ -327,11 +329,122 @@ void main() {
     await tester.tap(find.byType(CollapsedRunRow));
     await tester.pumpAndSettle();
 
-    expect(find.byType(ToolCallCard), findsNWidgets(50));
+    expect(find.byType(ToolCallCard), findsNWidgets(20));
     expect(
       find.byType(Divider),
-      findsNWidgets(2),
-      reason: '50 条 = 20 / 40 两条分段线，避免一堵 25px 行距的墙',
+      findsNWidgets(1),
+      reason: '20 条 = 1 条分段线，避免一堵 25px 行距的墙',
     );
+    expect(find.text('展开更多（20/50）'), findsOneWidget);
+
+    // 展开更多：同步再摊 20 条（内容不足一屏时列表贴底，不做位移断言）。
+    await tester.tap(find.text('展开更多（20/50）'));
+    await tester.pumpAndSettle();
+
+    expect(find.byType(ToolCallCard), findsNWidgets(40));
+    expect(find.byType(Divider), findsNWidgets(2));
+    expect(find.text('展开更多（40/50）'), findsOneWidget);
+  });
+
+  testWidgets('unit 最旧端补页：maxScrollExtent 增长且还能继续向上滚', (
+    WidgetTester tester,
+  ) async {
+    tester.view.physicalSize = const Size(800, 600);
+    tester.view.devicePixelRatio = 1.0;
+    addTearDown(tester.view.reset);
+
+    final MessageFeed feed = MessageFeed();
+    final RunSummary run = runOf(
+      id: 'run:0-499',
+      fromSeq: 0,
+      toSeq: 499,
+      tools: 500,
+    );
+    // 窗口最旧端是一个长 run（折叠成 1 行），更旧的一页还在服务端。
+    feed.resetTailUnits(
+      offset: 30,
+      total: 200,
+      units: <FeedRow>[
+        FeedRow(
+          message: null,
+          globalIndex: 30,
+          run: run,
+          unitId: run.runId,
+          span: 500,
+        ),
+        for (int i = 31; i <= 90; i++) messageRow('m$i', i),
+      ],
+      hasMore: true,
+    );
+
+    final GlobalKey<ScrollHarnessState> key = GlobalKey<ScrollHarnessState>();
+    bool appended = false;
+    bool armed = false;
+    await tester.pumpWidget(
+      ScrollHarness(
+        key: key,
+        feed: feed,
+        onNeedOlder: () {
+          // 首帧的估算偏低会先请求一次；用例要的是"滚到最旧端时补的那一页"。
+          if (!armed || appended) return;
+          appended = true;
+          feed.appendOlderUnits(
+            offset: 0,
+            total: 200,
+            units: <FeedRow>[
+              for (int i = 0; i < 30; i++) messageRow('m$i', i),
+            ],
+            hasMore: true,
+          );
+          key.currentState?.structuralChange();
+        },
+      ),
+    );
+    await tester.pumpAndSettle();
+
+    ScrollPosition pos() =>
+        tester.state<ScrollableState>(find.byType(Scrollable)).position;
+    final double maxBefore = pos().maxScrollExtent;
+
+    // 一点点滚到最旧端：一旦触发补页就停下，留着"继续向上滚"的空间。
+    armed = true;
+    int guard = 0;
+    while (!appended && guard++ < 40) {
+      await tester.drag(find.byType(ListView), const Offset(0, 300));
+      await tester.pump();
+    }
+    await tester.pumpAndSettle();
+
+    expect(appended, isTrue, reason: '滚到最旧端附近要补更旧的一页');
+    expect(feed.rows.length, 91, reason: '补回的 30 个单元都进窗口了');
+    expect(
+      pos().maxScrollExtent,
+      greaterThan(maxBefore + 1),
+      reason: '补页后 maxScrollExtent 必须增长（不是假顶端）',
+    );
+
+    final double pixelsAtAppend = pos().pixels;
+    final double maxAtAppend = pos().maxScrollExtent;
+
+    // 无输入 20 帧：补页不能连锁触发。
+    final int calls = key.currentState!.needOlderCalls;
+    for (int i = 0; i < 20; i++) {
+      await tester.pump(const Duration(milliseconds: 16));
+    }
+    expect(
+      key.currentState!.needOlderCalls - calls,
+      lessThanOrEqualTo(1),
+      reason: '无用户输入 20 帧内补页请求 ≤1',
+    );
+
+    // 继续向上滚：pixels 还能增大（更旧的消息在上面）。
+    await tester.drag(find.byType(ListView), const Offset(0, 400));
+    await tester.pumpAndSettle();
+    expect(
+      pos().pixels,
+      greaterThan(pixelsAtAppend + 100),
+      reason: '补页后还能继续向上滚',
+    );
+    expect(maxAtAppend, greaterThan(pixelsAtAppend), reason: '补页时视口不在顶端');
   });
 }

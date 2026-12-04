@@ -20,8 +20,12 @@ class _UnitCore {
 
   final HttpServer _http;
   final List<String> queries = <String>[];
+  final List<String> runQueries = <String>[];
   bool _unitsListed = false;
   bool _runFetched = false;
+
+  /// true = run 有 500 条组员（只回第一页 200 条 + has_more）。
+  bool _bigRun = false;
 
   String get baseUrl => 'http://127.0.0.1:${_http.port}';
 
@@ -91,14 +95,14 @@ class _UnitCore {
               'message': message('m0', '第一条'),
             },
             <String, dynamic>{
-              'unit_id': 'run:1-3',
+              'unit_id': _bigRun ? 'run:1-500' : 'run:1-3',
               'kind': 'run',
               'from_seq': 1,
-              'to_seq': 3,
-              'message_count': 3,
-              'tool_count': 3,
+              'to_seq': _bigRun ? 500 : 3,
+              'message_count': _bigRun ? 500 : 3,
+              'tool_count': _bigRun ? 500 : 3,
               'thinking_count': 0,
-              'tool_counts_by_name': <String, int>{'read': 3},
+              'tool_counts_by_name': <String, int>{'read': _bigRun ? 500 : 3},
               'anchor_id': 'm1',
             },
             <String, dynamic>{
@@ -124,20 +128,37 @@ class _UnitCore {
       }
     } else if (path.contains('/runs/')) {
       queries.add(request.uri.query);
+      runQueries.add(request.uri.query);
       _runFetched = true;
-      payload = <String, dynamic>{
-        'agent_id': 'a1',
-        'session_id': 'session_default',
-        'run_id': 'run:1-3',
-        'members': <Map<String, dynamic>>[
-          tool('m1', 'read'),
-          tool('m2', 'read'),
-          tool('m3', 'read'),
-        ],
-        'offset': 0,
-        'total': 3,
-        'has_more': false,
-      };
+      if (_bigRun) {
+        final int offset = int.tryParse(q['offset'] ?? '') ?? 0;
+        final int end = (offset + 200).clamp(0, 500);
+        payload = <String, dynamic>{
+          'agent_id': 'a1',
+          'session_id': 'session_default',
+          'run_id': 'run:1-500',
+          'members': <Map<String, dynamic>>[
+            for (int i = offset; i < end; i++) tool('r$i', 'read'),
+          ],
+          'offset': offset,
+          'total': 500,
+          'has_more': end < 500,
+        };
+      } else {
+        payload = <String, dynamic>{
+          'agent_id': 'a1',
+          'session_id': 'session_default',
+          'run_id': 'run:1-3',
+          'members': <Map<String, dynamic>>[
+            tool('m1', 'read'),
+            tool('m2', 'read'),
+            tool('m3', 'read'),
+          ],
+          'offset': 0,
+          'total': 3,
+          'has_more': false,
+        };
+      }
     } else if (path.contains('/messages/')) {
       payload = <String, dynamic>{'success': true};
     }
@@ -254,6 +275,50 @@ void main() {
     expect(core._runFetched, isTrue, reason: '需要按需拉组员才能找到目标');
     expect(find.byType(ToolCallCard), findsNWidgets(3));
     expect(find.text('V'), findsOneWidget, reason: '目标所在组应当展开');
+
+    await tester.pump(const Duration(seconds: 6));
+    await tester.pumpWidget(const SizedBox());
+    await tester.pump(const Duration(seconds: 6));
+  });
+
+  testWidgets('展开 500 条：只拉第一页组员，不一次拉全；展开更多不再请求', (
+    WidgetTester tester,
+  ) async {
+    tester.view.physicalSize = const Size(1200, 2600);
+    tester.view.devicePixelRatio = 1.0;
+    addTearDown(tester.view.reset);
+
+    core._bigRun = true;
+    await tester.pumpWidget(
+      MaterialApp(home: Scaffold(body: MessagePanel(selectedAgent: agent()))),
+    );
+    await flyIO(tester);
+
+    final MessageFeed feed =
+        tester.widget<MessageList>(find.byType(MessageList)).feed;
+    await until(tester, () => feed.rows.length == 3);
+    final FeedRow runRow =
+        feed.rows.firstWhere((FeedRow r) => r.run != null);
+    final RunSummary run = runRow.run!;
+    expect(run.messageCount, 500);
+
+    await tester.tap(find.byType(CollapsedRunRow));
+    await until(
+      tester,
+      () => run.members.length >= 200 || run.membersError.isNotEmpty,
+    );
+    expect(run.members.length, 200, reason: '只拉第一页（默认 200）');
+    expect(run.membersHasMore, isTrue);
+    expect(core.runQueries.length, 1, reason: '展开不许一次拉全 500 条');
+    expect(find.byType(ToolCallCard), findsNWidgets(20),
+        reason: '展开后只摊第一窗，组员异步到货不整组跳变');
+
+    // 展开更多：已加载的组员够用 ⇒ 同步多摊 20 条，不再打请求。
+    await tester.tap(find.text('展开更多（20/500）'));
+    await tester.pump();
+    expect(find.text('展开更多（40/500）'), findsOneWidget);
+    expect(find.byType(ToolCallCard), findsNWidgets(40));
+    expect(core.runQueries.length, 1, reason: '窗口内还有组员时不该重复请求');
 
     await tester.pump(const Duration(seconds: 6));
     await tester.pumpWidget(const SizedBox());

@@ -242,8 +242,18 @@ const double _visualStatusHeight = 32;
 /// 展开组每多少条画一条分段线（Task 5.3：长组不再是一堵密不透风的墙）。
 const int kExpandedSegmentSize = 20;
 
+/// 展开组**一次渲染多少条组员**（「展开更多」每步也是这么多）。
+///
+/// 组员是按页异步到达的：如果一次把 200 条都插进列表，高度会整块跳变。
+/// 只渲染一窗、其余用**同高骨架**占位，组员到货后 1:1 替换 ⇒ 视口零跳变。
+const int kExpandedVisibleStep = 20;
+
 /// 展开组分段线的高度（1px 线 + 上下留白，与标尺同源）。
 const double _visualDividerHeight = 13;
+
+/// 展开组员一行的总高（卡片 + 行间留白；骨架行必须与它同高）。
+double _memberRowHeight() =>
+    RowMetrics.timelineRowHeight() + RowStyle.gapMember;
 
 /// 向上预取的像素门槛：视口**更旧侧**还剩不到这么多屏就请求下一页（S6 / D3-A）。
 ///
@@ -459,6 +469,9 @@ class _MessageListViewState extends State<_MessageListView>
   /// unit 模式下展开的折叠组（键 = run 单元 id / 本地组合的组首消息 id）。
   final Set<String> _expandedRunIds = <String>{};
 
+  /// 展开组当前渲染多少条组员（runId → 条数；默认 [kExpandedVisibleStep]）。
+  final Map<String, int> _runVisibleCounts = <String, int>{};
+
   /// unit 模式的**视觉行**投影缓存（折叠组只占 1 行；展开时插入组员行）。
   List<_VisualRow>? _visualCache;
   int _visualEpoch = 0;
@@ -526,6 +539,9 @@ class _MessageListViewState extends State<_MessageListView>
     // S5：`bottomJump` 这个"跨帧布尔"已删除——结构变化本身**不移动视口**。
     if (jumped) _scheduleJumpToBottom();
     if (oldWidget.revision != widget.revision) {
+      // 窗口结构变了（补页 / 裁剪）：新子项可能在视口外，`ListView` 换 delegate
+      // 不一定会重排；明确要一次，否则 `maxScrollExtent` 沿用旧值（假顶端）。
+      _sliverListFromRenderTree()?.markNeedsLayout();
       _scheduleCoordinateFlush();
       _pruneItemKeys();
     }
@@ -1039,12 +1055,7 @@ class _MessageListViewState extends State<_MessageListView>
       final _VisualRow v = rows[i];
       final ChatMessage? message = v.message;
       if (message == null) {
-        sum += v.isControl
-            ? RowMetrics.timelineRowHeight() +
-                RowMetrics.gapOf(RowKind.collapseRun)
-            : (v.status == _VisualStatus.divider
-                ? _visualDividerHeight
-                : _visualStatusHeight);
+        sum += _heightOfNonMessageVisual(v);
         continue;
       }
       sum += _predictedHeightOf(message, width, styles) +
@@ -1057,6 +1068,25 @@ class _MessageListViewState extends State<_MessageListView>
       }
     }
     return sum;
+  }
+
+  /// 视觉行里"非消息"那一行的高度（控制条 / 分段线 / 骨架 / 加载态）。
+  double _heightOfNonMessageVisual(_VisualRow v) {
+    if (v.isControl) {
+      return RowMetrics.timelineRowHeight() +
+          RowMetrics.gapOf(RowKind.collapseRun);
+    }
+    switch (v.status) {
+      case _VisualStatus.divider:
+        return _visualDividerHeight;
+      case _VisualStatus.skeleton:
+        return _memberRowHeight();
+      case _VisualStatus.none:
+      case _VisualStatus.loading:
+      case _VisualStatus.error:
+      case _VisualStatus.more:
+        return _visualStatusHeight;
+    }
   }
 
   /// 视觉行里更旧方向（下标更大）最近的一条消息（身份条判定用）。
@@ -1245,19 +1275,10 @@ class _MessageListViewState extends State<_MessageListView>
     final String key = _visualKeyOf(v);
     final double? measured = key.isEmpty ? null : _measuredHeights[key];
     if (measured != null && measured > 0) return measured;
-    if (v.isControl) {
-      return RowMetrics.timelineRowHeight() +
-          RowMetrics.gapOf(RowKind.collapseRun);
-    }
-    if (v.message == null) {
-      return v.status == _VisualStatus.divider
-          ? _visualDividerHeight
-          : _visualStatusHeight;
-    }
+    if (v.message == null) return _heightOfNonMessageVisual(v);
     if (v.isMember) {
       // 展开组员是定高的工具/思考行；优先实测，其次用标尺。
-      return measured ??
-          (RowMetrics.timelineRowHeight() + RowStyle.gapMember);
+      return measured ?? _memberRowHeight();
     }
     return average;
   }
@@ -1459,9 +1480,29 @@ class _MessageListViewState extends State<_MessageListView>
       if (run != null) {
         final bool expanded = _expandedRunIds.contains(run.runId);
         if (expanded) {
-          // members 最旧在前；视觉列表最新在前 ⇒ 反向插入控制条之前
+          final int total = math.max(run.messageCount, run.members.length);
+          final int visible =
+              _runVisibleCounts[run.runId] ?? kExpandedVisibleStep;
+          final int loaded = run.members.length;
+          final int shown = math.min(visible, loaded);
+          // 还没到货的组员用**同高骨架**占位（排在组员块的最下面 = 视觉更下方）：
+          // 第一页到货后 1:1 替换，整组高度不变 ⇒ 视口零跳变。
+          final int pending = math.min(
+            math.max(0, visible - shown),
+            math.max(0, total - loaded),
+          );
+          for (int i = 0; i < pending; i++) {
+            out.add(_VisualRow.status(
+              run: run,
+              globalIndex: row.globalIndex,
+              status: _VisualStatus.skeleton,
+            ));
+          }
+          // 视觉列表最新在前；members 里最旧在前 ⇒ 反向插入控制条之前。
+          // 只画窗口里的前 `shown` 条（窗口从组员列表**头部**长，补页不会把
+          // 已显示的行换成另一批）。
           int drawn = 0;
-          for (int m = run.members.length - 1; m >= 0; m--) {
+          for (int m = shown - 1; m >= 0; m--) {
             out.add(_VisualRow.member(
               message: run.members[m],
               run: run,
@@ -1488,7 +1529,7 @@ class _MessageListViewState extends State<_MessageListView>
               globalIndex: row.globalIndex,
               status: _VisualStatus.error,
             ));
-          } else if (run.membersHasMore) {
+          } else if (shown < total) {
             out.add(_VisualRow.status(
               run: run,
               globalIndex: row.globalIndex,
@@ -1648,6 +1689,7 @@ class _MessageListViewState extends State<_MessageListView>
           if (v.isControl && v.run != null) v.run!.runId,
       };
       _expandedRunIds.removeWhere((String id) => !alive.contains(id));
+      _runVisibleCounts.removeWhere((String id, int _) => !alive.contains(id));
       // 一个展开组在视觉投影里可能跨多个**单元**（实时尾部本地合成的组）：
       // 区间取组内所有行（控制条 + 组员）的最小/最大全局下标，整段钉住。
       final Map<String, MessageRange> byRun = <String, MessageRange>{};
@@ -1729,11 +1771,13 @@ class _MessageListViewState extends State<_MessageListView>
     setState(() {
       if (expand) {
         _expandedRunIds.add(run.runId);
+        _runVisibleCounts[run.runId] = kExpandedVisibleStep;
         while (_expandedRunIds.length > kMaxExpandedRuns) {
           _expandedRunIds.remove(_expandedRunIds.first);
         }
       } else {
         _expandedRunIds.remove(run.runId);
+        _runVisibleCounts.remove(run.runId);
         // 收起后组员不再画在屏上：它们的实测高度立刻作废，别把平均值和
         // 未构建行的高度估计算歪（Task 5.2）。
         _releaseRunMeasurements(run);
@@ -1743,6 +1787,31 @@ class _MessageListViewState extends State<_MessageListView>
     _sliverListFromRenderTree()?.markNeedsLayout();
     _publishExpandedRuns();
     if (expand && !run.membersLoaded && !run.membersLoading) {
+      widget.onLoadRun?.call(run);
+    }
+  }
+
+  /// unit 模式：「展开更多」再摊开一步组员（同步插入一窗同高行）。
+  ///
+  /// 行是**同步**插进去的：先把窗口调大、插骨架（高度已知），再按需补一页；
+  /// 组员到货只是把骨架换成真实行，高度不变。被点的状态行先布防锚点，
+  /// 布局期按 `childScrollOffset` 增量钉住它 ⇒ 点击处不跳。
+  void _showMoreMembers(RunSummary run) {
+    if (!_expandedRunIds.contains(run.runId)) return;
+    final int visible =
+        _runVisibleCounts[run.runId] ?? kExpandedVisibleStep;
+    final int total = math.max(run.messageCount, run.members.length);
+    if (visible >= total) return;
+    _armVisualStatusAnchor(run, _VisualStatus.more);
+    setState(() {
+      _runVisibleCounts[run.runId] = visible + kExpandedVisibleStep;
+    });
+    _invalidateVisualRows();
+    _sliverListFromRenderTree()?.markNeedsLayout();
+    _publishExpandedRuns();
+    if (run.members.length < visible + kExpandedVisibleStep &&
+        run.membersHasMore &&
+        !run.membersLoading) {
       widget.onLoadRun?.call(run);
     }
   }
@@ -1784,6 +1853,30 @@ class _MessageListViewState extends State<_MessageListView>
     _controller.resolveAnchorDelta = () {
       final int nowVisual = _visualRows.indexWhere(
         (_VisualRow v) => v.isControl && v.run?.runId == run.runId,
+      );
+      if (nowVisual < 0) return null;
+      final double? now = _childOffset(nowVisual + _cardCount);
+      return now == null ? null : now - oldOffset;
+    };
+  }
+
+  /// 钉住某类状态行（「展开更多」）：窗口调大后它的下标会前移，
+  /// 布局期重新按 `runId + status` 找到它、量 `childScrollOffset` 增量并补偿。
+  void _armVisualStatusAnchor(RunSummary run, _VisualStatus status) {
+    if (!_controller.hasClients) return;
+    final int oldVisual = _visualRows.indexWhere(
+      (_VisualRow v) =>
+          !v.isControl && v.run?.runId == run.runId && v.status == status,
+    );
+    if (oldVisual < 0) return;
+    final double? oldOffset = _childOffset(oldVisual + _cardCount);
+    if (oldOffset == null) return;
+    final double base = _controller.position.pixels;
+    _controller.anchorBasePixels = base;
+    _controller.resolveAnchorDelta = () {
+      final int nowVisual = _visualRows.indexWhere(
+        (_VisualRow v) =>
+            !v.isControl && v.run?.runId == run.runId && v.status == status,
       );
       if (nowVisual < 0) return null;
       final double? now = _childOffset(nowVisual + _cardCount);
@@ -2390,6 +2483,10 @@ class _MessageListViewState extends State<_MessageListView>
   Widget _buildVisualStatus(BuildContext context, _VisualRow v) {
     final ColorScheme cs = Theme.of(context).colorScheme;
     final RunSummary? run = v.run;
+    final int shown = math.min(
+      _runVisibleCounts[run?.runId ?? ''] ?? kExpandedVisibleStep,
+      run?.members.length ?? 0,
+    );
     final String text;
     switch (v.status) {
       case _VisualStatus.loading:
@@ -2397,11 +2494,31 @@ class _MessageListViewState extends State<_MessageListView>
       case _VisualStatus.error:
         text = '组员加载失败，点击重试';
       case _VisualStatus.more:
-        text = '加载更多组员';
+        text = '展开更多（$shown/${run?.messageCount ?? 0}）';
       case _VisualStatus.divider:
         // 长展开组的分段线（Task 5.3）：高度与 [_visualDividerHeight] 同源。
         return const TimelineIndent(
           child: Divider(height: _visualDividerHeight, thickness: 1),
+        );
+      case _VisualStatus.skeleton:
+        // 未到货组员的定高占位：与 [_memberRowHeight] 同高，到货后 1:1 替换。
+        return TimelineIndent(
+          child: SizedBox(
+            height: _memberRowHeight(),
+            child: Align(
+              alignment: Alignment.centerLeft,
+              child: FractionallySizedBox(
+                widthFactor: 0.45,
+                child: Container(
+                  height: 8,
+                  decoration: BoxDecoration(
+                    color: cs.surfaceContainerHighest,
+                    borderRadius: BorderRadius.circular(AppRadius.sm),
+                  ),
+                ),
+              ),
+            ),
+          ),
         );
       case _VisualStatus.none:
         return const SizedBox.shrink();
@@ -2437,8 +2554,10 @@ class _MessageListViewState extends State<_MessageListView>
           if (v.status == _VisualStatus.error) {
             run.membersError = '';
             run.membersLoaded = false;
+            widget.onLoadRun?.call(run);
+            return;
           }
-          widget.onLoadRun?.call(run);
+          _showMoreMembers(run);
         },
         child: child,
       ),
@@ -2802,7 +2921,7 @@ class _RunInfo {
 }
 
 /// unit 模式视觉行里"非消息"那一行的种类。
-enum _VisualStatus { none, loading, error, more, divider }
+enum _VisualStatus { none, loading, error, more, divider, skeleton }
 
 /// unit 模式的一个视觉行（一个 ListView 子项）。
 class _VisualRow {
