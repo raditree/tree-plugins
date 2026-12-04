@@ -2855,6 +2855,10 @@ class _ModelEditorDialogState extends State<ModelEditorDialog> {
   /// 新增时可选；编辑时固定为原值（后端禁止改 kind）。
   String _kind = kModelKindChat;
 
+  /// 新增时的协议：chat 可选 openai / responses，其余由 kind 推导。
+  /// 编辑时只读展示原值（后端同样禁止改 protocol）。
+  String _protocol = kModelProtocolOpenai;
+
   bool get _isEdit => widget.existing != null;
 
   /// 编辑前的 kind（null = 新增；旧数据缺省视为 chat）。
@@ -2913,8 +2917,15 @@ class _ModelEditorDialogState extends State<ModelEditorDialog> {
   void initState() {
     super.initState();
     final Map<String, dynamic>? e = widget.existing;
-    if (e == null) return;
+    if (e == null) {
+      _protocol = protocolForKind(_kind);
+      return;
+    }
     _kind = modelKindOf(e);
+    final String storedProtocol = '${e['protocol'] ?? ''}'.trim();
+    _protocol = storedProtocol.isEmpty
+        ? protocolForKind(_kind)
+        : storedProtocol;
     _provider = providerOf(e);
     _modelId.text = e['model_id'] as String? ?? '';
     _name.text = e['name'] as String? ?? '';
@@ -3095,7 +3106,10 @@ class _ModelEditorDialogState extends State<ModelEditorDialog> {
       if (_name.text.trim().isEmpty) {
         _name.text = '${entry!['name'] ?? modelId}';
       }
-      if (!_isEdit && kModelKinds.contains(kind)) _kind = kind;
+      if (!_isEdit && kModelKinds.contains(kind)) {
+        _kind = kind;
+        _protocol = protocolForKind(kind);
+      }
       _ifVision = modalities.contains('image');
       _ifAudio = modalities.contains('audio');
       _ifVideo = modalities.contains('video');
@@ -3145,6 +3159,7 @@ class _ModelEditorDialogState extends State<ModelEditorDialog> {
       originalKind: _originalKind,
       provider: _provider,
       kind: _isEdit ? _originalKind! : _kind,
+      protocolValue: _isEdit ? null : _protocol,
       modelId: _modelId.text,
       name: _name.text,
       baseUrl: _baseUrl.text,
@@ -3355,19 +3370,47 @@ class _ModelEditorDialogState extends State<ModelEditorDialog> {
                     .toList(),
                 onChanged: _isEdit
                     ? null
-                    : (String? value) =>
-                        setState(() => _kind = value ?? kModelKindChat),
+                    : (String? value) => setState(() {
+                        _kind = value ?? kModelKindChat;
+                        // 换类型后协议回到该类型的缺省值（edit 模式不可选）。
+                        _protocol = protocolForKind(_kind);
+                      }),
               ),
               const SizedBox(height: 10),
-              TextFormField(
-                key: ValueKey<String>('model-editor-protocol-$_kind'),
-                initialValue: protocolForKind(_kind),
-                enabled: false,
-                decoration: const InputDecoration(
-                  labelText: 'protocol（由 kind 推导）',
-                  isDense: true,
+              if (!_isEdit && _kind == kModelKindChat)
+                DropdownButtonFormField<String>(
+                  key: const Key('model-editor-protocol'),
+                  initialValue: _protocol,
+                  isExpanded: true,
+                  decoration: const InputDecoration(
+                    labelText: '协议（protocol）',
+                    helperText: 'responses 失败时后端自动回退 chat/completions',
+                    isDense: true,
+                  ),
+                  items: protocolOptionsForKind(_kind)
+                      .map(
+                        (String p) => DropdownMenuItem<String>(
+                          value: p,
+                          child: Text(p),
+                        ),
+                      )
+                      .toList(),
+                  onChanged: (String? value) => setState(
+                    () => _protocol = value ?? protocolForKind(_kind),
+                  ),
+                )
+              else
+                TextFormField(
+                  key: ValueKey<String>('model-editor-protocol-$_kind'),
+                  initialValue: _isEdit
+                      ? _protocol
+                      : protocolForKind(_kind),
+                  enabled: false,
+                  decoration: InputDecoration(
+                    labelText: _isEdit ? 'protocol（创建后不可修改）' : 'protocol（由 kind 推导）',
+                    isDense: true,
+                  ),
                 ),
-              ),
               const SizedBox(height: 10),
               TextField(
                 controller: _baseUrl,

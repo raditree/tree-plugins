@@ -14,6 +14,7 @@ void main() {
     Future<List<LlmMessage>?> Function({required bool force})? compact,
     Future<List<LlmMessage>?> Function()? replace,
     ToolImageResolver? imagesFor,
+    bool inlineToolMedia = false,
   }) => LlmSession(
     transport: transport,
     model: 'demo',
@@ -25,6 +26,7 @@ void main() {
     compactContext: compact,
     replaceContext: replace,
     imagesFor: imagesFor,
+    inlineToolMedia: inlineToolMedia,
   );
 
   Future<List<AgentEvent>> collect(Stream<AgentEvent> stream) =>
@@ -301,6 +303,55 @@ void main() {
         'data:image/png;base64,AAAA',
       );
       expect(events.last, isA<AgentDone>());
+    });
+
+    test('Responses：图像挂在工具结果项上，不再追加 user 消息', () async {
+      final FakeTransport transport = FakeTransport(<List<LlmStreamEvent>>[
+        toolCallScript(name: 'read', arguments: '{"path":".input/a.png"}'),
+        textScript('看到了'),
+      ]);
+      final FakeToolRunner tools = FakeToolRunner(
+        specs: const <ToolSpec>[
+          ToolSpec(name: 'read', description: '读文件'),
+        ],
+        result: '（图像）.input/a.png：PNG 808×88',
+        images: const <ToolImagePayload>[
+          ToolImagePayload(
+            path: '.input/a.png',
+            mime: 'image/png',
+            base64: 'AAAA',
+          ),
+        ],
+      );
+      await collect(
+        session(
+          transport,
+          tools: tools,
+          inlineToolMedia: true,
+          imagesFor: (String path) async => <LlmContentPart>[
+            LlmContentPart.imageUrl('data:image/png;base64,AAAA'),
+          ],
+        ).run(
+          messages: <LlmMessage>[const LlmMessage.user('看一眼 a.png')],
+          agentId: 'agt',
+          sessionId: 'ses',
+          isCancelled: () => false,
+        ),
+      );
+      final List<LlmMessage> second = transport.requests[1].messages;
+      final LlmMessage tool = second.lastWhere(
+        (LlmMessage m) => m.isToolResult,
+      );
+      expect(
+        tool.contentParts.single.imageDataUrl,
+        'data:image/png;base64,AAAA',
+        reason: 'function_call_output.output 可以直接带 input_image',
+      );
+      expect(
+        second.where((LlmMessage m) => m.role == LlmRole.user).length,
+        1,
+        reason: '只应有最初那条 user 消息，不再为图像追加一条',
+      );
     });
 
     test('上传这条路走不通：回退内联（手里就有字节），模型照样看得见', () async {

@@ -19,11 +19,17 @@ const List<String> kModelKinds = <String>[
   kModelKindDecision,
 ];
 
-/// 模型协议：chat/embedding 走 OpenAI 生态（后者用 `/embeddings`），decision 走 JEV。
+/// 模型协议：chat 可走 OpenAI chat/completions 或 Responses，embedding 走
+/// `/embeddings`，decision 走 JEV。
 const String kModelProtocolOpenai = 'openai';
+
+/// OpenAI Responses 协议：`{base_url}/responses`（请求体与流式事件见
+/// `llm/responses_codec.dart`）。失败时由传输层回退到 [kModelProtocolOpenai]。
+const String kModelProtocolResponses = 'responses';
 const String kModelProtocolJev = 'jev';
 const List<String> kModelProtocols = <String>[
   kModelProtocolOpenai,
+  kModelProtocolResponses,
   kModelProtocolJev,
 ];
 
@@ -702,7 +708,8 @@ class DomainSettings {
   /// `kind` / `protocol` 组合与类型必填字段（MP-2 的唯一判据）。
   ///
   /// 规则来自 model-pool-kinds-recon §3：
-  /// - `chat` / `embedding` 只能用 `openai`，`decision` 只能用 `jev`；
+  /// - `chat` 可用 `openai` / `responses`，`embedding` 只能用 `openai`，
+  ///   `decision` 只能用 `jev`；
   /// - `embedding` 必须 `dimensions > 0`，`decision` 必须 `confidence_threshold ∈ (0,1)`；
   /// - 未知 kind/protocol ⇒ 拒绝，不猜。
   /// [base] 非空表示更新：`kind` / `protocol` 一律不可改。
@@ -737,9 +744,12 @@ class DomainSettings {
     } else {
       protocol = base?.protocol ?? defaultProtocolFor(kind);
     }
-    final String expected = defaultProtocolFor(kind);
-    if (protocol != expected) {
-      return 'kind=$kind 只能使用 protocol=$expected（收到 $protocol）';
+    // chat 允许两个 OpenAI 生态协议；embedding / decision 仍只认各自默认协议。
+    final Set<String> allowed = kind == kModelKindChat
+        ? const <String>{kModelProtocolOpenai, kModelProtocolResponses}
+        : <String>{defaultProtocolFor(kind)};
+    if (!allowed.contains(protocol)) {
+      return 'kind=$kind 只能使用 protocol=${allowed.join(' / ')}（收到 $protocol）';
     }
 
     int dimensions;

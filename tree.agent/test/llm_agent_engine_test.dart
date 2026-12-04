@@ -141,6 +141,64 @@ void main() {
         reason: '回放用的是**库里那份字节**',
       );
     });
+    test('Responses：历史图像挂在工具结果项上，不再追加 user 消息', () async {
+      final FakeTransport transport = FakeTransport(<List<LlmStreamEvent>>[
+        textScript('看见了'),
+      ]);
+      final LlmAgentEngine visionEngine = LlmAgentEngine(
+        resolveModel: (String id) => CoreModelConfig(
+          modelId: 'demo',
+          name: '演示',
+          protocol: kModelProtocolResponses,
+          baseUrl: 'https://api.example.com/v1',
+          apiKey: 'sk-test',
+          ifVision: true,
+        ),
+        toolRunner: const EmptyToolRunner(),
+        transportFactory: (CoreModelConfig c) => transport,
+        visionResolver: _NoUploadVision(),
+      );
+      await visionEngine
+          .run(
+            context(
+              history: <CoreMessageRef>[
+                const CoreMessageRef(role: 'user', content: '看看这张图'),
+                const CoreMessageRef(
+                  role: 'agent',
+                  content: '',
+                  kind: 'tool',
+                  toolName: 'read',
+                  toolArguments: <String, dynamic>{'path': '.input/a.png'},
+                  toolResult: '（图像）.input/a.png：PNG 808×88',
+                  toolCallId: 'call_a',
+                  toolResultImages: <Map<String, dynamic>>[
+                    <String, dynamic>{
+                      'path': '.input/a.png',
+                      'mime': 'image/png',
+                      'base64': 'AAAA',
+                    },
+                  ],
+                ),
+                const CoreMessageRef(role: 'user', content: '看到了吗'),
+              ],
+            ),
+            isCancelled: () => false,
+          )
+          .toList();
+
+      final List<LlmMessage> sent = transport.requests.single.messages;
+      final LlmMessage tool = sent.lastWhere((LlmMessage m) => m.isToolResult);
+      expect(
+        tool.contentParts.single.imageDataUrl,
+        'data:image/png;base64,AAAA',
+        reason: 'function_call_output.output 直接携带 input_image',
+      );
+      expect(
+        sent.where((LlmMessage m) => m.role == LlmRole.user).length,
+        2,
+        reason: '只有历史里的两条 user 消息，没有为图像追加的那条',
+      );
+    });
   });
 
   group('自动修复：结果永远拿不到的工具卡（把关处）', () {

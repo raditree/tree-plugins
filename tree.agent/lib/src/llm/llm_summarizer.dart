@@ -5,6 +5,7 @@ import '../store/usage_log.dart';
 import '../util/tokens.dart';
 import 'llm_agent_engine.dart';
 import 'llm_transport.dart';
+import 'llm_transport_factory.dart';
 import 'llm_types.dart';
 
 /// 用 agent 绑定的模型做一次"总结"补全（M7d-4 上下文压缩的生产实现）。
@@ -223,16 +224,14 @@ class LlmSummarizer implements ContextSummarizer {
       config.maxOutputTokens > 0 ? config.maxOutputTokens : null;
 
   LlmTransport _transportFor(CoreModelConfig config) {
-    final String key = '${config.effectiveBaseUrl}|${config.effectiveApiKey}';
+    final String key =
+        '${config.protocol}|${config.effectiveBaseUrl}|${config.effectiveApiKey}';
     final LlmTransport? existing = _transports[key];
     if (existing != null) return existing;
     final TransportFactory? factory = transportFactory;
     final LlmTransport created = factory != null
         ? factory(config)
-        : HttpSseTransport(
-            baseUrl: config.effectiveBaseUrl,
-            apiKey: config.effectiveApiKey,
-          );
+        : createLlmTransportFor(config, log: log);
     _transports[key] = created;
     return created;
   }

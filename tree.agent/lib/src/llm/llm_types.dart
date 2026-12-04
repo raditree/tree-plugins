@@ -392,15 +392,18 @@ class LlmMessage {
        contentParts = const <LlmContentPart>[];
 
   /// 便捷构造（工具执行结果）。
+  ///
+  /// [contentParts] 只在 Responses 协议下使用：`function_call_output.output` 允许
+  /// 直接携带图像 / 文件内容块（chat 的 `role: tool` 只能收文本，会忽略它们）。
   const LlmMessage.toolResult({
     required this.content,
     required String this.toolCallId,
+    this.contentParts = const <LlmContentPart>[],
   }) : role = LlmRole.tool,
        toolCalls = const <LlmToolCall>[],
        name = null,
        reasoningContent = '',
-       thinkingTurn = false,
-       contentParts = const <LlmContentPart>[];
+       thinkingTurn = false;
 
   final LlmRole role;
   final String content;

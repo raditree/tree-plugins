@@ -7,6 +7,7 @@ import '../util/tokens.dart';
 import 'llm_agent_engine.dart' show TransportFactory;
 import 'llm_session.dart';
 import 'llm_transport.dart';
+import 'llm_transport_factory.dart';
 import 'llm_types.dart';
 
 /// 模型解析器（与 [LlmAgentEngine.resolveModel] 同一口径）。
@@ -533,16 +534,14 @@ class LlmJsonCaller {
   }
 
   LlmTransport _transportFor(CoreModelConfig config) {
-    final String key = '${config.effectiveBaseUrl}|${config.effectiveApiKey}';
+    final String key =
+        '${config.protocol}|${config.effectiveBaseUrl}|${config.effectiveApiKey}';
     final LlmTransport? existing = _transports[key];
     if (existing != null) return existing;
     final TransportFactory? factory = transportFactory;
     final LlmTransport created = factory != null
         ? factory(config)
-        : HttpSseTransport(
-            baseUrl: config.effectiveBaseUrl,
-            apiKey: config.effectiveApiKey,
-          );
+        : createLlmTransportFor(config, log: log);
     _transports[key] = created;
     return created;
   }

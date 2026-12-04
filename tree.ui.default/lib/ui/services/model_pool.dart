@@ -57,8 +57,22 @@ String protocolForKind(String kind) {
     case kModelKindChat:
     case kModelKindEmbedding:
     default:
-      return 'openai';
+      return kModelProtocolOpenai;
   }
+}
+
+/// 协议常量（与 tree.agent 的 `CoreModelConfig.protocol` 同串）。
+const String kModelProtocolOpenai = 'openai';
+
+/// OpenAI Responses 协议：`{base_url}/responses`，失败时后端自动回退 chat。
+const String kModelProtocolResponses = 'responses';
+
+/// 某 kind 允许选择的协议：chat 可选 openai / responses，其余固定。
+List<String> protocolOptionsForKind(String kind) {
+  if (kind == kModelKindChat) {
+    return <String>[kModelProtocolOpenai, kModelProtocolResponses];
+  }
+  return <String>[protocolForKind(kind)];
 }
 
 /// 只保留可当对话模型使用的条目（缺省 kind 视为 chat）。
@@ -170,6 +184,11 @@ class ModelEditorDraft {
   final String kind;
   final String modelId;
   final String name;
+
+  /// 新增时用户选的协议；null = 按 [kind] 推导（旧行为）。
+  ///
+  /// 只有 chat 会用到 `responses` 这个非缺省值；编辑模式不下发协议。
+  final String? protocolValue;
   final String baseUrl;
   final String apiKey;
   final String reasoningEffort;
@@ -188,6 +207,7 @@ class ModelEditorDraft {
     required this.kind,
     required this.modelId,
     required this.name,
+    this.protocolValue,
     this.originalKind,
     this.provider = '',
     this.baseUrl = '',
@@ -207,7 +227,7 @@ class ModelEditorDraft {
 
   bool get isEdit => originalKind != null;
 
-  String get protocol => protocolForKind(kind);
+  String get protocol => protocolValue ?? protocolForKind(kind);
 
   /// 返回 null 表示通过；否则是可读错误文案（弹 SnackBar）。
   String? validate() {

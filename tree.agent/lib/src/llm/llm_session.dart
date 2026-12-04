@@ -223,6 +223,7 @@ class LlmSession {
     this.temperature,
     this.tokenScale = defaultTokenScale,
     this.thinkingTurn = false,
+    this.inlineToolMedia = false,
     this.resultGate,
     this.statusText,
     this.compactContext,
@@ -285,6 +286,14 @@ class LlmSession {
   /// "以 tool 结果收尾、前一条 tool_calls 没有 reasoning"⇒ 端点 400
   /// （真机现场 2026-10-03，见 docs/known-issues.md #4）。
   final bool thinkingTurn;
+
+  /// **工具结果的媒体随结果项回传**（Responses 协议）：为真时把图像写进
+  /// `LlmMessage.toolResult.contentParts`，由 `function_call_output.output` 直接
+  /// 携带；为假时保持 chat 口径（文本 tool 结果 + 批结束后追加 user 图像消息）。
+  ///
+  /// 只有 [imagesFor] 非空（模型开了视觉）时才走内联媒体；没开视觉仍然只给一句
+  /// 可核对的说明，与 chat 路径一致。
+  final bool inlineToolMedia;
 
   /// 超长工具结果门控（Q1-②）；null = 不做门控（无工作空间的测试场景）。
   ///
@@ -805,7 +814,10 @@ class LlmSession {
       );
       // 这一批工具读到的图像（**批结束后**统一追加：同一批并行的 tool 消息
       // 必须紧跟那条 assistant，中间插一条 user 会被端点 400）。
+      // Responses 且模型开了视觉时改为**内联到各自的 tool 结果项**（见
+      // [inlineToolMedia]），这一列表就不会被用到。
       final List<ToolImagePayload> pendingImages = <ToolImagePayload>[];
+      final bool inlineImages = inlineToolMedia && imagesFor != null;
       for (final LlmToolCall call in calls) {
         // **工具批是原子的**（C1/I1）：入站消息 / 注入信号绝不跳过剩余工具。
         // 只有硬取消（用户 `stop` / 删除 agent / 关服）才允许在这里收尾。
@@ -867,16 +879,25 @@ class LlmSession {
             for (final ToolImagePayload image in outcome.images) image.toJson(),
           ],
         );
+        // Responses：图像直接挂到这次调用的结果项（function_call_output.output）。
+        final List<LlmContentPart> toolParts = inlineImages
+            ? await _toolMediaParts(outcome.images)
+            : const <LlmContentPart>[];
         inFlight.add(
           LlmMessage.toolResult(
             // 状态只进模型上下文；UI 的工具卡片仍显示原始结果（AgentToolEnd）
             content: modelContent,
             toolCallId: call.id,
+            contentParts: toolParts,
           ),
         );
-        for (final ToolImagePayload image in outcome.images) {
-          if (!pendingImages.any((ToolImagePayload seen) => seen.path == image.path)) {
-            pendingImages.add(image);
+        if (!inlineImages) {
+          for (final ToolImagePayload image in outcome.images) {
+            if (!pendingImages.any(
+              (ToolImagePayload seen) => seen.path == image.path,
+            )) {
+              pendingImages.add(image);
+            }
           }
         }
       }
@@ -1214,6 +1235,34 @@ class LlmSession {
         compactContext;
     if (hook == null) return null;
     return hook(force: force);
+  }
+
+  /// 工具读到的图像 → 内联内容块（Responses 的 `function_call_output.output`）。
+  ///
+  /// 与 [toolImageMessages] 的区别：这里返回的是**内容块**，由调用方挂到对应
+  /// tool 结果项上；解析失败（上传走不通 / 网络错）时退回内联 data URL，手里
+  /// 既然有字节就不让模型少看一张图。
+  Future<List<LlmContentPart>> _toolMediaParts(
+    List<ToolImagePayload> images,
+  ) async {
+    if (images.isEmpty) return const <LlmContentPart>[];
+    final ToolImageResolver? resolver = imagesFor;
+    final List<LlmContentPart> parts = <LlmContentPart>[];
+    for (final ToolImagePayload image in images) {
+      if (resolver != null) {
+        try {
+          final List<LlmContentPart> got = await resolver(image.path);
+          if (got.isNotEmpty) {
+            parts.addAll(got);
+            continue;
+          }
+        } catch (error) {
+          log?.call('工具读到的图像没能上传（${image.path}），改内联：$error');
+        }
+      }
+      parts.add(LlmContentPart.imageUrl(image.dataUrl));
+    }
+    return parts;
   }
 
   /// 超长工具结果门控（Q1-②）：返回**送给模型的那一份**。

@@ -12,6 +12,7 @@ import 'llm_invoker.dart';
 import 'llm_relay.dart';
 import 'llm_session.dart';
 import 'llm_transport.dart';
+import 'llm_transport_factory.dart';
 import 'llm_types.dart';
 import 'vision_files.dart';
 
@@ -259,6 +260,10 @@ class LlmAgentEngine implements AgentEngine {
     /// `reasoning_content` 键——没有正文时给**空串**（实测见
     /// [LlmMessage.thinkingTurn]）。
     final bool thinkingModel = resolved?.thinking ?? config.thinking;
+    // Responses 的工具结果可以直接携带图像 / 文件（function_call_output.output），
+    // chat 只能收文本——是否需要"批结束后补一条 user 图像消息"由它分流。
+    final bool inlineToolMedia =
+        config.protocol == kModelProtocolResponses;
 
     // 外设就绪闸门：把「本轮工具表是否已包含插件/MCP 工具」的时序问题收在这里
     // （见 [awaitReady] 的文档）。闸门自带预算，且任何异常都不该拦住这一轮。
@@ -290,6 +295,7 @@ class LlmAgentEngine implements AgentEngine {
       // 端点要的是"这条 assistant 带 reasoning_content 键"，与"要不要重发思考正文"
       // 是两件事（实测表见 LlmMessage.thinkingTurn）。
       thinkingTurn: thinkingModel,
+      inlineToolMedia: inlineToolMedia,
     );
     // 这一轮能用的工具表：**内置与接管者必须拿到同一份**（否则插件看到的工具与世界
     // 不一致，而这份表同时决定缓存前缀）。按 `agentId|sessionId` 钉住快照（C6-b）：
@@ -359,6 +365,7 @@ class LlmAgentEngine implements AgentEngine {
       reasoningEffort: config.reasoningEffort,
       tokenScale: config.tokenScale,
       thinkingTurn: thinkingModel,
+      inlineToolMedia: inlineToolMedia,
       resultGate: gate,
       statusText: sessionStatusText == null
           ? null
@@ -480,17 +487,16 @@ class LlmAgentEngine implements AgentEngine {
   }
 
   LlmTransport _transportFor(CoreModelConfig config) {
-    final String key = '${config.effectiveBaseUrl}|${config.effectiveApiKey}';
+    // 协议也是缓存键的一部分：同一 base_url 下 openai / responses 不能复用同一传输。
+    final String key =
+        '${config.protocol}|${config.effectiveBaseUrl}|${config.effectiveApiKey}';
     final LlmTransport? existing = _transports[key];
     if (existing != null) return existing;
     // 工厂创建的传输同样入缓存：close() 必须能把它关掉（否则连接池泄漏）
     final TransportFactory? factory = transportFactory;
     final LlmTransport created = factory != null
         ? factory(config)
-        : HttpSseTransport(
-            baseUrl: config.effectiveBaseUrl,
-            apiKey: config.effectiveApiKey,
-          );
+        : createLlmTransportFor(config, log: log);
     _transports[key] = created;
     return created;
   }
@@ -522,6 +528,7 @@ class LlmAgentEngine implements AgentEngine {
       vision: config.ifVision ? visionResolver : null,
       passBackReasoning: config.thinking,
       thinkingTurn: thinkingModel,
+      inlineToolMedia: config.protocol == kModelProtocolResponses,
     );
   }
 
@@ -552,6 +559,7 @@ class LlmAgentEngine implements AgentEngine {
       vision: vision,
       passBackReasoning: passBackReasoning,
       thinkingTurn: thinkingTurn,
+      inlineToolMedia: config.protocol == kModelProtocolResponses,
     );
   }
 
@@ -716,6 +724,7 @@ class LlmAgentEngine implements AgentEngine {
         passBackReasoning: config.thinking,
         // 与实发同一份前缀：少一个"必须带的键"就是整段不命中缓存
         thinkingTurn: resolved?.thinking ?? config.thinking,
+        inlineToolMedia: config.protocol == kModelProtocolResponses,
       );
       // **预算硬裁也要过一遍**（与 `LlmSession.run` 同一份 `fitContextToBudget`）：
       // 只有"引擎会给的那份" = "真会发出去的那份"，压缩插件的前缀才与端点缓存单元
@@ -791,6 +800,7 @@ class LlmAgentEngine implements AgentEngine {
     VisionFileResolver? vision,
     bool passBackReasoning = false,
     bool thinkingTurn = false,
+    bool inlineToolMedia = false,
   }) async {
     final List<LlmMessage> out = <LlmMessage>[];
     final List<LlmMessage> seeded = <LlmMessage>[
@@ -927,9 +937,11 @@ class LlmAgentEngine implements AgentEngine {
         for (int i = 0; i < toolBatch.length; i++) {
           final CoreMessageRef ref = toolBatch[i];
           final String name = ref.toolName ?? 'unknown_tool';
-          // 这张工具卡当年顺带读到的图像（**字节在库里**）：本轮回灌完 tool 结果后
-          // 再单独发一条带图像块的 user 消息——模型因此不必再 read 一次
-          // （用户 2026-11-21：「先把 base64 写进会话库」）。
+          // 这张工具卡当年顺带读到的图像（**字节在库里**）：
+          // - chat：本轮回灌完 tool 结果后再单独发一条带图像块的 user 消息；
+          // - Responses：图像挂在**该次调用自己的** `function_call_output.output`
+          //   上（见 inlineToolMedia），不再额外插 user 消息。
+          final List<LlmContentPart> toolParts = <LlmContentPart>[];
           for (final Object? rawImage
               in ref.toolResultImages ?? const <Map<String, dynamic>>[]) {
             if (roundImages.length >= _kMaxHistoryImages) break;
@@ -939,6 +951,9 @@ class LlmAgentEngine implements AgentEngine {
               continue;
             }
             roundImages.add(image);
+            if (inlineToolMedia && vision != null) {
+              toolParts.add(LlmContentPart.imageUrl(image.dataUrl));
+            }
           }
           final String callId =
               (ref.toolCallId != null && ref.toolCallId!.isNotEmpty)
@@ -990,7 +1005,11 @@ class LlmAgentEngine implements AgentEngine {
                 : await gate.apply(name, ref.toolResult);
           }
           results.add(
-            LlmMessage.toolResult(content: content, toolCallId: callId),
+            LlmMessage.toolResult(
+              content: content,
+              toolCallId: callId,
+              contentParts: toolParts,
+            ),
           );
         }
         out.add(
@@ -1006,7 +1025,8 @@ class LlmAgentEngine implements AgentEngine {
         // **工具结果之后**再放图像（同一批并行的 tool 消息必须紧跟那条 assistant，
         // 中间插一条 user 会被端点 400）。没开视觉就不塞图（那会让端点 400），
         // 正文里那句「图像随这一批交给模型看」在那一档本来就带说明。
-        if (roundImages.isNotEmpty && vision != null) {
+        // Responses 已把图像挂进各自的 tool 结果项，这里不再追加。
+        if (!inlineToolMedia && roundImages.isNotEmpty && vision != null) {
           out.add(
             LlmMessage(
               role: LlmRole.user,

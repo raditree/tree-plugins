@@ -321,7 +321,12 @@ void main() {
     expect(validate(<String, dynamic>{'kind': 'nope'}), contains('未知模型类型'));
     expect(
       validate(<String, dynamic>{'kind': 'chat', 'protocol': 'jev'}),
-      'kind=chat 只能使用 protocol=openai（收到 jev）',
+      'kind=chat 只能使用 protocol=openai / responses（收到 jev）',
+    );
+    expect(
+      validate(<String, dynamic>{'kind': 'chat', 'protocol': 'responses'}),
+      isNull,
+      reason: 'chat 允许 Responses 协议',
     );
     expect(
       validate(<String, dynamic>{'kind': 'decision', 'protocol': 'jev'}),

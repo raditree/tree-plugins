@@ -1,6 +1,28 @@
 import 'dart:convert';
 
 import 'llm_types.dart';
+import 'llm_wire_codec.dart';
+
+/// [LlmWireCodec] 的 chat/completions 实现（无状态，可直接复用）。
+///
+/// 真正的编解码仍由 [OpenAiCodec] 的静态函数完成；这层适配只服务传输层的
+/// "按协议替换编解码"抽象，不改变任何请求字节。
+final class OpenAiWireCodec implements LlmWireCodec {
+  const OpenAiWireCodec();
+
+  @override
+  String endpointFor(String baseUrl) => OpenAiCodec.endpointFor(baseUrl);
+
+  @override
+  Map<String, dynamic> requestBody(
+    LlmRequest request, {
+    required bool stream,
+  }) => OpenAiCodec.requestBody(request, stream: stream);
+
+  @override
+  List<LlmStreamEvent> decodeChunk(String payload) =>
+      OpenAiCodec.decodeChunk(payload);
+}
 
 /// OpenAI 兼容协议的编解码（**所有与厂商相关的细节都收敛在这里**）。
 ///

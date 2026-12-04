@@ -157,7 +157,8 @@ class ModelCatalogClient {
     CoreModelConfig model, {
     DateTime Function()? clock,
   }) async {
-    if (model.protocol != kModelProtocolOpenai) {
+    if (model.protocol != kModelProtocolOpenai &&
+        model.protocol != kModelProtocolResponses) {
       throw ModelMetaFailure(
         '只有 OpenAI 兼容端点支持元数据探测（当前协议：${model.protocol}）',
         code: 'model_meta_unsupported',

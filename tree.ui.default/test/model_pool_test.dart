@@ -227,6 +227,27 @@ void main() {
       expect(payload.containsKey('confidence_threshold'), isFalse);
     });
 
+    test('chat 新增：可选择 responses 协议', () {
+      const ModelEditorDraft draft = ModelEditorDraft(
+        kind: kModelKindChat,
+        protocolValue: kModelProtocolResponses,
+        modelId: 'gpt-x',
+        name: 'GPT-X',
+        baseUrl: 'https://api.example/v1',
+        apiKey: 'sk-x',
+      );
+      expect(draft.validate(), isNull);
+      expect(draft.toPayload()['protocol'], 'responses');
+      expect(protocolOptionsForKind(kModelKindChat), <String>[
+        kModelProtocolOpenai,
+        kModelProtocolResponses,
+      ]);
+      expect(protocolOptionsForKind(kModelKindEmbedding), <String>[
+        kModelProtocolOpenai,
+      ]);
+      expect(protocolOptionsForKind(kModelKindDecision), <String>['jev']);
+    });
+
     test('embedding 新增：带 dimensions / max_input_tokens，不带 chat 字段', () {
       const ModelEditorDraft draft = ModelEditorDraft(
         kind: kModelKindEmbedding,

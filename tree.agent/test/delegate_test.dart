@@ -862,7 +862,7 @@ void main() {
           },
         ),
         400,
-        'kind=chat 只能使用 protocol=openai（收到 jev）',
+        'kind=chat 只能使用 protocol=openai / responses（收到 jev）',
       );
       _expectError(
         await _call(

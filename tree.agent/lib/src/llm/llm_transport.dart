@@ -3,8 +3,12 @@ import 'dart:convert';
 import 'dart:io';
 
 import 'llm_types.dart';
+import 'llm_wire_codec.dart';
 import 'openai_codec.dart';
 import 'sse_parser.dart';
+
+/// 默认编解码工厂：chat/completions（无状态，每次返回同一个 const 实例）。
+LlmWireCodec defaultLlmWireCodec() => const OpenAiWireCodec();
 
 /// 默认重试退避：**5 次重试**，累计等待 5+10+20+40+80 = 155s（≈2.6 分钟）。
 ///
@@ -93,6 +97,7 @@ class HttpSseTransport implements LlmTransport {
     this.heartbeatInterval = const Duration(seconds: 10),
     this.missedHeartbeatLimit = 3,
     this.retryBackoff = kDefaultRetryBackoff,
+    this.codecFactory = defaultLlmWireCodec,
     Duration? idleTimeout,
   }) : _idleOverride = idleTimeout,
        _client = client ?? HttpClient() {
@@ -134,8 +139,14 @@ class HttpSseTransport implements LlmTransport {
 
   /// 重试退避序列：**长度就是重试次数上限**（默认 [kDefaultRetryBackoff] = 5 次）。
   ///
-  /// 空列表 = 关闭重试。
+  /// 空列表 = 关闭重试。Responses 的"回退 chat"包装会把它的主传输设成空列表：
+  /// 协议不可用应当**立刻**回退，而不是先在 Responses 上退避两分多钟。
   final List<Duration> retryBackoff;
+
+  /// 线协议编解码工厂：默认 chat/completions，Responses 传 `ResponsesCodec.new`。
+  ///
+  /// 每次请求新建一个实例（Responses 的工具调用去重需要请求内状态）。
+  final LlmWireCodec Function() codecFactory;
 
   /// 显式覆盖静默窗口（老口径 / 测试要极短窗口时使用；null = 用推导值）。
   final Duration? _idleOverride;
@@ -238,7 +249,8 @@ class HttpSseTransport implements LlmTransport {
       yield const LlmFailureEvent('传输层已关闭');
       return;
     }
-    final Uri uri = Uri.parse(OpenAiCodec.endpointFor(baseUrl));
+    final LlmWireCodec codec = codecFactory();
+    final Uri uri = Uri.parse(codec.endpointFor(baseUrl));
     final HttpClientRequest httpRequest;
     try {
       httpRequest = await _client.postUrl(uri).timeout(connectTimeout);
@@ -257,7 +269,7 @@ class HttpSseTransport implements LlmTransport {
       httpRequest.headers.contentType = ContentType.json;
       httpRequest.headers.set(HttpHeaders.acceptHeader, 'text/event-stream');
       httpRequest.add(
-        utf8.encode(jsonEncode(OpenAiCodec.requestBody(request, stream: true))),
+        utf8.encode(jsonEncode(codec.requestBody(request, stream: true))),
       );
     } catch (error) {
       yield LlmFailureEvent('无法连接模型端点 $uri：${_brief(error)}');
@@ -335,7 +347,7 @@ class HttpSseTransport implements LlmTransport {
         final String? payload = parser.accept(line);
         if (payload == null) continue;
         if (payload.trim() == '[DONE]') break;
-        for (final LlmStreamEvent event in OpenAiCodec.decodeChunk(payload)) {
+        for (final LlmStreamEvent event in codec.decodeChunk(payload)) {
           yield event;
         }
         if (isCancelled?.call() ?? false) {
@@ -359,7 +371,7 @@ class HttpSseTransport implements LlmTransport {
     // 部分端点省掉末尾空行：把残留数据当最后一个事件处理
     final String? tail = parser.flush();
     if (tail != null && tail.trim() != '[DONE]') {
-      for (final LlmStreamEvent event in OpenAiCodec.decodeChunk(tail)) {
+      for (final LlmStreamEvent event in codec.decodeChunk(tail)) {
         yield event;
       }
     }
