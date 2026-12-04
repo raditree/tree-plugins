@@ -28,11 +28,14 @@ import 'yaml_codec.dart';
 /// 注意：本实现不保证与**外部同时修改同一目录**的其他进程一致（桌面形态是
 /// 单用户单实例；多实例会各自持有内存缓存，互不感知）。
 class FileTreeStore implements TreeStore {
-  FileTreeStore(this.paths, {this.log}) {
+  FileTreeStore(this.paths, {void Function(String message)? log})
+    : _log = log {
+    // 写穿队列的落盘失败也走同一条日志（否则只有 close() 时那一行）。
+    _queue.log = log;
     // 首次启动即建好目录骨架，方便用户直接打开 ~/.tree 查看/手改配置
     unawaited(
       paths.ensureLayout().catchError((Object error) {
-        log?.call('创建数据目录失败：$error');
+        _log?.call('创建数据目录失败：$error');
       }),
     );
   }
@@ -40,8 +43,18 @@ class FileTreeStore implements TreeStore {
   /// 路径布局。
   final TreePaths paths;
 
+  void Function(String message)? _log;
+
   /// 可读日志回调（落盘错误、跳过的损坏行等）。核心进程接到 stderr。
-  final void Function(String message)? log;
+  ///
+  /// **可写**：`AgentRuntime` 构造后接线到 `[tree.agent]` 日志。曾经这里只有构造时
+  /// 传值、而运行时构造 store 时没传 ⇒ 装载告警被静默吞掉（真机事故的排查盲区）。
+  /// 赋值会**同时**接线到内部写队列，写穿失败因此也能立刻看到。
+  void Function(String message)? get log => _log;
+  set log(void Function(String message)? sink) {
+    _log = sink;
+    _queue.log = sink;
+  }
 
   final Map<String, CoreAgent> _agents = <String, CoreAgent>{};
   final Map<String, Map<String, CoreSession>> _sessions =
@@ -57,6 +70,12 @@ class FileTreeStore implements TreeStore {
 
   /// 会话库异步装载中的任务（`agent::session` → future；防并发重复读库）。
   final Map<String, Future<void>> _hydrating = <String, Future<void>>{};
+
+  /// 已从会话库装载过消息的会话（`agent::session`）。
+  ///
+  /// **判据与 `_messages` 是否含键无关**：同步侧（`appendMessage`）可能在装载前先写，
+  /// 那时 `_messages` 里只有新追加的那几条，不能据此认定"已经装载过"。
+  final Set<String> _hydrated = <String>{};
 
   /// 本实例打开过的会话库路径（[close] 时逐个关句柄）。
   final Set<String> _dbPaths = <String>{};
@@ -287,6 +306,7 @@ class FileTreeStore implements TreeStore {
     _sessions[agentId]?.remove(sessionId);
     final String key = _key(agentId, sessionId);
     _messages.remove(key);
+    _hydrated.remove(key);
     // 临时员工只在会话里存在：名册随会话目录一起删（subagents.json 在同一个目录里）
     _subagents.remove(key);
     _preview.remove(key);
@@ -568,6 +588,8 @@ class FileTreeStore implements TreeStore {
       _loadMessages(agentId, id);
       deleted += _messages[key]?.length ?? 0;
       _messages[key] = <CoreMessage>[];
+      // 库里这一会话的行随后被删干净 ⇒ "已装载且为空"是权威状态，不要再读库。
+      _hydrated.add(key);
       _preview.remove(key);
       final String dbPath = ConversationDbRegistry.pathFor(paths, agentId);
       _dbPaths.add(dbPath);
@@ -616,7 +638,7 @@ class FileTreeStore implements TreeStore {
   Future<void> ensureMessagesLoaded(String agentId, String sessionId) async {
     _loadAgent(agentId);
     final String key = _key(agentId, sessionId);
-    if (_messages.containsKey(key)) return;
+    if (_hydrated.contains(key)) return;
     final Future<void>? pending = _hydrating[key];
     if (pending != null) return pending;
     final Future<void> task = _hydrate(agentId, sessionId, key);
@@ -634,14 +656,26 @@ class FileTreeStore implements TreeStore {
     await _queue.drain(dbPath);
     final ConversationDb db = await conversationDb(agentId);
     final List<CoreMessage> list = <CoreMessage>[];
+    final Set<String> ids = <String>{};
     for (final Map<String, dynamic> row in await db.detailRows(sessionId)) {
-      list.add(
-        CoreMessage.fromJson(
-          Map<String, dynamic>.from(row['payload'] as Map),
-        ),
+      final CoreMessage message = CoreMessage.fromJson(
+        Map<String, dynamic>.from(row['payload'] as Map),
       );
+      list.add(message);
+      ids.add(message.id);
+    }
+    // 装载期间同步侧已经写进来的消息（`appendMessage` 先写内存、落库是异步的）：
+    // 一条都不能丢，也不能被库里的那份覆盖（按时间戳插回它该在的位置）。
+    for (final CoreMessage message in _messages[key] ?? const <CoreMessage>[]) {
+      if (ids.contains(message.id)) continue;
+      int at = list.length;
+      while (at > 0 && list[at - 1].timestamp > message.timestamp) {
+        at -= 1;
+      }
+      list.insert(at, message);
     }
     _messages[key] = list;
+    _hydrated.add(key);
     CoreMessage? preview;
     for (final CoreMessage m in list.reversed) {
       if (!m.isTool && m.role == 'agent' && !m.isSubagentMessage) {
@@ -728,12 +762,16 @@ class FileTreeStore implements TreeStore {
 
   /// 同步装载入口已废除：消息改存会话库（conversation.semdb），装载走
   /// [ensureMessagesLoaded]。这里只剩"缓存命中检查"：未命中**记错误日志暴露**
-  /// 调用方漏了 await，而不是静默给空列表（空列表会伪装成"会话没消息"）。
+  /// 调用方漏了 await，并**不写空列表占位**。
+  ///
+  /// 为什么不能写占位：写了就等于把"还没装载"记成"这个会话没有消息"，而
+  /// [ensureMessagesLoaded] 的闸门随即认定它已装载 ⇒ 永远不再读库。真机事故：
+  /// 会话水位线 3688 越过只有 1 条的假历史，`skip` 把历史连本轮输入一起丢掉，
+  /// 模型只看到系统提示词 + 一份旧 handover，于是"接着上一份交接干活"。
   void _loadMessages(String agentId, String sessionId) {
     _loadAgent(agentId);
     final String key = _key(agentId, sessionId);
-    if (_messages.containsKey(key)) return;
-    _messages[key] = <CoreMessage>[];
+    if (_hydrated.contains(key)) return;
     log?.call(
       '消息缓存未装载就被同步读取（agent=$agentId session=$sessionId）：'
       '调用方需先 await ensureMessagesLoaded，本次按空会话继续。',

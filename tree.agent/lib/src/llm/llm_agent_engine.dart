@@ -1044,11 +1044,26 @@ class LlmAgentEngine implements AgentEngine {
     }
 
     // 已压缩的前缀不再翻译：它的内容已经由摘要代表，再发一遍等于没压缩
-    final List<CoreMessageRef> visible = context.compactedMessageCount > 0
-        ? context.history
-              .skip(context.compactedMessageCount)
-              .toList(growable: false)
-        : context.history;
+    //
+    // **水位线越过已装载历史 = 存储状态不一致**（消息缓存没装载全，进程里只有
+    // 新追加的那几条）。此时照旧 `skip(水位线)` 会把历史与本轮输入一起丢掉，
+    // 模型只看到系统提示词 + 摘要 ⇒ 现场表现就是"上下文被清空、接着旧 handover
+    // 干活"。这里 fail-loud 收口到 0：宁可这一跳多发几条，也不能让模型看不到
+    // 用户刚说的话。
+    final int watermark = context.compactedMessageCount;
+    final List<CoreMessageRef> visible;
+    if (watermark > context.history.length) {
+      log?.call(
+        '上下文水位线越过已装载历史（watermark=$watermark，'
+        'history=${context.history.length}）：消息缓存疑似未装载全，'
+        '本次不裁剪历史（本轮输入必须送到模型）。',
+      );
+      visible = context.history;
+    } else if (watermark > 0) {
+      visible = context.history.skip(watermark).toList(growable: false);
+    } else {
+      visible = context.history;
+    }
     // **一次性投递**：这些消息的正文在历史里已经有了（位置多半在中段），但它们
     // 还没被当作本轮输入回应过。做法是**从原位置摘出来、末尾统一发**——内容只发
     // 一次（不重复正文），位置在末尾（模型因此当成"现在要处理的话"）。

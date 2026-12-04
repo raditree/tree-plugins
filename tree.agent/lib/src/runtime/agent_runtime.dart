@@ -128,6 +128,9 @@ String? llmCallModelId({
 class AgentRuntime {
   AgentRuntime({required this.paths, AgentEngine? engine})
     : store = FileTreeStore(TreePaths(paths.root)) {
+    // 存储层诊断必须能进日志：装载告警 / 落盘错误过去只走 `log?.call`，而 store
+    // 构造时没接线 ⇒ 真机上一条都看不到（事故排查盲区）。
+    store.log = (String message) => stderr.writeln('[tree.agent] $message');
     agentInstances = AgentInstanceRegistry(paths: paths);
     settings = CoreSettings.load(paths);
     settingsSink = FileDomainSettingsSink(paths);

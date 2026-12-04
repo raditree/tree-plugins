@@ -9,6 +9,12 @@ import 'dart:async';
 /// [flush] 等待全部在途任务，关停与测试必须调用；进程被硬杀时未 flush 的
 /// 任务会丢失——这是本设计明确接受的代价（详见 [TreeStore] 的写语义说明）。
 class WriteQueue {
+  /// 可读日志回调：落盘失败**立即**上报（null = 只记 [lastError]，测试/无日志宿主）。
+  ///
+  /// 为什么必须立即报：过去失败只落到 [lastError]，直到 `close()` 才打一行 ⇒ 整段
+  /// 运行期静默。内存里已经是"写成功"的状态，用户要等到重启后才发现会话/配置没落盘。
+  void Function(String message)? log;
+
   final Map<String, Future<void>> _tails = <String, Future<void>>{};
 
   /// 已入队任务计数（用于让 flush 感知"等待期间新入队的任务"）。
@@ -28,6 +34,7 @@ class WriteQueue {
       Object error,
     ) {
       lastError = error;
+      log?.call('落盘失败（$key，已记 lastError，不抛出）：$error');
     });
     _tails[key] = next;
     unawaited(

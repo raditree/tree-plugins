@@ -5,6 +5,7 @@ import 'package:test/test.dart';
 import 'package:tree_agent_loop/src/store/file_store.dart';
 import 'package:tree_agent_loop/src/store/records.dart';
 import 'package:tree_agent_loop/src/store/tree_paths.dart';
+import 'package:tree_agent_loop/src/store/write_queue.dart';
 
 /// 端口层（从核心平移到插件包的 `lib/src/store`）的独立自检。
 ///
@@ -118,6 +119,59 @@ void main() {
     expect(reloaded.lastTextMessage('agt')?.content, '回复');
     expect(reloaded.subagents('agt', 'ses_a').single.id, 'sub_x');
     await reloaded.close();
+  });
+
+  // 真机事故回归（RadiPPT 上下文被"清空"、接着旧 handover 干活）：
+  // 进程里缓存为空时先同步读一次，过去会把空列表占位成"已装载"，
+  // 之后 `ensureMessagesLoaded` 被闸门挡住、永远不再读库 ⇒ 历史只剩新追加的那条，
+  // 引擎按水位线 `skip(3688)` 连本轮输入一起丢掉。
+  test('缓存未装载就被同步读/写之后，ensureMessagesLoaded 必须补齐全量历史', () async {
+    final FileTreeStore seed = FileTreeStore(paths);
+    seed.putAgent(agent());
+    seed.createSession('agt', title: '会话A', sessionId: 'ses_a');
+    for (int i = 1; i <= 5; i++) {
+      seed.appendMessage(
+        message(
+          'h$i',
+          i.isOdd ? 'user' : 'agent',
+          '历史$i',
+          timestamp: 1000 * i,
+        ),
+      );
+    }
+    await seed.flush();
+    await seed.close();
+
+    // 新实例 = 本进程还没装载过这个会话（热重启后首轮 / REST 冷启动都是这一档）。
+    final FileTreeStore store = FileTreeStore(paths);
+    expect(store.sessionMessages('agt', 'ses_a'), isEmpty);
+    // 同步追加本轮输入：这时缓存里只有这一条。
+    store.appendMessage(message('m_new', 'user', '本轮输入', timestamp: 9000));
+    expect(store.messages('agt', 'ses_a'), hasLength(1));
+
+    await store.ensureMessagesLoaded('agt', 'ses_a');
+
+    expect(
+      store.sessionMessages('agt', 'ses_a').map((CoreMessage m) => m.id),
+      <String>['h1', 'h2', 'h3', 'h4', 'h5', 'm_new'],
+    );
+    expect(store.messages('agt', 'ses_a').last.content, '本轮输入');
+    await store.close();
+  });
+
+  // 写穿队列过去把失败只记进 lastError，close() 才打一行 ⇒ 整段运行期静默。
+  test('写穿队列失败立即上报日志，且不阻断同键后续写入', () async {
+    final List<String> logs = <String>[];
+    final WriteQueue queue = WriteQueue()..log = logs.add;
+    queue.enqueue('k', () async => throw StateError('磁盘满'));
+    bool ran = false;
+    queue.enqueue('k', () async {
+      ran = true;
+    });
+    await queue.flush();
+    expect(ran, isTrue);
+    expect(queue.lastError, isA<StateError>());
+    expect(logs.single, contains('落盘失败'));
   });
 
   test('坏 yaml 不阻断其它 agent；删除会话连带清掉数据目录', () async {

@@ -643,6 +643,9 @@ class ConversationService {
               // 不唤醒 loop（这一轮正是续跑本身），引擎按 system 消息带给模型。
               // 同一会话里相同内容的 tip 只插一次：连续热重启会把同样的说明堆成
               // 一串，白占上下文（只回看最近 50 条，够覆盖"上一轮"）。
+              // 读之前必须装载：同步读未装载的缓存只会拿到"新追加的那几条"，
+              // 判重会失效、提示会重复堆积。
+              await store.ensureMessagesLoaded(agent.id, session.sessionId);
               final List<CoreMessage> recent = store.messages(
                 agent.id,
                 session.sessionId,
@@ -1362,6 +1365,9 @@ class ConversationService {
       }
       // 没有在途轮次：照旧入会话串行链。这份快照**在落库之后**取，末尾就是这条
       // 通知，所以"轮到它跑时输入已被淹没"的坑在这条路上不存在。
+      // 但快照之前必须先把会话消息装载好：未装载时同步读只拿得到"刚追加的这条通知"，
+      // 被唤醒的临时员工会以为上下文只有这一句（与主链路同一个坑）。
+      await store.ensureMessagesLoaded(agentId, session.sessionId);
       final List<CoreMessageRef> history = store
           .messages(agentId, session.sessionId)
           .map(_toRef)
@@ -1677,6 +1683,18 @@ class ConversationService {
       ..startedAt = DateTime.now().millisecondsSinceEpoch
       // 只有临时员工轮记归属：父 agent 的 stop / 插话要能连带停掉它
       ..ownerAgentId = subagent == null ? '' : ownerId;
+    // **轮边界统一装载闸门**（所有入口在这里汇合：用户消息 / 热重启续跑 / hook
+    // 通知 / REST 委派）。同步侧读到未装载的会话缓存只会看到"本轮新追加的那几条"，
+    // 之后按水位线 `skip` 就会把历史连本轮输入一起丢掉（真机事故：模型只看到一份
+    // 旧 handover 就接着干活）。装载幂等，已装载的会话这里是一次空转。
+    // 临时员工轮的历史是它自己那一段（由 `history` 传入），不碰父会话缓存。
+    if (subagent == null) {
+      try {
+        await store.ensureMessagesLoaded(agent.id, session.sessionId);
+      } catch (error) {
+        log?.call('轮前装载会话消息失败（${agent.id}|${session.sessionId}）：$error');
+      }
+    }
     _running[runKey] = token;
     // 一条消息/一帧的**归属与标记**：普通轮 = 自己，临时员工轮 = 会话主人 + 标记
     final Map<String, dynamic> envelope = <String, dynamic>{
