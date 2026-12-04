@@ -443,6 +443,10 @@ class LlmSession {
       // `The reasoning_content in the thinking mode must be passed back to the API.`
       // ——这不是用户开关能关掉的东西：端点刚把这段推理发回来，它属于那条消息。
       final StringBuffer turnReasoning = StringBuffer();
+      // Responses 的推理项（带回 encrypted_content）：本跳原样收下，随 assistant
+      // 消息交存储层；加载历史时再插回请求（chat 协议不会产生）。
+      final List<Map<String, dynamic>> turnReasoningItems =
+          <Map<String, dynamic>>[];
       // 工具循环内压缩（Q1-③，照旧后端 llm.py:976-982 在每轮 API 调用前调
       // _compress_context）：长任务里上下文是一轮轮长起来的，只在生成前检查一次
       // 的话，任务跑到一半就已经超过 max_seqlen 了。
@@ -475,6 +479,7 @@ class LlmSession {
         maxOutputTokens: maxOutputTokens,
         reasoningEffort: reasoningEffort,
         temperature: temperature,
+        includeReasoning: thinkingTurn,
       );
       // 中转站点位「LLM 处理」：插件可以**整体接管**这一跳（无订阅者 / 未回填 ⇒
       // 走系统 LLM）。请求已经是最终形态（含本轮工具轨迹），插件回什么就消费什么。
@@ -576,6 +581,13 @@ class LlmSession {
         } else if (event is LlmThinkingDelta) {
           turnReasoning.write(event.text);
           yield AgentThinking(event.text);
+        } else if (event is LlmReasoningItem) {
+          // 只有模型开了"回传思考"才留：关着时即使端点发了 item，也不进历史，
+          // 避免把隐私内容写盘 / 下一轮无谓放大请求。
+          if (thinkingTurn) {
+            turnReasoningItems.add(event.item);
+            yield AgentReasoningItem(event.item);
+          }
         } else if (event is LlmToolCallDelta) {
           drafts.putIfAbsent(event.index, _ToolCallDraft.new).accept(event);
         } else if (event is LlmRetryNotice) {
@@ -807,6 +819,7 @@ class LlmSession {
           content: text.toString(),
           toolCalls: calls,
           reasoningContent: turnReasoning.toString(),
+          reasoningItems: turnReasoningItems,
           // 这一跳**没有**思考正文时也必须给键（空串）——端点只查键在不在，
           // 而"模型这一跳没思考"真会发生（真机现场）。
           thinkingTurn: thinkingTurn,

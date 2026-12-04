@@ -99,6 +99,7 @@ void main() {
             <String, dynamic>{'name': 'echo', 'description': '回显', 'inputSchema': <String, dynamic>{'type': 'object'}},
             <String, dynamic>{'name': 'roots', 'description': '读回客户端 roots', 'inputSchema': <String, dynamic>{'type': 'object'}},
             <String, dynamic>{'name': 'notify_add', 'description': '触发 list_changed', 'inputSchema': <String, dynamic>{'type': 'object'}},
+            <String, dynamic>{'name': 'image', 'description': '返回一张图', 'inputSchema': <String, dynamic>{'type': 'object'}},
           ],
           'nextCursor': 'p2',
         });
@@ -179,6 +180,18 @@ void main() {
               <String, dynamic>{
                 'type': 'text',
                 'text': jsonEncode(result['roots'] ?? <dynamic>[]),
+              },
+            ],
+          });
+        }
+        if (tool == 'image') {
+          return reply(id, <String, dynamic>{
+            'content': <Map<String, dynamic>>[
+              <String, dynamic>{'type': 'text', 'text': '这是图'},
+              <String, dynamic>{
+                'type': 'image',
+                'data': 'iVBORw0KGgo=',
+                'mimeType': 'image/png',
               },
             ],
           });

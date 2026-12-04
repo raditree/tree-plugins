@@ -499,6 +499,7 @@ class CoreMessage {
     this.toolArgumentsRaw = '',
     this.toolResultForModel = '',
     this.toolResultImages,
+    this.reasoningItems,
     this.usage,
     this.attachments,
     this.options,
@@ -539,6 +540,14 @@ class CoreMessage {
       toolArgumentsRaw: json['tool_arguments_raw'] as String? ?? '',
       toolResultForModel: json['tool_result_for_model'] as String? ?? '',
       toolResultImages: (json['tool_result_images'] as List<dynamic>?)
+          ?.whereType<Map<dynamic, dynamic>>()
+          .map(
+            (Map<dynamic, dynamic> raw) => raw.map(
+              (dynamic k, dynamic v) => MapEntry(k.toString(), v),
+            ),
+          )
+          .toList(),
+      reasoningItems: (json['reasoning_items'] as List<dynamic>?)
           ?.whereType<Map<dynamic, dynamic>>()
           .map(
             (Map<dynamic, dynamic> raw) => raw.map(
@@ -640,6 +649,12 @@ class CoreMessage {
   /// 能看见；路径会被改 / 被删 / 换工作空间，字节不会（用户 2026-11-21：
   /// 「本轮先把 base64 写进会话库」）。null / 空 = 这条结果没有图像（老数据同此）。
   final List<Map<String, dynamic>>? toolResultImages;
+
+  /// **Responses 的推理项**（原样 JSON，通常含 `encrypted_content`）。
+  ///
+  /// 挂在"本轮第一条落库消息"上（thinking / text / tool 任一），重建历史时由
+  /// 引擎随该轮 assistant 消息一起插回请求；chat 协议忽略。null / 空 = 无。
+  final List<Map<String, dynamic>>? reasoningItems;
   final Map<String, dynamic>? usage;
   final List<Map<String, dynamic>>? attachments;
   final List<String>? options;
@@ -760,6 +775,8 @@ class CoreMessage {
     // 同上：没有图像的普通消息不多出一个空键（老会话文件保持原样）
     if (toolResultImages != null && toolResultImages!.isNotEmpty)
       'tool_result_images': toolResultImages,
+    if (reasoningItems != null && reasoningItems!.isNotEmpty)
+      'reasoning_items': reasoningItems,
     'usage': usage,
     'attachments': attachments,
     'options': options ?? const <String>[],

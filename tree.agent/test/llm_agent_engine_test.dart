@@ -201,6 +201,62 @@ void main() {
     });
   });
 
+  group('Responses 推理项回放', () {
+    test('历史推理项随 assistant 回放（thinking 开启）', () async {
+      final FakeTransport transport = FakeTransport(<List<LlmStreamEvent>>[
+        textScript('好'),
+      ]);
+      final LlmAgentEngine engine = LlmAgentEngine(
+        resolveModel: (String id) => CoreModelConfig(
+          modelId: 'demo',
+          name: '演示',
+          protocol: kModelProtocolResponses,
+          thinking: true,
+          baseUrl: 'https://api.example.com/v1',
+          apiKey: 'sk-test',
+        ),
+        toolRunner: const EmptyToolRunner(),
+        transportFactory: (CoreModelConfig c) => transport,
+      );
+      await engine
+          .run(
+            context(
+              history: <CoreMessageRef>[
+                const CoreMessageRef(role: 'user', content: '看一下'),
+                const CoreMessageRef(
+                  role: 'agent',
+                  kind: 'thinking',
+                  content: '想一想',
+                  reasoningItems: <Map<String, dynamic>>[
+                    <String, dynamic>{
+                      'type': 'reasoning',
+                      'id': 'rs_1',
+                      'encrypted_content': 'enc',
+                    },
+                  ],
+                ),
+                const CoreMessageRef(
+                  role: 'agent',
+                  content: '',
+                  kind: 'tool',
+                  toolName: 'read',
+                  toolArguments: <String, dynamic>{'path': 'a.txt'},
+                  toolResult: '内容',
+                  toolCallId: 'call_a',
+                ),
+              ],
+            ),
+            isCancelled: () => false,
+          )
+          .toList();
+
+      final LlmMessage assistant = transport.requests.single.messages
+          .lastWhere((LlmMessage m) => m.toolCalls.isNotEmpty);
+      expect(assistant.reasoningItems.single['id'], 'rs_1');
+      expect(assistant.reasoningItems.single['encrypted_content'], 'enc');
+    });
+  });
+
   group('自动修复：结果永远拿不到的工具卡（把关处）', () {
     const String agentId = 'agt_1';
     const String sessionId = 'ses_1';

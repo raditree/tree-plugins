@@ -165,12 +165,23 @@ class McpRoot {
   Map<String, dynamic> toJson() => <String, dynamic>{'uri': uri, 'name': name};
 }
 
-/// 一次 tools/call 的结果（content 拼成模型可读文本）。
+/// 一次 tools/call 的结果（content 拼成模型可读文本，图像 / 音频单独保留）。
 class McpCallResult {
-  const McpCallResult({required this.text, this.isError = false, this.raw = const <String, dynamic>{}});
+  const McpCallResult({
+    required this.text,
+    this.isError = false,
+    this.raw = const <String, dynamic>{},
+    this.media = const <Map<String, dynamic>>[],
+  });
   final String text;
   final bool isError;
   final Map<String, dynamic> raw;
+
+  /// 结构化媒体：`{type: image|audio, mime, base64, name}`。
+  ///
+  /// MCP 的 `content` 里 `type=image/audio` 是 base64 + mimeType；这里原样保留，
+  /// 供插件宿主转成 Agent 工具结果里的图像，而不是被拼成一大段 base64 文本。
+  final List<Map<String, dynamic>> media;
 }
 
 /// 一次 resources/read 的结果。
@@ -579,13 +590,15 @@ class McpProtocolClient {
     });
     final Object? content = result['content'];
     final List<String> parts = <String>[];
+    final List<Map<String, dynamic>> media = <Map<String, dynamic>>[];
     if (content is List) {
-      for (final Object? item in content) {
-        if (item is Map) {
-          parts.add((item['text'] ?? item['data'] ?? jsonEncode(item)).toString());
-        } else if (item != null) {
-          parts.add(item.toString());
+      for (int i = 0; i < content.length; i++) {
+        final Object? item = content[i];
+        if (item is! Map) {
+          if (item != null) parts.add(item.toString());
+          continue;
         }
+        _appendContent(item, parts, media, name: '$name#${i + 1}');
       }
     } else if (result['content'] != null) {
       parts.add(result['content'].toString());
@@ -594,7 +607,90 @@ class McpProtocolClient {
       text: parts.join('\n'),
       isError: result['isError'] == true,
       raw: result,
+      media: media,
     );
+  }
+
+  /// 按 MCP `content` 的类型拆分：文本进正文，图像 / 音频进媒体，其余给出可读描述。
+  static void _appendContent(
+    Map<dynamic, dynamic> item,
+    List<String> parts,
+    List<Map<String, dynamic>> media, {
+    required String name,
+  }) {
+    final String type = (item['type'] ?? '').toString();
+    switch (type) {
+      case 'text':
+        final String text = (item['text'] ?? '').toString();
+        if (text.isNotEmpty) parts.add(text);
+      case 'image':
+      case 'audio':
+        final String data = (item['data'] ?? '').toString();
+        final String mime = (item['mimeType'] ?? '').toString();
+        if (data.isEmpty) {
+          parts.add('（$type 内容为空）');
+          return;
+        }
+        media.add(<String, dynamic>{
+          'type': type,
+          'mime': mime.isEmpty
+              ? (type == 'image' ? 'image/png' : 'application/octet-stream')
+              : mime,
+          'base64': data,
+          'name': name,
+        });
+        parts.add(
+          '（$type：${mime.isEmpty ? type : mime}，约 ${(data.length * 3 / 4).round()} 字节）',
+        );
+      case 'resource_link':
+        final String uri = (item['uri'] ?? '').toString();
+        final String label = (item['name'] ?? '').toString();
+        final String mime = (item['mimeType'] ?? '').toString();
+        parts.add(
+          '[资源链接] ${label.isEmpty ? uri : '$label ($uri)'}'
+          '${mime.isEmpty ? '' : ' $mime'}',
+        );
+      case 'resource':
+        final Object? raw = item['resource'];
+        if (raw is! Map) {
+          parts.add('[嵌入资源] ${jsonEncode(item)}');
+          return;
+        }
+        final String uri = (raw['uri'] ?? '').toString();
+        final String mime = (raw['mimeType'] ?? '').toString();
+        final String text = (raw['text'] ?? '').toString();
+        if (text.isNotEmpty) {
+          parts.add(text);
+          return;
+        }
+        final String blob = (raw['blob'] ?? '').toString();
+        if (blob.isEmpty) {
+          parts.add('[嵌入资源] $uri');
+          return;
+        }
+        if (mime.startsWith('image/')) {
+          media.add(<String, dynamic>{
+            'type': 'image',
+            'mime': mime,
+            'base64': blob,
+            'name': name,
+          });
+          parts.add('（嵌入图像：$mime，约 ${(blob.length * 3 / 4).round()} 字节）'
+              '${uri.isEmpty ? '' : ' $uri'}');
+          return;
+        }
+        parts.add(
+          '[嵌入资源] ${uri.isEmpty ? name : uri} $mime'
+          '（blob 约 ${(blob.length * 3 / 4).round()} 字节，未内联）',
+        );
+      default:
+        // 未识别的类型：保留可读文本，绝不把 base64 当正文拼进去。
+        if (item['text'] != null) {
+          parts.add(item['text'].toString());
+        } else {
+          parts.add(jsonEncode(item));
+        }
+    }
   }
 
   Future<McpReadResult> readResource(String uri) async {

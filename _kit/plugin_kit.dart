@@ -433,12 +433,24 @@ class PluginChannel {
 
 /// `tools/call` 的结果形状。
 Map<String, dynamic> toolText(String text, {bool isError = false}) =>
-    <String, dynamic>{
-      'content': <Map<String, dynamic>>[
-        <String, dynamic>{'type': 'text', 'text': text},
-      ],
-      'isError': isError,
-    };
+    toolResult(text, isError: isError);
+
+/// 带媒体的 `tools/call` 结果：文本 + `{type, mime, base64, name}` 列表。
+///
+/// 媒体字段是**插件协议加法**：宿主（tree_core）会把它归一成
+/// `PluginCallResult.media`，最终变成 Agent 工具结果的 `ToolOutcome.images`。
+/// 旧的 `toolText` 调用逐字不变（media 省略）。
+Map<String, dynamic> toolResult(
+  String text, {
+  bool isError = false,
+  List<Map<String, dynamic>> media = const <Map<String, dynamic>>[],
+}) => <String, dynamic>{
+  'content': <Map<String, dynamic>>[
+    <String, dynamic>{'type': 'text', 'text': text},
+  ],
+  if (media.isNotEmpty) 'media': media,
+  'isError': isError,
+};
 
 /// 从 `tools/call` 的 params 里取**这一次调用的身份**。
 ///

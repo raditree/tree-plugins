@@ -844,7 +844,51 @@ class StationToolRunner implements ToolRunner {
         isError: true,
       );
     }
-    return ToolOutcome(content, isError: inner['is_error'] == true);
+    // 插件协议加法：结构化媒体（MCP 图像 / 音频）。图像转成 ToolOutcome.images，
+    // 由会话在 Responses 下挂进 function_call_output、在 chat 下追加 user 消息。
+    final List<ToolImagePayload> images = <ToolImagePayload>[];
+    final List<String> notes = <String>[];
+    final Object? rawMedia = inner['media'];
+    if (rawMedia is List) {
+      int index = 0;
+      for (final Object? item in rawMedia) {
+        if (item is! Map) continue;
+        index++;
+        final String type = (item['type'] ?? 'image').toString();
+        final String mime = (item['mime'] ?? '').toString();
+        final String base64 = (item['base64'] ?? '').toString();
+        if (base64.isEmpty) continue;
+        if (type != 'image' || !mime.startsWith('image/')) {
+          notes.add(
+            '（附件 $index：${mime.isEmpty ? type : mime}，'
+            '${(base64.length * 3 / 4).round()} 字节，当前工具结果只支持图像直传）',
+          );
+          continue;
+        }
+        if (base64.length > _kMaxImageBase64) {
+          notes.add(
+            '（图像 $index：$mime，超过内联上限，未随结果直传）',
+          );
+          continue;
+        }
+        final String name = (item['name'] ?? '').toString().trim();
+        images.add(
+          ToolImagePayload(
+            path: name.isEmpty ? 'mcp:${invocation.name}#$index' : name,
+            mime: mime.isEmpty ? 'image/png' : mime,
+            base64: base64,
+          ),
+        );
+      }
+    }
+    final String finalContent = notes.isEmpty
+        ? content
+        : '$content\n${notes.join('\n')}';
+    return ToolOutcome(
+      finalContent,
+      isError: inner['is_error'] == true,
+      images: images,
+    );
   }
 
   @override

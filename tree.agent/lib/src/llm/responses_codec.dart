@@ -47,6 +47,9 @@ class ResponsesCodec implements LlmWireCodec {
   /// 思考增量只取一个通道（summary 或 raw），避免摘要 + 原文重复。
   String _reasoningChannel = '';
 
+  /// 已经从 done / completed 发过的推理项 id（避免重复回放）。
+  final Set<String> _reasoningItemIds = <String>{};
+
   bool _sawFunctionCall = false;
   bool _finished = false;
 
@@ -76,8 +79,16 @@ class ResponsesCodec implements LlmWireCodec {
       body['max_output_tokens'] = maxOutput;
     }
     final String? effort = request.reasoningEffort;
-    if (effort != null && effort.trim().isNotEmpty) {
-      body['reasoning'] = <String, dynamic>{'effort': effort};
+    if ((effort != null && effort.trim().isNotEmpty) ||
+        request.includeReasoning) {
+      body['reasoning'] = <String, dynamic>{
+        if (effort != null && effort.trim().isNotEmpty) 'effort': effort,
+        // 只有要回传推理项时才要摘要：否则多花输出 token，且没有 item 可回传。
+        if (request.includeReasoning) 'summary': 'auto',
+      };
+    }
+    if (request.includeReasoning) {
+      body['include'] = <String>['reasoning.encrypted_content'];
     }
     if (request.temperature != null) {
       body['temperature'] = request.temperature;
@@ -99,6 +110,10 @@ class ResponsesCodec implements LlmWireCodec {
             'content': _messageContent(message),
           });
         case LlmRole.assistant:
+          // 推理项必须排在它所属的正文 / 工具调用之前；服务端只认原样回传的 item。
+          for (final Map<String, dynamic> item in message.reasoningItems) {
+            if (_isReplayableReasoning(item)) out.add(item);
+          }
           // 正文与工具调用在 Responses 里是**两个独立项**：先正文，再逐个调用。
           if (message.content.trim().isNotEmpty) {
             out.add(<String, dynamic>{
@@ -242,7 +257,7 @@ class ResponsesCodec implements LlmWireCodec {
     if (delta.isNotEmpty) events.add(LlmThinkingDelta(delta));
   }
 
-  /// `output_item.added/done`：只关心 function_call。
+  /// `output_item.added/done`：function_call 取分片；reasoning 只在 done 取完整项。
   void _onOutputItem(
     Map<dynamic, dynamic> event, {
     required bool done,
@@ -250,7 +265,13 @@ class ResponsesCodec implements LlmWireCodec {
   }) {
     final Object? rawItem = event['item'];
     if (rawItem is! Map) return;
-    if ((rawItem['type'] ?? '').toString() != 'function_call') return;
+    final String type = (rawItem['type'] ?? '').toString();
+    if (type == 'reasoning') {
+      // added 阶段 encrypted_content 可能还没到齐（官方明确要求用 done 的那一份）。
+      if (done) _emitReasoningItem(rawItem, events);
+      return;
+    }
+    if (type != 'function_call') return;
     final int index =
         (event['output_index'] as num?)?.toInt() ??
         (rawItem['index'] as num?)?.toInt() ??
@@ -275,6 +296,28 @@ class ResponsesCodec implements LlmWireCodec {
         events.add(LlmToolCallDelta(index: index, argumentsDelta: arguments));
       }
     }
+  }
+
+  void _emitReasoningItem(
+    Map<dynamic, dynamic> item,
+    List<LlmStreamEvent> events,
+  ) {
+    final Map<String, dynamic> copy = item.map(
+      (dynamic k, dynamic v) => MapEntry(k.toString(), v),
+    );
+    if (!_isReplayableReasoning(copy)) return;
+    final String id = (copy['id'] ?? '').toString();
+    if (id.isNotEmpty && !_reasoningItemIds.add(id)) return;
+    events.add(LlmReasoningItem(copy));
+  }
+
+  /// 能回放的推理项：`type=reasoning` 且有 encrypted_content（或 content）。
+  static bool _isReplayableReasoning(Map<String, dynamic> item) {
+    if ((item['type'] ?? '').toString() != 'reasoning') return false;
+    final String encrypted = (item['encrypted_content'] ?? '').toString();
+    if (encrypted.isNotEmpty) return true;
+    final Object? content = item['content'];
+    return content is List && content.isNotEmpty;
   }
 
   /// `function_call_arguments.done` 只带 arguments（没有 id/name）。
@@ -325,6 +368,10 @@ class ResponsesCodec implements LlmWireCodec {
       final Object? item = output[index];
       if (item is! Map) continue;
       final String type = (item['type'] ?? '').toString();
+      if (type == 'reasoning') {
+        _emitReasoningItem(item, events);
+        continue;
+      }
       if (type == 'function_call') {
         _sawFunctionCall = true;
         if (!_callMetaSent.contains(index)) {

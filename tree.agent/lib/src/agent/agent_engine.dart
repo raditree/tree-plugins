@@ -26,6 +26,17 @@ final class AgentThinking extends AgentEvent {
   final String delta;
 }
 
+/// **可回传的推理项**（Responses）：不是可读正文，而是下一轮要原样带回端点的
+/// reasoning item（通常含 `encrypted_content`）。
+///
+/// 与 [AgentThinking] 分开：它不拼正文、不参与 token 估算，只由存储层随本轮
+/// 消息落库，重建历史时再插回请求。chat/completions 不会产生它。
+final class AgentReasoningItem extends AgentEvent {
+  const AgentReasoningItem(this.item);
+
+  final Map<String, dynamic> item;
+}
+
 /// 工具调用开始（UI 先立卡片，再等结果）。
 final class AgentToolStart extends AgentEvent {
   const AgentToolStart({
@@ -133,6 +144,7 @@ class CoreMessageRef {
     this.toolArgumentsRaw = '',
     this.toolResultForModel = '',
     this.toolResultImages,
+    this.reasoningItems,
     this.timestamp = 0,
     this.attachments,
     this.llmHidden = false,
@@ -175,6 +187,9 @@ class CoreMessageRef {
 
   /// 这条工具结果里带的图像（落库形态：`{path, mime, base64}`）。
   final List<Map<String, dynamic>>? toolResultImages;
+
+  /// **Responses 推理项**（原样 JSON，通常含 `encrypted_content`）。
+  final List<Map<String, dynamic>>? reasoningItems;
 
   /// 工具调用 id（回灌 `role: tool` 消息时需要与 assistant 的 tool_calls 对应）。
   final String? toolCallId;

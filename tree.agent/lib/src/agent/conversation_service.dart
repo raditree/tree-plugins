@@ -241,6 +241,13 @@ class _PendingMessage {
   /// 这条工具结果里顺带读到的图像（`{path, mime, base64}`）：跟卡片一起落库，
   /// 后面轮次回放历史时模型仍能看见（用户 2026-11-21：「先把 base64 写进会话库」）。
   List<Map<String, dynamic>>? toolResultImages;
+
+  /// Responses 推理项（原样 JSON，通常含 `encrypted_content`）：挂在**本轮第一条
+  /// 落库消息**上，重建历史时随 assistant 插回请求。
+  List<Map<String, dynamic>>? reasoningItems;
+
+  /// 是否已经下发过 `msg_start`（只有它才该配套 `msg_end`）。
+  bool started = false;
   String toolCallId = '';
 
   /// **工具调用轮次**（本任务内从 1 开始；插件生态的 `agent.tool_call` 事件带它）。
@@ -1775,7 +1782,13 @@ class ConversationService {
     // 本轮**最后一段正文**：临时员工的"最终报告"取它（结束时仍开着的那段优先）
     String lastTextBody = '';
 
+    /// Responses 推理项先攒着：挂到本轮**下一条真正落库的消息**上（thinking /
+    /// text / tool 任一），不单独产生可见消息。
+    final List<Map<String, dynamic>> pendingReasoningItems =
+        <Map<String, dynamic>>[];
+
     void startSegment(_PendingMessage message) {
+      message.started = true;
       pump.flush(); // 先把上一批增量落地，保证界面顺序与事件顺序一致
       hub.broadcast(<String, dynamic>{
         'type': WsOutboundType.msgStart,
@@ -1798,6 +1811,14 @@ class ConversationService {
       _PendingMessage message, {
       Map<String, dynamic>? usage,
     }) {
+      // 推理项挂到本轮第一条真正落库的消息上；顺序仍在 assistant / tool 之前。
+      if (pendingReasoningItems.isNotEmpty) {
+        message.reasoningItems = <Map<String, dynamic>>[
+          ...?message.reasoningItems,
+          ...pendingReasoningItems,
+        ];
+        pendingReasoningItems.clear();
+      }
       if (message.kind == 'tool') {
         if (message.toolName == null) return;
         store.appendMessage(
@@ -1817,6 +1838,7 @@ class ConversationService {
             toolArgumentsRaw: message.toolArgumentsRaw,
             toolResultForModel: message.toolResultForModel,
             toolResultImages: message.toolResultImages,
+            reasoningItems: message.reasoningItems,
             subagentId: subagent?.id ?? '',
             subagentName: subagent?.name ?? '',
             subagentParentId: subagent?.parentId ?? '',
@@ -1826,7 +1848,10 @@ class ConversationService {
         return;
       }
       final String body = message.content.toString();
-      if (body.isEmpty) return;
+      // 推理项单独存在时也要落库（可能没有可见摘要）；否则下一轮无法回放。
+      final bool hasReasoningItems =
+          message.reasoningItems != null && message.reasoningItems!.isNotEmpty;
+      if (body.isEmpty && !hasReasoningItems) return;
       if (message.kind == 'text') lastTextBody = body;
       store.appendMessage(
         CoreMessage(
@@ -1838,6 +1863,7 @@ class ConversationService {
           timestamp: DateTime.now().millisecondsSinceEpoch,
           kind: message.kind,
           usage: usage,
+          reasoningItems: message.reasoningItems,
           subagentId: subagent?.id ?? '',
           subagentName: subagent?.name ?? '',
           subagentParentId: subagent?.parentId ?? '',
@@ -1860,15 +1886,19 @@ class ConversationService {
       // 前端封口时把已消费水位一并推进到段末，即使封口集合被历史整批重建清掉，
       // 更老的重播帧仍会被序号判据挡住（协议见 `WsStreamSeq`）。
       final int? sealSeq = pump.sealSeq(message.id);
-      hub.broadcast(<String, dynamic>{
-        'type': WsOutboundType.msgEnd,
-        'id': message.id,
-        'usage': usage,
-        'cancelled': cancelled,
-        // 空值 = 本段没下发过增量：整条字段省略（空值标记由 Dart 的空感知元素负责）
-        WsStreamSeq.field: ?sealSeq,
-        ...envelope,
-      });
+      // 没有下发过 msg_start 的段（只有推理项、没有可见摘要）不发 msg_end：
+      // 否则前端会收到"凭空结束"的帧。落库仍然发生。
+      if (message.started) {
+        hub.broadcast(<String, dynamic>{
+          'type': WsOutboundType.msgEnd,
+          'id': message.id,
+          'usage': usage,
+          'cancelled': cancelled,
+          // 空值 = 本段没下发过增量：整条字段省略（空值标记由 Dart 的空感知元素负责）
+          WsStreamSeq.field: ?sealSeq,
+          ...envelope,
+        });
+      }
       persistSegment(message, usage: usage);
     }
 
@@ -1975,6 +2005,9 @@ class ConversationService {
           await roundPacer.consume(
             estimateTokens(event.delta, scale: tokenScale),
           );
+        } else if (event is AgentReasoningItem) {
+          // Responses 推理项：不产生可见段，攒到本轮第一条落库消息上。
+          pendingReasoningItems.add(event.item);
         } else if (event is AgentToolStart) {
           // 工具调用：先关掉在开的思考与正文段（各自 msg_end + 落库），再立卡片
           closeThinking();
@@ -2093,6 +2126,16 @@ class ConversationService {
       persistSegment(message);
     }
     toolSegments.clear();
+
+    // 只有推理项、没有任何正文 / 工具段的极端回合：补一条"仅推理项"的 thinking
+    // 消息落库（不下发可见帧），否则下一轮无法回放这些 reasoning item。
+    if (pendingReasoningItems.isNotEmpty) {
+      thinkingSegment = _PendingMessage(
+        id: CoreIds.message(),
+        kind: 'thinking',
+      );
+      closeThinking(cancelled: cancelled);
+    }
 
     // 临时员工的"最终报告"：结束时仍开着的那段正文优先，否则用本轮最后一段正文
     // （它可能以工具调用收尾——那时最后一段中间正文就是它唯一说出来的话）。
@@ -2666,6 +2709,7 @@ class ConversationService {
     toolArgumentsRaw: message.toolArgumentsRaw,
     toolResultForModel: message.toolResultForModel,
     toolResultImages: message.toolResultImages,
+    reasoningItems: message.reasoningItems,
     timestamp: message.timestamp,
     attachments: message.attachments,
     sourceMessageId: message.sourceMessageId,

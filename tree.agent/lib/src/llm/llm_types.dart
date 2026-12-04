@@ -356,6 +356,7 @@ class LlmMessage {
     this.toolCallId,
     this.name,
     this.reasoningContent = '',
+    this.reasoningItems = const <Map<String, dynamic>>[],
     this.thinkingTurn = false,
     this.contentParts = const <LlmContentPart>[],
   });
@@ -367,6 +368,7 @@ class LlmMessage {
       toolCallId = null,
       name = null,
       reasoningContent = '',
+      reasoningItems = const <Map<String, dynamic>>[],
       thinkingTurn = false,
       contentParts = const <LlmContentPart>[];
 
@@ -377,6 +379,7 @@ class LlmMessage {
       toolCallId = null,
       name = null,
       reasoningContent = '',
+      reasoningItems = const <Map<String, dynamic>>[],
       thinkingTurn = false,
       contentParts = const <LlmContentPart>[];
 
@@ -389,6 +392,7 @@ class LlmMessage {
        toolCalls = const <LlmToolCall>[],
        toolCallId = null,
        name = null,
+       reasoningItems = const <Map<String, dynamic>>[],
        contentParts = const <LlmContentPart>[];
 
   /// 便捷构造（工具执行结果）。
@@ -403,6 +407,7 @@ class LlmMessage {
        toolCalls = const <LlmToolCall>[],
        name = null,
        reasoningContent = '',
+       reasoningItems = const <Map<String, dynamic>>[],
        thinkingTurn = false;
 
   final LlmRole role;
@@ -430,6 +435,14 @@ class LlmMessage {
   /// 会持续 400；参考实现（`server/llm/llm.py`）也是这么写的。关闭时留空 = 不回传
   /// 思考**正文**（能显著省输入 token）——但**键本身仍要发**，见 [thinkingTurn]。
   final String reasoningContent;
+
+  /// **Responses 的推理项**（`type: "reasoning"`，通常带 `encrypted_content`）。
+  ///
+  /// 与 [reasoningContent] 是两套协议：chat 回传思考**正文**，Responses 只能回传
+  /// 服务端推理项（带 `include: ["reasoning.encrypted_content"]`）。这里原样保存，
+  /// 下次请求时按 Responses 的 input item 形态插在对应 assistant / function_call
+  /// 之前；chat 的 `toWire` 会忽略它。
+  final List<Map<String, dynamic>> reasoningItems;
 
   /// 这条 assistant 属于**思考回合**：线形态**必须带** `reasoning_content` 这个键，
   /// 哪怕它没有思考正文（那就是**空串**）。
@@ -645,6 +658,7 @@ class LlmRequest {
     this.temperature,
     this.extra = const <String, dynamic>{},
     this.sessionId = '',
+    this.includeReasoning = false,
   });
 
   final String model;
@@ -664,6 +678,11 @@ class LlmRequest {
   /// 会话在**所有改写点之后**重新挂上（见 `LlmSession.run`）。
   final String sessionId;
 
+  /// 是否向 Responses 端点请求**可回传的推理项**（`reasoning.encrypted_content`）。
+  ///
+  /// 由会话按模型 `thinking` 开关设置；chat/completions 忽略。
+  final bool includeReasoning;
+
   /// 复制一份请求并换一个会话亲和标识。
   LlmRequest withSessionId(String sessionId) => LlmRequest(
     model: model,
@@ -674,6 +693,7 @@ class LlmRequest {
     temperature: temperature,
     extra: extra,
     sessionId: sessionId,
+    includeReasoning: includeReasoning,
   );
 
   /// 估算输入 token（用于上下文裁剪与 usage 兜底）。
@@ -806,6 +826,16 @@ final class LlmThinkingDelta extends LlmStreamEvent {
   const LlmThinkingDelta(this.text);
 
   final String text;
+}
+
+/// **Responses 的推理项**（`response.output_item.done` 里 `item.type=="reasoning"`）。
+///
+/// 它不是可读正文，而是下一轮要原样带回服务端的 item（通常含
+/// `encrypted_content`）；会话把它交给存储层，重建历史时再插回请求。
+final class LlmReasoningItem extends LlmStreamEvent {
+  const LlmReasoningItem(this.item);
+
+  final Map<String, dynamic> item;
 }
 
 /// 工具调用增量：同一 [index] 的分片需要按到达顺序拼接。

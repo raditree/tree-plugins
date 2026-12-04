@@ -67,6 +67,19 @@ void main() {
     expect(client.prompts.single.name, 'greet');
   });
 
+  test('tools/call 的 image 内容保留为结构化媒体，不拼成 base64 文本', () async {
+    final McpCallResult result = await client.callTool(
+      'image',
+      <String, dynamic>{},
+    );
+    expect(result.text, contains('这是图'));
+    expect(result.text, contains('image/png'));
+    expect(result.text, isNot(contains('iVBORw0KGgo=')));
+    expect(result.media.single['type'], 'image');
+    expect(result.media.single['mime'], 'image/png');
+    expect(result.media.single['base64'], 'iVBORw0KGgo=');
+  });
+
   test('tools/call + notifications/tools/list_changed 自动刷新', () async {
     final McpCallResult echo = await client.callTool(
       'echo',

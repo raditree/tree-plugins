@@ -148,6 +148,44 @@ void main() {
       expect(body.containsKey('max_output_tokens'), isFalse);
       expect(body.containsKey('reasoning'), isFalse);
       expect(body.containsKey('temperature'), isFalse);
+      expect(body.containsKey('include'), isFalse);
+    });
+
+    test('includeReasoning：请求 encrypted_content 与摘要，并回放 reasoning item', () {
+      final ResponsesCodec codec = ResponsesCodec();
+      final Map<String, dynamic> body = codec.requestBody(
+        const LlmRequest(
+          model: 'reasoner',
+          messages: <LlmMessage>[
+            LlmMessage(
+              role: LlmRole.assistant,
+              content: '读文件',
+              reasoningItems: <Map<String, dynamic>>[
+                <String, dynamic>{
+                  'type': 'reasoning',
+                  'id': 'rs_1',
+                  'encrypted_content': 'enc',
+                },
+              ],
+              toolCalls: <LlmToolCall>[
+                LlmToolCall(id: 'call_1', name: 'read', arguments: '{}'),
+              ],
+            ),
+          ],
+          includeReasoning: true,
+        ),
+        stream: true,
+      );
+      expect(body['include'], <String>['reasoning.encrypted_content']);
+      expect(
+        body['reasoning'],
+        <String, dynamic>{'summary': 'auto'},
+      );
+      final List<dynamic> input = body['input'] as List<dynamic>;
+      expect((input[0] as Map<String, dynamic>)['type'], 'reasoning');
+      expect((input[0] as Map<String, dynamic>)['id'], 'rs_1');
+      expect((input[1] as Map<String, dynamic>)['role'], 'assistant');
+      expect((input[2] as Map<String, dynamic>)['type'], 'function_call');
     });
   });
 
@@ -276,6 +314,49 @@ void main() {
         },
       });
       expect((events.last as LlmFinishEvent).reason, 'length');
+    });
+
+    test('reasoning item 只在 done / completed 取完整项，不重复', () {
+      final ResponsesCodec codec = ResponsesCodec();
+      expect(
+        decode(codec, <String, dynamic>{
+          'type': 'response.output_item.added',
+          'output_index': 0,
+          'item': <String, dynamic>{
+            'type': 'reasoning',
+            'id': 'rs_1',
+            'encrypted_content': '',
+          },
+        }),
+        isEmpty,
+        reason: 'added 阶段 encrypted_content 可能还没到齐',
+      );
+      final LlmReasoningItem item =
+          decode(codec, <String, dynamic>{
+                'type': 'response.output_item.done',
+                'output_index': 0,
+                'item': <String, dynamic>{
+                  'type': 'reasoning',
+                  'id': 'rs_1',
+                  'encrypted_content': 'enc',
+                },
+              }).single
+              as LlmReasoningItem;
+      expect(item.item['encrypted_content'], 'enc');
+      // completed 里再出现同一 id 不重复发。
+      final List<LlmStreamEvent> completed = decode(codec, <String, dynamic>{
+        'type': 'response.completed',
+        'response': <String, dynamic>{
+          'output': <dynamic>[
+            <String, dynamic>{
+              'type': 'reasoning',
+              'id': 'rs_1',
+              'encrypted_content': 'enc',
+            },
+          ],
+        },
+      });
+      expect(completed.whereType<LlmReasoningItem>(), isEmpty);
     });
 
     test('response.failed / error 帧', () {

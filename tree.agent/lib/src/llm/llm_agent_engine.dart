@@ -683,6 +683,7 @@ class LlmAgentEngine implements AgentEngine {
         toolCallId: message.toolCallId,
         name: message.name,
         reasoningContent: message.reasoningContent,
+        reasoningItems: message.reasoningItems,
         thinkingTurn: message.thinkingTurn,
         contentParts: message.contentParts,
       );
@@ -855,6 +856,10 @@ class LlmAgentEngine implements AgentEngine {
     // 本轮的思考正文：挂到本轮的**那一条** assistant 消息上（有工具调用 → 带
     // tool_calls 的那条；没有 → 正文那条）。DeepSeek 思考模式的硬要求见 flushRound。
     final List<String> pendingReasoning = <String>[];
+    // Responses 的推理项（原样 JSON）：本轮的 item 先攒着，flushRound 时挂到
+    // assistant 上；chat 协议不会读它。
+    final List<Map<String, dynamic>> pendingReasoningItems =
+        <Map<String, dynamic>>[];
     // 落在工具批**中间**的"有人说话"（hook 提示 / 用户插话）：先攒着，等这一批的工具
     // 结果**全部**落地之后再按顺序发出去。
     //
@@ -918,6 +923,29 @@ class LlmAgentEngine implements AgentEngine {
     /// 两条都挂是重复，两条都不挂就 400。
     Future<void> flushRound() async {
       final bool roundHasTools = toolBatch.isNotEmpty;
+      // Responses 推理项：可能挂在 thinking / 正文 / 工具卡任一消息上（落库时挂在
+      // 本轮第一条落库消息），这里统一收齐后挂到 assistant 消息上。
+      final List<Map<String, dynamic>> roundReasoningItems =
+          <Map<String, dynamic>>[];
+      if (passBackReasoning) {
+        final Set<String> seen = <String>{};
+        void addItems(List<Map<String, dynamic>>? items) {
+          for (final Map<String, dynamic> item
+              in items ?? const <Map<String, dynamic>>[]) {
+            final String id = (item['id'] ?? '').toString();
+            if (id.isNotEmpty && !seen.add(id)) continue;
+            roundReasoningItems.add(item);
+          }
+        }
+
+        addItems(pendingReasoningItems);
+        for (final CoreMessageRef ref in pendingText) {
+          addItems(ref.reasoningItems);
+        }
+        for (final CoreMessageRef ref in toolBatch) {
+          addItems(ref.reasoningItems);
+        }
+      }
       // 本轮的图像（按路径去重、最多 [_kMaxHistoryImages] 张）
       final List<ToolImagePayload> roundImages = <ToolImagePayload>[];
       // 思考**逐字保留、逐字相接**：工具循环那一跳发出去的就是"本跳 thinking 增量
@@ -1018,6 +1046,7 @@ class LlmAgentEngine implements AgentEngine {
             content: roundBody.toString(),
             toolCalls: calls,
             reasoningContent: reasoning,
+            reasoningItems: roundReasoningItems,
             thinkingTurn: thinkingTurn,
           ),
         );
@@ -1045,9 +1074,11 @@ class LlmAgentEngine implements AgentEngine {
         // 空正文跳过（只有附件、没有正文的消息在 asUser 分支里已带上了路径段）
         if (body.trim().isNotEmpty) {
           out.add(
-            LlmMessage.assistant(
-              body,
+            LlmMessage(
+              role: LlmRole.assistant,
+              content: body,
               reasoningContent: reasoning,
+              reasoningItems: roundReasoningItems,
               thinkingTurn: thinkingTurn,
             ),
           );
@@ -1056,6 +1087,7 @@ class LlmAgentEngine implements AgentEngine {
       toolBatch.clear();
       // 推理只属于它所在的那一轮（已经挂出去了）
       pendingReasoning.clear();
+      pendingReasoningItems.clear();
       // 批（assistant + 它的**全部** tool 结果，相邻）已经落地，现在才轮到批中途
       // 插进来的那些话——顺序与它们落库的先后一致。
       while (deferredInputs.isNotEmpty) {
@@ -1115,6 +1147,9 @@ class LlmAgentEngine implements AgentEngine {
           // 逐字保留（**不 trim**）：实发那一跳用的是端点原样回传的 thinking，
           // 这里动一个空白字符，重建前缀就与实发的对不上。
           pendingReasoning.add(ref.content);
+        }
+        if (passBackReasoning && ref.reasoningItems != null) {
+          pendingReasoningItems.addAll(ref.reasoningItems!);
         }
         continue;
       }

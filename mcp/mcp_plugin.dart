@@ -187,7 +187,7 @@ Future<Map<String, dynamic>> handleToolCall(
         native == kResourcesTool ||
         native == kPromptsTool ||
         native == kContextTool) {
-      return toolText(await _runMeta(native, arguments));
+      return await _runMeta(native, arguments);
     }
     final List<String> parts = native.split('__');
     if (parts.length != 3 || parts[0] != 'mcp') {
@@ -202,19 +202,23 @@ Future<Map<String, dynamic>> handleToolCall(
       );
     }
     final McpCallResult result = await client.callTool(parts[2], arguments);
-    return toolText(
+    return toolResult(
       result.text.isEmpty ? '（MCP 工具没有返回内容）' : result.text,
       isError: result.isError,
+      media: result.media,
     );
   } catch (error) {
     return toolText('MCP 调用失败：$error', isError: true);
   }
 }
 
-Future<String> _runMeta(String tool, Map<String, dynamic> args) async {
+Future<Map<String, dynamic>> _runMeta(
+  String tool,
+  Map<String, dynamic> args,
+) async {
   if (tool == kMetaTool) {
     final String action = (args['action'] ?? '').toString().trim();
-    if (action == 'help') return _helpText();
+    if (action == 'help') return toolText(_helpText());
     if (action != 'call') throw McpException("未知 action，支持 'help' 或 'call'");
     final String name = (args['tool_name'] ?? '').toString().trim();
     final List<String> parts = name.split('__');
@@ -232,7 +236,11 @@ Future<String> _runMeta(String tool, Map<String, dynamic> args) async {
       parts[2],
       asMap(args['arguments']),
     );
-    return result.text.isEmpty ? '（MCP 工具没有返回内容）' : result.text;
+    return toolResult(
+      result.text.isEmpty ? '（MCP 工具没有返回内容）' : result.text,
+      isError: result.isError,
+      media: result.media,
+    );
   }
   if (tool == kResourcesTool) {
     final String action = (args['action'] ?? '').toString().trim();
@@ -244,7 +252,7 @@ Future<String> _runMeta(String tool, Map<String, dynamic> args) async {
           out.write('\n- ${entry.key} :: ${resource.uri} ${resource.name}');
         }
       }
-      return out.toString();
+      return toolText(out.toString());
     }
     if (action == 'read') {
       final String server = (args['server'] ?? '').toString();
@@ -253,7 +261,7 @@ Future<String> _runMeta(String tool, Map<String, dynamic> args) async {
       final McpReadResult read = await client.readResource(
         (args['uri'] ?? '').toString(),
       );
-      return read.text.isEmpty ? '（资源为空）' : read.text;
+      return toolText(read.text.isEmpty ? '（资源为空）' : read.text);
     }
     throw McpException('mcp_resources 支持 list / read');
   }
@@ -267,7 +275,7 @@ Future<String> _runMeta(String tool, Map<String, dynamic> args) async {
           out.write('\n- ${entry.key} :: ${prompt.name} ${prompt.description}');
         }
       }
-      return out.toString();
+      return toolText(out.toString());
     }
     if (action == 'get') {
       final String server = (args['server'] ?? '').toString();
@@ -278,16 +286,20 @@ Future<String> _runMeta(String tool, Map<String, dynamic> args) async {
         asMap(args['arguments'])
             .map((String k, dynamic v) => MapEntry(k, v.toString())),
       );
-      return prompt.text;
+      return toolText(prompt.text);
     }
     throw McpException('mcp_prompts 支持 list / get');
   }
   // mcp_context
   final String action = (args['action'] ?? '').toString().trim();
-  if (action == 'inventory') return jsonEncode(_contextManager.inventory());
+  if (action == 'inventory') {
+    return toolText(jsonEncode(_contextManager.inventory()));
+  }
   if (action == 'build') {
-    return jsonEncode(
-      await _contextManager.build((args['agent_id'] ?? '').toString()),
+    return toolText(
+      jsonEncode(
+        await _contextManager.build((args['agent_id'] ?? '').toString()),
+      ),
     );
   }
   if (action == 'select') {
@@ -315,7 +327,7 @@ Future<String> _runMeta(String tool, Map<String, dynamic> args) async {
         ],
       ),
     );
-    return '已为 $agentId 选择 MCP 上下文';
+    return toolText('已为 $agentId 选择 MCP 上下文');
   }
   throw McpException('mcp_context 支持 inventory / select / build');
 }
