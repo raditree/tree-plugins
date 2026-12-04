@@ -356,6 +356,71 @@ void main() {
       expect(feed.trimOlder(0), 2);
       expect(feed.rows.length, 1);
     });
+
+    test('裁掉的旧端能再补页：撤销 exhausted，不能变成假顶端', () {
+      // 真实会话的形状：首屏一次载入整段历史（offset=0 ⇒ exhausted=true），
+      // 随后窗口裁剪把最旧的一段删掉——旧内容还在服务端，必须能按 `before=`
+      // 再取回来（否则 `hasOlder=false`，列表停在半路且永远不补页）。
+      final MessageFeed feed = feedOf(pageOf(0, 106), total: 106);
+      expect(feed.exhausted, isTrue);
+      expect(feed.oldestIndex, 0);
+
+      final int removed = feed.trimOlder(52);
+      expect(removed, 54);
+      expect(feed.oldestIndex, 54);
+      expect(feed.exhausted, isFalse, reason: '旧端只是被裁掉，服务端还有');
+      expect(feed.hasOlder, isTrue);
+
+      // 接着按 before=m54 那一页补回来（offset 4 + 50 条 = 54，连续）
+      final bool ok =
+          feed.appendOlder(offset: 4, total: 106, messages: pageOf(4, 50));
+      expect(ok, isTrue);
+      expect(feed.oldestIndex, 4);
+      expect(feed.hasOlder, isTrue);
+
+      final bool ok2 = feed.appendOlder(
+        offset: 0,
+        total: 106,
+        messages: pageOf(0, 4),
+        hasMore: false,
+      );
+      expect(ok2, isTrue);
+      expect(feed.exhausted, isTrue, reason: '真的补到下标 0 才到底');
+    });
+
+    test('单元模式裁掉旧端后同样能再补页', () {
+      final MessageFeed feed = MessageFeed();
+      feed.resetTailUnits(
+        offset: 0,
+        total: 106,
+        units: <FeedRow>[
+          for (int i = 0; i < 106; i++)
+            FeedRow(
+              message: pageOf(i, 1).single,
+              globalIndex: i,
+              unitId: 'msg:m$i',
+            ),
+        ],
+        hasMore: false,
+      );
+      expect(feed.exhausted, isTrue);
+
+      expect(feed.trimOlder(52), 54);
+      expect(feed.oldestIndex, 54);
+      expect(feed.hasOlder, isTrue);
+      expect(feed.oldestUnitId, 'msg:m54');
+
+      final List<FeedRow> older = <FeedRow>[
+        for (int i = 4; i < 54; i++)
+          FeedRow(
+            message: pageOf(i, 1).single,
+            globalIndex: i,
+            unitId: 'msg:m$i',
+          ),
+      ];
+      expect(feed.appendOlderUnits(offset: 4, total: 106, units: older), isTrue);
+      expect(feed.oldestIndex, 4);
+    });
   });
 
   group('定位重锚（resetAround）', () {

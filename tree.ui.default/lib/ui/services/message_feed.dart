@@ -741,6 +741,16 @@ class MessageFeed {
       if (id != null) _byId.remove(id);
       removed++;
     }
+    // **裁掉的旧端还能按 `before=` 游标再取回来**：撤销"更旧方向到底"
+    // （否则首屏一次载入整段历史、随后被裁剪后，`hasOlder` 仍是 false
+    // ⇒ 列表的最旧端变成**假顶端**，视口卡在半路且不补页——真机会话实测
+    // 106 个单元被裁到 52 个，滚到 unit 54 就再也上不去）。
+    if (removed > 0 && exhausted && oldestIndex > 0) {
+      final bool pageable = _unitMode
+          ? _rows.last.unitId.isNotEmpty
+          : (_rows.last.message?.id.isNotEmpty ?? false);
+      if (pageable) exhausted = false;
+    }
     return removed;
   }
 

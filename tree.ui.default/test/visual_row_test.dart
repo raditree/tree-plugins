@@ -496,4 +496,94 @@ void main() {
 
     expect(pos.pixels, greaterThan(10), reason: '滚轮必须真的推动视口');
   });
+
+  testWidgets('unit 多页连续滚轮：补页链走完前视口不中途卡住', (
+    WidgetTester tester,
+  ) async {
+    tester.view.physicalSize = const Size(900, 700);
+    tester.view.devicePixelRatio = 1.0;
+    addTearDown(tester.view.reset);
+
+    const int total = 260;
+    const int pageSize = 50;
+    final MessageFeed feed = MessageFeed();
+    // 首屏只有末尾一页（模拟真实会话：更旧的还在服务端）。
+    feed.resetTailUnits(
+      offset: total - pageSize,
+      total: total,
+      units: <FeedRow>[
+        for (int i = total - pageSize; i < total; i++) messageRow('m$i', i),
+      ],
+      hasMore: true,
+    );
+
+    final GlobalKey<ScrollHarnessState> key = GlobalKey<ScrollHarnessState>();
+    bool loading = false;
+    int appends = 0;
+
+    // 面板侧 `_loadOlder` 的等价物：**异步**补页（网络延迟 40ms），到货后
+    // `appendOlderUnits` + revision 递增。连续滚轮期间请求会被 loading 挡住，
+    // 这正是真机上的时序。
+    void scheduleOlder() {
+      if (loading || !feed.hasOlder) return;
+      loading = true;
+      final int oldest = feed.oldestIndex;
+      Future<void>.delayed(const Duration(milliseconds: 40), () {
+        loading = false;
+        if (!feed.hasOlder) return;
+        final int start = oldest > pageSize ? oldest - pageSize : 0;
+        final bool ok = feed.appendOlderUnits(
+          offset: start,
+          total: total,
+          units: <FeedRow>[
+            for (int i = start; i < oldest; i++) messageRow('m$i', i),
+          ],
+          hasMore: start > 0,
+        );
+        if (!ok) return;
+        appends++;
+        key.currentState?.structuralChange();
+      });
+    }
+
+    await tester.pumpWidget(
+      ScrollHarness(key: key, feed: feed, onNeedOlder: scheduleOlder),
+    );
+    await tester.pumpAndSettle();
+
+    final ScrollPosition pos =
+        tester.state<ScrollableState>(find.byType(Scrollable)).position;
+    final TestPointer pointer = TestPointer(7, PointerDeviceKind.mouse);
+    await tester.sendEventToBinding(
+      pointer.hover(tester.getCenter(find.byType(ListView))),
+    );
+
+    double last = pos.pixels;
+    int stalls = 0;
+    for (int i = 0; i < 400; i++) {
+      await tester.sendEventToBinding(pointer.scroll(const Offset(0, -200)));
+      for (int f = 0; f < 4; f++) {
+        await tester.pump(const Duration(milliseconds: 16));
+      }
+      // 还有更旧的没加载 / 没到顶，却在连续滚轮下**一点没动** = 卡住。
+      if (pos.pixels - last < 0.5 && pos.pixels < pos.maxScrollExtent - 0.5) {
+        stalls++;
+      }
+      last = pos.pixels;
+    }
+
+    expect(
+      appends,
+      greaterThanOrEqualTo(4),
+      reason: '更旧的多页必须被补页链全部拉回（当前 appends=$appends）',
+    );
+    expect(feed.exhausted, isTrue, reason: '补到全局下标 0 才算走到最旧端');
+    expect(feed.rows.length, total);
+    expect(
+      pos.pixels,
+      greaterThan(pos.maxScrollExtent - 1),
+      reason: '连续上滚必须能到达最旧端（卡在 pixels=${pos.pixels} / '
+          'max=${pos.maxScrollExtent}，卡顿帧=$stalls）',
+    );
+  });
 }
