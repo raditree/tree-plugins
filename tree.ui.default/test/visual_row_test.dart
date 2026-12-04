@@ -1,3 +1,4 @@
+import 'package:flutter/gestures.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 
@@ -446,5 +447,53 @@ void main() {
       reason: '补页后还能继续向上滚',
     );
     expect(maxAtAppend, greaterThan(pixelsAtAppend), reason: '补页时视口不在顶端');
+  });
+
+  testWidgets('unit 模式滚轮：scrollDelta 向上（负）把 pixels 推大', (
+    WidgetTester tester,
+  ) async {
+    final MessageFeed feed = MessageFeed();
+    final RunSummary run = runOf(
+      id: 'run:0-499',
+      fromSeq: 0,
+      toSeq: 499,
+      tools: 500,
+    );
+    feed.resetTailUnits(
+      offset: 0,
+      total: 121,
+      units: <FeedRow>[
+        FeedRow(
+          message: null,
+          globalIndex: 0,
+          run: run,
+          unitId: run.runId,
+          span: 500,
+        ),
+        for (int i = 1; i <= 120; i++) messageRow('m$i', i),
+      ],
+      hasMore: false,
+    );
+
+    await tester.pumpWidget(
+      MaterialApp(home: Scaffold(body: MessageList(feed: feed))),
+    );
+    await tester.pumpAndSettle();
+
+    final ScrollPosition pos =
+        tester.state<ScrollableState>(find.byType(Scrollable)).position;
+    expect(pos.pixels, 0);
+    expect(pos.maxScrollExtent, greaterThan(500));
+
+    // 反向列表里框架会把滚动方向翻一次：scrollDelta.dy < 0 = 向更旧。
+    final TestPointer pointer = TestPointer(1, PointerDeviceKind.mouse);
+    await tester.sendEventToBinding(
+      pointer.hover(tester.getCenter(find.byType(ListView))),
+    );
+    await tester.sendEventToBinding(pointer.scroll(const Offset(0, -200)));
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 300));
+
+    expect(pos.pixels, greaterThan(10), reason: '滚轮必须真的推动视口');
   });
 }
