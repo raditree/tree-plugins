@@ -167,7 +167,7 @@ class ScrollDriver {
         next = pos.pixels + allowed * (next - pos.pixels).sign;
       }
     }
-    final bool done = t >= 1 || (target - next).abs() < 0.5;
+    final bool done = _reached(next, target, pos);
     final double clamped = next.clamp(
       pos.minScrollExtent,
       pos.maxScrollExtent,
@@ -180,6 +180,23 @@ class ScrollDriver {
       _onSettled = null;
       settled?.call();
     }
+  }
+
+  /// 这一程是否该收手。
+  ///
+  /// **到达目标才算完成**（S4 / Task 5.1）：计划时长用完时若还欠着距离
+  /// （滚轮连发被单帧步长夹住），继续跑直到 `|target - pixels| ≤ 0.5`，
+  /// 不再"时长一到就丢欠账"。
+  ///
+  /// 只有"到边界、再也走不动"才提前收手（内容变短 / 目标被夹掉），
+  /// 否则会空转排帧。
+  bool _reached(double next, double target, ScrollPosition pos) {
+    final double clamped = next.clamp(
+      pos.minScrollExtent,
+      pos.maxScrollExtent,
+    );
+    if ((clamped - target).abs() < 0.5) return true;
+    return (clamped - pos.pixels).abs() <= 0.01;
   }
 
   static double _pow3(double v) => v * v * v;

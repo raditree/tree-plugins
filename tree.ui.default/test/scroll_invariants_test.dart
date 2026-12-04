@@ -550,7 +550,22 @@ void main() {
     );
     expect(whileScrolling.continuousRatio, greaterThanOrEqualTo(0.6));
 
-    // 停手：不许常驻排帧（没有目标就不占帧）。
+    // 停手：目标制推进器会把欠账跑完（Task 5.1），收敛后必须彻底静止。
+    // 20 格 × 24px × 阻尼 0.8 ⇒ 目标 384px；旧实现时长一到就丢欠账，
+    // 新实现继续追到目标（误差 ≤5%）。
+    const double factor = 0.8;
+    const double expected = 24 * factor * 20;
+    for (int i = 0; i < 30; i++) {
+      final double before = pos.pixels;
+      await probe.pump(note: 'settle');
+      if ((pos.pixels - before).abs() < 0.5) break;
+    }
+    expect(
+      pos.pixels,
+      closeTo(expected, expected * 0.05),
+      reason: '连续滚轮的总位移不许丢欠账',
+    );
+
     final double restingPixels = pos.pixels;
     await probe.pump(note: 'rest', frames: 12);
     expect(pos.pixels, closeTo(restingPixels, 0.5), reason: '停手后还在自己动');

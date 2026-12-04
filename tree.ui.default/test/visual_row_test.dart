@@ -286,4 +286,52 @@ void main() {
       reason: '控制条钉住，组员向下展开',
     );
   });
+
+  testWidgets('展开 50 条工具：每 20 条一条分段线', (
+    WidgetTester tester,
+  ) async {
+    tester.view.physicalSize = const Size(1000, 2400);
+    tester.view.devicePixelRatio = 1.0;
+    addTearDown(tester.view.reset);
+
+    final MessageFeed feed = MessageFeed();
+    final RunSummary run = runOf(
+      id: 'run:0-49',
+      fromSeq: 0,
+      toSeq: 49,
+      tools: 50,
+    );
+    run.members.addAll(<ChatMessage>[
+      for (int i = 0; i < 50; i++) tool('t$i', 'read'),
+    ]);
+    run.membersLoaded = true;
+    feed.resetTailUnits(
+      offset: 0,
+      total: 1,
+      units: <FeedRow>[
+        FeedRow(
+          message: null,
+          globalIndex: 0,
+          run: run,
+          unitId: run.runId,
+          span: 50,
+        ),
+      ],
+      hasMore: false,
+    );
+
+    await tester.pumpWidget(
+      MaterialApp(home: Scaffold(body: MessageList(feed: feed))),
+    );
+    await tester.pumpAndSettle();
+    await tester.tap(find.byType(CollapsedRunRow));
+    await tester.pumpAndSettle();
+
+    expect(find.byType(ToolCallCard), findsNWidgets(50));
+    expect(
+      find.byType(Divider),
+      findsNWidgets(2),
+      reason: '50 条 = 20 / 40 两条分段线，避免一堵 25px 行距的墙',
+    );
+  });
 }

@@ -481,7 +481,7 @@ void main() {
     expect(find.text('读取×1'), findsOneWidget);
   });
 
-  testWidgets('agent 工作期间底部 5 张工具/思考卡片豁免折叠', (
+  testWidgets('agent 工作期间底部 2 张工具/思考卡片豁免折叠（Task 5.3）', (
     WidgetTester tester,
   ) async {
     final List<ChatMessage?> slots = <ChatMessage?>[
@@ -495,10 +495,10 @@ void main() {
     expect(find.byType(CollapsedRunRow), findsOneWidget);
     expect(find.text('读取×8'), findsOneWidget);
 
-    // 工作中：底部 5 张摊开，剩 3 张折叠
+    // 工作中：底部 2 张摊开，剩 6 张折叠
     await tester.pumpWidget(_app(slots, working: true, revision: 2));
     await tester.pumpAndSettle();
-    expect(find.text('读取×3'), findsOneWidget);
-    expect(find.byType(ToolCallCard), findsNWidgets(5));
+    expect(find.text('读取×6'), findsOneWidget);
+    expect(find.byType(ToolCallCard), findsNWidgets(2));
   });
 }

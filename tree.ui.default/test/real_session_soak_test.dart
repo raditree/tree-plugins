@@ -177,7 +177,9 @@ void main() {
         await probe.pump(note: 'round-$round');
       }
     }
-    await probe.pump(note: 'settle', frames: 12);
+    // 输入遗留的欠账会在收尾帧里继续追赶（Task 5.1：到目标才完成），
+    // 这些帧仍属于"输入驱动的快速滚动"，按输入帧的口径记录。
+    await probe.pump(note: 'settle', frames: 12, input: true);
 
     final ScrollReport report = probe.report();
     final List<ScrollStep> bigStairs =

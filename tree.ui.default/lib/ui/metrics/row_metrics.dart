@@ -94,6 +94,9 @@ abstract final class RowStyle {
   static const double gapTool = 4;
   static const double gapThinking = 4;
   static const double gapCollapseRun = 4;
+
+  /// 展开组**组员**的行间留白（Task 5.3）：比普通时间线行多 2px 呼吸。
+  static const double gapMember = 6;
   static const double gapNotice = 8;
   static const double gapAsk = 12;
   static const double gapText = 12;
