@@ -32,6 +32,7 @@ import '../services/subagent_transcript.dart';
 import '../services/team_scope_view.dart';
 import '../services/terminal_toggle_request.dart';
 import '../services/usage_log_files.dart';
+import 'app_toast.dart';
 import 'message_input.dart';
 import 'message_list.dart';
 import 'mode_switch.dart';
@@ -42,6 +43,7 @@ import 'terminal_panel.dart';
 import 'spec_panel.dart';
 import 'ssh_config_dialog.dart';
 import 'teammates_window_page.dart';
+import 'window_chrome.dart';
 
 /// 消息交互面板（中栏）
 ///
@@ -1988,7 +1990,7 @@ class _MessagePanelState extends State<MessagePanel> {
       final String text = payload is Map
           ? (payload['message'] ?? payload['error'] ?? '').toString()
           : '';
-      _showSnackBar(text.isEmpty ? '核心拒绝了本次请求' : text);
+      _toast(text.isEmpty ? '核心拒绝了本次请求' : text);
       return;
     }
 
@@ -2602,7 +2604,7 @@ class _MessagePanelState extends State<MessagePanel> {
       QuestionUpdateService.instance.notifyChanged();
     } catch (error) {
       if (!mounted) return;
-      _showSnackBar('作答失败：${_errorText(error)}（可重试作答）');
+      _toast('作答失败：${_errorText(error)}（可重试作答）');
     }
   }
 
@@ -2635,7 +2637,7 @@ class _MessagePanelState extends State<MessagePanel> {
           force: force,
         );
       } catch (error) {
-        _showSnackBar('停止失败：${_errorText(error)}');
+        _toast('停止失败：${_errorText(error)}');
       }
     }());
     if (force) {
@@ -2782,11 +2784,11 @@ class _MessagePanelState extends State<MessagePanel> {
           filePaths,
           teamId: agentId,
           onFile: (int index, int total, String name) {
-            if (total > 1) _showSnackBar('正在上传附件 $index/$total：$name');
+            if (total > 1) _toast('正在上传附件 $index/$total：$name');
           },
         );
       } catch (error) {
-        _showSnackBar('附件上传失败，消息未发送：${_errorText(error)}');
+        _toast('附件上传失败，消息未发送：${_errorText(error)}');
         return null;
       }
       if (!mounted) return null;
@@ -2846,7 +2848,7 @@ class _MessagePanelState extends State<MessagePanel> {
         unawaited(_loadSessions());
       }
     } catch (error) {
-      _showSnackBar('消息发送失败：${_errorText(error)}');
+      _toast('消息发送失败：${_errorText(error)}');
       // 乐观气泡没有落库：整表作废后重拉，回到落盘的真实历史
       if (isCurrent && mounted) {
         setState(_clearWindow);
@@ -3023,7 +3025,7 @@ class _MessagePanelState extends State<MessagePanel> {
     if (_togglingMode) return;
     // 发送首条消息后会话已绑定该模式的工具执行位置，禁止再切换运行模式
     if (_modeLocked) {
-      _showSnackBar('对话已开始，该顶部 agent 的运行模式已锁定，无法切换');
+      _toast('对话已开始，该顶部 agent 的运行模式已锁定，无法切换');
       return;
     }
     final String? teamId = widget.selectedAgent?.id;
@@ -3036,7 +3038,7 @@ class _MessagePanelState extends State<MessagePanel> {
       if (targetMode == 'local') {
         // 移动端（Android/iOS）无桌面文件系统与目录选择能力，本地执行不可用
         if (isMobile) {
-          _showSnackBar('移动端不支持本地执行模式，请使用 SSH 模式');
+          _toast('移动端不支持本地执行模式，请使用 SSH 模式');
           return;
         }
         // 团队 TOP 配了 SSH 时，成员**无法**单独切回本地：核心的判据是
@@ -3048,7 +3050,7 @@ class _MessagePanelState extends State<MessagePanel> {
           isMember: isMember,
           teamHasSsh: SshExecutorService.instance.isTeamEnabled(ownerId),
         )) {
-          _showSnackBar('该成员跟随团队 TOP 的 SSH 模式，无法单独切回本地：请先在团队 TOP 上关闭 SSH');
+          _toast('该成员跟随团队 TOP 的 SSH 模式，无法单独切回本地：请先在团队 TOP 上关闭 SSH');
           return;
         }
         // 与 SSH 互斥：先注销 ssh
@@ -3069,7 +3071,7 @@ class _MessagePanelState extends State<MessagePanel> {
           _localEnabled = true;
           _sshEnabled = false;
         });
-        _showSnackBar('本地执行模式已启用（工具直接在本机目录运行）');
+        _toast('本地执行模式已启用（工具直接在本机目录运行）');
       } else if (targetMode == 'ssh') {
         // 与 local 互斥：先注销 local
         if (current == 'local') {
@@ -3094,9 +3096,9 @@ class _MessagePanelState extends State<MessagePanel> {
             _localEnabled = false;
             _sshConfig = config;
           });
-          _showSnackBar('SSH 执行模式已启用（工具在远端主机执行）');
+          _toast('SSH 执行模式已启用（工具在远端主机执行）');
         } else {
-          _showSnackBar('SSH 启用失败：${ack['message'] ?? '未知错误'}');
+          _toast('SSH 启用失败：${ack['message'] ?? '未知错误'}');
         }
       }
     } finally {
@@ -3124,19 +3126,17 @@ class _MessagePanelState extends State<MessagePanel> {
     }
     if (!mounted) return;
     if (ownerId.isNotEmpty && ownerId != agentId) {
-      _showSnackBar('已设为团队共享工作目录（团队成员共用这一个目录）');
+      _toast('已设为团队共享工作目录（团队成员共用这一个目录）');
     }
     setState(() {
       _localWorkingDir = path;
     });
   }
 
-  /// 显示 SnackBar 提示
-  void _showSnackBar(String message) {
+  /// 统一的轻量提示（右下角 Toast，见 [AppToast]）。
+  void _toast(String message) {
     if (!mounted) return;
-    ScaffoldMessenger.of(context).showSnackBar(
-      SnackBar(content: Text(message), duration: const Duration(seconds: 2)),
-    );
+    AppToast.auto(context, message, duration: const Duration(seconds: 2));
   }
 
   /// 帧后发布会话快照的排期标记（见 [_scheduleSessionPublish]）。
@@ -3544,14 +3544,11 @@ class _MessagePanelState extends State<MessagePanel> {
     final bool compacting =
         agent != null && _compactingAgents.contains(agent.id);
     return Container(
-      height: 48,
+      // 用户 2026-12-05：与左栏标题行同一口径——不铺自己的底色、不画底线，
+      // 顶部与内容共用一块底（"上下不切开"），按钮浮在上面；标题文字区兼作
+      // 窗口拖动区（系统标题栏已摘掉，见 windows/runner/win32_window.cpp）。
+      height: 44,
       padding: const EdgeInsets.symmetric(horizontal: 4),
-      decoration: BoxDecoration(
-        color: cs.surface,
-        border: Border(
-          bottom: BorderSide(color: Theme.of(context).dividerColor, width: 1),
-        ),
-      ),
       child: Row(
         children: <Widget>[
           // 运行模式两态开关（消息窗口左上：local / ssh，M9 Q2 删除 cloud）
@@ -3562,7 +3559,8 @@ class _MessagePanelState extends State<MessagePanel> {
           if (_sshEnabled) _buildSshHostLabel(cs),
           // Agent 名称
           Expanded(
-            child: Padding(
+            child: WindowDragArea(
+              child: Padding(
               padding: const EdgeInsets.only(left: 8),
               child: Row(
                 children: <Widget>[
@@ -3633,6 +3631,7 @@ class _MessagePanelState extends State<MessagePanel> {
                   ],
                 ],
               ),
+            ),
             ),
           ),
           if (agent != null && _sessionsError.isNotEmpty)
@@ -3789,8 +3788,7 @@ class _MessagePanelState extends State<MessagePanel> {
     // 成员进度而非当前会话。此时拒绝打开并提示，待会话确定后再进入。
     final String? sessionId = _currentSession?.sessionId;
     if (sessionId == null || sessionId.isEmpty) {
-      ScaffoldMessenger.of(context)
-          .showSnackBar(const SnackBar(content: Text('会话加载中，请稍候再打开工作进度')));
+      AppToast.auto(context, '会话加载中，请稍候再打开工作进度');
       return;
     }
     await Navigator.of(context).push(
@@ -4339,8 +4337,7 @@ class _MessagePanelState extends State<MessagePanel> {
       _loadHistory();
     } catch (e) {
       if (!mounted) return;
-      ScaffoldMessenger.of(context)
-          .showSnackBar(SnackBar(content: Text('新建会话失败：$e')));
+      AppToast.auto(context, '新建会话失败：$e');
     }
   }
 
@@ -4397,8 +4394,7 @@ class _MessagePanelState extends State<MessagePanel> {
       });
     } catch (e) {
       if (!mounted) return;
-      ScaffoldMessenger.of(context)
-          .showSnackBar(SnackBar(content: Text('重命名失败：$e')));
+      AppToast.auto(context, '重命名失败：$e');
     }
   }
 
@@ -4448,8 +4444,7 @@ class _MessagePanelState extends State<MessagePanel> {
       _loadHistory();
     } catch (e) {
       if (!mounted) return;
-      ScaffoldMessenger.of(context)
-          .showSnackBar(SnackBar(content: Text('删除会话失败：$e')));
+      AppToast.auto(context, '删除会话失败：$e');
     }
   }
 
@@ -4501,13 +4496,10 @@ class _MessagePanelState extends State<MessagePanel> {
       } else {
         message = '上下文无需压缩';
       }
-      ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(content: Text(message), duration: const Duration(seconds: 2)),
-      );
+      AppToast.auto(context, message, duration: const Duration(seconds: 2));
     } catch (e) {
       if (!mounted) return;
-      ScaffoldMessenger.of(context)
-          .showSnackBar(SnackBar(content: Text('压缩失败：$e')));
+      AppToast.auto(context, '压缩失败：$e');
     }
   }
 }

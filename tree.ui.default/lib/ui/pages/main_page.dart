@@ -22,6 +22,7 @@ import '../services/terminal_toggle_request.dart';
 import '../widgets/activity_bar_item.dart';
 import '../widgets/agent_config_panel.dart';
 import '../widgets/agent_list.dart';
+import '../widgets/app_toast.dart';
 import '../widgets/create_agent_dialog.dart';
 import '../widgets/detail_panel.dart';
 import '../widgets/dev_inspector_window.dart';
@@ -42,6 +43,7 @@ import '../widgets/teammates_window_page.dart';
 import '../widgets/llm_calls_panel.dart';
 import '../widgets/tool_runs_panel.dart';
 import '../widgets/todo_panel.dart';
+import '../widgets/window_chrome.dart';
 import 'settings_page.dart';
 
 /// 文件窗 workspaceId 的纯口径（D4）：产线上下文 → `line:<id>`；
@@ -241,7 +243,11 @@ class _MainPageState extends State<MainPage> with WidgetsBindingObserver {
         rightSlot -
         _centerMinWidth -
         _dividerWidth * 2;
-    if (room <= _agentColumnMinWidth) return _agentColumnMinWidth;
+    // 窗口已经养不起这一列了（连下限都不够）：**主动收成 0**，把宽度让给
+    // 会话列表与消息区。用户 2026-12-05：窗口缩小时页面要自适应，不能因为
+    // 一个可能根本没用上的 Agent 列把 Row 撑破。
+    // 早先这里兜底返回 [_agentColumnMinWidth]，等于宁可挤出黄条也不让自己消失。
+    if (room <= _agentColumnMinWidth) return 0;
     return room < _agentColumnPreferredWidth
         ? room
         : _agentColumnPreferredWidth;
@@ -276,15 +282,32 @@ class _MainPageState extends State<MainPage> with WidgetsBindingObserver {
   /// 用户自己点开的折叠不会被窗口宽度悄悄拽回来）。
   bool _rightAutoCollapsed = false;
 
+  /// 左栏是否因**窗口过窄自动**折叠（同上：只回滚"因窗口变宽折回去的那次"）。
+  bool _leftAutoCollapsed = false;
+
   /// 窗口可用宽度低于它时自动折叠右栏（用户 2026-10-19：省手动点击折叠按钮）。
   ///
   /// 取 1120：默认窗口 1280 宽时三栏都放得舒服；缩到 1120 以下中栏开始局促，
   /// 这时替用户把右栏收成窄条，把宽度让给对话区。
   static const double _autoCollapseRightBelow = 1120;
 
-  // 窗口最小尺寸
-  static const double _minWindowWidth = 1024;
-  static const double _minWindowHeight = 600;
+  /// 窗口可用宽度低于它时自动折叠左栏（用户 2026-12-05：窗口缩小时要自适应）。
+  ///
+  /// 取 700 是按最窄的一档算出来的：活动栏 48 + 左栏下限 200 + 中栏保底 360
+  /// + 右栏窄条 40 + 两条分隔线 12 = 660。缩到 660 以下三栏就放不下了，
+  /// 700 留一点余量：这时把会话列表收成窄条，宽度全让给消息区；再宽回来
+  /// 就展开（只有"因它自动收的"才展开）。
+  static const double _autoCollapseLeftBelow = 700;
+
+  // 窗口**不再设最小尺寸**（用户 2026-12-05：「不设下限，能多小就多小」）。
+  //
+  // 早先宽/高低于 1024×600 就整页换成一句「窗口尺寸过小，请调整窗口大小」，
+  // 用户缩窗口时看到的是三栏界面整个消失（连活动栏上的红黄绿都没了，窗口
+  // 没法关也没法最小化）——那不是自适应，是撂挑子。
+  //
+  // 现在改成渐进收窄：窗口变窄时依次自动收起 Agent 选择列、折叠右栏、折叠
+  // 左栏（见 [_autoCollapseSidesByWidth]），中栏吃剩下的宽度；渲染层再用
+  // [_fitSideWidths] 兜底夹紧，任何宽度下都不让 Row 溢出。
 
   /// 处理清空 agent 对话历史
   ///
@@ -301,8 +324,7 @@ class _MainPageState extends State<MainPage> with WidgetsBindingObserver {
       }
     } catch (e) {
       if (mounted) {
-        ScaffoldMessenger.of(context)
-            .showSnackBar(SnackBar(content: Text('清空失败: $e')));
+        AppToast.auto(context, '清空失败: $e');
       }
     }
   }
@@ -329,9 +351,7 @@ class _MainPageState extends State<MainPage> with WidgetsBindingObserver {
       }
       if (leader == null) {
         if (mounted) {
-          ScaffoldMessenger.of(
-            context,
-          ).showSnackBar(const SnackBar(content: Text('该提问所属 Agent 不存在或已删除')));
+          AppToast.auto(context, '该提问所属 Agent 不存在或已删除');
         }
         return;
       }
@@ -373,8 +393,7 @@ class _MainPageState extends State<MainPage> with WidgetsBindingObserver {
     }
     if (target == null) {
       if (mounted) {
-        ScaffoldMessenger.of(context)
-            .showSnackBar(const SnackBar(content: Text('该提问所属 Agent 不存在或已删除')));
+        AppToast.auto(context, '该提问所属 Agent 不存在或已删除');
       }
       return;
     }
@@ -404,9 +423,7 @@ class _MainPageState extends State<MainPage> with WidgetsBindingObserver {
     }
     if (target == null) {
       if (mounted) {
-        ScaffoldMessenger.of(context).showSnackBar(
-          const SnackBar(content: Text('该运行所属 Agent 不存在或已删除')),
-        );
+        AppToast.auto(context, '该运行所属 Agent 不存在或已删除');
       }
       return;
     }
@@ -449,8 +466,7 @@ class _MainPageState extends State<MainPage> with WidgetsBindingObserver {
       });
     } catch (e) {
       if (mounted) {
-        ScaffoldMessenger.of(context)
-            .showSnackBar(SnackBar(content: Text('创建失败: $e')));
+        AppToast.auto(context, '创建失败: $e');
       }
     }
   }
@@ -533,12 +549,8 @@ class _MainPageState extends State<MainPage> with WidgetsBindingObserver {
     });
   }
 
-  /// 统一的轻量提示（SnackBar）。
-  void _toast(String message) {
-    ScaffoldMessenger.of(context).showSnackBar(
-      SnackBar(content: Text(message)),
-    );
-  }
+  /// 统一的轻量提示（右下角 Toast，见 [AppToast]）。
+  void _toast(String message) => AppToast.auto(context, message);
 
   // ── 新手引导（首次使用；每一步都能跳过） ─────────────────────────────
 
@@ -723,8 +735,7 @@ class _MainPageState extends State<MainPage> with WidgetsBindingObserver {
     } catch (e) {
       if (!mounted) return;
       if (attempt >= retries) {
-        ScaffoldMessenger.of(context)
-            .showSnackBar(SnackBar(content: Text('加载 Agent 列表失败: $e')));
+        AppToast.auto(context, '加载 Agent 列表失败: $e');
         return;
       }
       // 200ms → 400ms → … → 1500ms 封顶；插件冷启动耗时与插件数成正比。
@@ -801,11 +812,9 @@ class _MainPageState extends State<MainPage> with WidgetsBindingObserver {
                 // 桌面三栏 + 最小 1024×600 限制在手机上会导致整页不可用
                 // （手机竖屏宽度通常仅 360~430dp）。
                 if (isMobile) return _buildMobileLayout();
-                // 检查窗口尺寸是否满足最小要求
-                if (constraints.maxWidth < _minWindowWidth ||
-                    constraints.maxHeight < _minWindowHeight) {
-                  return _buildSmallSizePrompt();
-                }
+                // 桌面窗口**没有最小尺寸门槛**：多窄都照常渲染三栏，窄到放不下
+                // 时由 [_autoCollapseSidesByWidth] 逐级折叠侧栏（用户 2026-12-05）。
+                // 早先这里在 <1024×600 时整页换成提示页，等于窗口一缩界面就没了。
                 // 新手引导浮层：非模态地盖在中栏上方（下面的界面照样能点——
                 // 每一步的「带我过去」都要打开真实界面）。
                 return Stack(
@@ -1104,33 +1113,6 @@ class _MainPageState extends State<MainPage> with WidgetsBindingObserver {
     );
   }
 
-  /// 窗口尺寸过小时显示的提示页面
-  Widget _buildSmallSizePrompt() {
-    final cs = Theme.of(context).colorScheme;
-    return Center(
-      child: Column(
-        mainAxisSize: MainAxisSize.min,
-        children: [
-          Icon(
-            Icons.aspect_ratio_outlined,
-            size: 64,
-            color: cs.onSurfaceVariant,
-          ),
-          const SizedBox(height: 16),
-          Text(
-            '窗口尺寸过小，请调整窗口大小',
-            style: TextStyle(fontSize: 18, color: cs.onSurfaceVariant),
-          ),
-          const SizedBox(height: 8),
-          Text(
-            '建议最小尺寸：1024 × 600',
-            style: TextStyle(fontSize: 14, color: cs.onSurfaceVariant),
-          ),
-        ],
-      ),
-    );
-  }
-
   /// 构建三栏布局
   Widget _buildThreeColumnLayout(double availableWidth) {
     // 记录本帧可用宽度：左右栏宽度上限由它推出（见 [_sideBudgetFor]）。
@@ -1143,10 +1125,13 @@ class _MainPageState extends State<MainPage> with WidgetsBindingObserver {
     // RenderFlex overflow。**拖拽期间不夹**：此时宽度由 [_dragCouple] 现场
     // 决定（它已按预算把对侧让出去），再夹一次会把对侧的让位又吐回来，
     // 表现成"拖不过某个位置"。
-    final double? budget = _sideBudgetFor(availableWidth);
-    final (double renderLeft, double renderRight) = budget == null || _sideDragging
+    final (double renderLeft, double renderRight) = _sideDragging
         ? (_leftWidth, _rightWidth)
-        : _fitSideWidths(budget, _leftWidth, _rightWidth);
+        : _fitSideWidths(
+            _renderSideBudget(availableWidth),
+            _leftWidth,
+            _rightWidth,
+          );
     // 中栏折叠时它只占一根窄条，但展开内容仍要按"折叠前的宽度"布局
     // （见 [_centerRenderWidth]：在 40px 宽的视口里重排会把消息流挤成一列）。
     final double renderCenter = _centerRenderWidth(
@@ -1371,17 +1356,8 @@ class _MainPageState extends State<MainPage> with WidgetsBindingObserver {
       ),
       child: Column(
         children: [
-          Container(
-            height: 48,
-            decoration: BoxDecoration(
-              color: cs.surface,
-              border: Border(
-                bottom: BorderSide(
-                  color: Theme.of(context).dividerColor,
-                  width: 1,
-                ),
-              ),
-            ),
+          SizedBox(
+            height: 44,
             child: Center(
               child: IconButton(
                 tooltip: '展开中栏',
@@ -1435,6 +1411,21 @@ class _MainPageState extends State<MainPage> with WidgetsBindingObserver {
     return budget >= _minSideWidth ? budget : null;
   }
 
+  /// 本帧渲染可给两侧的总宽度。
+  ///
+  /// 与 [_sideBudgetFor] 的区别只在"预算不够下限"这一档：那边返回 null
+  /// （表示"别动用户设的宽度"），这里返回一个可能被压到很小的实数——
+  /// 窗口窄到连侧栏下限都放不下时，本帧必须把两侧一起压窄，否则 Row 溢出。
+  /// 只影响渲染：状态收敛仍走 [_normalizeSideWidths]（它在 null 时什么都不做，
+  /// 用户设的宽度得以保留，窗口重新变宽就恢复）。
+  double _renderSideBudget(double availableWidth) {
+    final double? budget = _sideBudgetFor(availableWidth);
+    if (budget != null) return budget;
+    final double raw =
+        availableWidth - _chromeWidthFor(availableWidth) - _centerReserveWidth;
+    return raw > 0 ? raw : 0;
+  }
+
   /// 中栏实际可用宽度（供拖拽时反解单侧上限）。
   double _centerAvailableFor(double availableWidth) =>
       availableWidth - _chromeWidthFor(availableWidth);
@@ -1458,8 +1449,15 @@ class _MainPageState extends State<MainPage> with WidgetsBindingObserver {
     final double slackR = r - _rightMinWidth;
     final double slack = slackL + slackR;
     if (slack <= 0) {
-      // 两侧都贴在下限：只能压中栏（窗口已小于最小窗口宽度，页面会切小窗提示）
-      return (l, r);
+      // 两侧都贴在下限：窗口已经窄到连两个下限都放不下。
+      // 早先这里的说法是"只能压中栏，页面会切小窗提示"——提示页已经删了
+      // （用户 2026-12-05：窗口不设下限、要自适应），所以这里必须自己收场：
+      // 按原比例把两侧一起压进预算，宁可用窄布局重排，也不让 Row 溢出。
+      if (budget <= 0) return (0, 0);
+      final double total = l + r;
+      if (total <= budget) return (l, r);
+      final double scale = budget / total;
+      return (l * scale, r * scale);
     }
     l -= overflow * slackL / slack;
     r -= overflow * slackR / slack;
@@ -1537,43 +1535,78 @@ class _MainPageState extends State<MainPage> with WidgetsBindingObserver {
     WidgetsBinding.instance.addPostFrameCallback((_) {
       _sideNormalizeScheduled = false;
       _normalizeSideWidths();
-      _autoCollapseRightByWidth();
+      _autoCollapseSidesByWidth();
     });
   }
 
-  /// 窗口变窄越过阈值时**自动折叠**右栏、恢复够宽时把**因它自动折叠**的右栏展开。
+  /// 窗口变窄越过阈值时**逐级自动折叠**侧栏，变宽越过阈值时把**因它自动折叠**
+  /// 的那一侧展开。顺序：右栏（[_autoCollapseRightBelow]）→ 左栏（[_autoCollapseLeftBelow]）。
   ///
   /// 只在"跨越阈值"那一下动作（比较上/本帧宽度），不做成"窄就一直收着"：
-  /// 用户在窄窗口里手动把右栏点开，不该被下一次布局又悄悄折回去。
-  /// 用户自己折叠的右栏（`_rightAutoCollapsed == false`）也不会被窗口宽度拽开。
-  void _autoCollapseRightByWidth() {
+  /// 用户在窄窗口里手动把某一侧点开，不该被下一次布局又悄悄折回去。
+  /// 用户自己折叠的（`_*AutoCollapsed == false`）也不会被窗口宽度拽开。
+  ///
+  /// 首帧例外：从更宽的窗口缩进来，与"一启动就很窄"是一回事（默认态是展开，
+  /// 那不是用户的选择），所以首帧直接按当前宽度定一次。
+  void _autoCollapseSidesByWidth() {
     if (_sideDragging || !mounted) return;
     final double? width = _layoutAvailableWidth;
     if (width == null) return;
     final double? prev = _prevLayoutWidth;
     _prevLayoutWidth = width;
-    if (prev == null) return; // 首帧只记基准
     // 中栏折叠时右栏正在承接它让出的空间（[_rightAbsorbs]），不参与自动折叠
     if (_centerCollapsed) return;
 
-    final bool narrowNow = width < _autoCollapseRightBelow;
-    final bool narrowBefore = prev < _autoCollapseRightBelow;
-    if (narrowNow && !narrowBefore && !_rightCollapsed) {
-      setState(() {
-        _rightCollapsed = true;
-        _rightAutoCollapsed = true;
-      });
+    // 首帧（prev == null）：只有"一启动就已经很窄"才当作跨过阈值——
+    // 默认态是展开的，那不是用户的选择。右栏仍然保守（只有窄到左栏阈值以下
+    // 才在首帧就收），免得 1024 这类"本来就窄但还够用"的启动尺寸把右栏吃掉。
+    bool crossed(double threshold, {bool onFirstFrame = false}) =>
+        prev == null
+            ? onFirstFrame
+            : (width < threshold) != (prev < threshold);
+    final bool startNarrow = prev == null && width < _autoCollapseLeftBelow;
+
+    bool collapseRight = false;
+    bool expandRight = false;
+    if (crossed(_autoCollapseRightBelow, onFirstFrame: startNarrow)) {
+      if (width < _autoCollapseRightBelow) {
+        collapseRight = !_rightCollapsed;
+      } else {
+        expandRight = _rightCollapsed && _rightAutoCollapsed;
+      }
+    }
+
+    bool collapseLeft = false;
+    bool expandLeft = false;
+    if (crossed(_autoCollapseLeftBelow, onFirstFrame: true)) {
+      if (width < _autoCollapseLeftBelow) {
+        collapseLeft = !_leftCollapsed;
+      } else {
+        expandLeft = _leftCollapsed && _leftAutoCollapsed;
+      }
+    }
+
+    if (!collapseRight && !expandRight && !collapseLeft && !expandLeft) {
       return;
     }
-    if (!narrowNow &&
-        narrowBefore &&
-        _rightCollapsed &&
-        _rightAutoCollapsed) {
-      setState(() {
+    setState(() {
+      if (collapseRight) {
+        _rightCollapsed = true;
+        _rightAutoCollapsed = true;
+      }
+      if (expandRight) {
         _rightCollapsed = false;
         _rightAutoCollapsed = false;
-      });
-    }
+      }
+      if (collapseLeft) {
+        _leftCollapsed = true;
+        _leftAutoCollapsed = true;
+      }
+      if (expandLeft) {
+        _leftCollapsed = false;
+        _leftAutoCollapsed = false;
+      }
+    });
   }
 
   /// 开始拖拽侧栏分隔条：暂停帧后收敛，让拖拽完全说了算。
@@ -1708,7 +1741,13 @@ class _MainPageState extends State<MainPage> with WidgetsBindingObserver {
       ),
       child: Column(
         children: [
-          const SizedBox(height: 8),
+          // 窗口外壳（用户 2026-12-05）：红黄绿坐在活动栏顶部——系统标题栏已经
+          // 摘掉，所以窗口最顶上就是这一行内容，不再有"标题栏 + 功能栏"两条带。
+          // 高度与各栏标题行（44）对齐：三颗键的垂直中心正好落在标题文字那条线上。
+          const SizedBox(
+            height: 44,
+            child: Center(child: WindowTrafficLights()),
+          ),
           ActivityBarItem(
             icon: Icons.forum_outlined,
             selectedIcon: Icons.forum,
@@ -2351,22 +2390,21 @@ class _MainPageState extends State<MainPage> with WidgetsBindingObserver {
       visualDensity: VisualDensity.compact,
     );
     return Container(
-      height: 48,
+      height: 44,
       padding: const EdgeInsets.only(left: 12, right: 4),
-      decoration: BoxDecoration(
-        color: cs.surface,
-        border: Border(
-          bottom: BorderSide(color: Theme.of(context).dividerColor, width: 1),
-        ),
-      ),
       child: Row(
         children: [
           const Expanded(
-            child: Text(
-              'Agent 列表',
-              maxLines: 1,
-              overflow: TextOverflow.ellipsis,
-              style: TextStyle(fontSize: 16, fontWeight: FontWeight.w600),
+            child: WindowDragArea(
+              child: Align(
+                alignment: Alignment.centerLeft,
+                child: Text(
+                  'Agent 列表',
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: TextStyle(fontSize: 16, fontWeight: FontWeight.w600),
+                ),
+              ),
             ),
           ),
           // 创建 Agent
@@ -2416,17 +2454,8 @@ class _MainPageState extends State<MainPage> with WidgetsBindingObserver {
       ),
       child: Column(
         children: [
-          Container(
-            height: 48,
-            decoration: BoxDecoration(
-              color: cs.surface,
-              border: Border(
-                bottom: BorderSide(
-                  color: Theme.of(context).dividerColor,
-                  width: 1,
-                ),
-              ),
-            ),
+          SizedBox(
+            height: 44,
             child: Center(
               child: IconButton(
                 tooltip: '展开左侧栏',
@@ -2476,17 +2505,8 @@ class _MainPageState extends State<MainPage> with WidgetsBindingObserver {
       ),
       child: Column(
         children: [
-          Container(
-            height: 48,
-            decoration: BoxDecoration(
-              color: cs.surface,
-              border: Border(
-                bottom: BorderSide(
-                  color: Theme.of(context).dividerColor,
-                  width: 1,
-                ),
-              ),
-            ),
+          SizedBox(
+            height: 44,
             child: Center(
               child: IconButton(
                 tooltip: '展开右侧栏',

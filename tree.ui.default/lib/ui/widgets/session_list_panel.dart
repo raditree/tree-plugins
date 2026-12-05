@@ -7,6 +7,8 @@ import '../models/session.dart';
 import '../services/session_list_bridge.dart';
 import '../services/session_pin_store.dart';
 import 'agent_list_format.dart';
+import 'app_toast.dart';
+import 'window_chrome.dart';
 
 /// 左栏「会话列表」面板（用户 2026-11-22：「现在 agent 列表的位置放会话，
 /// 支持创建等操作各类」）。
@@ -57,14 +59,11 @@ class _SessionListPanelState extends State<SessionListPanel> {
   ///
   /// 锁定 = 正在看某个临时员工的过程：那一段属于**当前会话**，切走这一屏就没有意义了。
   /// 左栏会话列表与标题栏下拉是同一个动作的两个入口，口径不能一个拦一个不拦。
-  void _showLockedHint() {
-    ScaffoldMessenger.maybeOf(context)?.showSnackBar(
-      const SnackBar(
-        content: Text('正在看临时员工的过程：先切回主会话再换会话'),
-        duration: Duration(seconds: 3),
-      ),
-    );
-  }
+  void _showLockedHint() => AppToast.auto(
+        context,
+        '正在看临时员工的过程：先切回主会话再换会话',
+        duration: const Duration(seconds: 3),
+      );
 
   /// 切换会话（锁定态只提示）
   void _selectSession(ChatSession session) {
@@ -166,7 +165,6 @@ class _SessionListPanelState extends State<SessionListPanel> {
           child: Column(
             children: <Widget>[
               _buildHeader(),
-              _buildAgentLine(),
               Expanded(child: _buildList()),
             ],
           ),
@@ -175,27 +173,57 @@ class _SessionListPanelState extends State<SessionListPanel> {
     );
   }
 
-  /// 标题栏：「会话」+ 新建 + 折叠
+  /// 标题栏：**当前 Agent 名** + 新建 + 折叠
+  ///
+  /// 用户 2026-12-05：不要单独那一行「会话」标题，也不再多铺一行 Agent 名——
+  /// 顶部这一行同时充当窗口拖动区与"这是谁的会话"的身份行（点名字去 Agent 列表）。
+  /// 与内容共用同一块底色、不画底线（"上下不切开"），按钮像浮在上面。
   Widget _buildHeader() {
     final ColorScheme cs = Theme.of(context).colorScheme;
     final bool canCreate = _bridge.hasPublisher && _bridge.hasAgent;
-    return Container(
-      height: 48,
-      padding: const EdgeInsets.only(left: 16, right: 4),
-      decoration: BoxDecoration(
-        color: cs.surface,
-        border: Border(
-          bottom: BorderSide(color: Theme.of(context).dividerColor, width: 1),
+    final bool hasAgent = _bridge.hasAgent;
+    final String name = hasAgent
+        ? (_bridge.agentName.isEmpty ? '(未命名)' : _bridge.agentName)
+        : '未选择 Agent';
+    final Widget title = Row(
+      children: <Widget>[
+        Icon(
+          hasAgent ? Icons.groups_outlined : Icons.person_off_outlined,
+          size: 14,
+          color: cs.onSurfaceVariant,
         ),
-      ),
+        const SizedBox(width: 6),
+        Flexible(
+          child: Text(
+            name,
+            maxLines: 1,
+            overflow: TextOverflow.ellipsis,
+            style: TextStyle(
+              fontSize: hasAgent ? 15 : 13,
+              fontWeight: hasAgent ? FontWeight.w600 : FontWeight.w500,
+              color: hasAgent ? null : cs.onSurfaceVariant,
+            ),
+          ),
+        ),
+      ],
+    );
+    final VoidCallback? onOpenAgentList = widget.onOpenAgentList;
+    return Container(
+      height: 44,
+      padding: const EdgeInsets.only(left: 12, right: 4),
       child: Row(
         children: <Widget>[
-          const Expanded(
-            child: Text(
-              '会话',
-              maxLines: 1,
-              overflow: TextOverflow.ellipsis,
-              style: TextStyle(fontSize: 16, fontWeight: FontWeight.w600),
+          Expanded(
+            // 名字本身就是"切换 Agent"的入口（原来是它下面单独一行里的一个
+            // 「切换」按钮——那一行已经并进来了）。单击走拖动区同一个手势
+            // 识别器（见 [WindowDragArea.onTap]），双击才是最大化/还原。
+            child: WindowDragArea(
+              key: const ValueKey<String>('session-switch-agent'),
+              onTap: onOpenAgentList,
+              child: Align(
+                alignment: Alignment.centerLeft,
+                child: title,
+              ),
             ),
           ),
           IconButton(
@@ -211,52 +239,6 @@ class _SessionListPanelState extends State<SessionListPanel> {
             icon: const Icon(Icons.chevron_left),
             onPressed: widget.onCollapse,
           ),
-        ],
-      ),
-    );
-  }
-
-  /// 当前 Agent 一行：会话是按 agent 分的，得写清现在看的是谁的会话
-  Widget _buildAgentLine() {
-    if (!_bridge.hasAgent) return const SizedBox.shrink();
-    final ColorScheme cs = Theme.of(context).colorScheme;
-    final String name = _bridge.agentName.isEmpty ? '(未命名)' : _bridge.agentName;
-    return Container(
-      key: const ValueKey<String>('session-current-agent'),
-      height: 30,
-      padding: const EdgeInsets.only(left: 14, right: 6),
-      decoration: BoxDecoration(
-        border: Border(
-          bottom: BorderSide(color: Theme.of(context).dividerColor, width: 0.5),
-        ),
-      ),
-      child: Row(
-        children: <Widget>[
-          Icon(Icons.groups_outlined, size: 14, color: cs.onSurfaceVariant),
-          const SizedBox(width: 6),
-          Expanded(
-            child: Text(
-              name,
-              maxLines: 1,
-              overflow: TextOverflow.ellipsis,
-              style: TextStyle(
-                fontSize: 12,
-                color: cs.onSurfaceVariant,
-                fontWeight: FontWeight.w500,
-              ),
-            ),
-          ),
-          if (widget.onOpenAgentList != null)
-            TextButton(
-              key: const ValueKey<String>('session-switch-agent'),
-              onPressed: widget.onOpenAgentList,
-              style: TextButton.styleFrom(
-                minimumSize: const Size(0, 24),
-                padding: const EdgeInsets.symmetric(horizontal: 8),
-                tapTargetSize: MaterialTapTargetSize.shrinkWrap,
-              ),
-              child: const Text('切换', style: TextStyle(fontSize: 12)),
-            ),
         ],
       ),
     );

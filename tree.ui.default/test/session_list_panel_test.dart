@@ -112,8 +112,9 @@ void main() {
     );
     await pumpPanel(tester);
 
-    expect(find.text('会话'), findsOneWidget);
-    expect(find.text('契门'), findsOneWidget, reason: '会话是按 agent 分的，写清是谁的');
+    // 用户 2026-12-05：顶部标题行不再写「会话」，直接是当前 Agent 名
+    expect(find.text('会话'), findsNothing);
+    expect(find.text('契门'), findsOneWidget, reason: '会话是按 agent 分的，标题行写清是谁的');
     expect(find.byKey(const ValueKey<String>('session-row-session_default')),
         findsOneWidget);
     expect(find.byKey(const ValueKey<String>('session-row-s2')), findsOneWidget);
@@ -208,7 +209,8 @@ void main() {
 
     await tester
         .tap(find.byKey(const ValueKey<String>('session-switch-agent')));
-    await tester.pump();
+    // 单击与双击共用同一个手势识别器（拖动区）：要等双击超时才定案单击
+    await tester.pump(const Duration(milliseconds: 400));
     expect(opened, 1);
   });
 

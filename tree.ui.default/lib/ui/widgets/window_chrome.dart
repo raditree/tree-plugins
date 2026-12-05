@@ -1,0 +1,312 @@
+import 'package:flutter/material.dart';
+import 'package:window_manager/window_manager.dart';
+
+/// 窗口外壳（自绘标题栏，用户 2026-12-05）。
+///
+/// 用户的原始诉求两件事：
+/// 1. **上下不切开**：顶部不再是「系统标题栏 + 功能栏」两条色带，功能按钮直接
+///    坐在统一的一块底色上；
+/// 2. **最顶上那条自定义**：按 macOS 标准画红黄绿三颗窗口键。
+///
+/// 因此系统标题栏已经在 `windows/runner/win32_window.cpp` 里摘掉（只去掉
+/// `WS_CAPTION`，保留 `WS_THICKFRAME` —— 缩放边框、DWM 阴影、圆角、Aero Snap
+/// 都还在），红黄绿与拖动由这里的两个 widget 负责：
+/// - [WindowTrafficLights]：三颗圆点，坐在活动栏顶部（窗口最左上角）；
+/// - [WindowDragArea]：把标题文字区变成拖动区（双击 = 最大化 / 还原）。
+///
+/// 测试环境（`flutter test`）里没有窗口插件：所有 `windowManager` 调用都吞掉
+/// 平台异常——交通灯要能画出来，不能因为"没有窗口"把整棵界面带崩。
+
+/// macOS 标准三色（未聚焦时统一压成中性灰）。
+const Color _kCloseRed = Color(0xFFFF5F57);
+const Color _kMinimizeYellow = Color(0xFFFEBC2E);
+const Color _kZoomGreen = Color(0xFF28C840);
+const Color _kInactiveGray = Color(0xFF4A4A4A);
+
+/// 红黄绿三颗窗口键。
+///
+/// 尺寸（10px 圆点 + 4px 间距）是为了塞进 48px 宽的活动栏：三颗 + 两段间距
+/// = 38px，左右各留 5px，正好居中且不挤压活动栏里的图标。
+class WindowTrafficLights extends StatefulWidget {
+  const WindowTrafficLights({super.key});
+
+  /// 单颗直径（逻辑像素）
+  static const double dot = 10;
+
+  /// 两颗之间的间距
+  static const double gap = 4;
+
+  /// 整组宽度（给活动栏布局用）
+  static const double width = dot * 3 + gap * 2;
+
+  /// 整组高度（活动栏顶部让位用）
+  static const double height = 28;
+
+  @override
+  State<WindowTrafficLights> createState() => _WindowTrafficLightsState();
+}
+
+class _WindowTrafficLightsState extends State<WindowTrafficLights>
+    with WindowListener {
+  bool _maximized = false;
+  bool _hovered = false;
+  bool _focused = true;
+
+  @override
+  void initState() {
+    super.initState();
+    try {
+      windowManager.addListener(this);
+    } catch (_) {
+      // 非窗口环境（单测）：没有窗口可监听，三颗键仍然照常绘制。
+    }
+    _syncMaximized();
+  }
+
+  @override
+  void dispose() {
+    try {
+      windowManager.removeListener(this);
+    } catch (_) {
+      // 同上。
+    }
+    super.dispose();
+  }
+
+  Future<void> _syncMaximized() async {
+    try {
+      final bool value = await windowManager.isMaximized();
+      _apply(() => _maximized = value);
+    } catch (_) {
+      // 非窗口环境：保持"未最大化"。
+    }
+  }
+
+  void _apply(VoidCallback change) {
+    if (!mounted) return;
+    setState(change);
+  }
+
+  @override
+  void onWindowMaximize() => _apply(() => _maximized = true);
+
+  @override
+  void onWindowUnmaximize() => _apply(() => _maximized = false);
+
+  @override
+  void onWindowFocus() => _apply(() => _focused = true);
+
+  @override
+  void onWindowBlur() => _apply(() => _focused = false);
+
+  Future<void> _close() async {
+    try {
+      // 走系统的 WM_CLOSE：这样「关闭只隐藏到托盘」的拦截（setPreventClose）
+      // 与真退出两条既有路径都按原样生效，不在这里另造一套关窗语义。
+      await windowManager.close();
+    } catch (_) {
+      // 非窗口环境：无窗口可关。
+    }
+  }
+
+  Future<void> _minimize() async {
+    try {
+      await windowManager.minimize();
+    } catch (_) {}
+  }
+
+  Future<void> _toggleZoom() async {
+    try {
+      if (await windowManager.isMaximized()) {
+        await windowManager.unmaximize();
+      } else {
+        await windowManager.maximize();
+      }
+    } catch (_) {}
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final bool active = _focused;
+    return MouseRegion(
+      onEnter: (_) => _apply(() => _hovered = true),
+      onExit: (_) => _apply(() => _hovered = false),
+      child: SizedBox(
+        width: WindowTrafficLights.width,
+        height: WindowTrafficLights.height,
+        child: Row(
+          mainAxisAlignment: MainAxisAlignment.spaceBetween,
+          children: <Widget>[
+            _dot(
+              key: const ValueKey<String>('window-close'),
+              color: active ? _kCloseRed : _kInactiveGray,
+              symbol: _DotSymbol.close,
+              tooltip: '关闭',
+              onTap: _close,
+            ),
+            _dot(
+              key: const ValueKey<String>('window-minimize'),
+              color: active ? _kMinimizeYellow : _kInactiveGray,
+              symbol: _DotSymbol.minimize,
+              tooltip: '最小化',
+              onTap: _minimize,
+            ),
+            _dot(
+              key: const ValueKey<String>('window-zoom'),
+              color: active ? _kZoomGreen : _kInactiveGray,
+              symbol: _maximized ? _DotSymbol.restore : _DotSymbol.zoom,
+              tooltip: _maximized ? '还原' : '最大化',
+              onTap: _toggleZoom,
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
+  Widget _dot({
+    required Key key,
+    required Color color,
+    required _DotSymbol symbol,
+    required String tooltip,
+    required Future<void> Function() onTap,
+  }) {
+    return Tooltip(
+      message: tooltip,
+      waitDuration: const Duration(milliseconds: 600),
+      child: GestureDetector(
+        key: key,
+        behavior: HitTestBehavior.opaque,
+        onTap: () => onTap(),
+        child: Container(
+          width: WindowTrafficLights.dot,
+          height: WindowTrafficLights.dot,
+          decoration: BoxDecoration(color: color, shape: BoxShape.circle),
+          // 只在这一组被悬停时才浮出符号（macOS 口径）；未悬停是纯色圆点。
+          child: _hovered
+              ? CustomPaint(
+                  painter: _DotSymbolPainter(symbol),
+                )
+              : null,
+        ),
+      ),
+    );
+  }
+}
+
+/// 圆点里的符号（悬停时显示）。
+enum _DotSymbol { close, minimize, zoom, restore }
+
+class _DotSymbolPainter extends CustomPainter {
+  _DotSymbolPainter(this.symbol);
+
+  final _DotSymbol symbol;
+
+  @override
+  void paint(Canvas canvas, Size size) {
+    // 深色符号压在三色圆点上：与 macOS 的观感一致（浅底圆点 + 深色笔画）。
+    final Paint stroke = Paint()
+      ..color = const Color(0x66000000)
+      ..strokeWidth = 1.1
+      ..strokeCap = StrokeCap.round
+      ..style = PaintingStyle.stroke;
+    final Paint fill = Paint()..color = const Color(0x66000000);
+    final double w = size.width;
+    final double h = size.height;
+    final double pad = w * 0.28;
+    switch (symbol) {
+      case _DotSymbol.close:
+        canvas.drawLine(Offset(pad, pad), Offset(w - pad, h - pad), stroke);
+        canvas.drawLine(Offset(w - pad, pad), Offset(pad, h - pad), stroke);
+        break;
+      case _DotSymbol.minimize:
+        canvas.drawLine(
+          Offset(pad, h / 2),
+          Offset(w - pad, h / 2),
+          stroke,
+        );
+        break;
+      case _DotSymbol.zoom:
+        // 两个三角：左上 + 右下（macOS 的"展开"符号）
+        final Path left = Path()
+          ..moveTo(pad, h / 2)
+          ..lineTo(w / 2, pad)
+          ..lineTo(w / 2, h / 2)
+          ..close();
+        final Path right = Path()
+          ..moveTo(w - pad, h / 2)
+          ..lineTo(w / 2, h - pad)
+          ..lineTo(w / 2, h / 2)
+          ..close();
+        canvas.drawPath(left, fill);
+        canvas.drawPath(right, fill);
+        break;
+      case _DotSymbol.restore:
+        final Path a = Path()
+          ..moveTo(pad, pad)
+          ..lineTo(w / 2, pad)
+          ..lineTo(pad, h / 2)
+          ..close();
+        final Path b = Path()
+          ..moveTo(w - pad, h - pad)
+          ..lineTo(w / 2, h - pad)
+          ..lineTo(w - pad, h / 2)
+          ..close();
+        canvas.drawPath(a, fill);
+        canvas.drawPath(b, fill);
+        break;
+    }
+  }
+
+  @override
+  bool shouldRepaint(_DotSymbolPainter oldDelegate) =>
+      oldDelegate.symbol != symbol;
+}
+
+/// 把一块区域变成"窗口拖动区"：拖 = 移动窗口，双击 = 最大化 / 还原。
+///
+/// 为什么不用 runner 里的 `WM_NCHITTEST`：Flutter 的内容是独立子窗口，鼠标
+/// 消息先被子窗口吃掉，顶层窗口的 hit-test 根本轮不到；所以拖动只能由 Dart
+/// 侧发起（`windowManager.startDragging` → `WM_SYSCOMMAND SC_MOVE`），系统
+/// 的移动循环与贴边吸附仍然生效。
+class WindowDragArea extends StatelessWidget {
+  const WindowDragArea({super.key, required this.child, this.onTap});
+
+  final Widget child;
+
+  /// 单击（不是拖、也不是双击）时做什么。
+  ///
+  /// 需要它是因为手势不能分两层：外面这层的 `onDoubleTap` 会把里层 `InkWell`
+  /// 的单击一直压到双击超时才判定，里层单击就永远等不到（2026-12-05 现场：
+  /// 点 Agent 名没反应）。所以单击也提到这一层来，与双击共用同一个竞技场。
+  final VoidCallback? onTap;
+
+  Future<void> _startDragging() async {
+    try {
+      await windowManager.startDragging();
+    } catch (_) {
+      // 非窗口环境：拖不动就当普通区域。
+    }
+  }
+
+  Future<void> _toggleMaximize() async {
+    try {
+      if (await windowManager.isMaximized()) {
+        await windowManager.unmaximize();
+      } else {
+        await windowManager.maximize();
+      }
+    } catch (_) {}
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return GestureDetector(
+      behavior: HitTestBehavior.opaque,
+      onPanStart: (_) => _startDragging(),
+      onDoubleTap: _toggleMaximize,
+      onTap: onTap,
+      child: child,
+    );
+  }
+}

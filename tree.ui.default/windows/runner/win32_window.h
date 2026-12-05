@@ -90,7 +90,20 @@ class Win32Window {
   // Update the window frame's theme to match the system theme.
   static void UpdateTheme(HWND const window);
 
+  // 记录"窗口顶边 → 客户区顶边"的高度（即标题栏 + 上边框）。
+  // 必须在 [RemoveCaption] 之前调用：去掉标题栏之后这个差值就恒为 0 了。
+  void CaptureNonClientTop();
+
+  // 把 WS_CAPTION 从窗口样式里去掉（自绘标题栏 / 用户 2026-12-05）。
+  //
+  // 只去掉标题栏：WS_THICKFRAME（缩放边框）、WS_MAXIMIZEBOX、WS_MINIMIZEBOX、
+  // WS_SYSMENU 全部保留——DWM 阴影、圆角、Aero Snap 与 Win+方向键都靠它们。
+  void RemoveCaption();
+
   bool quit_on_close_ = false;
+
+  // 带标题栏时窗口顶边到客户区顶边的物理像素高度（见 [CaptureNonClientTop]）。
+  int non_client_top_ = 0;
 
   // window handle for top level window.
   HWND window_handle_ = nullptr;
