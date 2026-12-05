@@ -10,8 +10,10 @@ import '../../io/local_executor_service.dart';
 import '../../io/platform_support.dart';
 import '../models/file_listing.dart';
 import '../models/file_node.dart';
+import '../models/git_status.dart';
 import '../services/file_reveal.dart';
 import '../services/workspace_paths.dart';
+import 'app_toast.dart';
 import 'file_tree_icon.dart';
 import 'input_style.dart';
 
@@ -37,12 +39,15 @@ const double kFileTreeEdgePadding = 6;
 ///    图标跟主题走（用户 2026-10-04 看图定稿，推翻旧的写死色板）；
 /// 4. **缩进引导线 + 箭头（只在目录上，展开顺时针转 90°）**，文件行留等宽空槽；
 /// 5. **整行悬停 / 选中高亮**，键盘 ↑/↓ 在树里移动选中；
-/// 6. **新建 / 重命名 / 删除**（右键菜单 + 头部工具条；行内重命名、删除前确认）。
+/// 6. **新建 / 重命名 / 删除**（右键菜单 + 头部工具条；行内重命名、删除前确认）；
+/// 7. **git 状态着色**（整行名字 + 行尾字母，目录聚合子项状态）：核心给不出状态
+///    （不是仓库 / 端点 404 / 断网）时**静默不着色**，绝不把树变成错误页。
 ///
-/// 数据全部经核心：目录列举 [ApiService.getFilesWithMeta]、新建
+/// 数据全部经核心：目录列举 [ApiService.getFilesWithMeta]、git 状态
+/// [ApiService.getGitStatus]、新建
 /// [ApiService.createDirectory] / [ApiService.saveFileContent]、改名
 /// [ApiService.renamePath]、删除 [ApiService.deletePath]（前端不直接读盘，见
-/// lib/README.md 不变量 1）。Git 状态着色随 git 路由删除一并下线（2026-10-25）。
+/// lib/README.md 不变量 1）。
 class FileTree extends StatefulWidget {
   /// 工作空间 ID
   final String workspaceId;
@@ -170,8 +175,14 @@ class _FileTreeState extends State<FileTree> {
   /// 行滚动控制器（键盘移动选中时要把它滚进可见区）
   final ScrollController _scrollController = ScrollController();
 
+  /// git 状态快照（树渲染完拉一次，缓存到面板状态；操作后失效重拉）
+  GitStatusSnapshot _gitStatus = GitStatusSnapshot.none;
+
   /// 过期响应的世代号：切工作空间 / 重置后自增，旧请求回来直接丢
   int _generation = 0;
+
+  /// git 状态请求序号：后发先至的旧响应不许覆盖新状态
+  int _gitStatusRequest = 0;
 
   @override
   void initState() {
@@ -220,11 +231,12 @@ class _FileTreeState extends State<FileTree> {
       _hoveredPath = null;
       _renamingPath = null;
       _renameError = null;
+      _gitStatus = GitStatusSnapshot.none;
     });
     await _reloadAll();
   }
 
-  /// 重拉：根 + **已展开的目录**（展开状态不塌）
+  /// 重拉：根 + **已展开的目录**（展开状态不塌）+ git 状态
   Future<void> _reloadAll() async {
     await _loadDir('');
     if (!mounted) return;
@@ -232,6 +244,33 @@ class _FileTreeState extends State<FileTree> {
       if (!mounted) return;
       await _loadDir(dir);
     }
+    await _refreshGitStatus();
+  }
+
+  /// 重新拉 git 状态。
+  ///
+  /// **失败一律静默不着色**：插件可能还没申报这个端点（404）、工作空间可能不是
+  /// 仓库、也可能断网——状态色是锦上添花，不能因为它把整棵树变成错误页。
+  Future<void> _refreshGitStatus() async {
+    final int generation = _generation;
+    final int request = ++_gitStatusRequest;
+    GitStatusSnapshot snapshot = GitStatusSnapshot.none;
+    try {
+      snapshot = await ApiService.getGitStatus(
+        widget.workspaceId,
+        teamId: widget.teamId ?? '',
+      );
+    } on Exception {
+      snapshot = GitStatusSnapshot.none;
+    }
+    if (!mounted ||
+        generation != _generation ||
+        request != _gitStatusRequest) {
+      return;
+    }
+    setState(() {
+      _gitStatus = snapshot;
+    });
   }
 
   /// 拉一层目录（软更新：已有旧数据时保持可见，失败才换成错误行）
@@ -329,7 +368,7 @@ class _FileTreeState extends State<FileTree> {
     if (_reconnecting) return;
     final String agentId = widget.teamId ?? '';
     if (agentId.isEmpty) {
-      _showSnackBar('未选中 agent，无法重连');
+      _toast('未选中 agent，无法重连');
       return;
     }
     setState(() => _reconnecting = true);
@@ -337,12 +376,12 @@ class _FileTreeState extends State<FileTree> {
       await ApiService.reconnectAgentSsh(agentId);
       if (!mounted) return;
       setState(() => _reconnecting = false);
-      _showSnackBar('已重连');
+      _toast('已重连');
       await _reloadAll();
     } catch (error) {
       if (!mounted) return;
       setState(() => _reconnecting = false);
-      _showSnackBar('重连失败：${_reason(error)}');
+      _toast('重连失败：${_reason(error)}');
     }
   }
 
@@ -788,12 +827,17 @@ class _FileTreeState extends State<FileTree> {
     final bool selected = _selectedPath == path;
     final bool hovered = _hoveredPath == path;
     final bool renaming = _renamingPath == path;
+    final GitFileStatus? git = isDir
+        ? _gitStatus.aggregateForDirectory(path)
+        : _gitStatus.statusFor(path);
     final FileTreeVisual visual = fileTreeVisualFor(
       path,
       isDirectory: isDir,
       expanded: expanded,
     );
-    final Color nameColor = cs.onSurface;
+    final Color nameColor = git == null
+        ? cs.onSurface
+        : gitStatusColor(git).withValues(alpha: gitStatusOpacity(git));
 
     final Widget body = SizedBox(
       key: FileTree.rowKey(path),
@@ -860,7 +904,7 @@ class _FileTreeState extends State<FileTree> {
                     Icon(
                       visual.icon,
                       size: 14,
-                      // 图标一律中性（跟主题走）
+                      // 图标一律中性（跟主题走）：颜色只留给 git 状态（名字染色 + 行尾字母）
                       color: fileTreeIconColor(cs),
                     ),
                     const SizedBox(width: 6),
@@ -879,6 +923,20 @@ class _FileTreeState extends State<FileTree> {
                           ),
                         ),
                       ),
+                    // 行尾 git 状态字母（目录带聚合状态时也用同一个字母）
+                    if (git != null) ...<Widget>[
+                      const SizedBox(width: 6),
+                      Text(
+                        git.letter,
+                        style: TextStyle(
+                          fontSize: 11,
+                          fontWeight: FontWeight.w700,
+                          color: gitStatusColor(git).withValues(
+                            alpha: gitStatusOpacity(git),
+                          ),
+                        ),
+                      ),
+                    ],
                     const SizedBox(width: kFileTreeEdgePadding),
                   ],
                 ),
@@ -901,7 +959,7 @@ class _FileTreeState extends State<FileTree> {
 
     if (renaming) return body;
     return Tooltip(
-      message: _tooltipFor(node, path, visual),
+      message: _tooltipFor(node, path, visual, git),
       waitDuration: const Duration(milliseconds: 400),
       child: body,
     );
@@ -974,6 +1032,8 @@ class _FileTreeState extends State<FileTree> {
 
   /// 悬停 tooltip：名字（截断时靠它看全）+ 类型 · 大小/项数 · 修改时间。
   ///
+  /// 悬停 tooltip：名字（截断时靠它看全）+ 类型 · 大小/项数 · 修改时间 · git 状态。
+  ///
   /// 「大小 / 修改时间」两列已从行里去掉，信息都搬到这里（VS Code 的资源管理器也
   /// 只显示名字 + 类型图标）：文件给 3.7 KB · 2026-10-02 11:31，目录给
   /// 12 项 · 2026-10-02 11:31（没加载过子项时就只给时间）。
@@ -981,6 +1041,7 @@ class _FileTreeState extends State<FileTree> {
     FileNode node,
     String path,
     FileTreeVisual visual,
+    GitFileStatus? git,
   ) {
     final List<String> parts = <String>[visual.label];
     if (node.isDirectory) {
@@ -994,6 +1055,7 @@ class _FileTreeState extends State<FileTree> {
     }
     final String modified = _formatModified(node.modified);
     if (modified.isNotEmpty) parts.add(modified);
+    if (git != null) parts.add(git.label);
     final String title = node.name;
     final String detail = parts.join(' · ');
     return '$title\n$detail';
@@ -1193,7 +1255,7 @@ class _FileTreeState extends State<FileTree> {
     final String target = workspacePathJoin(dirPath, name);
     if (await _entryExists(dirPath, name)) {
       if (!mounted) return;
-      _showSnackBar('同名条目已存在，未创建：$target');
+      _toast('同名条目已存在，未创建：$target');
       return;
     }
     if (!mounted) return;
@@ -1211,7 +1273,7 @@ class _FileTreeState extends State<FileTree> {
     } on Exception catch (error) {
       if (!mounted) return;
       final String reason = _reason(error);
-      _showSnackBar('$action失败：$reason');
+      _toast('$action失败：$reason');
       return;
     }
     if (!mounted) return;
@@ -1221,8 +1283,9 @@ class _FileTreeState extends State<FileTree> {
     });
     widget.onPathChanged?.call(dirPath);
     await _loadDir(dirPath);
+    await _refreshGitStatus();
     if (!mounted) return;
-    _showSnackBar('$action：$target');
+    _toast('$action：$target');
   }
 
   /// 创建前的**新鲜**重名复查（列目录那一刻的同名条目也算数）
@@ -1321,10 +1384,11 @@ class _FileTreeState extends State<FileTree> {
     widget.onPathChanged?.call(workspacePathParent(next));
     widget.onPathRenamed?.call(path, next);
     await _loadDir(dir);
+    await _refreshGitStatus();
     if (!mounted) return;
     final String oldName = node.name;
     final String nextName = rawName.trim();
-    _showSnackBar('已重命名：$oldName → $nextName');
+    _toast('已重命名：$oldName → $nextName');
   }
 
   /// 改名 / 移动之后把内存里的键整段换掉：展开状态、已加载的目录、错误、选中/悬停
@@ -1367,7 +1431,7 @@ class _FileTreeState extends State<FileTree> {
   /// 工作空间根永远不许删（前端先拦，核心再拦一道）。
   Future<void> _confirmDelete(FileNode node, String path) async {
     if (path.isEmpty) {
-      _showSnackBar('不能删除工作空间根目录');
+      _toast('不能删除工作空间根目录');
       return;
     }
     final bool isDir = node.isDirectory;
@@ -1402,7 +1466,7 @@ class _FileTreeState extends State<FileTree> {
     } on Exception catch (error) {
       if (!mounted) return;
       final String reason = _reason(error);
-      _showSnackBar('删除失败：$reason');
+      _toast('删除失败：$reason');
       return;
     }
     if (!mounted) return;
@@ -1442,8 +1506,9 @@ class _FileTreeState extends State<FileTree> {
     });
     widget.onPathDeleted?.call(path);
     await _loadDir(parent);
+    await _refreshGitStatus();
     if (!mounted) return;
-    _showSnackBar('已删除：$name');
+    _toast('已删除：$name');
   }
 
   /// 在系统文件管理器里定位条目。
@@ -1452,7 +1517,7 @@ class _FileTreeState extends State<FileTree> {
   /// 核心数据根下，前端不知道那个路径）；做不到时给可读原因，不假装成功。
   Future<void> _reveal(String path) async {
     if (isMobile) {
-      _showSnackBar('移动端不支持在本地文件管理器中定位');
+      _toast('移动端不支持在本地文件管理器中定位');
       return;
     }
     final String teamId = widget.teamId ?? '';
@@ -1460,14 +1525,14 @@ class _FileTreeState extends State<FileTree> {
     await LocalExecutorService.instance.ensureTeam(teamId);
     if (!mounted) return;
     if (!LocalExecutorService.instance.isTeamEnabled(teamId)) {
-      _showSnackBar('该 agent 走 SSH 远端工作区，文件不在本机，无法在文件管理器中定位');
+      _toast('该 agent 走 SSH 远端工作区，文件不在本机，无法在文件管理器中定位');
       return;
     }
     final String root = LocalExecutorService.instance.teamWorkingDirectory(
       teamId,
     );
     if (root.isEmpty) {
-      _showSnackBar(
+      _toast(
         '该 agent 没有显式配置本地工作目录（核心默认工作空间在核心数据根下），前端算不出它的绝对路径',
       );
       return;
@@ -1476,22 +1541,19 @@ class _FileTreeState extends State<FileTree> {
     final String absolute = root + Platform.pathSeparator + relative;
     final String? error = await FileReveal.reveal(absolute);
     if (!mounted || error == null) return;
-    _showSnackBar(error);
+    _toast(error);
   }
 
   /// 复制工作空间相对路径（VS Code 的 Copy Relative Path 口径）
   Future<void> _copyPath(String path) async {
     await Clipboard.setData(ClipboardData(text: path));
     if (!mounted) return;
-    _showSnackBar('已复制相对路径：$path');
+    _toast('已复制相对路径：$path');
   }
 
-  void _showSnackBar(String message) {
-    if (!mounted) return;
-    ScaffoldMessenger.of(context).showSnackBar(
-      SnackBar(content: Text(message), duration: const Duration(seconds: 2)),
-    );
-  }
+  /// 统一的轻量提示（右下角 Toast，见 [AppToast]）。
+  void _toast(String message) =>
+      AppToast.auto(context, message, duration: const Duration(seconds: 2));
 
   /// 异常 → 可直接显示的原因（核心抛的是 Exception(detail)）
   static String _reason(Object error) =>

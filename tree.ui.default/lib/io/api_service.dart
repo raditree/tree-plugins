@@ -2805,14 +2805,20 @@ class ApiService {
     );
   }
 
-  /// 工作空间的 git 状态：**已下线**（核心删除 git 路由，G1 决策）。
+  /// 工作空间的 git 状态：`GET /api/files/{workspaceId}/git-status`。
   ///
-  /// 文件面板会吞掉异常 ⇒ 不再有 git 状态着色；不再发已删除的请求。
+  /// 2026-10-25 随 git 路由下线；2026-12-05 只接回这一条（文件树状态着色）。
+  /// 不是仓库 / 核心还没实现这个端点（404）/ 断网时调用方**静默不着色**——
+  /// 状态色是锦上添花，不能因为它把整棵树变成错误页（见 file_tree.dart）。
   static Future<GitStatusSnapshot> getGitStatus(
     String workspaceId, {
     String teamId = '',
   }) async {
-    throw const GitFeatureRemoved();
+    final Map<String, dynamic> data = await _getJson(
+      _filesPath(workspaceId, ApiPaths.fileGitStatus),
+      query: {if (teamId.isNotEmpty) 'team_id': teamId},
+    );
+    return parseGitStatus(data);
   }
 
   /// 新建目录：`POST /api/files/{workspaceId}/mkdir`，请求体 `{path}`。

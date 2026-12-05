@@ -14,6 +14,7 @@ import '../services/download_center.dart';
 import '../services/editor_buffer.dart';
 import '../services/file_open_request.dart';
 import '../services/workspace_paths.dart';
+import 'app_toast.dart';
 import 'file_sync_button.dart';
 import 'file_tree.dart';
 import 'file_viewer.dart';
@@ -168,17 +169,17 @@ class _FilePanelState extends State<FilePanel> {
   Future<void> _resetSpec() async {
     final String agentId = widget.teamId ?? '';
     if (agentId.isEmpty) {
-      _showSnackBar('未选中 agent，无法重置');
+      _toast('未选中 agent，无法重置');
       return;
     }
     try {
       await ApiService.resetAgentWorkspace(agentId, target: 'spec');
       if (!mounted) return;
-      _showSnackBar('已重置 Spec（旧文件已备份为 .bak.<n>）');
+      _toast('已重置 Spec（旧文件已备份为 .bak.<n>）');
       _refreshFileTree();
     } catch (error) {
       if (!mounted) return;
-      _showSnackBar('重置失败：$error');
+      _toast('重置失败：$error');
     }
   }
 
@@ -187,16 +188,16 @@ class _FilePanelState extends State<FilePanel> {
   Future<void> _resetSystemPromptSource() async {
     final String agentId = widget.teamId ?? '';
     if (agentId.isEmpty) {
-      _showSnackBar('未选中 agent，无法重置');
+      _toast('未选中 agent，无法重置');
       return;
     }
     try {
       await ApiService.updateAgent(agentId, systemPrompt: '');
       if (!mounted) return;
-      _showSnackBar('已清空 agent 自己的提示词源（下次快照重建生效）');
+      _toast('已清空 agent 自己的提示词源（下次快照重建生效）');
     } catch (error) {
       if (!mounted) return;
-      _showSnackBar('重置失败：$error');
+      _toast('重置失败：$error');
     }
   }
 
@@ -290,7 +291,7 @@ class _FilePanelState extends State<FilePanel> {
     for (final EditorBuffer buffer in released) {
       _releaseBuffer(buffer);
     }
-    _showSnackBar('文件已删除，查看器已关闭：$path');
+    _toast('文件已删除，查看器已关闭：$path');
   }
 
   /// 全局「打开工作区文件」请求到达（中栏 Markdown 里点了路径）。
@@ -448,7 +449,7 @@ class _FilePanelState extends State<FilePanel> {
   /// - 文件夹：核心先打成 tar.gz 再交给系统保存对话框（受核心打包上限约束）。
   Future<void> _handleDownload(String path, bool isDirectory) async {
     if (isMobile) {
-      _showSnackBar('移动端暂不支持保存到本地文件系统，请到桌面端下载');
+      _toast('移动端暂不支持保存到本地文件系统，请到桌面端下载');
       return;
     }
     final String name = path.isEmpty ? 'workspace' : path.split('/').last;
@@ -460,7 +461,7 @@ class _FilePanelState extends State<FilePanel> {
         sourceTeamId: widget.teamId ?? '',
       );
       try {
-        _showSnackBar('正在打包 $name ...');
+        _toast('正在打包 $name ...');
         final Uint8List bytes = await ApiService.downloadFolder(
           widget.workspaceId,
           path,
@@ -481,11 +482,11 @@ class _FilePanelState extends State<FilePanel> {
           localPath: _uriToPath(savedUri),
           totalBytes: bytes.length,
         );
-        _showSnackBar('已保存：${_uriBaseName(savedUri)}');
+        _toast('已保存：${_uriBaseName(savedUri)}');
       } on Exception catch (e) {
         final String msg = e.toString().replaceFirst('Exception: ', '');
         DownloadCenter.instance.fail(task, msg);
-        _showSnackBar('下载失败：$msg');
+        _toast('下载失败：$msg');
       }
       return;
     }
@@ -507,7 +508,7 @@ class _FilePanelState extends State<FilePanel> {
         teamId: widget.teamId ?? '',
       ),
     );
-    _showSnackBar('已加入下载列表：$name');
+    _toast('已加入下载列表：$name');
   }
 
   /// file_picker 返回的 Uri → 本地路径（非 file 协议时给原样字符串）。
@@ -519,13 +520,9 @@ class _FilePanelState extends State<FilePanel> {
     return path.split(Platform.pathSeparator).last;
   }
 
-  /// 显示 SnackBar 提示
-  void _showSnackBar(String message) {
-    if (!mounted) return;
-    ScaffoldMessenger.of(context).showSnackBar(
-      SnackBar(content: Text(message), duration: const Duration(seconds: 2)),
-    );
-  }
+  /// 统一的轻量提示（右下角 Toast，见 [AppToast]）。
+  void _toast(String message) =>
+      AppToast.auto(context, message, duration: const Duration(seconds: 2));
 
   @override
   Widget build(BuildContext context) {

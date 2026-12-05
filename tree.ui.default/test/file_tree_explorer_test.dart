@@ -198,7 +198,7 @@ void main() {
   });
 
   group('类型图标 / 箭头 / 缩进引导线', () {
-    testWidgets('目录与文件都用中性图标（跟主题走）：类型只靠形状，不再有 git 状态色', (
+    testWidgets('目录与文件都用中性图标（跟主题走）：类型只靠形状，类型图标不带状态色', (
       WidgetTester tester,
     ) async {
       await pumpTree(tester);

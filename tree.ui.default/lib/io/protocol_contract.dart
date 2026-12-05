@@ -37,6 +37,12 @@ abstract final class ApiPaths {
   /// 删除与 [files] 是同一条路径（REST 按方法区分），另起名字只为调用点可读。
   static const String fileDelete = files;
 
+  /// Git 工作区状态（GET）：`{is_repo, entries: [{path, status}], truncated}`。
+  ///
+  /// 2026-10-25 三条 git 路由按用户决定下线；2026-12-05 只接回这一条
+  /// （文件树的状态着色）。历史 `git/log` 与分支 `git/branches` 仍不申请。
+  static const String fileGitStatus = '/api/files/{workspaceId}/git-status';
+
   // ── 运行监督 ──────────────────────────────────────────────────────────
   static const String toolsRunning = '/api/tools/running';
   static const String toolsRunningClose = '/api/tools/running/{handle}/close';

@@ -18,6 +18,21 @@ class FakeTreeCore {
   /// 这些目录的列举请求回 404 + detail（钉"加载失败"那一行）
   final Set<String> failingDirs = <String>{};
 
+  /// `GET .../git-status` 的脚本化响应。默认「不是仓库」——文件树静默不着色，
+  /// 与真核心在非仓库工作空间上的回包同形。
+  Map<String, dynamic> gitStatus = <String, dynamic>{
+    'is_repo': false,
+    'entries': <dynamic>[],
+    'truncated': false,
+  };
+
+  /// git 状态端点的脚本化失败（钉"端点没申报 → 404 也要静默"）
+  int gitStatusStatus = 200;
+  String gitStatusDetail = '';
+
+  /// git 状态被问了几次（钉"一次重拉只问一次"）
+  int gitStatusCalls = 0;
+
   /// 根列举是否被核心截断（truncated 标记）
   bool truncatedRoot = false;
 
@@ -121,7 +136,16 @@ class FakeTreeCore {
     int status = 200;
     final String path = request.uri.path;
     if (request.method == 'GET') {
-      if (path.endsWith('/content')) {
+      if (path.endsWith('/git-status')) {
+        // 文件树的状态着色：不是仓库 / 端点脚本化失败都回可读原因（树静默不着色）
+        gitStatusCalls++;
+        if (gitStatusStatus != 200) {
+          status = gitStatusStatus;
+          payload = <String, dynamic>{'detail': gitStatusDetail};
+        } else {
+          payload = gitStatus;
+        }
+      } else if (path.endsWith('/content')) {
         if (failContent) {
           status = 500;
           payload = <String, dynamic>{'detail': '读文件失败（脚本化）'};
