@@ -6,6 +6,7 @@ library;
 
 export 'src/delegate.dart';
 export 'src/errors.dart';
+export 'src/git_status.dart';
 export 'src/local_files.dart';
 export 'src/remote_files.dart';
 export 'src/routes.dart';

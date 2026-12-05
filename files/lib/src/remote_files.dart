@@ -6,6 +6,7 @@ import 'dart:typed_data';
 import 'package:path/path.dart' as p;
 
 import 'errors.dart';
+import 'git_status.dart';
 import 'local_files.dart';
 import 'workspace.dart';
 
@@ -84,6 +85,10 @@ class RemoteFiles {
 
   /// 分块写：单次 `ssh.file.writeBytes` 的最大字节数（base64 后会膨胀约 4/3）。
   static const int writeChunkBytes = 4 * 1024 * 1024;
+
+  /// 远端 git 命令的超时（秒）：大仓库的 `status` 可能几秒，但不能无限等——
+  /// 超时只让这次不着色（`is_repo=false` 语义），不会挂死树。
+  static const int _gitTimeoutSeconds = 20;
 
   /// 取（或登记）租约；同一工作空间 + 同一 SSH 配置复用一条。
   Future<SshLease> lease() async {
@@ -237,6 +242,77 @@ class RemoteFiles {
       'truncated': truncated,
       if (truncated) 'preview_bytes': bytes.length,
     };
+  }
+
+  /// 远端工作区的 git 状态（文件面板着色）。
+  ///
+  /// 两步走，都不抛给调用方：
+  /// 1. `git -C <root> rev-parse --is-inside-work-tree` —— 判"是不是仓库"；
+  /// 2. `git -C <root> status --porcelain=v1 -z | base64 | tr -d '\n'` —— 取状态。
+  ///
+  /// **为什么第二步要 base64**：`ssh.exec.command` 的回包把 stdout 与 stderr 拼成
+  /// 一个 `text` 字段并 `trimRight`，而 `-z` 的输出以 NUL 分隔——直传会让
+  /// 「git 的输出」与「shell 的报错」混在同一条字符串里，解析器无从分辨。
+  /// base64 之后 payload 无 NUL、无换行，且失败时能靠 `is_error` 一眼区分。
+  ///
+  /// 目标机没有 git / 没有 base64 / 根不是仓库 ⇒ 一律 `is_repo=false`（静默不着色），
+  /// 只往插件日志留一行原因。
+  Future<GitStatusOutcome> gitStatus({bool ignored = false}) async {
+    final SshLease current = await lease();
+    final String root = current.root;
+    final Map<String, dynamic> probe;
+    try {
+      probe = await command('ssh.exec.command', <String, dynamic>{
+        'command': "git -C '${_escape(root)}' rev-parse --is-inside-work-tree",
+        'timeout_seconds': _gitTimeoutSeconds,
+      });
+    } catch (error) {
+      log?.call('远端 git 探测失败（${target.agent.id}）：$error');
+      return const GitStatusOutcome.notRepo();
+    }
+    final bool isRepo =
+        (probe['exit_code'] as num?)?.toInt() == 0 &&
+        '${probe['text'] ?? ''}'.trim() == 'true';
+    if (!isRepo) return const GitStatusOutcome.notRepo();
+
+    final List<String> statusArgs = GitStatusParser.statusArgs(ignored: ignored);
+    final String git = "git -C '${_escape(root)}' ${statusArgs.join(' ')}";
+    final Map<String, dynamic> payload;
+    try {
+      payload = await command('ssh.exec.command', <String, dynamic>{
+        // `tr -d '\n'`：base64 在多行输出时不带换行，回包才是一整段。
+        'command': "$git | base64 | tr -d '\\n'",
+        'timeout_seconds': _gitTimeoutSeconds,
+      });
+    } catch (error) {
+      log?.call('远端 git status 失败（${target.agent.id}）：$error');
+      return const GitStatusOutcome.notRepo();
+    }
+    if ((payload['exit_code'] as num?)?.toInt() != 0) {
+      log?.call(
+        '远端 git status 非零退出（${target.agent.id}）：'
+        '${payload['text'] ?? ''}',
+      );
+      return const GitStatusOutcome.notRepo();
+    }
+    final String encoded = '${payload['text'] ?? ''}'.trim();
+    String stdout = '';
+    if (encoded.isNotEmpty) {
+      try {
+        stdout = utf8.decode(base64Decode(encoded), allowMalformed: true);
+      } on FormatException catch (error) {
+        // 目标机没有 `base64` 时 text 会是 "base64: command not found" 这类文本。
+        log?.call('远端 git 状态解码失败（${target.agent.id}）：$error');
+        return const GitStatusOutcome.notRepo();
+      }
+    }
+    final ({List<GitStatusEntry> entries, bool truncated}) parsed =
+        GitStatusParser.parseStatus(stdout);
+    return GitStatusOutcome(
+      isRepo: true,
+      entries: parsed.entries,
+      truncated: parsed.truncated,
+    );
   }
 
   Future<Map<String, dynamic>> writeContent(

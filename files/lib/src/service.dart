@@ -6,6 +6,7 @@ import 'dart:math';
 import 'package:path/path.dart' as p;
 
 import 'errors.dart';
+import 'git_status.dart';
 import 'local_files.dart';
 import 'remote_files.dart';
 import 'routes.dart';
@@ -177,6 +178,18 @@ class FilesService {
           ? await remoteFiles!.pdfInfo(_queryString(query, 'path'))
           : await local.pdfInfo(_queryString(query, 'path'));
       return _jsonReply(200, result);
+    }
+
+    // ── git 状态（文件面板着色）──────────────────────────────────────
+    //
+    // 读路径：不是仓库 / 没有 git / SSH 目标机没有 git 都**不是错误**——
+    // 回 `is_repo=false` + 空列表，面板静默不着色（与下线前的旧核心同口径）。
+    if (method == 'GET' && _matches(fileGitStatusPattern, path)) {
+      final bool ignored = _truthy(_queryString(query, 'ignored'));
+      final GitStatusOutcome outcome = remote
+          ? await remoteFiles!.gitStatus(ignored: ignored)
+          : await LocalGitStatus(target.root, log: log).read(ignored: ignored);
+      return _jsonReply(200, outcome.toJson());
     }
 
     // ── 分片上传 ────────────────────────────────────────────────────

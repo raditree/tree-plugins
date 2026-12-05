@@ -8,8 +8,8 @@ import 'package:tree_files/tree_files.dart';
 
 void main() {
   group('路由申报', () {
-    test('13 条 files 路由与核心契约同形，不含 Git', () {
-      expect(kDeclaredRoutes, hasLength(13));
+    test('14 条 files 路由与核心契约同形（含恢复的 git 状态）', () {
+      expect(kDeclaredRoutes, hasLength(14));
       bool has(String method, String pattern) => kDeclaredRoutes.any(
         (Map<String, String> route) =>
             route['method'] == method && route['pattern'] == pattern,
@@ -17,18 +17,18 @@ void main() {
       expect(has('GET', '/api/files/{workspaceId}'), isTrue);
       expect(has('DELETE', '/api/files/{workspaceId}'), isTrue);
       expect(has('PUT', '/api/files/{workspaceId}/content'), isTrue);
-      expect(
-        kDeclaredRoutes.any(
-          (Map<String, String> route) =>
-              (route['pattern'] ?? '').contains('git'),
-        ),
-        isFalse,
-      );
+      expect(has('GET', '/api/files/{workspaceId}/git-status'), isTrue);
+      // Git 只有**状态**这一条接回来了：历史 / 分支仍不申报（2026-10-25 的下线决定未推翻）。
+      final List<String> gitRoutes = <String>[
+        for (final Map<String, String> route in kDeclaredRoutes)
+          if ((route['pattern'] ?? '').contains('git')) route['pattern']!,
+      ];
+      expect(gitRoutes, <String>['/api/files/{workspaceId}/git-status']);
       final Set<String> keys = <String>{
         for (final Map<String, String> route in kDeclaredRoutes)
           '${route['method']} ${route['pattern']}',
       };
-      expect(keys, hasLength(13), reason: '申报键不得重复');
+      expect(keys, hasLength(14), reason: '申报键不得重复');
     });
   });
 
@@ -219,6 +219,52 @@ void main() {
       if (raw is! String || raw.isEmpty) return <String, dynamic>{};
       return (jsonDecode(raw) as Map).cast<String, dynamic>();
     }
+
+    test('git 状态：非仓库静默不着色，真仓库给 M / U', () async {
+      // ① 普通目录不是仓库 ⇒ 200 + is_repo=false（不是错误）
+      final Map<String, dynamic> notRepo = bodyOf(
+        await call('GET', fileGitStatusPattern),
+      );
+      expect(notRepo['is_repo'], isFalse);
+      expect(notRepo['entries'], isEmpty);
+      expect(notRepo['truncated'], isFalse);
+
+      // ② 造一个真仓库：提交一次，再改一个跟踪文件 + 放一个未跟踪文件
+      bool git(List<String> args) => Process.runSync('git', <String>[
+        '-C',
+        workspace.path,
+        ...args,
+      ]).exitCode == 0;
+      expect(git(<String>['init']), isTrue, reason: '本机应当有 git');
+      File(p.join(workspace.path, 'hello.txt')).writeAsStringSync('v1');
+      expect(git(<String>['add', '.']), isTrue);
+      expect(
+        git(<String>[
+          '-c',
+          'user.email=test@example.com',
+          '-c',
+          'user.name=test',
+          'commit',
+          '-m',
+          'init',
+        ]),
+        isTrue,
+        reason: '夹具仓库要能提交，否则没有"改动"可测',
+      );
+      File(p.join(workspace.path, 'hello.txt')).writeAsStringSync('v2');
+      File(p.join(workspace.path, 'fresh.txt')).writeAsStringSync('new');
+
+      final Map<String, dynamic> repo = bodyOf(
+        await call('GET', fileGitStatusPattern),
+      );
+      expect(repo['is_repo'], isTrue);
+      final Map<String, String> byPath = <String, String>{
+        for (final dynamic entry in repo['entries'] as List<dynamic>)
+          (entry as Map)['path'] as String: entry['status'] as String,
+      };
+      expect(byPath['hello.txt'], 'M');
+      expect(byPath['fresh.txt'], 'U');
+    });
 
     test('列表 / 内容 / PDF / 写文本 / 结构改动 / 错误体', () async {
       final Map<String, dynamic> listed = bodyOf(
@@ -527,6 +573,19 @@ void main() {
             if (commandText.startsWith('tar ')) {
               return <String, dynamic>{'exit_code': 0, 'text': ''};
             }
+            // git 探测（第一步）：/remote/ws 是仓库 ⇒ "true"
+            if (commandText.contains('rev-parse --is-inside-work-tree')) {
+              return <String, dynamic>{'exit_code': 0, 'text': 'true'};
+            }
+            // git status（第二步）：base64 包裹的 -z 输出（M + 未跟踪目录）
+            if (commandText.contains('status --porcelain=v1')) {
+              return <String, dynamic>{
+                'exit_code': 0,
+                'text': base64Encode(
+                  utf8.encode(' M a.txt\u0000?? build/\u0000'),
+                ),
+              };
+            }
             return <String, dynamic>{'exit_code': 1, 'text': ''};
           default:
             throw Exception('未模拟的命令：$command');
@@ -566,6 +625,37 @@ void main() {
       if (raw is! String || raw.isEmpty) return <String, dynamic>{};
       return (jsonDecode(raw) as Map).cast<String, dynamic>();
     }
+
+    test('git 状态：一次探测 + 一次 base64 状态；非仓库静默', () async {
+      final Map<String, dynamic> repo = bodyOf(
+        await service.handleDelegate(envelope('GET', fileGitStatusPattern)),
+      );
+      expect(repo['is_repo'], isTrue);
+      final Map<String, String> byPath = <String, String>{
+        for (final dynamic entry in repo['entries'] as List<dynamic>)
+          (entry as Map)['path'] as String: entry['status'] as String,
+      };
+      expect(byPath['a.txt'], 'M');
+      expect(byPath['build'], 'U', reason: '未跟踪目录的尾斜杠要剥掉');
+
+      // 命令形状：只用 ssh.exec.command，两步都带超时；第二步走 base64 管道
+      final List<String> gitCommands = <String>[
+        for (final (String name, Map<String, dynamic> args) in calls)
+          if (name == 'ssh.exec.command')
+            '${args['command'] ?? ''}',
+      ].where((String c) => c.contains('git ')).toList();
+      expect(gitCommands, hasLength(2));
+      expect(gitCommands.first, contains('rev-parse --is-inside-work-tree'));
+      expect(gitCommands.last, contains('status --porcelain=v1'));
+      expect(gitCommands.last, contains('base64'));
+      expect(
+        calls
+            .where((r) => r.$1 == 'ssh.exec.command')
+            .every((r) => r.$2['timeout_seconds'] is int),
+        isTrue,
+        reason: '远端 git 命令必须有超时，不能无限等',
+      );
+    });
 
     test('列表 / 内容（文本与二进制）/ 写 / mkdir / rename / 删除', () async {
       final Map<String, dynamic> listed = bodyOf(

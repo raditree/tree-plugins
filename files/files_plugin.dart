@@ -1,7 +1,8 @@
 // files —— 文件面板领域插件。
 //
-// 承接原核心 /api/files/* 的 13 条 REST（经 system.collect.api.routes 申报，
-// 由核心转成 api/delegate）。Git 3 条按用户决定删除，本插件不申报。
+// 承接原核心 /api/files/* 的 14 条 REST（经 system.collect.api.routes 申报，
+// 由核心转成 api/delegate）。Git 3 条里只接回 `git-status`（文件面板着色）；
+// 历史与分支两条仍是下线状态，不申报。
 //
 // 本机工作空间：文件插件直接读写（路径安全边界在 lib/src/local_files.dart）；
 // SSH 工作空间：经 ssh_executor 自建执行站的 ssh.* 命令（不 import 核心包）。
@@ -106,6 +107,54 @@ Future<int> selfTest() async {
       'workspace_id: ws_agt\n'
       'workspace_dir: "${workspace.path.replaceAll('\\', '/')}"\n',
     );
+  // git 夹具：**单独一个工作空间**（仓库建在 workspace 外面，否则 `.git` 与仓库内文件
+  // 会打乱上面「列表两条」的断言），第二个 agent 指向它。
+  final Directory gitRepo = Directory(p.join(temp.path, 'gitrepo'))
+    ..createSync(recursive: true);
+  bool gitReady = false;
+  try {
+    gitReady = Process.runSync('git', <String>['--version']).exitCode == 0;
+  } on ProcessException {
+    gitReady = false;
+  }
+  if (gitReady) {
+    void git(List<String> args) {
+      final ProcessResult result = Process.runSync(
+        'git',
+        <String>['-C', gitRepo.path, ...args],
+        stdoutEncoding: utf8,
+        stderrEncoding: utf8,
+      );
+      if (result.exitCode != 0) {
+        stderr.writeln(
+          '[files] 自检 git ${args.join(' ')} 失败：${result.stderr}',
+        );
+      }
+    }
+
+    git(<String>['init', '-q']);
+    File(p.join(gitRepo.path, 'tracked.txt')).writeAsStringSync('one\n');
+    git(<String>['add', 'tracked.txt']);
+    git(<String>[
+      '-c',
+      'user.name=files-selftest',
+      '-c',
+      'user.email=selftest@example.com',
+      'commit',
+      '-q',
+      '-m',
+      'init',
+    ]);
+    // 已跟踪文件改动 → `M`；新增未跟踪文件 → `U`。
+    File(p.join(gitRepo.path, 'tracked.txt')).writeAsStringSync('two\n');
+    File(p.join(gitRepo.path, 'fresh.txt')).writeAsStringSync('new\n');
+  }
+  File(p.join(temp.path, 'agents', 'agt_git.yaml')).writeAsStringSync(
+    'id: agt_git\n'
+    'name: 夹具（git 仓库）\n'
+    'workspace_id: ws_git\n'
+    'workspace_dir: "${gitRepo.path.replaceAll('\\', '/')}"\n',
+  );
   _service = FilesService(log: _logToStderr);
   final PluginKitServer server = PluginKitServer(
     channel: PluginChannel(logTag: kPluginId),
@@ -309,16 +358,24 @@ Future<int> selfTest() async {
       return <String, dynamic>{};
     }
 
-    // ── 路由申报：13 条 files（不含 Git）────────────────────────────
+    // ── 路由申报：14 条 files（含 git 状态着色）─────────────────────
     final Object? declared =
         ((replyOf(1)['reply'] as Map?)?['payload'] as Map?)?['routes'];
-    check.check(declared, kDeclaredRoutes, '路由申报：13 条 files 路由');
-    check.check(kDeclaredRoutes.length, 13, '路由申报：条数为 13');
+    check.check(declared, kDeclaredRoutes, '路由申报：14 条 files 路由');
+    check.check(kDeclaredRoutes.length, 14, '路由申报：条数为 14');
+    check.that(
+      kDeclaredRoutes.any(
+        (Map<String, String> route) =>
+            route['pattern'] == fileGitStatusPattern &&
+            route['method'] == 'GET',
+      ),
+      '路由申报：含 GET git-status 路由',
+    );
     check.that(
       !kDeclaredRoutes.any(
-        (Map<String, String> route) => (route['pattern'] ?? '').contains('git'),
+        (Map<String, String> route) => (route['pattern'] ?? '').contains('/git/'),
       ),
-      '路由申报：不含 Git 路由',
+      '路由申报：不含 Git 历史/分支路由',
     );
 
     // ── 列表 / 内容 / PDF ─────────────────────────────────────────
@@ -504,6 +561,64 @@ Future<int> selfTest() async {
       'hello',
       'download：字节内容',
     );
+
+    // ── 第三批：git 状态（文件面板着色）──────────────────────────────
+    core.ask(
+      20,
+      M.apiDelegate,
+      envelope('GET', fileGitStatusPattern, dataDir: temp.path),
+    );
+    core.ask(
+      21,
+      M.apiDelegate,
+      envelope(
+        'GET',
+        fileGitStatusPattern,
+        params: <String, Object?>{'workspaceId': 'ws_git'},
+        dataDir: temp.path,
+      ),
+    );
+
+    final Map<Object?, Map<String, dynamic>> third = await core.waitFor(<int>[
+      20,
+      21,
+    ]);
+
+    // 非仓库：不是错误，200 + is_repo=false + 空列表（面板静默不着色）。
+    check.check(replyOf(20, third)['status'], 200, 'git-status（非仓库）：200');
+    final Map<String, dynamic> notRepo = bodyOf(20, third);
+    check.check(notRepo['is_repo'], false, 'git-status（非仓库）：is_repo=false');
+    check.check(
+      (notRepo['entries'] as List<dynamic>? ?? <dynamic>[]).length,
+      0,
+      'git-status（非仓库）：无条目',
+    );
+    check.check(
+      notRepo['truncated'],
+      false,
+      'git-status（非仓库）：truncated=false',
+    );
+
+    if (gitReady) {
+      check.check(replyOf(21, third)['status'], 200, 'git-status（仓库）：200');
+      final Map<String, dynamic> repo = bodyOf(21, third);
+      check.check(repo['is_repo'], true, 'git-status（仓库）：is_repo=true');
+      final List<dynamic> entries =
+          repo['entries'] as List<dynamic>? ?? <dynamic>[];
+      final Map<String, String> byPath = <String, String>{
+        for (final dynamic entry in entries)
+          '${entry['path']}': '${entry['status']}',
+      };
+      check.check(
+        byPath['tracked.txt'],
+        'M',
+        'git-status（仓库）：已跟踪改动 → M',
+      );
+      check.check(byPath['fresh.txt'], 'U', 'git-status（仓库）：未跟踪 → U');
+      check.check(entries.length, 2, 'git-status（仓库）：两条条目');
+    } else {
+      check.that(true, 'git-status（仓库）：本机无 git，跳过仓库用例');
+    }
   } finally {
     await core.close();
     await loop.timeout(const Duration(seconds: 2), onTimeout: () {});

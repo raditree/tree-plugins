@@ -1,5 +1,5 @@
 name: tree_files
-description: 文件面板领域插件（files）：承接 /api/files/* 13 条 REST 委派路由；本机直接读写、SSH 走 ssh_executor 执行站。
+description: 文件面板领域插件（files）：承接 /api/files/* 14 条 REST 委派路由（13 条文件面 + git 状态）；本机直接读写、SSH 走 ssh_executor 执行站。
 publish_to: 'none'
 version: 0.1.0
 
