@@ -37,7 +37,9 @@ import 'io/core_attachment.dart';
 /// 2026-11-29：SUB-FEED-OUT——主消息流改**数据面**过滤（`view=main`，临时员工的行不进
 /// 窗口），实时帧直达 `SubagentTranscript`，`MessageList.visible` 在主栏退役；折叠组
 /// 对隐藏行透明 ⇒ 升 `1.0.36`。
-const String kAppVersion = '1.0.36';
+/// 2026-12-06：AppToast 轻提示（SnackBar 退役）+ 自绘标题栏与窄窗自适应 +
+/// RENDER M5 工具行纯文本化 ⇒ 升 `1.0.37`。
+const String kAppVersion = '1.0.37';
 
 /// 应用构建号（pubspec `version:` 的 `+` 后半段，同一处测试钉住）。
 ///
