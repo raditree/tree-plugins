@@ -728,16 +728,8 @@ class WorkspaceVisionFileResolver implements VisionFileResolver {
   /// 用 `Object` 接收再判断，是因为 [WorkspaceIO] 与 [WorkspaceFiles] 是**并列**
   /// 接口（谁也不是谁的子类型），直接对 `WorkspaceIO` 做 `is WorkspaceFiles` 拿
   /// 不到可用的提升——`core_server.dart` 的 `remoteFilesFor` 出于同一原因这么写。
-  Future<Uint8List> _readBytes(WorkspaceIO io, String path) async {
-    final Object source = io;
-    if (source is WorkspaceFiles) return source.readBytes(path);
-    final FileContent content = await io.readFile(path);
-    final String? base64 = content.base64;
-    if (base64 == null || base64.isEmpty) {
-      throw WorkspaceIoException('$path 不是二进制内容，无法作为图像上传');
-    }
-    return base64Decode(base64);
-  }
+  Future<Uint8List> _readBytes(WorkspaceIO io, String path) =>
+      workspaceFileBytes(io, path);
 
   /// 读取失败要**分类说清**：SSH 链路失活与远端文件缺失的处理方式不同
   /// （前者多半是网络/心跳断了，重连后下一轮会自然重试；后者多半是文件被删或
@@ -761,6 +753,199 @@ class WorkspaceVisionFileResolver implements VisionFileResolver {
   }
 
   void _log(String message) => log?.call('[vision] $message');
+}
+
+/// 从工作空间读**原始字节**（本地与 SSH 共用）。
+///
+/// 优先 [WorkspaceFiles.readBytes]（本地与 SSH 都实现了）；否则退回
+/// [WorkspaceIO.readFile] 的 base64。`Object` 接收再判断的原因见
+/// [WorkspaceVisionFileResolver._readBytes] 的注释（两个接口是并列关系）。
+Future<Uint8List> workspaceFileBytes(WorkspaceIO io, String path) async {
+  final Object source = io;
+  if (source is WorkspaceFiles) return source.readBytes(path);
+  final FileContent content = await io.readFile(path);
+  final String? base64 = content.base64;
+  if (base64 == null || base64.isEmpty) {
+    throw WorkspaceIoException('$path 不是二进制内容，无法作为文件上传');
+  }
+  return base64Decode(base64);
+}
+
+/// 音频 / 视频 → 端点 `file_id`（Responses 的 `input_file` 内容项）。
+///
+/// 与 [VisionFileResolver] 的关键差别：**没有内联回退**。图像最大不过几十 MB 且
+/// 端点有 base64 通路；音视频没有稳定的内联形态，硬塞只会把整轮请求撑爆（或换来
+/// 一声 400）。所以这里只走 Files API：成功给 `file_id`，失败回 null，由会话层
+/// 给模型一句「没能作为媒体送达」的可核对说明。
+abstract interface class MediaFileResolver {
+  /// 上传该媒体并返回 `file_id`；任何失败（缺配置 / 超限 / 端点不支持 / 网络错）
+  /// 一律返回 null，**不抛、不阻断本轮**。
+  Future<String?> resolveFileId({
+    required CoreModelConfig config,
+    required String agentId,
+    required String path,
+    required String mime,
+  });
+
+  /// 释放资源（幂等）。
+  Future<void> close();
+}
+
+/// 工作空间 → 端点 的默认实现（生产用）。
+///
+/// 与 [WorkspaceVisionFileResolver] 同一套规矩：只读工作空间 IO（SSH 成员的媒体
+/// 在远端），密钥只进 Authorization 头，失败一律降级。file_id 缓存与视觉共用
+/// （同一个 `(端点, 工作空间, 路径, 大小)` 只可能对应一个文件）。
+class WorkspaceMediaFileResolver implements MediaFileResolver {
+  WorkspaceMediaFileResolver({
+    required this.ioFor,
+    this.cache,
+    this.log,
+    this.maxBytes = visionMaxFileBytes,
+    this.timeout = visionUploadTimeout,
+    this.expiresAfterSeconds = visionDefaultExpiresSeconds,
+  });
+
+  /// 取该 agent 的工作空间 IO（null = 工作空间不可用）。
+  final Future<WorkspaceIO?> Function(String agentId) ioFor;
+
+  /// file_id 缓存（null = 不缓存）。
+  final VisionFileCache? cache;
+
+  final void Function(String message)? log;
+
+  /// 单个媒体的字节上限（默认与 Files API 同口径 64 MiB）。
+  final int maxBytes;
+
+  final Duration timeout;
+  final int expiresAfterSeconds;
+
+  final Map<String, VisionFileUploader> _uploaders =
+      <String, VisionFileUploader>{};
+
+  bool _closed = false;
+
+  @override
+  Future<String?> resolveFileId({
+    required CoreModelConfig config,
+    required String agentId,
+    required String path,
+    required String mime,
+  }) async {
+    if (_closed) return null;
+    final String trimmed = path.trim();
+    if (trimmed.isEmpty) return null;
+
+    final WorkspaceIO? io;
+    try {
+      io = await ioFor(agentId);
+    } catch (error) {
+      _log('读取媒体「$trimmed」失败（agent $agentId）：$error；本轮降级为路径说明');
+      return null;
+    }
+    if (io == null) {
+      _log('agent $agentId 的工作空间不可用，媒体「$trimmed」本轮降级为路径说明');
+      return null;
+    }
+
+    // 先问大小：缓存键要用它，超限的媒体也**不该先把整份字节读进来**。
+    // `sizeOf` 在 [WorkspaceFiles] 上（与 `WorkspaceIO` 并列，不是它的成员）。
+    final Object source = io;
+    int size = 0;
+    if (source is WorkspaceFiles) {
+      try {
+        size = await source.sizeOf(trimmed);
+      } catch (_) {
+        // 拿不到大小不致命：下面读字节时还有一道长度校验
+      }
+    }
+    if (maxBytes > 0 && size > maxBytes) {
+      _log('媒体「$trimmed」$size 字节超过上限 $maxBytes，降级为路径说明');
+      return null;
+    }
+
+    final String key = visionCacheKey(
+      baseUrl: config.effectiveBaseUrl,
+      workspaceRoot: io.root,
+      path: trimmed,
+      size: size,
+    );
+    final String? cached = await cache?.get(key);
+    if (cached != null) return cached;
+
+    final Uint8List bytes;
+    try {
+      bytes = await workspaceFileBytes(io, trimmed);
+    } catch (error) {
+      _log('读取媒体「$trimmed」字节失败（agent $agentId）：$error');
+      return null;
+    }
+    if (bytes.isEmpty) {
+      _log('媒体「$trimmed」是空文件，跳过上传');
+      return null;
+    }
+    if (maxBytes > 0 && bytes.length > maxBytes) {
+      _log('媒体「$trimmed」${bytes.length} 字节超过上限 $maxBytes，降级为路径说明');
+      return null;
+    }
+
+    final VisionFileUploader? uploader = _uploaderFor(config);
+    if (uploader == null) {
+      _log('模型「${config.modelId}」缺少 base_url / api_key，无法上传媒体');
+      return null;
+    }
+    final String? fileId = await uploader.upload(
+      bytes: bytes,
+      filename: _fileNameOfPath(trimmed),
+      contentType: mime.trim().isEmpty ? 'application/octet-stream' : mime,
+    );
+    if (fileId == null) {
+      _log('媒体「$trimmed」上传失败（端点不支持 Files API 或本次上传失败）');
+      return null;
+    }
+    await cache?.put(key, fileId);
+    return fileId;
+  }
+
+  @override
+  Future<void> close() async {
+    if (_closed) return;
+    _closed = true;
+    for (final VisionFileUploader uploader in _uploaders.values) {
+      await uploader.close();
+    }
+    _uploaders.clear();
+  }
+
+  VisionFileUploader? _uploaderFor(CoreModelConfig config) {
+    final String baseUrl = config.effectiveBaseUrl;
+    final String apiKey = config.effectiveApiKey;
+    if (baseUrl.isEmpty || apiKey.isEmpty) return null;
+    final String modelId = config.modelId.trim();
+    final String key = '$baseUrl|$apiKey|$modelId';
+    return _uploaders.putIfAbsent(
+      key,
+      () => VisionFileUploader(
+        baseUrl: baseUrl,
+        apiKey: apiKey,
+        modelId: modelId,
+        log: log,
+        maxBytes: maxBytes,
+        timeout: timeout,
+        expiresAfterSeconds: expiresAfterSeconds,
+      ),
+    );
+  }
+
+  void _log(String message) => log?.call('[media] $message');
+}
+
+/// 路径末段作为上传文件名。
+String _fileNameOfPath(String path) {
+  final String normalized = path.replaceAll('\\', '/');
+  final int idx = normalized.lastIndexOf('/');
+  final String base = idx >= 0 ? normalized.substring(idx + 1) : normalized;
+  return base.trim().isEmpty ? 'upload' : base;
 }
 
 /// 附件文件名（前端给了 `name` 就用它，否则从路径取末段）。

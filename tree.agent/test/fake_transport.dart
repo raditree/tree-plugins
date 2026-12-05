@@ -51,6 +51,7 @@ class FakeToolRunner implements ToolRunner {
     this.error,
     this.shouldThrow = false,
     this.images = const <ToolImagePayload>[],
+    this.media = const <ToolMediaPayload>[],
   });
 
   final List<ToolSpec> specs;
@@ -60,6 +61,9 @@ class FakeToolRunner implements ToolRunner {
 
   /// 这次调用「顺手交给模型看的图像」（**含字节**）。
   final List<ToolImagePayload> images;
+
+  /// 这次调用「顺手交给模型看的音频 / 视频」（只记路径与类型）。
+  final List<ToolMediaPayload> media;
 
   final List<ToolInvocation> invocations = <ToolInvocation>[];
 
@@ -77,7 +81,7 @@ class FakeToolRunner implements ToolRunner {
     invocations.add(invocation);
     if (shouldThrow) throw StateError('工具炸了');
     if (error != null) return ToolOutcome('$error', isError: true);
-    return ToolOutcome(result, images: images);
+    return ToolOutcome(result, images: images, media: media);
   }
 
   @override

@@ -470,6 +470,68 @@ void main() {
       expect(outcome.content, isNot(contains('（空文件）')));
     });
 
+    test('读到音频（WAV）：交给引擎（media），不揣字节', () async {
+      // RIFF....WAVE 头（12 字节），足够按魔数认成音频
+      final Uint8List wav = Uint8List.fromList(<int>[
+        0x52, 0x49, 0x46, 0x46, 0x24, 0x00, 0x00, 0x00,
+        0x57, 0x41, 0x56, 0x45,
+      ]);
+      final ToolOutcome outcome = await runnerReturning(<String, dynamic>{
+        'path': '.input/a.wav',
+        'size': wav.length,
+        'content': '',
+        'total_lines': 0,
+        'start_line': 1,
+        'truncated': false,
+        'base64': base64Encode(wav),
+      }).run(
+        const ToolInvocation(
+          id: 'r1',
+          name: 'read',
+          arguments: <String, dynamic>{'path': '.input/a.wav'},
+          agentId: 'agt',
+          sessionId: 'session_default',
+        ),
+      );
+      expect(outcome.isError, isFalse, reason: outcome.content);
+      expect(outcome.content, contains('音频'));
+      expect(outcome.images, isEmpty, reason: '音频不是图像，不该进图像载荷');
+      expect(outcome.media, hasLength(1), reason: '媒体要交给引擎按能力位送达');
+      expect(outcome.media.single.path, '.input/a.wav');
+      expect(outcome.media.single.kind, 'audio');
+      expect(outcome.media.single.mime, 'audio/wav');
+      expect(outcome.media.single.size, wav.length);
+      expect(outcome.media.single.toJson().containsKey('base64'), isFalse);
+    });
+
+    test('读到视频（MP4）：media.kind = video', () async {
+      final Uint8List mp4 = Uint8List.fromList(<int>[
+        0x00, 0x00, 0x00, 0x18, // box size
+        0x66, 0x74, 0x79, 0x70, // ftyp
+        0x69, 0x73, 0x6F, 0x6D, // isom
+      ]);
+      final ToolOutcome outcome = await runnerReturning(<String, dynamic>{
+        'path': '.input/a.mp4',
+        'size': mp4.length,
+        'content': '',
+        'total_lines': 0,
+        'start_line': 1,
+        'truncated': false,
+        'base64': base64Encode(mp4),
+      }).run(
+        const ToolInvocation(
+          id: 'r1',
+          name: 'read',
+          arguments: <String, dynamic>{'path': '.input/a.mp4'},
+          agentId: 'agt',
+          sessionId: 'session_default',
+        ),
+      );
+      expect(outcome.content, contains('视频'));
+      expect(outcome.media.single.kind, 'video');
+      expect(outcome.media.single.mime, 'video/mp4');
+    });
+
     test('真正的空文件：保留「（空文件）」，并给出 0 字节', () async {
       final ToolOutcome outcome = await readWith(<String, dynamic>{
         'path': '.self/empty.md',

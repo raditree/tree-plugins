@@ -1156,6 +1156,92 @@ void main() {
       expect(sent.content, isNot(contains('<NOTICE>')));
     });
   });
+
+  group('Responses 增量上下文（previous_response_id）', () {
+    test('同会话第二轮只发新增消息；换非 responses / 关开关则不发', () async {
+      CoreModelConfig chainConfig = CoreModelConfig(
+        modelId: 'demo',
+        name: '演示',
+        baseUrl: 'https://api.example.com/v1',
+        apiKey: 'sk-test',
+        protocol: kModelProtocolResponses,
+        ifResponseChain: true,
+        maxSeqlen: 64000,
+      );
+      final FakeTransport transport = FakeTransport(<List<LlmStreamEvent>>[
+        <LlmStreamEvent>[
+          const LlmTextDelta('好'),
+          const LlmFinishEvent('stop', responseId: 'resp_1'),
+        ],
+        <LlmStreamEvent>[
+          const LlmTextDelta('嗯'),
+          const LlmFinishEvent('stop', responseId: 'resp_2'),
+        ],
+        <LlmStreamEvent>[
+          const LlmTextDelta('哦'),
+          const LlmFinishEvent('stop', responseId: 'resp_3'),
+        ],
+      ]);
+      final LlmAgentEngine chainEngine = LlmAgentEngine(
+        resolveModel: (String id) => id == chainConfig.modelId ? chainConfig : null,
+        toolRunner: const EmptyToolRunner(),
+        transportFactory: (CoreModelConfig c) => transport,
+      );
+      await chainEngine
+          .run(context(), isCancelled: () => false)
+          .toList();
+      await chainEngine
+          .run(
+            context(
+              history: const <CoreMessageRef>[
+                CoreMessageRef(role: 'user', content: '你好'),
+                CoreMessageRef(role: 'agent', content: '好'),
+                CoreMessageRef(role: 'user', content: '第二轮'),
+              ],
+            ),
+            isCancelled: () => false,
+          )
+          .toList();
+
+      expect(transport.requests, hasLength(2));
+      expect(transport.requests[0].previousResponseId, isEmpty);
+      expect(transport.requests[1].previousResponseId, 'resp_1');
+      expect(transport.requests[1].inputStart, greaterThan(0));
+      expect(
+        transport.requests[1].chainInput.last.content,
+        '第二轮',
+        reason: '增量只应包含新增的用户消息',
+      );
+
+      // 同一个引擎上关掉开关：旧链必须被清掉，第三轮回到全量。
+      chainConfig = CoreModelConfig(
+        modelId: 'demo',
+        name: '演示',
+        baseUrl: 'https://api.example.com/v1',
+        apiKey: 'sk-test',
+        protocol: kModelProtocolResponses,
+        ifResponseChain: false,
+        maxSeqlen: 64000,
+      );
+      await chainEngine
+          .run(
+            context(
+              history: const <CoreMessageRef>[
+                CoreMessageRef(role: 'user', content: '你好'),
+                CoreMessageRef(role: 'agent', content: '好'),
+                CoreMessageRef(role: 'user', content: '第二轮'),
+                CoreMessageRef(role: 'agent', content: '嗯'),
+                CoreMessageRef(role: 'user', content: '第三轮'),
+              ],
+            ),
+            isCancelled: () => false,
+          )
+          .toList();
+      expect(transport.requests, hasLength(3));
+      expect(transport.requests[2].previousResponseId, isEmpty);
+      expect(transport.requests[2].inputStart, 0);
+    });
+  });
 }
 
 /// 记录 close 的传输。

@@ -73,6 +73,7 @@ class LlmAgentEngine implements AgentEngine {
     this.sessionStatusText,
     this.resultRedirectWriter,
     this.visionResolver,
+    this.mediaResolver,
     this.awaitReady,
     this.usageLog,
     this.llmRelay,
@@ -94,6 +95,12 @@ class LlmAgentEngine implements AgentEngine {
   /// 为空时永不外发图片字节：即便模型配了 `if_vision=true`，请求里也只有附件的
   /// 路径文本（安全默认——没接线就不上传）。生产接线见 `tree_core_cli`。
   final VisionFileResolver? visionResolver;
+
+  /// 音频 / 视频的 `file_id` 解析器（`if_audio` / `if_video` 的**唯一**实现入口）。
+  ///
+  /// 为空时永不外发媒体字节：即便模型配了 `if_audio` / `if_video`，请求里也只有
+  /// 路径文本（安全默认）。生产接线见 `agent_runtime.dart`。
+  final MediaFileResolver? mediaResolver;
 
   /// 成员级模型参数覆盖（M5b）：按 agentId 取覆盖并叠加到解析出的模型配置上。
   ///
@@ -198,6 +205,18 @@ class LlmAgentEngine implements AgentEngine {
   /// [invalidateToolSnapshots]。
   final Map<String, List<ToolSpec>> _toolSnapshots = <String, List<ToolSpec>>{};
 
+  /// **Responses 增量上下文链**：`agentId|sessionId` → 链状态。
+  ///
+  /// 会话对象每轮新建，链必须活在这里才能跨轮续上。存的是计数与指纹
+  /// （见 `ResponseChain`），不复制历史；上限 256，超出按最老插入顺序淘汰。
+  final Map<String, ResponseChain> _responseChains = <String, ResponseChain>{};
+
+  void _trimResponseChains() {
+    while (_responseChains.length > 256) {
+      _responseChains.remove(_responseChains.keys.first);
+    }
+  }
+
   static String _toolSnapshotKey(String agentId, String sessionId) =>
       '$agentId|$sessionId';
 
@@ -264,6 +283,39 @@ class LlmAgentEngine implements AgentEngine {
     // chat 只能收文本——是否需要"批结束后补一条 user 图像消息"由它分流。
     final bool inlineToolMedia =
         config.protocol == kModelProtocolResponses;
+    // Responses 增量上下文（`previous_response_id`）：只有模型显式开了
+    // `if_response_chain` 才启用；换模型 / 非 responses 协议一律清掉旧链。
+    final String chainKey = '${context.agentId}|${context.sessionId}';
+    ResponseChain? responseChain;
+    if (config.protocol == kModelProtocolResponses && config.ifResponseChain) {
+      final String modelKey = '${config.modelId}|${config.effectiveBaseUrl}';
+      ResponseChain? existing = _responseChains[chainKey];
+      if (existing == null || existing.modelKey != modelKey) {
+        existing = ResponseChain(modelKey: modelKey);
+        _responseChains[chainKey] = existing;
+        _trimResponseChains();
+      }
+      responseChain = existing;
+    } else {
+      _responseChains.remove(chainKey);
+    }
+    // 音频 / 视频：只有模型显式声明了对应能力位、且解析器已接线时才尝试上传。
+    // 关着的时候连字节都不读（`mediaFor` = null），请求体与改动前逐字一致。
+    final ToolMediaResolver? mediaFor =
+        (config.ifAudio || config.ifVideo) && mediaResolver != null
+        ? (ToolMediaPayload media) async {
+            final bool enabled = media.kind == 'audio'
+                ? config.ifAudio
+                : config.ifVideo;
+            if (!enabled) return null;
+            return mediaResolver!.resolveFileId(
+              config: config,
+              agentId: context.agentId,
+              path: media.path,
+              mime: media.mime,
+            );
+          }
+        : null;
 
     // 外设就绪闸门：把「本轮工具表是否已包含插件/MCP 工具」的时序问题收在这里
     // （见 [awaitReady] 的文档）。闸门自带预算，且任何异常都不该拦住这一轮。
@@ -290,6 +342,8 @@ class LlmAgentEngine implements AgentEngine {
       // 视觉链路只在模型配了 `if_vision` 时启用；关着的时候连"要不要上传"都不
       // 判断，请求体与改动前**逐字一致**（见 llm_types.dart 的 LlmMessage.toWire）
       vision: config.ifVision ? visionResolver : null,
+      // 媒体（音频 / 视频）同理：没有对应能力位就完全不碰工作空间字节。
+      media: (config.ifAudio || config.ifVideo) ? mediaResolver : null,
       passBackReasoning: config.thinking,
       // 「思考模型」是**模型自己的属性**（不受 agent 级「回传思考」覆盖影响）：
       // 端点要的是"这条 assistant 带 reasoning_content 键"，与"要不要重发思考正文"
@@ -356,6 +410,11 @@ class LlmAgentEngine implements AgentEngine {
               ],
             )).parts
           : null,
+      // 工具读到的音频 / 视频：按模型能力位在出站时现读现传（拿 file_id 引用，
+      // 不内联、不落字节）；未开启对应模态 ⇒ null，会话会如实说明。
+      mediaFor: mediaFor,
+      // Responses 增量链（跨轮存续；会话只负责校验与推进）。
+      chain: responseChain,
       // 「运行中的 LLM 请求」登记（沉默才登记；关闭即取消这一跳）。
       llmRequestRegistrar: llmRequestRegistrar,
       maxSeqlen: config.effectiveMaxSeqlen,
@@ -375,6 +434,7 @@ class LlmAgentEngine implements AgentEngine {
         gate,
         config: config,
         vision: config.ifVision ? visionResolver : null,
+        media: (config.ifAudio || config.ifVideo) ? mediaResolver : null,
         force: force,
         // 重建上下文必须与首轮同口径：否则压一次之后思考就"消失"了
         passBackReasoning: config.thinking,
@@ -526,6 +586,7 @@ class LlmAgentEngine implements AgentEngine {
       gate,
       config: config,
       vision: config.ifVision ? visionResolver : null,
+      media: (config.ifAudio || config.ifVideo) ? mediaResolver : null,
       passBackReasoning: config.thinking,
       thinkingTurn: thinkingModel,
       inlineToolMedia: config.protocol == kModelProtocolResponses,
@@ -541,6 +602,7 @@ class LlmAgentEngine implements AgentEngine {
     required bool force,
     required CoreModelConfig config,
     VisionFileResolver? vision,
+    MediaFileResolver? media,
     bool passBackReasoning = false,
     bool thinkingTurn = false,
   }) async {
@@ -557,6 +619,7 @@ class LlmAgentEngine implements AgentEngine {
       gate,
       config: config,
       vision: vision,
+      media: media,
       passBackReasoning: passBackReasoning,
       thinkingTurn: thinkingTurn,
       inlineToolMedia: config.protocol == kModelProtocolResponses,
@@ -722,6 +785,8 @@ class LlmAgentEngine implements AgentEngine {
         gate,
         config: config,
         vision: null,
+        // 压缩前缀与实发同口径：媒体能力位开着就要能带上一样的 file 引用。
+        media: (config.ifAudio || config.ifVideo) ? mediaResolver : null,
         passBackReasoning: config.thinking,
         // 与实发同一份前缀：少一个"必须带的键"就是整段不命中缓存
         thinkingTurn: resolved?.thinking ?? config.thinking,
@@ -799,6 +864,7 @@ class LlmAgentEngine implements AgentEngine {
     ToolResultGate gate, {
     required CoreModelConfig config,
     VisionFileResolver? vision,
+    MediaFileResolver? media,
     bool passBackReasoning = false,
     bool thinkingTurn = false,
     bool inlineToolMedia = false,
@@ -948,6 +1014,8 @@ class LlmAgentEngine implements AgentEngine {
       }
       // 本轮的图像（按路径去重、最多 [_kMaxHistoryImages] 张）
       final List<ToolImagePayload> roundImages = <ToolImagePayload>[];
+      // 本轮没能作为音频 / 视频送进模型的媒体（批后给一句可核对说明）
+      final List<ToolMediaPayload> roundMedia = <ToolMediaPayload>[];
       // 思考**逐字保留、逐字相接**：工具循环那一跳发出去的就是"本跳 thinking 增量
       // 直接拼起来"的那一串。这里若 trim / 插分隔符，重建出来的 assistant 就与实发
       // 的不是同一串字节——端点前缀缓存从这条起整段落空（见 _buildMessages 顶部说明）。
@@ -981,6 +1049,39 @@ class LlmAgentEngine implements AgentEngine {
             roundImages.add(image);
             if (inlineToolMedia && vision != null) {
               toolParts.add(LlmContentPart.imageUrl(image.dataUrl));
+            }
+          }
+          // 这张工具卡当年顺带读到的音频 / 视频：只有 Responses 的结果项能带
+          // `input_file`，且要模型声明了对应能力位；拿不到 file_id 就批后说明。
+          for (final Object? rawMedia
+              in ref.toolResultMedia ?? const <Map<String, dynamic>>[]) {
+            final ToolMediaPayload? item = ToolMediaPayload.fromJson(rawMedia);
+            if (item == null) continue;
+            if (roundMedia.any(
+              (ToolMediaPayload seen) => seen.path == item.path,
+            )) {
+              continue;
+            }
+            final bool enabled = item.kind == 'audio'
+                ? config.ifAudio
+                : config.ifVideo;
+            String? fileId;
+            if (inlineToolMedia && media != null && enabled) {
+              try {
+                fileId = await media.resolveFileId(
+                  config: config,
+                  agentId: context.agentId,
+                  path: item.path,
+                  mime: item.mime,
+                );
+              } catch (error) {
+                log?.call('历史里的媒体没能上传（${item.path}）：$error');
+              }
+            }
+            if (fileId != null && fileId.trim().isNotEmpty) {
+              toolParts.add(LlmContentPart.file(fileId.trim()));
+            } else {
+              roundMedia.add(item);
             }
           }
           final String callId =
@@ -1068,6 +1169,9 @@ class LlmAgentEngine implements AgentEngine {
               ],
             ),
           );
+        }
+        if (roundMedia.isNotEmpty) {
+          out.add(LlmMessage.user(mediaUndeliveredText(roundMedia)));
         }
       } else {
         final String body = roundBody.toString();

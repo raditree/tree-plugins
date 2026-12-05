@@ -71,6 +71,7 @@ final class AgentToolEnd extends AgentEvent {
     required this.result,
     this.modelContent = '',
     this.images = const <Map<String, dynamic>>[],
+    this.media = const <Map<String, dynamic>>[],
   });
 
   final String id;
@@ -90,6 +91,12 @@ final class AgentToolEnd extends AgentEvent {
   /// 这里刻意用纯 `Map` 而不是工具层的 `ToolImagePayload`：这个文件是**零依赖**
   /// 的事件契约（引擎事件 ↔ WS 帧的唯一交点），不该把工具类型拖进来。
   final List<Map<String, dynamic>> images;
+
+  /// 这次调用顺带读到的音频 / 视频（形态 `{path, mime, kind, size}`，**不含字节**）。
+  ///
+  /// 与 [images] 同一个零依赖口径：落库后重建历史时按模型能力现读现传，
+  /// 不把几十 MB 的媒体塞进会话库。
+  final List<Map<String, dynamic>> media;
 }
 
 /// 用量推进（工具循环中每轮都会发一次）。
@@ -144,6 +151,7 @@ class CoreMessageRef {
     this.toolArgumentsRaw = '',
     this.toolResultForModel = '',
     this.toolResultImages,
+    this.toolResultMedia,
     this.reasoningItems,
     this.timestamp = 0,
     this.attachments,
@@ -187,6 +195,9 @@ class CoreMessageRef {
 
   /// 这条工具结果里带的图像（落库形态：`{path, mime, base64}`）。
   final List<Map<String, dynamic>>? toolResultImages;
+
+  /// 这条工具结果里带的音频 / 视频（落库形态：`{path, mime, kind, size}`）。
+  final List<Map<String, dynamic>>? toolResultMedia;
 
   /// **Responses 推理项**（原样 JSON，通常含 `encrypted_content`）。
   final List<Map<String, dynamic>>? reasoningItems;

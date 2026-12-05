@@ -659,9 +659,17 @@ class LlmRequest {
     this.extra = const <String, dynamic>{},
     this.sessionId = '',
     this.includeReasoning = false,
+    this.previousResponseId = '',
+    this.inputStart = 0,
   });
 
   final String model;
+
+  /// **完整**的本地上下文（永远是全量，不是增量）。
+  ///
+  /// 即使启用了 `previous_response_id` 增量传输，这里也保留全量：chat 回退、
+  /// 插件改写、压缩估算都依赖它。真正发给 Responses 端点的增量由
+  /// [previousResponseId] + [inputStart] 决定（见 [chainInput]）。
   final List<LlmMessage> messages;
   final List<LlmToolSpec> tools;
   final int? maxOutputTokens;
@@ -683,6 +691,26 @@ class LlmRequest {
   /// 由会话按模型 `thinking` 开关设置；chat/completions 忽略。
   final bool includeReasoning;
 
+  /// **Responses 增量上下文**：上一轮响应的 `id`（空 = 不用增量，发全量）。
+  ///
+  /// 只有链仍可信时（本地前 [inputStart] 条与上次发出的逐字同源）才会填；
+  /// 压缩 / handover / 历史修复 / 换模型 / 回退 chat 后一律清空。
+  final String previousResponseId;
+
+  /// 增量输入在 [messages] 里的起点：发往 Responses 的 `input` 是
+  /// `messages.sublist(inputStart)`。
+  ///
+  /// **chat 永远用全量 [messages]**（chat 没有服务端上下文），所以回退 chat 时
+  /// 不会丢历史。`0` = 全量。
+  final int inputStart;
+
+  /// 真正要发往 Responses 的输入消息（增量或全量）。
+  List<LlmMessage> get chainInput {
+    final int start = inputStart.clamp(0, messages.length);
+    if (previousResponseId.trim().isEmpty || start == 0) return messages;
+    return messages.sublist(start);
+  }
+
   /// 复制一份请求并换一个会话亲和标识。
   ///
   /// [includeReasoning] 非空时一并覆盖：中转站 / 插件重建请求（`tryFromWire`）
@@ -698,6 +726,24 @@ class LlmRequest {
         extra: extra,
         sessionId: sessionId,
         includeReasoning: includeReasoning ?? this.includeReasoning,
+        previousResponseId: previousResponseId,
+        inputStart: inputStart,
+      );
+
+  /// 挂上 / 清掉 Responses 增量链（[inputStart] 只在链有效时有意义）。
+  LlmRequest withResponseChain(String previousResponseId, {int inputStart = 0}) =>
+      LlmRequest(
+        model: model,
+        messages: messages,
+        tools: tools,
+        maxOutputTokens: maxOutputTokens,
+        reasoningEffort: reasoningEffort,
+        temperature: temperature,
+        extra: extra,
+        sessionId: sessionId,
+        includeReasoning: includeReasoning,
+        previousResponseId: previousResponseId,
+        inputStart: previousResponseId.isEmpty ? 0 : inputStart,
       );
 
   /// 估算输入 token（用于上下文裁剪与 usage 兜底）。
@@ -866,9 +912,15 @@ final class LlmUsageEvent extends LlmStreamEvent {
 
 /// 本轮流结束（`finish_reason`）。
 final class LlmFinishEvent extends LlmStreamEvent {
-  const LlmFinishEvent(this.reason);
+  const LlmFinishEvent(this.reason, {this.responseId = ''});
 
   final String reason;
+
+  /// Responses 的响应 id（`response.id`）；chat 与未给 id 的端点为空白。
+  ///
+  /// 它只会在**成功收尾**时带上：会话据此把 `previous_response_id` 链推进一格；
+  /// 失败 / 取消 / 回退 chat 都不会带，链随之失效。
+  final String responseId;
 }
 
 /// **重试进度**：这次尝试失败了、即将退避重试（说给用户听的一句话）。

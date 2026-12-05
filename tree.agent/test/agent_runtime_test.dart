@@ -103,11 +103,16 @@ void main() {
     await runtime.close();
   });
 
-  test('默认引擎接线了视觉解析器（if_vision 的像素链路，迁移后曾漏接）', () async {
+  test('默认引擎接线了视觉 / 媒体解析器（if_vision·if_audio·if_video 的送达链路）', () async {
     final AgentRuntime runtime = AgentRuntime(paths: paths);
     expect(
       runtime.llmEngine?.visionResolver,
       isA<WorkspaceVisionFileResolver>(),
+    );
+    expect(
+      runtime.llmEngine?.mediaResolver,
+      isA<WorkspaceMediaFileResolver>(),
+      reason: '音频 / 视频要在出站时现读现传，漏接就只剩路径说明',
     );
     await runtime.close();
   });

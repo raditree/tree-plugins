@@ -187,6 +187,30 @@ void main() {
       expect((input[1] as Map<String, dynamic>)['role'], 'assistant');
       expect((input[2] as Map<String, dynamic>)['type'], 'function_call');
     });
+
+    test('previous_response_id：只发 inputStart 之后的增量，全量仍留在请求里', () {
+      final Map<String, dynamic> body = ResponsesCodec().requestBody(
+        const LlmRequest(
+          model: 'm',
+          messages: <LlmMessage>[
+            LlmMessage.system('系统'),
+            LlmMessage.user('第一轮'),
+            LlmMessage(role: LlmRole.assistant, content: '好的'),
+            LlmMessage.user('第二轮'),
+          ],
+          previousResponseId: 'resp_1',
+          inputStart: 3,
+        ),
+        stream: true,
+      );
+      expect(body['previous_response_id'], 'resp_1');
+      final List<dynamic> input = body['input'] as List<dynamic>;
+      expect(input, hasLength(1), reason: '只发新增的用户消息');
+      expect((input.single as Map<String, dynamic>), <String, dynamic>{
+        'role': 'user',
+        'content': '第二轮',
+      });
+    });
   });
 
   group('ResponsesCodec 流式解码', () {
@@ -267,6 +291,27 @@ void main() {
       expect(usage.completionTokens, 4);
       expect(usage.cachedTokens, 6);
       expect((done.last as LlmFinishEvent).reason, 'tool_calls');
+      expect(
+        (done.last as LlmFinishEvent).responseId,
+        isEmpty,
+        reason: '没给 id 时不能编一个',
+      );
+    });
+
+    test('response.completed 带 response.id ⇒ 收尾事件带 responseId', () {
+      final ResponsesCodec codec = ResponsesCodec();
+      final List<LlmStreamEvent> done = decode(codec, <String, dynamic>{
+        'type': 'response.completed',
+        'response': <String, dynamic>{
+          'id': 'resp_abc',
+          'status': 'completed',
+        },
+      });
+      expect(
+        (done.last as LlmFinishEvent).responseId,
+        'resp_abc',
+        reason: '下一跳要用它做 previous_response_id',
+      );
     });
 
     test('只发 done / 只在 completed 给 arguments 时补发一次', () {

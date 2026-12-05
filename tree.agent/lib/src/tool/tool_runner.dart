@@ -94,12 +94,61 @@ class ToolImagePayload {
   }
 }
 
+/// 工具读到的一件**媒体**（音频 / 视频）：只记路径与类型，**不揣字节**。
+///
+/// 为什么与 [ToolImagePayload] 相反、不带 base64：音频 / 视频动辄几十 MB，写进
+/// 会话库既顶大小上限，又会在每次历史回放时把整份字节重新塞进请求体。真正的字节
+/// 由引擎在**出站时**按模型能力从工作空间现读并上传，拿到 `file_id` 后引用；这里
+/// 只留可核对的路径、MIME 与字节数，失败时也够模型自己用 `read` 按块取。
+class ToolMediaPayload {
+  const ToolMediaPayload({
+    required this.path,
+    required this.mime,
+    required this.kind,
+    this.size = 0,
+  });
+
+  /// 工作空间相对路径。
+  final String path;
+
+  /// `audio/mpeg` / `video/mp4` 等。
+  final String mime;
+
+  /// `audio` 或 `video`：决定按模型的哪个能力位（`if_audio` / `if_video`）放行。
+  final String kind;
+
+  /// 字节数（0 = 未知）。
+  final int size;
+
+  Map<String, dynamic> toJson() => <String, dynamic>{
+    'path': path,
+    'mime': mime,
+    'kind': kind,
+    if (size > 0) 'size': size,
+  };
+
+  /// 从落库形态恢复；缺路径或 kind 非法 = null，不猜。
+  static ToolMediaPayload? fromJson(Object? raw) {
+    if (raw is! Map) return null;
+    final String path = (raw['path'] ?? '').toString();
+    final String kind = (raw['kind'] ?? '').toString();
+    if (path.isEmpty || (kind != 'audio' && kind != 'video')) return null;
+    return ToolMediaPayload(
+      path: path,
+      mime: (raw['mime'] ?? 'application/octet-stream').toString(),
+      kind: kind,
+      size: (raw['size'] as num?)?.toInt() ?? 0,
+    );
+  }
+}
+
 /// 工具执行结果。
 class ToolOutcome {
   const ToolOutcome(
     this.content, {
     this.isError = false,
     this.images = const <ToolImagePayload>[],
+    this.media = const <ToolMediaPayload>[],
   });
 
   /// 回灌给模型的结果文本（Markdown 或纯文本均可）。
@@ -119,6 +168,12 @@ class ToolOutcome {
   /// 载荷里**带字节**（`ToolImagePayload.base64`）：它随 `AgentToolEnd` 落进
   /// 会话库（`CoreMessage.toolResultImages`），后面轮次回放历史时模型仍能看见。
   final List<ToolImagePayload> images;
+
+  /// 这次调用顺带读到的**音频 / 视频**（只记路径与 MIME，不揣字节）。
+  ///
+  /// 与 [images] 同一个握手位置，但送达方式不同：媒体必须在出站时按模型能力
+  /// （`if_audio` / `if_video`）现读现传，拿不到就**如实说明**，绝不内联大 base64。
+  final List<ToolMediaPayload> media;
 }
 
 /// 工具执行器。

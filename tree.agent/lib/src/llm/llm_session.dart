@@ -87,6 +87,30 @@ typedef ToolResultProbe =
 /// 内容块，会话负责**在这一批工具结果之后**追加（顺序错了端点会 400）。
 typedef ToolImageResolver = Future<List<LlmContentPart>> Function(String path);
 
+/// 把工具读到的**音频 / 视频**解析成端点 `file_id`（引擎注入；null = 本模型不支持）。
+///
+/// 与 [ToolImageResolver] 的分工：媒体**不内联**（动辄几十 MB），解析不出来就
+/// 如实说明，绝不用 base64 撑爆请求体。返回值 = 已上传的 file_id（失败 null）。
+typedef ToolMediaResolver = Future<String?> Function(ToolMediaPayload media);
+
+/// 媒体没能作为音频 / 视频送达时给模型的**可核对说明**（纯函数，测试直接打这里）。
+///
+/// 为什么必须说：模型手里只有路径时，最常见的反应是"我看不到这个文件"——既不核对
+/// 也不会用 `read` 按块取。这句话把事实与下一步写死（与 [toolImageMessages] 同一个
+/// 口径）。
+String mediaUndeliveredText(List<ToolMediaPayload> media) {
+  if (media.isEmpty) return '';
+  final String names = media
+      .map(
+        (ToolMediaPayload item) =>
+            '${item.path}（${item.kind == 'video' ? '视频' : '音频'}）',
+      )
+      .join('、');
+  return '（$names 没能作为媒体送进本模型：该模型未开启音频 / 视频输入，'
+      '或端点不支持这种文件引用。要继续处理，可以用 read 带上 offset / length '
+      '按字节取，或换一个声明了 if_audio / if_video 的模型。）';
+}
+
 /// 工具读到的图像 → 追加给模型的消息（能送进去的送图像，送不进去的**如实说明**）。
 ///
 /// 为什么单独抽成纯函数：这条链路的「诚实」最要紧——工具那句「图像随这一批交给
@@ -232,6 +256,8 @@ class LlmSession {
     this.llmRequestRewriter,
     this.toolResultProbe,
     this.imagesFor,
+    this.mediaFor,
+    this.chain,
     this.toolWatchdogInterval = defaultToolWatchdogInterval,
     this.llmRequestRegistrar,
     this.requestSilenceTimeout = defaultRequestSilenceTimeout,
@@ -313,6 +339,17 @@ class LlmSession {
   /// 工具读到的图像 → 端点内容块（见 [ToolImageResolver]）；null = 不送图像，
   /// 只给模型一句「没能作为图像送进本模型」。
   final ToolImageResolver? imagesFor;
+
+  /// 工具读到的音频 / 视频 → 端点 `file_id`（见 [ToolMediaResolver]）；null =
+  /// 不送媒体，只给模型一句「没能作为媒体送进本模型」。
+  final ToolMediaResolver? mediaFor;
+
+  /// **Responses 增量上下文链**（见 [ResponseChain]）；null = 不做增量。
+  ///
+  /// 由引擎按 `(agent, session)` 持有并跨轮传入——会话本身每轮新建，链状态
+  /// 必须活在外面。任何本地改写历史（压缩 / handover / 修复 / 换模型）都会让
+  /// 前缀校验失败，会话自动退回全量并清空链。
+  final ResponseChain? chain;
 
   /// 工具调用看门狗的检查间隔（测试可注入更短的值）。
   final Duration toolWatchdogInterval;
@@ -416,6 +453,8 @@ class LlmSession {
     // 端点超限的重试**整轮只给一次**（Q1-③）：压缩每次都"成功"但端点每次都说超限
     // 时，按轮重置会变成死循环；"仅一次，再失败如实报错"必须能保证收敛。
     bool overflowRetried = false;
+    // `previous_response_id` 失效（过期 / 端点不支持）只退回全量重试一次。
+    bool chainRetried = false;
     final List<LlmToolSpec> toolSpecs = tools
         .map(
           (ToolSpec t) => LlmToolSpec(
@@ -458,12 +497,18 @@ class LlmSession {
         if (replaced != null) {
           base = replaced;
           inFlight.clear();
+          // 历史被整体替换：服务端那份对不上了，链作废。
+          chain?.clear();
         }
       }
       final List<LlmMessage>? compacted = await _compactBeforeTurn(
         force: false,
       );
-      if (compacted != null) base = compacted;
+      if (compacted != null) {
+        base = compacted;
+        // 压缩换了前缀：链必须重开（否则服务端还记着压缩前的原文）。
+        chain?.clear();
+      }
       // 插入点（AC-3）：上一跳的工具结果已全部落地，发起下一跳之前把消息机
       // 攒着的入站消息补进上下文。只追加在末尾——前面那串字节原样不动，端点
       // 前缀缓存因此仍命中（这也是 `system_message` 不改钉住提示词的原因）。
@@ -472,15 +517,29 @@ class LlmSession {
         final List<LlmMessage> incoming = await pull();
         if (incoming.isNotEmpty) inFlight.addAll(incoming);
       }
+      final List<LlmMessage> currentMessages = current();
+      final ResponseChain? responseChain = chain;
+      // 只有"链仍可信、且确实有新增消息"才走增量；否则全量。
+      bool chaining =
+          responseChain != null &&
+          responseChain.active &&
+          currentMessages.length > responseChain.coveredCount &&
+          responseChain.matches(currentMessages);
       LlmRequest request = LlmRequest(
         model: model,
-        messages: List<LlmMessage>.unmodifiable(current()),
+        // 始终保留全量（chat 回退 / 插件改写 / 压缩估算都用它）；
+        // Responses codec 只按 inputStart 取增量。
+        messages: List<LlmMessage>.unmodifiable(currentMessages),
         tools: toolSpecs,
         maxOutputTokens: maxOutputTokens,
         reasoningEffort: reasoningEffort,
         temperature: temperature,
         includeReasoning: thinkingTurn,
+        previousResponseId: chaining ? responseChain.responseId : '',
+        inputStart: chaining ? responseChain.coveredCount : 0,
       );
+      // 只有内置路径（没被插件接管 / 没被改写）才能安全地推进链。
+      bool chainEligible = true;
       // 中转站点位「LLM 处理」：插件可以**整体接管**这一跳（无订阅者 / 未回填 ⇒
       // 走系统 LLM）。请求已经是最终形态（含本轮工具轨迹），插件回什么就消费什么。
       Stream<LlmStreamEvent>? pluginStream;
@@ -500,6 +559,11 @@ class LlmSession {
           pluginStream = null;
         }
       }
+      if (pluginStream != null) {
+        // 插件整体接管了这一跳：它发什么我们不知道，链不能由我们推进。
+        chaining = false;
+        chainEligible = false;
+      }
       if (pluginStream == null) {
         // 中转站点位「投入 LLM 前」：**只在未被接管时**才谈得上"投入前"。
         final LlmRequestRewriter? rewriter = llmRequestRewriter;
@@ -511,7 +575,12 @@ class LlmSession {
               sessionId: sessionId,
               turn: turn,
             );
-            if (rewritten != null) request = rewritten;
+            if (rewritten != null) {
+              // 改写后的请求不再与本地历史逐字同源：本跳发全量、链作废。
+              request = rewritten.withResponseChain('');
+              chaining = false;
+              chainEligible = false;
+            }
           } catch (error) {
             log?.call('投入 LLM 前改写点异常（已放行原请求）：$error');
           }
@@ -537,9 +606,14 @@ class LlmSession {
             yield const AgentDone();
             return;
           }
-          if (relayed.$1 != null) request = relayed.$1!;
+          if (relayed.$1 != null) {
+            request = relayed.$1!.withResponseChain('');
+            chaining = false;
+            chainEligible = false;
+          }
         }
       }
+      if (!chaining) request = request.withResponseChain('');
       // 会话标识必须在**所有改写点之后**再挂：中转站 / 插件回包会重建
       // [LlmRequest]，而它不参与线协议往返（见 [LlmRequest.sessionId]）。
       // 值用 sessionId（每个会话稳定）——OpenCode Go 据此做路由与前缀缓存；
@@ -553,6 +627,8 @@ class LlmSession {
       final StringBuffer text = StringBuffer();
       LlmUsage? turnUsage;
       String finishReason = '';
+      // 本跳成功收尾时端点给的响应 id（用来推进 previous_response_id 链）。
+      String hopResponseId = '';
       bool failed = false;
       bool cancelled = false;
       bool overflow = false;
@@ -564,7 +640,10 @@ class LlmSession {
       // 花了两轮，就是因为"请求发出去了、然后什么都没有"在日志里完全不可见。
       log?.call(
         '请求已发出：turn=$turn model=$model 上下文消息=${request.messages.length}'
-        ' 工具=${toolSpecs.length}${pluginStream != null ? '（插件接管）' : ''}',
+        ' 工具=${toolSpecs.length}'
+        '${chaining ? ' 增量=${request.chainInput.length}'
+                  '（previous_response_id=${request.previousResponseId}）' : ''}'
+        '${pluginStream != null ? '（插件接管）' : ''}',
       );
       final Stream<LlmStreamEvent> events = _watchRequest(
         pluginStream ?? invoker.invoke(request, isCancelled: isCancelled),
@@ -602,6 +681,7 @@ class LlmSession {
           turnUsage = event.usage;
         } else if (event is LlmFinishEvent) {
           finishReason = event.reason;
+          if (event.responseId.isNotEmpty) hopResponseId = event.responseId;
         } else if (event is LlmFailureEvent) {
           if (event.cancelled) {
             cancelled = true;
@@ -651,6 +731,24 @@ class LlmSession {
       }
 
       if (failed) {
+        // `previous_response_id` 已失效（过期 / 端点不认识该参数）：退回全量
+        // 重发一次。**不能原样重试**——同一条失效的 id 只会再失败一次。
+        if (chaining &&
+            looksLikePreviousResponseNotFound(failure) &&
+            !chainRetried) {
+          chainRetried = true;
+          final ResponseChain? rc = chain;
+          if (looksLikeUnsupportedResponseChain(failure)) {
+            rc?.disable();
+            log?.call('端点不认识 previous_response_id，已停用增量上下文：$failure');
+          } else {
+            rc?.clear();
+            log?.call('previous_response_id 已失效，退回全量上下文重试本轮：$failure');
+          }
+          continue;
+        }
+        // 其它失败：链的可信度没了（端点可能已清掉服务端上下文），下次从全量起。
+        chain?.clear();
         // 端点报上下文超限（Q1-③）：本地估算可能偏小（token_scale 还在学习），
         // 强制压缩一次再重试**同一轮**；没有可压的历史就如实报错。
         if (overflow && !overflowRetried) {
@@ -675,6 +773,8 @@ class LlmSession {
         return;
       }
       if (cancelled) {
+        // 这一跳没有可信的收尾（可能已被端点记过一半），链作废。
+        chain?.clear();
         yield const AgentDone(cancelled: true);
         return;
       }
@@ -809,6 +909,28 @@ class LlmSession {
         );
       }
       if (calls.isEmpty) {
+        // 最终正文也是一条"服务端已经生成的 assistant 消息"：把它算进链的
+        // 覆盖范围，下一轮用户提问才能只发新增消息。
+        if (chainEligible && hopResponseId.isNotEmpty) {
+          final LlmMessage finalAssistant = LlmMessage(
+            role: LlmRole.assistant,
+            content: text.toString(),
+            reasoningContent: turnReasoning.toString(),
+            reasoningItems: turnReasoningItems,
+            thinkingTurn: thinkingTurn,
+          );
+          final List<LlmMessage> covered = <LlmMessage>[
+            ...current(),
+            finalAssistant,
+          ];
+          chain?.checkpoint(
+            covered,
+            covered.length,
+            responseId: hopResponseId,
+          );
+        } else {
+          chain?.clear();
+        }
         yield AgentDone(finishReason: finishReason);
         return;
       }
@@ -828,12 +950,24 @@ class LlmSession {
           thinkingTurn: thinkingTurn,
         ),
       );
+      // 工具调用轮的 assistant 消息也已进服务端上下文；此时记账，下一跳的
+      // 增量正好从"工具结果"开始（结果还没进 inFlight 以外的位置）。
+      if (chainEligible && hopResponseId.isNotEmpty) {
+        final List<LlmMessage> covered = current();
+        chain?.checkpoint(covered, covered.length, responseId: hopResponseId);
+      } else {
+        chain?.clear();
+      }
       // 这一批工具读到的图像（**批结束后**统一追加：同一批并行的 tool 消息
       // 必须紧跟那条 assistant，中间插一条 user 会被端点 400）。
       // Responses 且模型开了视觉时改为**内联到各自的 tool 结果项**（见
       // [inlineToolMedia]），这一列表就不会被用到。
       final List<ToolImagePayload> pendingImages = <ToolImagePayload>[];
+      // 媒体（音频 / 视频）：只有 Responses 的结果项能直接带 `input_file`；chat
+      // 没有稳定的媒体内容块 ⇒ 一律留到批后给一句可核对说明（不盲目发文件块）。
+      final List<ToolMediaPayload> pendingMedia = <ToolMediaPayload>[];
       final bool inlineImages = inlineToolMedia && imagesFor != null;
+      final bool inlineMedia = inlineToolMedia && mediaFor != null;
       for (final LlmToolCall call in calls) {
         // **工具批是原子的**（C1/I1）：入站消息 / 注入信号绝不跳过剩余工具。
         // 只有硬取消（用户 `stop` / 删除 agent / 关服）才允许在这里收尾。
@@ -894,10 +1028,20 @@ class LlmSession {
           images: <Map<String, dynamic>>[
             for (final ToolImagePayload image in outcome.images) image.toJson(),
           ],
+          // 媒体只落「路径 + MIME + kind」：几十 MB 的字节不进会话库，
+          // 重建历史时由引擎按模型能力现读现传。
+          media: <Map<String, dynamic>>[
+            for (final ToolMediaPayload media in outcome.media) media.toJson(),
+          ],
         );
-        // Responses：图像直接挂到这次调用的结果项（function_call_output.output）。
-        final List<LlmContentPart> toolParts = inlineImages
-            ? await _toolMediaParts(outcome.images)
+        // Responses：图像 / 媒体直接挂到这次调用的结果项
+        // （function_call_output.output）。chat 没有媒体内容块，media 列表为空。
+        final List<LlmContentPart> toolParts = (inlineImages || inlineMedia)
+            ? await _toolMediaParts(
+                images: inlineImages ? outcome.images : const <ToolImagePayload>[],
+                media: inlineMedia ? outcome.media : const <ToolMediaPayload>[],
+                undelivered: pendingMedia,
+              )
             : const <LlmContentPart>[];
         inFlight.add(
           LlmMessage.toolResult(
@@ -916,6 +1060,15 @@ class LlmSession {
             }
           }
         }
+        if (!inlineMedia) {
+          for (final ToolMediaPayload media in outcome.media) {
+            if (!pendingMedia.any(
+              (ToolMediaPayload seen) => seen.path == media.path,
+            )) {
+              pendingMedia.add(media);
+            }
+          }
+        }
       }
       if (pendingImages.isNotEmpty) {
         inFlight.addAll(
@@ -925,6 +1078,9 @@ class LlmSession {
             log: log,
           ),
         );
+      }
+      if (pendingMedia.isNotEmpty) {
+        inFlight.add(LlmMessage.user(mediaUndeliveredText(pendingMedia)));
       }
       // C1/I1：direct task 到达 ⇒ 本次响应 + 它的**整个**工具批已经跑完，
       // 结束本 loop；消息机随后按 direct 优先开新 loop（不进入下一跳）。
@@ -1258,16 +1414,18 @@ class LlmSession {
   /// 与 [toolImageMessages] 的区别：这里返回的是**内容块**，由调用方挂到对应
   /// tool 结果项上；解析失败（上传走不通 / 网络错）时退回内联 data URL，手里
   /// 既然有字节就不让模型少看一张图。
-  Future<List<LlmContentPart>> _toolMediaParts(
-    List<ToolImagePayload> images,
-  ) async {
-    if (images.isEmpty) return const <LlmContentPart>[];
-    final ToolImageResolver? resolver = imagesFor;
+  Future<List<LlmContentPart>> _toolMediaParts({
+    required List<ToolImagePayload> images,
+    required List<ToolMediaPayload> media,
+    List<ToolMediaPayload>? undelivered,
+  }) async {
+    if (images.isEmpty && media.isEmpty) return const <LlmContentPart>[];
     final List<LlmContentPart> parts = <LlmContentPart>[];
+    final ToolImageResolver? imageResolver = imagesFor;
     for (final ToolImagePayload image in images) {
-      if (resolver != null) {
+      if (imageResolver != null) {
         try {
-          final List<LlmContentPart> got = await resolver(image.path);
+          final List<LlmContentPart> got = await imageResolver(image.path);
           if (got.isNotEmpty) {
             parts.addAll(got);
             continue;
@@ -1277,6 +1435,22 @@ class LlmSession {
         }
       }
       parts.add(LlmContentPart.imageUrl(image.dataUrl));
+    }
+    final ToolMediaResolver? mediaResolver = mediaFor;
+    for (final ToolMediaPayload item in media) {
+      if (mediaResolver != null) {
+        try {
+          final String? fileId = await mediaResolver(item);
+          if (fileId != null && fileId.trim().isNotEmpty) {
+            parts.add(LlmContentPart.file(fileId.trim()));
+            continue;
+          }
+        } catch (error) {
+          log?.call('工具读到的媒体没能上传（${item.path}）：$error');
+        }
+      }
+      // 媒体没有内联回退：拿不到 file_id 就交给调用方**如实说明**。
+      undelivered?.add(item);
     }
     return parts;
   }
@@ -1314,6 +1488,118 @@ class LlmSession {
     tokenScale: tokenScale,
     onTrimmed: onTrimmed,
   );
+}
+
+/// **Responses 的 `previous_response_id` 链**（跨轮存续，由引擎持有）。
+///
+/// 不变量：`responseId` 非空时，服务端上下文 == 本地前 [coveredCount] 条消息。
+/// 每次发请求前用 [matches] 校验这段前缀是否还与上次逐字同源；压缩 / handover /
+/// 历史修复 / 换模型 / 回退 chat 都会让它失配，会话随即发全量并清空链。
+///
+/// 只存计数与指纹，**不存消息副本**：长会话（几十万 token）不该为了增量传输
+/// 再复制一份历史。
+class ResponseChain {
+  ResponseChain({required this.modelKey});
+
+  /// 模型 + 端点身份（`modelId|baseUrl`）：换一个就重开链。
+  final String modelKey;
+
+  /// 上一次成功响应的 id（空 = 当前没有可用链）。
+  String responseId = '';
+
+  /// 服务端已经看到的本地消息条数（`messages[0..coveredCount)`）。
+  int coveredCount = 0;
+
+  /// 上述前缀的指纹（[chainFingerprint]）。
+  int prefixHash = 0;
+
+  /// 端点是否支持这种增量（遇到"不支持该参数"会置 false，本轮进程内不再试）。
+  bool available = true;
+
+  bool get active => available && responseId.isNotEmpty;
+
+  /// 本地前 [coveredCount] 条是否仍与上次发出的逐字同源。
+  bool matches(List<LlmMessage> messages) {
+    if (!active || coveredCount <= 0) return false;
+    if (messages.length < coveredCount) return false;
+    return chainFingerprint(messages, coveredCount) == prefixHash;
+  }
+
+  /// 记下"服务端已经看到前 [count] 条本地消息"。
+  void checkpoint(
+    List<LlmMessage> messages,
+    int count, {
+    required String responseId,
+  }) {
+    final String id = responseId.trim();
+    if (!available || id.isEmpty || count <= 0) {
+      clear();
+      return;
+    }
+    final int covered = count > messages.length ? messages.length : count;
+    this.responseId = id;
+    coveredCount = covered;
+    prefixHash = chainFingerprint(messages, covered);
+  }
+
+  /// 清掉链（下次发全量），但保留 [available]（可能只是过期，值得再试）。
+  void clear() {
+    responseId = '';
+    coveredCount = 0;
+    prefixHash = 0;
+  }
+
+  /// 端点明确不支持该参数：本进程内不再尝试增量。
+  void disable() {
+    available = false;
+    clear();
+  }
+}
+
+/// 对前 [count] 条消息做**内容指纹**（逐字序列化后取哈希）。
+///
+/// 只用 `toWire()`（chat 形态）：它已经覆盖正文、工具调用参数、图像块与
+/// `reasoning_content`；`reasoningItems` 不进线协议、也不参与这里——
+/// 漏掉它最多让一次链失效后走全量，不会造成"服务端多记一段"的错误。
+int chainFingerprint(List<LlmMessage> messages, int count) {
+  final StringBuffer buffer = StringBuffer();
+  final int end = count > messages.length ? messages.length : count;
+  for (int i = 0; i < end; i++) {
+    buffer.write(jsonEncode(messages[i].toWire()));
+    buffer.write('\u0000');
+  }
+  final String serialized = buffer.toString();
+  return Object.hash(serialized, serialized.length);
+}
+
+/// 端点报错文案是否在说 `previous_response_id` 已失效。
+///
+/// 官方 / Azure / Kindo 的形状：
+/// - `previous_response_not_found`（400/404，`param: previous_response_id`）；
+/// - "Previous response with id 'resp_…' not found."；
+/// - 部分中转站把"不认识这个参数"也报在同一字段上。
+///
+/// 命中后的正确反应是**退回全量**重发一次（不能原样重试）。
+bool looksLikePreviousResponseNotFound(String message) {
+  final String text = message.toLowerCase();
+  return text.contains('previous_response_not_found') ||
+      text.contains('previous response') ||
+      text.contains('previous_response_id') ||
+      text.contains('response not found') ||
+      text.contains('响应不存在') ||
+      text.contains('响应未找到');
+}
+
+/// 端点是否在说"我不认识 `previous_response_id` 这个参数"（→ 永久停用增量）。
+bool looksLikeUnsupportedResponseChain(String message) {
+  final String text = message.toLowerCase();
+  if (!text.contains('previous_response_id')) return false;
+  return text.contains('unsupported') ||
+      text.contains('unknown') ||
+      text.contains('unrecognized') ||
+      text.contains('unexpected') ||
+      text.contains('not support') ||
+      text.contains('不支持');
 }
 
 /// 端点报错文案是否在说"上下文超限"（Q1-③）。

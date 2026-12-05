@@ -3,6 +3,7 @@ import 'dart:convert';
 
 import '../memory/memory_tool.dart' show kMemoryToolName, memoryToolSpec;
 import 'image_digest.dart';
+import 'media_digest.dart';
 import 'spec_tool.dart';
 import 'terminal_hook_manager.dart';
 import 'tool_policy.dart';
@@ -154,7 +155,8 @@ class StationToolRunner implements ToolRunner {
         ToolSpec(
           name: 'read',
           description: '读取工作空间内的文本文件（相对路径；可指定起始行与行数）。'
-              '二进制文件不返回内容，会如实说明字节数与非文本。',
+              '二进制文件不返回内容；图像 / 音频 / 视频会按模型能力交给模型查看，'
+              '其余如实说明字节数与非文本。',
           parameters: <String, dynamic>{
             'type': 'object',
             'properties': <String, dynamic>{
@@ -540,6 +542,30 @@ class StationToolRunner implements ToolRunner {
           ],
         );
       }
+      // 音频 / 视频：把路径交给引擎（`media`），由它按模型的 `if_audio` /
+      // `if_video` 能力在出站时现读现传（拿 file_id 后引用），**不带字节**——
+      // 几十 MB 的媒体不该进会话库。
+      final MediaDigest? media = mediaDigestOf(
+        path,
+        _headBytes(base64Text, 64),
+      );
+      if (media != null) {
+        return ToolOutcome(
+          '（${media.label}）$path：${media.label}'
+          '${size == null ? '' : '，$sizeText'}。'
+          '${media.kind == 'video' ? '视频' : '音频'}内容随这一批按模型能力提交；'
+          '模型未开启该模态 / 端点不支持时会另附一句说明。'
+          '要按字节取原文请带 offset / length（base64 分块）。',
+          media: <ToolMediaPayload>[
+            ToolMediaPayload(
+              path: path,
+              mime: media.mime,
+              kind: media.kind,
+              size: size ?? 0,
+            ),
+          ],
+        );
+      }
       return ToolOutcome(
         '（二进制文件，未按文本显示）$path：'
         '${size == null ? '' : '$sizeText，'}它不是空文件——内容是二进制'
@@ -861,7 +887,8 @@ class StationToolRunner implements ToolRunner {
         if (type != 'image' || !mime.startsWith('image/')) {
           notes.add(
             '（附件 $index：${mime.isEmpty ? type : mime}，'
-            '${(base64.length * 3 / 4).round()} 字节，当前工具结果只支持图像直传）',
+            '${(base64.length * 3 / 4).round()} 字节，工具结果目前只支持图像内联；'
+            '音频 / 视频请落到工作空间后用 read 读取）',
           );
           continue;
         }

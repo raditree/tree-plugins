@@ -60,6 +60,7 @@ class CoreModelConfig {
     this.ifVision = false,
     this.ifAudio = false,
     this.ifVideo = false,
+    this.ifResponseChain = false,
     this.reasoningEffort = '',
     List<String>? reasoningEffortOptions,
     this.maxSeqlen = 0,
@@ -138,6 +139,14 @@ class CoreModelConfig {
   /// 端点声明的模态能力（D7 自动填充、用户可改；`false` = 不假装支持）。
   bool ifAudio;
   bool ifVideo;
+
+  /// **Responses 增量上下文**（`previous_response_id`）：默认关。
+  ///
+  /// 打开后，连续未压缩的轮次只发新增 input，服务端沿用上一轮上下文；
+  /// 压缩 / handover / 历史修复 / 换模型 / 回退 chat 都会自动新开一条链并重发全量。
+  /// 只对 `protocol=responses` 生效。
+  bool ifResponseChain;
+
   String reasoningEffort;
   List<String> reasoningEffortOptions;
   int maxSeqlen;
@@ -183,6 +192,7 @@ class CoreModelConfig {
     'if_vision': ifVision,
     if (ifAudio) 'if_audio': ifAudio,
     if (ifVideo) 'if_video': ifVideo,
+    if (ifResponseChain) 'if_response_chain': ifResponseChain,
     'reasoning_effort': reasoningEffort,
     'reasoning_effort_options': reasoningEffortOptions,
     'max_seqlen': maxSeqlen,
@@ -211,6 +221,7 @@ class CoreModelConfig {
     'if_vision': ifVision,
     'if_audio': ifAudio,
     'if_video': ifVideo,
+    'if_response_chain': ifResponseChain,
     'reasoning_effort': reasoningEffort,
     'reasoning_effort_options': reasoningEffortOptions,
     'max_seqlen': maxSeqlen,
@@ -235,6 +246,7 @@ class CoreModelConfig {
       ifVision: json['if_vision'] as bool? ?? false,
       ifAudio: json['if_audio'] as bool? ?? false,
       ifVideo: json['if_video'] as bool? ?? false,
+      ifResponseChain: json['if_response_chain'] as bool? ?? false,
       reasoningEffort: json['reasoning_effort'] as String? ?? '',
       reasoningEffortOptions:
           (json['reasoning_effort_options'] as List<dynamic>?)
@@ -300,6 +312,10 @@ class CoreModelConfig {
     if (payload.containsKey('if_video')) {
       ifVideo = payload['if_video'] as bool? ?? ifVideo;
     }
+    if (payload.containsKey('if_response_chain')) {
+      ifResponseChain =
+          payload['if_response_chain'] as bool? ?? ifResponseChain;
+    }
     if (payload.containsKey('reasoning_effort')) {
       reasoningEffort = payload['reasoning_effort'] as String? ?? '';
     }
@@ -351,6 +367,7 @@ class CoreModelConfig {
       ifVision: ifVision,
       ifAudio: ifAudio,
       ifVideo: ifVideo,
+      ifResponseChain: ifResponseChain,
       reasoningEffort: reasoningEffort,
       reasoningEffortOptions: reasoningEffortOptions,
       maxSeqlen: maxSeqlen,

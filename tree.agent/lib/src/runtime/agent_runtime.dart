@@ -208,6 +208,12 @@ class AgentRuntime {
       // 运行中工具登记表：右栏「正在执行的 tool」与 `tool_runs` 的数据源。
       toolRuns: toolRuns,
     );
+    // 图像与媒体的 file_id 缓存共用一份（同一个端点 / 工作空间 / 路径 / 大小
+    // 只可能对应一个文件；分两份会让并发保存互相覆盖）。
+    final VisionFileCache visionFileCache = VisionFileCache(
+      file: TreePaths(paths.root).visionFilesFile,
+    );
+    void mediaLog(String message) => stderr.writeln('[tree.agent] $message');
     final AgentEngine resolvedEngine =
         engine ??
         LlmAgentEngine(
@@ -220,8 +226,15 @@ class AgentRuntime {
           // base64）。不接线时模型只拿到附件路径——迁移到插件后曾漏掉这一行。
           visionResolver: WorkspaceVisionFileResolver(
             ioFor: (String agentId) => workspaceIoFor(agentId, ''),
-            cache: VisionFileCache(file: TreePaths(paths.root).visionFilesFile),
-            log: (String message) => stderr.writeln('[tree.agent] $message'),
+            cache: visionFileCache,
+            log: mediaLog,
+          ),
+          // `if_audio` / `if_video` 的媒体送达链路：只走 Files API 拿 `file_id`
+          // （Responses 的 `input_file`），失败如实说明，不内联大 base64。
+          mediaResolver: WorkspaceMediaFileResolver(
+            ioFor: (String agentId) => workspaceIoFor(agentId, ''),
+            cache: visionFileCache,
+            log: mediaLog,
           ),
         );
     // 工具表快照的失效出口在引擎上（C6-b）；注入自定义引擎（测试）时没有快照。

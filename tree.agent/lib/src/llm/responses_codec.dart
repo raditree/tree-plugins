@@ -60,9 +60,15 @@ class ResponsesCodec implements LlmWireCodec {
   Map<String, dynamic> requestBody(LlmRequest request, {required bool stream}) {
     final Map<String, dynamic> body = <String, dynamic>{
       'model': request.model,
-      'input': _inputItems(request.messages),
+      // 有链时只发增量（`messages.sublist(inputStart)`）；chat 回退仍用全量。
+      'input': _inputItems(request.chainInput),
       'stream': stream,
     };
+    final String previous = request.previousResponseId.trim();
+    // `inputStart == 0` 表示全量：此时带 id 会让服务端把同一段再记一遍。
+    if (previous.isNotEmpty && request.inputStart > 0) {
+      body['previous_response_id'] = previous;
+    }
     if (request.tools.isNotEmpty) {
       body['tools'] = <Map<String, dynamic>>[
         for (final LlmToolSpec tool in request.tools)
@@ -354,7 +360,9 @@ class ResponsesCodec implements LlmWireCodec {
     final String reason = incompleteReason == 'max_output_tokens'
         ? 'length'
         : (_sawFunctionCall ? 'tool_calls' : 'stop');
-    events.add(LlmFinishEvent(reason));
+    // 响应 id 用于下一跳的 `previous_response_id`（只有成功收尾才带）。
+    final String responseId = (response['id'] ?? '').toString().trim();
+    events.add(LlmFinishEvent(reason, responseId: responseId));
   }
 
   /// 有些网关只在 completed 里给完整 output：这里补发缺失的正文 / 工具调用。

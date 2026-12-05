@@ -242,6 +242,10 @@ class _PendingMessage {
   /// 后面轮次回放历史时模型仍能看见（用户 2026-11-21：「先把 base64 写进会话库」）。
   List<Map<String, dynamic>>? toolResultImages;
 
+  /// 这条工具结果里顺带读到的音频 / 视频（`{path, mime, kind, size}`，**不含字节**）：
+  /// 跟卡片一起落库，重建历史时由引擎按模型能力现读现传。
+  List<Map<String, dynamic>>? toolResultMedia;
+
   /// Responses 推理项（原样 JSON，通常含 `encrypted_content`）：挂在**本轮第一条
   /// 落库消息**上，重建历史时随 assistant 插回请求。
   List<Map<String, dynamic>>? reasoningItems;
@@ -1838,6 +1842,7 @@ class ConversationService {
             toolArgumentsRaw: message.toolArgumentsRaw,
             toolResultForModel: message.toolResultForModel,
             toolResultImages: message.toolResultImages,
+            toolResultMedia: message.toolResultMedia,
             reasoningItems: message.reasoningItems,
             subagentId: subagent?.id ?? '',
             subagentName: subagent?.name ?? '',
@@ -2050,6 +2055,7 @@ class ConversationService {
           message.toolResult = event.result;
           message.toolResultForModel = event.modelContent;
           if (event.images.isNotEmpty) message.toolResultImages = event.images;
+          if (event.media.isNotEmpty) message.toolResultMedia = event.media;
           // 插件生态：**工具调用结束**事件（与开始事件同 `call_id` / `round`，插件
           // 据此统计每次耗时；工具名以结束事件为准，兜底用卡片里的名字）。
           _publishToolCall(
@@ -2709,6 +2715,7 @@ class ConversationService {
     toolArgumentsRaw: message.toolArgumentsRaw,
     toolResultForModel: message.toolResultForModel,
     toolResultImages: message.toolResultImages,
+    toolResultMedia: message.toolResultMedia,
     reasoningItems: message.reasoningItems,
     timestamp: message.timestamp,
     attachments: message.attachments,

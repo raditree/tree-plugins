@@ -14,6 +14,8 @@ void main() {
     Future<List<LlmMessage>?> Function({required bool force})? compact,
     Future<List<LlmMessage>?> Function()? replace,
     ToolImageResolver? imagesFor,
+    ToolMediaResolver? mediaFor,
+    ResponseChain? chain,
     bool inlineToolMedia = false,
   }) => LlmSession(
     transport: transport,
@@ -26,6 +28,8 @@ void main() {
     compactContext: compact,
     replaceContext: replace,
     imagesFor: imagesFor,
+    mediaFor: mediaFor,
+    chain: chain,
     inlineToolMedia: inlineToolMedia,
   );
 
@@ -428,6 +432,263 @@ void main() {
       expect(note.content, contains('.input/a.png'));
       expect(note.content, contains('offset / length'), reason: '要给出能取到内容的路');
       expect(note.contentParts, isEmpty);
+    });
+  });
+
+  group('工具读到的音频 / 视频', () {
+    const ToolMediaPayload clip = ToolMediaPayload(
+      path: '.input/a.mp4',
+      mime: 'video/mp4',
+      kind: 'video',
+      size: 1024,
+    );
+
+    test('Responses：上传成功 ⇒ 工具结果项带 file 引用，不再追加 user 消息', () async {
+      final FakeTransport transport = FakeTransport(<List<LlmStreamEvent>>[
+        toolCallScript(name: 'read', arguments: '{"path":".input/a.mp4"}'),
+        textScript('看完了'),
+      ]);
+      final FakeToolRunner tools = FakeToolRunner(
+        specs: const <ToolSpec>[
+          ToolSpec(name: 'read', description: '读文件'),
+        ],
+        result: '（MP4 视频）.input/a.mp4',
+        media: const <ToolMediaPayload>[clip],
+      );
+      final List<String> uploaded = <String>[];
+      await collect(
+        session(
+          transport,
+          tools: tools,
+          inlineToolMedia: true,
+          mediaFor: (ToolMediaPayload media) async {
+            uploaded.add(media.path);
+            return 'file-video-1';
+          },
+        ).run(
+          messages: <LlmMessage>[const LlmMessage.user('看一下视频')],
+          agentId: 'agt',
+          sessionId: 'ses',
+          isCancelled: () => false,
+        ),
+      );
+      expect(uploaded, <String>['.input/a.mp4']);
+      final List<LlmMessage> second = transport.requests[1].messages;
+      final LlmMessage tool = second.lastWhere(
+        (LlmMessage m) => m.isToolResult,
+      );
+      expect(tool.contentParts.single.fileId, 'file-video-1');
+      expect(
+        second.where((LlmMessage m) => m.role == LlmRole.user).length,
+        1,
+        reason: '媒体挂在结果项上，不该再追加 user 消息',
+      );
+    });
+
+    test('chat：没有媒体内容块 ⇒ 批后如实说明，不盲目发文件块', () async {
+      final FakeTransport transport = FakeTransport(<List<LlmStreamEvent>>[
+        toolCallScript(name: 'read', arguments: '{"path":".input/a.mp4"}'),
+        textScript('好'),
+      ]);
+      final FakeToolRunner tools = FakeToolRunner(
+        specs: const <ToolSpec>[
+          ToolSpec(name: 'read', description: '读文件'),
+        ],
+        result: '（MP4 视频）.input/a.mp4',
+        media: const <ToolMediaPayload>[clip],
+      );
+      await collect(
+        session(
+          transport,
+          tools: tools,
+          // chat 下即便接线了也不该上传 / 发文件块
+          mediaFor: (ToolMediaPayload media) async => 'file-should-not-be-used',
+        ).run(
+          messages: <LlmMessage>[const LlmMessage.user('看一下视频')],
+          agentId: 'agt',
+          sessionId: 'ses',
+          isCancelled: () => false,
+        ),
+      );
+      final List<LlmMessage> second = transport.requests[1].messages;
+      final LlmMessage note = second.last;
+      expect(note.role, LlmRole.user);
+      expect(note.content, contains('没能作为媒体送进本模型'));
+      expect(note.content, contains('.input/a.mp4'));
+      expect(note.contentParts, isEmpty);
+    });
+
+    test('Responses：上传失败 ⇒ 批后如实说明', () async {
+      final FakeTransport transport = FakeTransport(<List<LlmStreamEvent>>[
+        toolCallScript(name: 'read', arguments: '{"path":".input/a.mp4"}'),
+        textScript('好'),
+      ]);
+      final FakeToolRunner tools = FakeToolRunner(
+        specs: const <ToolSpec>[
+          ToolSpec(name: 'read', description: '读文件'),
+        ],
+        result: '（MP4 视频）.input/a.mp4',
+        media: const <ToolMediaPayload>[clip],
+      );
+      await collect(
+        session(
+          transport,
+          tools: tools,
+          inlineToolMedia: true,
+          mediaFor: (ToolMediaPayload media) async => null,
+        ).run(
+          messages: <LlmMessage>[const LlmMessage.user('看一下视频')],
+          agentId: 'agt',
+          sessionId: 'ses',
+          isCancelled: () => false,
+        ),
+      );
+      final List<LlmMessage> second = transport.requests[1].messages;
+      final LlmMessage tool = second.lastWhere(
+        (LlmMessage m) => m.isToolResult,
+      );
+      expect(tool.contentParts, isEmpty, reason: '没有 file_id 就不该造内容块');
+      expect(second.last.content, contains('没能作为媒体送进本模型'));
+    });
+  });
+
+  group('Responses 增量上下文（previous_response_id）', () {
+    const LlmMessage sys = LlmMessage.system('sys');
+    const LlmMessage u1 = LlmMessage.user('u1');
+    const LlmMessage u2 = LlmMessage.user('u2');
+    const LlmMessage assistant1 = LlmMessage(
+      role: LlmRole.assistant,
+      content: '好',
+    );
+
+    Future<void> firstTurn(FakeTransport transport, ResponseChain chain) =>
+        collect(
+          session(transport, chain: chain).run(
+            messages: const <LlmMessage>[sys, u1],
+            agentId: 'agt',
+            sessionId: 'ses',
+            isCancelled: () => false,
+          ),
+        );
+
+    FakeTransport okTransport(String id, String text) =>
+        FakeTransport(<List<LlmStreamEvent>>[
+          <LlmStreamEvent>[
+            LlmTextDelta(text),
+            LlmFinishEvent('stop', responseId: id),
+          ],
+        ]);
+
+    test('前缀未变：第二轮只发新增消息并带 previous_response_id', () async {
+      final ResponseChain chain = ResponseChain(modelKey: 'demo|x');
+      await firstTurn(okTransport('resp_1', '好'), chain);
+      expect(chain.responseId, 'resp_1');
+      expect(
+        chain.coveredCount,
+        3,
+        reason: 'system + user1 + 模型最终正文都已在服务端上下文里',
+      );
+
+      final FakeTransport second = okTransport('resp_2', '嗯');
+      await collect(
+        session(second, chain: chain).run(
+          messages: const <LlmMessage>[sys, u1, assistant1, u2],
+          agentId: 'agt',
+          sessionId: 'ses',
+          isCancelled: () => false,
+        ),
+      );
+      final LlmRequest request = second.requests.single;
+      expect(request.previousResponseId, 'resp_1');
+      expect(request.inputStart, 3);
+      expect(request.chainInput.single.content, 'u2');
+      expect(request.messages, hasLength(4), reason: '全量仍留在请求里，供 chat 回退');
+    });
+
+    test('前缀被改写（压缩 / 修复）：退回全量且不带 id', () async {
+      final ResponseChain chain = ResponseChain(modelKey: 'demo|x');
+      await firstTurn(okTransport('resp_1', '好'), chain);
+
+      final FakeTransport second = okTransport('resp_2', '嗯');
+      await collect(
+        session(second, chain: chain).run(
+          messages: const <LlmMessage>[
+            LlmMessage.system('sys changed'),
+            u1,
+            assistant1,
+            u2,
+          ],
+          agentId: 'agt',
+          sessionId: 'ses',
+          isCancelled: () => false,
+        ),
+      );
+      final LlmRequest request = second.requests.single;
+      expect(request.previousResponseId, isEmpty);
+      expect(request.inputStart, 0);
+      expect(request.chainInput, hasLength(4));
+    });
+
+    test('previous_response_not_found：自动退回全量重试一次', () async {
+      final ResponseChain chain = ResponseChain(modelKey: 'demo|x');
+      await firstTurn(okTransport('resp_1', '好'), chain);
+
+      final FakeTransport second = FakeTransport(<List<LlmStreamEvent>>[
+        <LlmStreamEvent>[
+          const LlmFailureEvent(
+            '模型端点返回 HTTP 404：{"error":{"code":"previous_response_not_found",'
+            '"param":"previous_response_id"}}',
+            statusCode: 404,
+          ),
+        ],
+        <LlmStreamEvent>[
+          const LlmTextDelta('补'),
+          const LlmFinishEvent('stop', responseId: 'resp_2'),
+        ],
+      ]);
+      await collect(
+        session(second, chain: chain).run(
+          messages: const <LlmMessage>[sys, u1, assistant1, u2],
+          agentId: 'agt',
+          sessionId: 'ses',
+          isCancelled: () => false,
+        ),
+      );
+      expect(second.requests, hasLength(2), reason: '先增量失败，再全量重试');
+      expect(second.requests[0].previousResponseId, 'resp_1');
+      expect(second.requests[1].previousResponseId, isEmpty);
+      expect(second.requests[1].inputStart, 0);
+      expect(second.requests[1].chainInput, hasLength(4));
+      expect(chain.responseId, 'resp_2', reason: '全量重试成功后重新起链');
+    });
+
+    test('端点不认识 previous_response_id：停用增量，不再每轮白试', () async {
+      final ResponseChain chain = ResponseChain(modelKey: 'demo|x');
+      await firstTurn(okTransport('resp_1', '好'), chain);
+
+      final FakeTransport second = FakeTransport(<List<LlmStreamEvent>>[
+        <LlmStreamEvent>[
+          const LlmFailureEvent(
+            '模型端点返回 HTTP 400：{"error":{"code":"unsupported_parameter",'
+            '"param":"previous_response_id"}}',
+            statusCode: 400,
+          ),
+        ],
+        <LlmStreamEvent>[
+          const LlmTextDelta('补'),
+          const LlmFinishEvent('stop', responseId: 'resp_2'),
+        ],
+      ]);
+      await collect(
+        session(second, chain: chain).run(
+          messages: const <LlmMessage>[sys, u1, assistant1, u2],
+          agentId: 'agt',
+          sessionId: 'ses',
+          isCancelled: () => false,
+        ),
+      );
+      expect(second.requests, hasLength(2));
+      expect(chain.available, isFalse);
     });
   });
 

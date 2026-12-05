@@ -177,4 +177,82 @@ void main() {
     expect(requests, 1, reason: '同一张图不应重复上传');
     await vision.close();
   });
+
+  group('音频 / 视频上传（只走 Files API，不内联）', () {
+    CoreModelConfig mediaConfig() => CoreModelConfig(
+      modelId: 'm1',
+      baseUrl: baseUrl,
+      apiKey: 'sk-test',
+      ifAudio: true,
+      ifVideo: true,
+    );
+
+    Future<WorkspaceMediaFileResolver> mediaResolver() async =>
+        WorkspaceMediaFileResolver(
+          ioFor: (String agentId) async =>
+              _FakeWorkspaceIo(root: '/ws/demo', bytes: imageBytes),
+          cache: VisionFileCache(),
+          log: logs.add,
+        );
+
+    Future<String?> upload(
+      WorkspaceMediaFileResolver resolver, {
+      String path = '.input/a.mp4',
+      String mime = 'video/mp4',
+    }) => resolver.resolveFileId(
+      config: mediaConfig(),
+      agentId: 'agt',
+      path: path,
+      mime: mime,
+    );
+
+    test('Files API 可用 ⇒ 返回 file_id', () async {
+      server.listen((HttpRequest request) async {
+        await request.drain<void>();
+        request.response.headers.contentType = ContentType.json;
+        request.response.write('{"id":"file-media"}');
+        await request.response.close();
+      });
+
+      final WorkspaceMediaFileResolver resolver = await mediaResolver();
+      expect(await upload(resolver), 'file-media');
+      await resolver.close();
+    });
+
+    test('端点 404 ⇒ 返回 null（媒体没有内联回退）', () async {
+      server.listen((HttpRequest request) async {
+        await request.drain<void>();
+        request.response.statusCode = HttpStatus.notFound;
+        await request.response.close();
+      });
+
+      final WorkspaceMediaFileResolver resolver = await mediaResolver();
+      expect(await upload(resolver), isNull);
+      expect(
+        logs.any(
+          (String line) => line.contains('[media]') && line.contains('上传失败'),
+        ),
+        isTrue,
+        reason: '失败要留可读日志，但不能把媒体字节内联进请求体',
+      );
+      await resolver.close();
+    });
+
+    test('命中缓存 ⇒ 同一文件不重复上传', () async {
+      int requests = 0;
+      server.listen((HttpRequest request) async {
+        requests++;
+        await request.drain<void>();
+        request.response.headers.contentType = ContentType.json;
+        request.response.write('{"id":"file-media"}');
+        await request.response.close();
+      });
+
+      final WorkspaceMediaFileResolver resolver = await mediaResolver();
+      expect(await upload(resolver), 'file-media');
+      expect(await upload(resolver), 'file-media');
+      expect(requests, 1, reason: '同一个文件不该重复上传');
+      await resolver.close();
+    });
+  });
 }
