@@ -631,6 +631,14 @@ void main() {
     await pressWithCtrl(tester, LogicalKeyboardKey.keyV);
 
     expect(ws.inputTexts(id).join(''), 'ls\recho hi\rpwd');
+
+    // 用户 2026-12-04：粘贴反馈不再弹窗口底部的 SnackBar（那条横条会盖住
+    // 终端最后一行 = 光标行），改成屏幕区右上角的就地胶囊，且一小会儿就淡出。
+    expect(find.text('已粘贴'), findsOneWidget);
+    // 计时器到点是「下一帧」才重建，淡出还要 120ms：分两拍推进。
+    await tester.pump(const Duration(milliseconds: 1600));
+    await tester.pump(const Duration(milliseconds: 300));
+    expect(find.text('已粘贴'), findsNothing, reason: '确认类提示该自己淡出');
   });
 
   testWidgets('Shift+Insert 也是粘贴', (WidgetTester tester) async {
@@ -750,7 +758,7 @@ void main() {
     expect(find.textContaining('不受信任的装入点'), findsWidgets);
     expect(find.textContaining('known-issues.md #16'), findsWidgets);
 
-    // 等第一条 SnackBar 自己消失（3s），再喂一次同样的输出：不该再弹（每会话一次）
+    // 等第一条就地提示自己消失（告警档 3.2s），再喂一次同样的输出：不该再弹（每会话一次）
     await tester.pump(const Duration(seconds: 4));
     await tester.pumpAndSettle();
     expect(find.textContaining('known-issues.md #16'), findsNothing,

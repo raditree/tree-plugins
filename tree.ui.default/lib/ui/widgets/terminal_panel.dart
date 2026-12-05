@@ -100,6 +100,16 @@ class TerminalPanelState extends State<TerminalPanel> {
   /// [TerminalNoticeWatcher] 与 docs/known-issues.md #16）。跨帧、每会话只提示一次。
   final TerminalNoticeWatcher _notice = TerminalNoticeWatcher();
 
+  // ── 就地提示（复制 / 粘贴 / #TSend / 输出防呆）──────────────────────────
+  //
+  // 用户 2026-12-04：「粘贴成功底部会弹的那个叫什么」→ 那是 SnackBar：
+  // 窗口底部的全宽横条，正好压在终端最后一行（光标与刚输出的内容都在那儿）。
+  // 这里换成屏幕区**右上角**的一枚胶囊：只看不挡（`IgnorePointer`）、
+  // 确认类 1.4s 淡出、失败/告警类 3.2s 且用错误色。
+  String? _note;
+  bool _noteIsError = false;
+  Timer? _noteTimer;
+
   /// **输入法通道**（中文 / 日文靠它；真机现象：终端里打不出中文，见
   /// [TerminalTextInputClient]）。它只在终端有焦点时打开连接。
   late final TerminalTextInputClient _ime = TerminalTextInputClient(
@@ -164,6 +174,7 @@ class TerminalPanelState extends State<TerminalPanel> {
     _frames?.cancel();
     _transport.dispose();
     _focus.dispose();
+    _noteTimer?.cancel();
     super.dispose();
   }
 
@@ -192,7 +203,7 @@ class TerminalPanelState extends State<TerminalPanel> {
         _followHistory();
         // 顺手看一眼有没有"不受信任的装入点"这类用户看不懂的失败（命中就弹一次指引）
         final String? notice = _notice.accept(chunk);
-        if (notice != null) _notify(notice);
+        if (notice != null) _notify(notice, isError: true);
         setState(() {}); // 一帧一次重绘：同一帧里的多次 setState 会被合并
         break;
       case TerminalOutboundType.exit:
@@ -327,7 +338,7 @@ class TerminalPanelState extends State<TerminalPanel> {
   Future<void> _copySelection() async {
     final String text = _selectedText();
     if (text.isEmpty) {
-      _notify('没有选中内容：按住左键拖一下要复制的文字');
+      _notify('没有选中内容：按住左键拖一下要复制的文字', isError: true);
       return;
     }
     await Clipboard.setData(ClipboardData(text: text));
@@ -346,7 +357,7 @@ class TerminalPanelState extends State<TerminalPanel> {
     final ClipboardData? data = await Clipboard.getData(Clipboard.kTextPlain);
     final String? raw = data?.text;
     if (raw == null || raw.isEmpty) {
-      _notify('剪贴板里没有文字');
+      _notify('剪贴板里没有文字', isError: true);
       return;
     }
     final String text = raw.replaceAll('\r\n', '\n').replaceAll('\n', '\r');
@@ -644,23 +655,24 @@ class TerminalPanelState extends State<TerminalPanel> {
 
   /// `#TSend` 落到会话上：与 composer 的发送口同一个（上传附件、上屏、WS 帧）。
   ///
-  /// 反馈只走 SnackBar：那一行**没进过 shell**，屏幕上的提示位置不属于它；
-  /// 真要写进终端屏幕就得跟 shell 抢光标，得不偿失。
+  /// 反馈只走**屏右上角的就地胶囊**（`_notify`）：那一行**没进过 shell**，
+  /// 屏幕里的文本位置不属于它；真要写进终端屏幕就得跟 shell 抢光标，得不偿失。
+  /// 也不弹窗口底部的 SnackBar——那正好盖住终端最后一行。
   Future<void> _dispatchSend(TerminalSendCommand command) async {
     final Future<bool> Function(String text, List<String> filePaths)? send =
         widget.onSend;
     if (send == null) {
-      _notify('这条终端没有接到会话发送口，#TSend 不可用');
+      _notify('这条终端没有接到会话发送口，#TSend 不可用', isError: true);
       return;
     }
     if (command.isEmpty) {
-      _notify('#TSend 后面要跟一段话（可加引号）或 @文件路径');
+      _notify('#TSend 后面要跟一段话（可加引号）或 @文件路径', isError: true);
       return;
     }
     final bool ok = await send(command.text, command.filePaths);
     if (!mounted) return;
     if (!ok) {
-      _notify('终端发送失败：消息没有发出去（附件路径或核心状态有问题）');
+      _notify('终端发送失败：消息没有发出去（附件路径或核心状态有问题）', isError: true);
       return;
     }
     final String what = command.text.trim().isEmpty
@@ -671,9 +683,20 @@ class TerminalPanelState extends State<TerminalPanel> {
     _notify('已从终端发给会话：$what');
   }
 
-  void _notify(String message) {
-    ScaffoldMessenger.maybeOf(context)?.showSnackBar(
-      SnackBar(content: Text(message), duration: const Duration(seconds: 3)),
+  void _notify(String message, {bool isError = false}) {
+    _noteTimer?.cancel();
+    if (!mounted) return;
+    // 同一条重复出现也重置计时（用户又按了一次，提示该重新亮一下）
+    setState(() {
+      _note = message;
+      _noteIsError = isError;
+    });
+    _noteTimer = Timer(
+      isError ? const Duration(milliseconds: 3200) : const Duration(milliseconds: 1400),
+      () {
+        if (!mounted) return;
+        setState(() => _note = null);
+      },
     );
   }
 
@@ -949,29 +972,67 @@ class TerminalPanelState extends State<TerminalPanel> {
   );
 
   Widget _buildScreen(ColorScheme cs, BoxConstraints constraints) {
-    return ClipRect(
-      child: CustomPaint(
-        size: Size(constraints.maxWidth, constraints.maxHeight),
-        painter: _TerminalPainter(
-          rows: _visibleRows(),
-          // 回滚时不画光标：它属于"当前屏"，画在历史行上会误导
-          cursorColumn: _screen.cursorColumn,
-          cursorRow: _screen.cursorRow,
-          showCursor: _screen.cursorVisible && _scrollOffset == 0,
-          cellWidth: _cellWidth,
-          cellHeight: _cellHeight,
-          baseStyle: _baseStyle,
-          defaultForeground: cs.onSurface,
-          defaultBackground: cs.surface,
-          cursorColor: cs.primary,
-          // 选区：绝对行号锚定，画笔按"可见区第一行的绝对行号"换成可见行
-          selection: _selection,
-          firstVisibleAbsolute: _firstVisibleAbsolute,
-          selectionColor:
-              (Theme.of(context).textSelectionTheme.selectionColor ?? cs.primary)
-                  .withValues(alpha: 0.35),
+    return Stack(
+      children: <Widget>[
+        ClipRect(
+          child: CustomPaint(
+            size: Size(constraints.maxWidth, constraints.maxHeight),
+            painter: _TerminalPainter(
+              rows: _visibleRows(),
+              // 回滚时不画光标：它属于"当前屏"，画在历史行上会误导
+              cursorColumn: _screen.cursorColumn,
+              cursorRow: _screen.cursorRow,
+              showCursor: _screen.cursorVisible && _scrollOffset == 0,
+              cellWidth: _cellWidth,
+              cellHeight: _cellHeight,
+              baseStyle: _baseStyle,
+              defaultForeground: cs.onSurface,
+              defaultBackground: cs.surface,
+              cursorColor: cs.primary,
+              // 选区：绝对行号锚定，画笔按"可见区第一行的绝对行号"换成可见行
+              selection: _selection,
+              firstVisibleAbsolute: _firstVisibleAbsolute,
+              selectionColor:
+                  (Theme.of(context).textSelectionTheme.selectionColor ??
+                          cs.primary)
+                      .withValues(alpha: 0.35),
+            ),
+          ),
         ),
-      ),
+        // 就地提示贴在右上角：不盖光标行，也不吃鼠标/键盘事件
+        Positioned(
+          right: 10,
+          top: 8,
+          child: IgnorePointer(child: _buildNote(cs)),
+        ),
+      ],
+    );
+  }
+
+  /// 屏右上角那枚会自己淡出的胶囊（见 `_notify` 的注释）。
+  Widget _buildNote(ColorScheme cs) {
+    final String? note = _note;
+    return AnimatedSwitcher(
+      duration: const Duration(milliseconds: 120),
+      child: note == null
+          ? const SizedBox.shrink()
+          : Container(
+              key: ValueKey<String>('${_noteIsError ? 'e' : 'i'}|$note'),
+              padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
+              decoration: BoxDecoration(
+                color: cs.surfaceContainerHighest.withValues(alpha: 0.94),
+                borderRadius: BorderRadius.circular(AppRadius.pill),
+                border: Border.all(color: cs.outlineVariant),
+              ),
+              child: Text(
+                note,
+                style: TextStyle(
+                  fontSize: 11,
+                  height: 1.3,
+                  color: _noteIsError ? cs.error : cs.onSurfaceVariant,
+                ),
+              ),
+            ),
     );
   }
 }
