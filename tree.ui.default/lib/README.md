@@ -93,9 +93,26 @@
     同属一个选区，一次拖到哪选到哪，Ctrl+C 也是整段；代码块因此用 `Text.rich` 而不是自建
     `SelectableText`（自建会在选择树里另立一块）。链接点击不受影响（有真点击用例钉住）。
     工具调用一行 =「中文标签 + 关键参数（等宽）」+ 行尾增量（编辑 / 写入按行数给 `+N -M`）、转圈或 `>`；
+    **文件动作说完成时**（`已读取` / `已编辑` / `已写入`，跑着时 `读取中`…），其余工具保留分类名
+    （`运行命令` / `搜索` —— 「已提问」「已待办」读不通），口径见 `toolActionLabel`；
+    **编辑 / 写入是两行块**（用户 2026-12-05 定稿的排版）：
+    ```
+    ✎ 已编辑                                  >
+    │ 📄 llm_session.dart           +6 -1
+    ```
+    首行只说"做了什么"，文件名与增删行落在缩进明细行（`TimelineIndent` + 文件图标 + 等宽文件名 +
+    分段着色的 `+N -M`，加行绿 `0xFF3FB950` / 删行红 `0xFFE05252`，与详情页 diff 同一套）；**行距靠
+    这条明细行撑开**，而不是给所有行硬加空白。形态判定（哪条消息有明细行、文件名从哪取）只在
+    [ToolRowShape](ui/metrics/row_metrics.dart) 一处：**widget 与行高标尺（`RowMetrics.toolRowHeight`）
+    共用**——两边各写一份就是滚动补偿按单行算、每个编辑块偏一整行；
     **工具行 / 思考行 / 折叠控制条共用 [TimelineRow](ui/widgets/timeline_row.dart)**（RENDER M1.1）：
-    常态无底色、无描边、无圆角、**无横向内边距**，悬停与选中只是整行一层薄涂（"悬停整行高亮"），
-    行高恒定（只有颜色过渡）——`Material + InkWell` 的卡片壳已整体撤除；
+    常态无底色、无描边、无圆角、**无横向内边距**；悬停与选中**只换文字颜色、不铺任何底色**
+    （`builder` 纯文本模式 + [RowInk](ui/widgets/timeline_row.dart)：常态次级灰 → 悬停正文墨色 → 选中主题色；
+    行首那颗彩色工具图标是「这一步在干什么」的唯一标识，三种档位下都保留、只是常态压到 75% 透明度），
+    行高恒定——`Material + InkWell` 的卡片壳与整行薄涂都已撤除（用户 2026-12-05：「工具由卡片改成纯文本，
+    但要保留各工具前的标识」）；行节拍由 `RowStyle.rowPadV`（上下各 4）+ `gapTool` / `gapThinking`（各 8）
+    决定，单行约 33px、编辑块约 50px，**不许在 `message_list` 里另写厂字面量**（标尺 `RowMetrics` 读的是
+    同一份常量，漂了就是滚动补偿误差）；
     **临时员工**（`subagent`）的消息与工具行在**这一段开头**画一条标记「临时员工「名」 · 层级 N」
     （[ui/models/message.dart](ui/models/message.dart) 的 `subagentId` / `subagentName` / `subagentParentId` /
     `subagentLevel`，[ui/widgets/message_list.dart](ui/widgets/message_list.dart) 的 `_SubagentTagBar`）：临时员工
@@ -108,7 +125,7 @@
     **不带 diff**，所以不许去解析结果文本；参数不全 / 不是编辑写入类工具 ⇒ 行尾**不给数字**（`+0 -0` 是假信息，宁缺勿假）；
     行数与核心的 `LineSplitter` 同口径（末尾换行不额外算一行）。
     思考一行 =「思考 · 首行摘要」。**中栏不再就地展开**——一轮里工具动辄几十条，卡片会把时间线切散，
-        一行之后整轮动作像一份清单。悬停有呼应（图标提亮 + 底色），点击 → 右栏**自动打开「详情」窗**摊开完整参数与结果；
+        一行之后整轮动作像一份清单。悬停有呼应（图标提亮 + 文字转正文墨色，**不铺底色**），点击 → 右栏**自动打开「详情」窗**摊开完整参数与结果；
     **巨型思考的渲染成本必须与总长解耦**（用户 2026-10-15：「气泡不会很长，主要是思考内容会很长」）：
     摘要只扫**头部窗口 512 字**（短文本与全文实现逐字一致）；详情页**全量在场、分块增量渲染**
     （[thinking_card.dart](ui/widgets/thinking_card.dart) 的 `ThinkingDetail`）——每 ~6000 字"定居"成缓存
@@ -284,8 +301,10 @@
     "没有可收的东西"时点了没反应最容易被当成 bug（用户 2026-10-04 反馈）；
     ⑥ **git 状态着色**：`GET /api/files/{id}/git-status` 拉**一次**缓存在面板状态（不塞进每一行的重建路径），整行名字染色 +
     行尾字母 M/U/A/D/R/I（VS Code gitDecoration 口径，"被忽略"更淡），**目录聚合子项状态**
-    （删除 > 修改 > 未跟踪 > 新增 > 重命名 > 忽略）；`is_repo=false` / 核心还没有这个端点 / 断网**一律静默不着色**
+    （删除 > 修改 > 未跟踪 > 新增 > 重命名 > 忽略）；`is_repo=false` / 插件还没申报这个端点（404）/ 断网**一律静默不着色**
     （状态色是锦上添花，不能把它变成错误页）；新建 / 改名 / 删除后失效重拉；
+    这条链路 2026-10-25 曾按用户决定随三条 git 路由一起下线，2026-12-05 按用户决定**只接回状态着色这一条**
+    （Git 历史 / 分支两个端点是另一个窗口的事，仍未恢复）；
     ⑦ **新建 / 重命名 / 删除**：新建文件走既有 `PUT .../content`（空内容）、新建文件夹 `POST .../mkdir`、
     改名 `POST .../rename`、删除 `DELETE ...?path=[&recursive=1]`（[io/api_service.dart](io/api_service.dart) 的
     `getFilesWithMeta` / `getGitStatus` / `createDirectory` / `renamePath` / `deletePath`；路径常量取自协议包的
@@ -319,7 +338,7 @@
     （无 body；agentId 取 **`teamId`** 这个真 id，**不是** `workspaceId` 的 `ws_<agentId>`——同口径先例见
     `FilePanel._resetWorkspace`）。这是 SSH 心跳**判失活之后**的手动恢复入口：**判活判据不变**（判死仍只认
     "连续 N 拍心跳丢失"），重连是判死之后的一次动作、不引入静态时长上限。成功 → 就地 `_reloadAll()`
-    （展开状态不塌）+ 提示「已重连」；失败 → 只显一句可读原因（核心错误体的 `detail`，SnackBar），**不清空既有内容**；
+    （展开状态不塌）+ 提示「已重连」；失败 → 只显一句可读原因（核心错误体的 `detail`，走 `AppToast`，见不变量 38），**不清空既有内容**；
     请求在途时按钮置灰并显示「重连中…」（防连点）。
     ⑩ **多文件同时存在（用户 2026-10-19：「支持多文件同时存在（目前仅支持单文件+二分屏）」）**：打开的文件排成一条
     tab 条（`file-tab-<path>` 选项卡 + `file-tab-close-<path>` 关闭键），点树 / 点 tab 都能切；**一个文档一份
@@ -334,8 +353,8 @@
     挂载着的查看器 state** 上（[FileViewerState](ui/widgets/file_viewer.dart) 的公开只读口 `isDirty` /
     `canTogglePreview` / `canCopyContent` / `canReload` 与动作 `togglePreview` / `copyContent` / `reloadFromDisk` /
     `saveIfDirty`），**下载与关闭对任何 tab 都可用**；未保存的改动在 tab 上**亮小圆点**（`ListenableBuilder`
-    听共享缓冲的 dirty），保存后熄灭——旧头部的状态行没了，未保存态就挂在这颗点上，保存失败**一律 SnackBar**
-    （静默自动保存失败也要可见）。查看器内容区（Markdown / SVG 预览、只读正文、编辑正文）都包**常驻滚动条**
+    听共享缓冲的 dirty），保存后熄灭——旧头部的状态行没了，未保存态就挂在这颗点上，保存失败**一律走 `AppToast`**
+    （静默自动保存失败也要可见；提示体系见不变量 38）。查看器内容区（Markdown / SVG 预览、只读正文、编辑正文）都包**常驻滚动条**
     （`Scrollbar(thumbVisibility: true)`；桌面端滚动条不自动常驻——用户 2026-10-19：「还有这个为什么又没给滑动条」）。
     ⑪ **tab 只属于查看器（IDE 口径），目录树头部独立**（用户 2026-11-10：「IDE 的 tab 一般不会放到目录那行上」）：
     顶部不再横贯整块的 tab / 工具条。文件打开时：窗口 chip 行 34px；左格 = `根目录` 头 26px + 目录树；
@@ -701,7 +720,7 @@
     `sm` 8 给控件（输入框 / 三翼按钮 / 菜单 / 工具行 / 代码块 / 面板 chip），`md` 16 给容器（卡片 / 对话框 / picker / 附件 / 气泡 / composer），
     `pill` 999 给胶囊（状态徽标 / pill / 进度条 / 滚动条）。文件 tab **项**仍是扁平矩形（不变量 16 ⑪），
     `FilledButton` / `Chip` / `Switch` 保持自带胶囊；改档只改 [ui/app_radius.dart](ui/app_radius.dart) 的 5 个常量。
-    主题层（Card / Dialog / Input / 按钮 / 菜单 / SnackBar / Tooltip / Checkbox / Scrollbar / Chip）只在 `AppTheme` 配一次，
+    主题层（Card / Dialog / Input / 按钮 / 菜单 / SnackBar（已退役，仅兜底）/ Tooltip / Checkbox / Scrollbar / Chip）只在 `AppTheme` 配一次，
     组件层不得再出现 `BorderRadius.circular(<数字>)`。
 
 34. **Markdown 分两套：中栏消息 / 思考详情走自研引擎，文件预览暂时仍走 `MarkdownView`**
@@ -803,6 +822,25 @@
       `toolLinePreview` 两边都认，写入侧与旧历史回填（[conversation_db.dart](../../tree.agent/lib/src/store/conversation_db.dart)）
       同一口径——读取/写入卡片至少显示文件名。
 
+38. **轻提示统一走 `AppToast`（右下角浮层），全站禁用 `SnackBar`**（用户 2026-12-04：「这个 snackbar
+    用起来让人不舒服」，[ui/widgets/app_toast.dart](ui/widgets/app_toast.dart)）：
+    - **为什么弃用**：`SnackBar` 是 `Scaffold` 底部的全宽横幅，桌面窗口里正好压在触发它的内容上
+      （集成终端最后一行就是光标行）；且 `ScaffoldMessenger` 是**队列**语义——连续三次操作会排队
+      播三条、每条各占几秒。
+    - **载体**：`OverlayEntry` 挂在 root overlay 右下角（每窗口各一份堆叠），宽 ≤ 360、最多 3 条、
+      新的贴角；同一条消息（同 `dedupeKey`，缺省「档位 + 文案」）再来只把「×N」加一 + 重置计时，
+      **不排队、不刷屏**。
+    - **时长与交互**：info / success 1.6s、warning 3.2s、error 4.5s；**鼠标悬停暂停倒计时**、离开续走；
+      右上角 × 可立刻关；卡片只吃自己那一小块矩形，绝不拦工作区点击。
+    - **档位**：优先显式 `AppToast.success / warning / error`（强调色只落在图标上：成功 `primary`、
+      失败 `error`、警告琥珀）；既有薄封装（`_showSnackBar(String)` / `_toast(String)`）用
+      `AppToast.auto` 按关键词分档（先判错误再判成功，避免「保存失败」被算成成功）。
+    - **例外——集成终端**：反馈走屏幕区**右上角的就地胶囊**（[terminal_panel.dart](ui/widgets/terminal_panel.dart)
+      的 `_notify`：确认类 1.4s / 失败告警 3.2s，`IgnorePointer` 不吃事件）。理由同上：任何贴窗口底部
+      的横条都会盖住终端的光标行。
+    - **零命中**：`lib/` 下 `showSnackBar` / `SnackBar(` 必须为 0（`AppTheme` 保留的 `snackBarTheme`
+      只是兜底口径，见不变量 33）。
+
 ## 测试
 
 ```bash
@@ -891,20 +929,21 @@ dispose 发 `terminal_close`、布局变化发 `terminal_resize`、**输入法�
 `at=` 定位、`before=` 老口径、不带 limit 时不发 limit，且 `offset` / `total` 解析正确）、
 `test/team_scope_view_test.dart`（团队级模式/目录合成：成员跟随 TOP 的模式与目录、自己的 SSH 优先、
 目录只认 TOP 那份、TOP 是 SSH 时成员切不回本地）。
-`test/file_tree_icon_test.dart`（文件树视觉映射纯函数：目录收起 / 展开的图标与暖黄、一张"扩展名 → 类型 + 固定色"表、
-各家族（图片 / 压缩包 / 纯文本 / 其它源码）、大小写与完整路径与反斜杠、无扩展名与点开头 → 未知类型不猜、各家族颜色互不相同，
-以及 git 状态配色与"被忽略更淡"）、
+`test/file_tree_icon_test.dart`（文件树视觉映射纯函数：目录收起 / 展开是两个 kind 但都是描边文件夹、一张"扩展名 → 类型 + 图标"
+表、各家族（图片 / 压缩包 / 纯文本 / 其它源码）、大小写与完整路径与反斜杠、无扩展名与点开头 → 未知类型不猜、
+**类型图标一律是主题中性色**（不再有类型色板）、以及 git 状态配色与"被忽略更淡"）、
 `test/workspace_paths_test.dart`（工作空间相对路径纯函数：归一化 / 拼接 / 父目录 / 祖孙判据的前缀陷阱 / 改名整段重映射；
 名字校验的空·点·分隔符·保留字符·控制字符·结尾点空格·过长·Windows 保留名·同名（不分大小写、重命名跳过自己、没变化）、
 行内改名默认选中名字本体）、
 `test/workspace_git_status_test.dart`（git 状态：状态码解析（含 porcelain 的 `??` / `!`，**未知码不着色**）、
 字母 / 中文 / 聚合优先级严格递减、响应宽容解析（不是仓库 / 缺 is_repo / entries 非 List / 未知状态与缺 path 丢掉 / truncated）、
-目录聚合（前缀陷阱 `src2` 不算在 `src` 名下、优先级取最需要注意的、目录自身条目、根聚合全部））、
+目录聚合（前缀陷阱 `src2` 不算在 `src` 名下、优先级取最需要注意的、目录自身条目、根聚合全部），
+以及**文件树接线**（真起假核心 HttpServer：一次重拉只问一次 `git-status` 且带 `team_id`、文件按状态染色 + 行尾字母、
+目录聚合字母、`is_repo=false` 与端点 404 都静默不着色、刷新触发器变化就再问一次））、
 `test/file_tree_explorer_test.dart`（真起假核心 HttpServer：行高 22 与字号 13 与省略号、**不再渲染大小 / 时间列**
 （只在悬停 tooltip 里，含全名与 `N 项`）、箭头只在目录上且展开转 90°、同级文件与目录名字对齐、缩进引导线随层级
 （1 层 1 条、2 层 2 条）且是 1px、整行悬停浅底、选中更重的底 + 2px 主色条、键盘 ↑/↓ 移动选中与 → 展开、
 点目录就地展开（惰性拉那一层）再点折叠、**展开状态跨刷新保持**、空目录 / 目录加载失败 / 根加载失败 / 截断 / 首帧加载中各档提示、
-git 着色（文件按状态 + 目录聚合 + 一次请求 + `is_repo=false` 与端点 404 都静默）与改名 / 删除后重拉、
 右键菜单项齐备（含既有"下载"回调）、空白处右键只给通用动作、复制路径写剪贴板、在文件夹中显示算不出绝对路径时如实拒绝、
 新建文件（PUT 空内容 / 重名不覆盖 / 对话框非法名不关框）、新建文件夹（核心 409 原样显示）、
 行内改名（回车确认 / 重名行内红字不提交 / Esc 取消）、删除（目录确认框警告递归且带 recursive=1 / 文件不警告 / 取消什么都不做 /
