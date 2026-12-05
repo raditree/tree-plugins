@@ -5,6 +5,7 @@ import 'package:flutter/services.dart';
 
 import '../../app_version.dart';
 import '../app_radius.dart';
+import '../widgets/app_toast.dart';
 import '../font_service.dart';
 import '../text_scale_service.dart';
 import '../../io/api_service.dart';
@@ -287,11 +288,10 @@ class _SettingsPageState extends State<SettingsPage> {
     } catch (e) {
       if (!mounted) return;
       setState(() => _tokenRateController.text = '$_tokenRate');
-      ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(
-          content: Text('token 帧率设置失败：$e'),
-          duration: const Duration(seconds: 2),
-        ),
+      AppToast.auto(
+        context,
+        'token 帧率设置失败：$e',
+        duration: const Duration(seconds: 2),
       );
     }
   }
@@ -335,11 +335,10 @@ class _SettingsPageState extends State<SettingsPage> {
     } catch (e) {
       await _loadAutoTitleSetting();
       if (!mounted) return;
-      ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(
-          content: Text('自动命名设置保存失败：$e'),
-          duration: const Duration(seconds: 2),
-        ),
+      AppToast.auto(
+        context,
+        '自动命名设置保存失败：$e',
+        duration: const Duration(seconds: 2),
       );
     }
   }
@@ -385,11 +384,10 @@ class _SettingsPageState extends State<SettingsPage> {
     } catch (e) {
       if (!mounted) return;
       setState(() => _frameRateController.text = '$_frameRate');
-      ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(
-          content: Text('帧率设置失败：$e'),
-          duration: const Duration(seconds: 2),
-        ),
+      AppToast.auto(
+        context,
+        '帧率设置失败：$e',
+        duration: const Duration(seconds: 2),
       );
     }
   }
@@ -464,7 +462,7 @@ class _SettingsPageState extends State<SettingsPage> {
   ///
   /// 前端按后端同一口径先算一遍：窗口必须严格大于 [_minLivenessWindowSeconds]
   /// （前端固定 10s 心跳），不足时抬高间隔 I——夹取而不是拒绝，并把可读原因同时
-  /// 显示在卡片上（持久）与 SnackBar 里（当下），用户要能知道"我填的 1s 为什么
+  /// 显示在卡片上（持久）与右下角 Toast 里（当下），用户要能知道"我填的 1s 为什么
   /// 生效成 4s"。后端仍会独立夹取（它是权威），两侧口径一致。
   Future<void> _applyHeartbeatSetting({
     int? intervalSeconds,
@@ -497,11 +495,10 @@ class _SettingsPageState extends State<SettingsPage> {
       if (!mounted) return;
       _applyHeartbeatResponse(data, fallbackNotice: localNotice);
       final String? notice = (data['notice'] as String?) ?? localNotice;
-      ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(
-          content: Text(notice ?? '心跳判活参数已保存并生效'),
-          duration: Duration(seconds: notice == null ? 2 : 4),
-        ),
+      AppToast.auto(
+        context,
+        notice ?? '心跳判活参数已保存并生效',
+        duration: Duration(seconds: notice == null ? 2 : 4),
       );
     } catch (e) {
       if (!mounted) return;
@@ -509,11 +506,10 @@ class _SettingsPageState extends State<SettingsPage> {
         _heartbeatIntervalController.text = '$_heartbeatIntervalSeconds';
         _missedHeartbeatLimitController.text = '$_missedHeartbeatLimit';
       });
-      ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(
-          content: Text('心跳判活参数保存失败：$e'),
-          duration: const Duration(seconds: 3),
-        ),
+      AppToast.auto(
+        context,
+        '心跳判活参数保存失败：$e',
+        duration: const Duration(seconds: 3),
       );
     }
   }
@@ -586,16 +582,17 @@ class _SettingsPageState extends State<SettingsPage> {
       _applyReleaseSourcesResponse(data);
       _giteeTokenController.clear();
       _githubTokenController.clear();
-      ScaffoldMessenger.of(context).showSnackBar(
-        const SnackBar(
-          content: Text('插件发布源已保存并生效'),
-          duration: Duration(seconds: 2),
-        ),
+      AppToast.auto(
+        context,
+        '插件发布源已保存并生效',
+        duration: const Duration(seconds: 2),
       );
     } catch (e) {
       if (!mounted) return;
-      ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(content: Text('保存失败：$e'), duration: const Duration(seconds: 3)),
+      AppToast.auto(
+        context,
+        '保存失败：$e',
+        duration: const Duration(seconds: 3),
       );
     } finally {
       if (mounted) setState(() => _releaseSaving = false);
@@ -1303,11 +1300,10 @@ class _SettingsPageState extends State<SettingsPage> {
   Future<void> _openPluginDocs() async {
     final String? error = await PluginDocs.openReadme();
     if (!mounted) return;
-    ScaffoldMessenger.of(context).showSnackBar(
-      SnackBar(
-        content: Text(error ?? '已用系统默认程序打开插件开发说明'),
-        duration: Duration(seconds: error == null ? 2 : 6),
-      ),
+    AppToast.auto(
+      context,
+      error ?? '已用系统默认程序打开插件开发说明',
+      duration: Duration(seconds: error == null ? 2 : 6),
     );
   }
 
@@ -1316,9 +1312,7 @@ class _SettingsPageState extends State<SettingsPage> {
     final String? error = await PluginDocs.openPath(File(path).parent.path);
     if (!mounted) return;
     if (error != null) {
-      ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(content: Text(error), duration: const Duration(seconds: 4)),
-      );
+      AppToast.auto(context, error, duration: const Duration(seconds: 4));
     }
   }
 
@@ -1403,8 +1397,10 @@ class _SettingsPageState extends State<SettingsPage> {
   Future<void> _copyVersionInfo(VersionInfo info) async {
     await Clipboard.setData(ClipboardData(text: info.toReportText()));
     if (!mounted) return;
-    ScaffoldMessenger.of(context).showSnackBar(
-      const SnackBar(content: Text('版本信息已复制'), duration: Duration(seconds: 2)),
+    AppToast.auto(
+      context,
+      '版本信息已复制',
+      duration: const Duration(seconds: 2),
     );
   }
 
@@ -2231,22 +2227,18 @@ class _SettingsPageState extends State<SettingsPage> {
           : null;
 
       if (!mounted) return;
-      ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(
-          content: Text(
-            mismatch ?? (existing == null ? '模型已新增' : '模型已更新'),
-          ),
-          duration: Duration(seconds: mismatch == null ? 2 : 5),
-        ),
+      AppToast.auto(
+        context,
+        mismatch ?? (existing == null ? '模型已新增' : '模型已更新'),
+        duration: Duration(seconds: mismatch == null ? 2 : 5),
       );
       await _loadModelList();
     } catch (e) {
       if (!mounted) return;
-      ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(
-          content: Text('保存失败：$e'),
-          duration: const Duration(seconds: 3),
-        ),
+      AppToast.auto(
+        context,
+        '保存失败：$e',
+        duration: const Duration(seconds: 3),
       );
     }
   }
@@ -2284,20 +2276,18 @@ class _SettingsPageState extends State<SettingsPage> {
       final String suffix = bound.isEmpty
           ? ''
           : '；注意：仍有 ${bound.length} 个 Agent 绑定该模型，需重新指定模型';
-      ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(
-          content: Text('已删除$suffix'),
-          duration: const Duration(seconds: 3),
-        ),
+      AppToast.auto(
+        context,
+        '已删除$suffix',
+        duration: const Duration(seconds: 3),
       );
       await _loadModelList();
     } catch (e) {
       if (!mounted) return;
-      ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(
-          content: Text('删除失败：$e'),
-          duration: const Duration(seconds: 3),
-        ),
+      AppToast.auto(
+        context,
+        '删除失败：$e',
+        duration: const Duration(seconds: 3),
       );
     }
   }
@@ -2319,20 +2309,18 @@ class _SettingsPageState extends State<SettingsPage> {
         await ApiService.updateProvider(id, payload);
       }
       if (!mounted) return;
-      ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(
-          content: Text(existing == null ? 'Provider 已新增' : 'Provider 已更新'),
-          duration: const Duration(seconds: 2),
-        ),
+      AppToast.auto(
+        context,
+        existing == null ? 'Provider 已新增' : 'Provider 已更新',
+        duration: const Duration(seconds: 2),
       );
       await _loadModelList();
     } catch (e) {
       if (!mounted) return;
-      ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(
-          content: Text('保存失败：$e'),
-          duration: const Duration(seconds: 4),
-        ),
+      AppToast.auto(
+        context,
+        '保存失败：$e',
+        duration: const Duration(seconds: 4),
       );
     }
   }
@@ -2364,15 +2352,11 @@ class _SettingsPageState extends State<SettingsPage> {
     try {
       await ApiService.deleteProvider(id);
       if (!mounted) return;
-      ScaffoldMessenger.of(context).showSnackBar(
-        const SnackBar(content: Text('Provider 已删除')),
-      );
+      AppToast.auto(context, 'Provider 已删除');
       await _loadModelList();
     } catch (e) {
       if (!mounted) return;
-      ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(content: Text('$e'), duration: const Duration(seconds: 5)),
-      );
+      AppToast.auto(context, '$e', duration: const Duration(seconds: 5));
     }
   }
 
@@ -2383,20 +2367,15 @@ class _SettingsPageState extends State<SettingsPage> {
           await ApiService.refreshProvider(providerId);
       final String error = '${result['error'] ?? ''}'.trim();
       if (!mounted) return;
-      ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(
-          content: Text(
-            error.isEmpty ? '目录已刷新' : '目录刷新失败：$error（保留上一次结果）',
-          ),
-          duration: Duration(seconds: error.isEmpty ? 2 : 5),
-        ),
+      AppToast.auto(
+        context,
+        error.isEmpty ? '目录已刷新' : '目录刷新失败：$error（保留上一次结果）',
+        duration: Duration(seconds: error.isEmpty ? 2 : 5),
       );
       await _loadModelList();
     } catch (e) {
       if (!mounted) return;
-      ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(content: Text('目录刷新失败：$e')),
-      );
+      AppToast.auto(context, '目录刷新失败：$e');
     }
   }
 
@@ -2842,6 +2821,7 @@ class _ModelEditorDialogState extends State<ModelEditorDialog> {
   bool _ifVision = false;
   bool _ifAudio = false;
   bool _ifVideo = false;
+  bool _ifResponseChain = false;
   String _reasoningEffort = '';
 
   /// 所属 provider（空 = 独立端点；编辑时只读）。
@@ -2934,6 +2914,7 @@ class _ModelEditorDialogState extends State<ModelEditorDialog> {
     _ifVision = e['if_vision'] as bool? ?? false;
     _ifAudio = e['if_audio'] as bool? ?? false;
     _ifVideo = e['if_video'] as bool? ?? false;
+    _ifResponseChain = e['if_response_chain'] as bool? ?? false;
     _reasoningEffort = e['reasoning_effort'] as String? ?? '';
     // 后端已按"模型声明或全局回退"解析好档位列表，直接回填（不预设当前选中值：
     // 列表仅表示"哪些可被 agent 覆盖"，与模型自身默认档位是两件事）
@@ -3008,12 +2989,9 @@ class _ModelEditorDialogState extends State<ModelEditorDialog> {
         }
       });
       if (error.isNotEmpty && mounted) {
-        ScaffoldMessenger.of(context).showSnackBar(
-          SnackBar(
-            content: Text(
-              unsupported ? '当前 tree.agent 插件版本不支持端点探测（升级后可用）' : '探测失败：$error',
-            ),
-          ),
+        AppToast.auto(
+          context,
+          unsupported ? '当前 tree.agent 插件版本不支持端点探测（升级后可用）' : '探测失败：$error',
         );
       }
     } catch (error) {
@@ -3027,14 +3005,11 @@ class _ModelEditorDialogState extends State<ModelEditorDialog> {
             ? '当前 tree.agent 插件版本不支持端点探测（升级后可用）'
             : text;
       });
-      ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(
-          content: Text(
-            unsupported
-                ? '当前 tree.agent 插件版本不支持端点探测（升级后可用）'
-                : '探测失败：$text',
-          ),
-        ),
+      AppToast.auto(
+        context,
+        unsupported
+            ? '当前 tree.agent 插件版本不支持端点探测（升级后可用）'
+            : '探测失败：$text',
       );
     }
   }
@@ -3049,6 +3024,7 @@ class _ModelEditorDialogState extends State<ModelEditorDialog> {
       _ifVision = false;
       _ifAudio = false;
       _ifVideo = false;
+      _ifResponseChain = false;
     });
     if (providerId.isEmpty) return;
     setState(() => _catalogLoading = true);
@@ -3172,6 +3148,7 @@ class _ModelEditorDialogState extends State<ModelEditorDialog> {
       ifVision: _ifVision,
       ifAudio: _ifAudio,
       ifVideo: _ifVideo,
+      ifResponseChain: _ifResponseChain,
       dimensions: int.tryParse(_dimensions.text.trim()),
       maxInputTokens: int.tryParse(_maxInputTokens.text.trim()),
       confidenceThreshold: double.tryParse(_confidenceThreshold.text.trim()),
@@ -3182,8 +3159,7 @@ class _ModelEditorDialogState extends State<ModelEditorDialog> {
     final ModelEditorDraft draft = _currentDraft();
     final String? error = draft.validate();
     if (error != null) {
-      ScaffoldMessenger.of(context)
-          .showSnackBar(SnackBar(content: Text(error)));
+      AppToast.auto(context, error);
       return;
     }
     Navigator.of(context).pop(draft.toPayload());
@@ -3553,6 +3529,25 @@ class _ModelEditorDialogState extends State<ModelEditorDialog> {
                     style: TextStyle(fontSize: 11),
                   ),
                 ),
+                if (_protocol == kModelProtocolResponses)
+                  SwitchListTile(
+                    contentPadding: EdgeInsets.zero,
+                    dense: true,
+                    value: _ifResponseChain,
+                    onChanged: (bool v) =>
+                        setState(() => _ifResponseChain = v),
+                    activeThumbColor: cs.primary,
+                    title: const Text(
+                      '增量上下文（previous_response_id）',
+                      style: TextStyle(fontSize: 13),
+                    ),
+                    subtitle: const Text(
+                      '开启后，连续未压缩的轮次只发新增消息，服务端沿用上一轮上下文；'
+                      '压缩 / 换模型 / 回退 chat 会自动新开链并重发全量。'
+                      '端点不支持时会自动退回全量（可能多一次请求）。',
+                      style: TextStyle(fontSize: 11),
+                    ),
+                  ),
               ],
               if (fields.embedding) ...<Widget>[
                 const SizedBox(height: 10),
@@ -3697,9 +3692,7 @@ class _ProviderEditorDialogState extends State<ProviderEditorDialog> {
     });
   }
 
-  void _snack(String text) {
-    ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(text)));
-  }
+  void _snack(String text) => AppToast.auto(context, text);
 
   @override
   Widget build(BuildContext context) {

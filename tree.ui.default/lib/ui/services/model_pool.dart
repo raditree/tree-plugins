@@ -199,6 +199,9 @@ class ModelEditorDraft {
   final bool ifVision;
   final bool ifAudio;
   final bool ifVideo;
+
+  /// Responses 增量上下文（`previous_response_id`）；只对 chat 的 responses 协议有意义。
+  final bool ifResponseChain;
   final int? dimensions;
   final int? maxInputTokens;
   final double? confidenceThreshold;
@@ -220,6 +223,7 @@ class ModelEditorDraft {
     this.ifVision = false,
     this.ifAudio = false,
     this.ifVideo = false,
+    this.ifResponseChain = false,
     this.dimensions,
     this.maxInputTokens,
     this.confidenceThreshold,
@@ -229,7 +233,7 @@ class ModelEditorDraft {
 
   String get protocol => protocolValue ?? protocolForKind(kind);
 
-  /// 返回 null 表示通过；否则是可读错误文案（弹 SnackBar）。
+  /// 返回 null 表示通过；否则是可读错误文案（弹 AppToast）。
   String? validate() {
     if (modelId.trim().isEmpty) return 'model_id 不能为空';
     if (!isEdit && provider.trim().isEmpty) {
@@ -295,6 +299,7 @@ class ModelEditorDraft {
         payload['if_vision'] = ifVision;
         payload['if_audio'] = ifAudio;
         payload['if_video'] = ifVideo;
+        payload['if_response_chain'] = ifResponseChain;
         if (reasoningEffort.isNotEmpty) {
           payload['reasoning_effort'] = reasoningEffort;
         }
