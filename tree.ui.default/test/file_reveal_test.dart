@@ -5,6 +5,7 @@ import 'package:flutter_test/flutter_test.dart';
 
 import 'package:tree_ui_default/ui/services/download_center.dart';
 import 'package:tree_ui_default/ui/services/file_reveal.dart';
+import 'package:tree_ui_default/ui/widgets/app_toast.dart';
 import 'package:tree_ui_default/ui/widgets/download_panel.dart';
 
 /// Q7：下载列表「打开文件所在位置」。
@@ -41,7 +42,7 @@ void main() {
     expect(error, contains('不存在'));
   });
 
-  testWidgets('每行都有「打开文件所在位置」动作；路径为空时弹 SnackBar 提示',
+  testWidgets('每行都有「打开文件所在位置」动作；路径为空时弹 Toast 提示',
       (WidgetTester tester) async {
     // 文件夹任务：保存的产物是 tar.gz，savePath 就是压缩包完整路径
     final DownloadTask done = center.begin(
@@ -69,11 +70,11 @@ void main() {
 
     await tester.tap(find.byIcon(Icons.folder_open).first);
     // 进行中的任务带不确定进度条动画，pumpAndSettle 永远等不到静止，
-    // 因此按固定帧推进：一帧处理点击，一帧取回 Future 结果并插入 SnackBar
+    // 因此按固定帧推进：一帧处理点击，一帧取回 Future 结果并插入 AppToast
     await tester.pump();
     await tester.pump(const Duration(milliseconds: 100));
 
-    expect(find.byType(SnackBar), findsOneWidget);
+    expect(find.byType(AppToastCard), findsOneWidget);
     expect(find.textContaining('该任务还没有保存路径'), findsOneWidget);
   });
 }

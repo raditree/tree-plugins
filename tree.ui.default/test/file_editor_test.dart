@@ -500,7 +500,7 @@ testWidgets('换文件（可编辑 → 只读）后行号槽仍在，滚动控�
       await pressCtrlS(tester);
       await settleIo(tester);
 
-      // 旧头部的状态行没了：失败原因靠 SnackBar（保存失败也要可见，不静默）
+      // 旧头部的状态行没了：失败原因靠 AppToast（保存失败也要可见，不静默）
       expect(find.textContaining('保存失败'), findsOneWidget);
       expect(find.textContaining('目标不是纯文本'), findsOneWidget);
       // 改动还在：没写成功就仍是未保存态，正文也没被清掉

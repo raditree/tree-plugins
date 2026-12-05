@@ -3,6 +3,7 @@ import 'package:flutter/material.dart';
 import '../../io/api_service.dart';
 import '../../io/memory_api.dart';
 import '../app_radius.dart';
+import 'app_toast.dart';
 
 /// 「agent 配置 → 系统提示词」页（AGENT-MEM M5）。
 ///
@@ -127,22 +128,21 @@ class _AgentPromptPanelState extends State<AgentPromptPanel> {
         systemPrompt: _promptController.text.trim(),
       );
       if (!mounted) return;
-      _showSnackBar('系统提示词已保存（下一次快照重建生效）');
+      _toast('系统提示词已保存（下一次快照重建生效）');
       // 提示词变了但快照还钉着旧字节：刷新一次让 dirty 提示如实出现。
       await _loadSnapshot();
     } catch (e) {
       if (!mounted) return;
-      _showSnackBar('保存失败：$e');
+      _toast('保存失败：$e');
     } finally {
       if (mounted) setState(() => _saving = false);
     }
   }
 
-  void _showSnackBar(String message) {
+  /// 统一的轻量提示（右下角 Toast，见 [AppToast]）。
+  void _toast(String message) {
     if (!mounted) return;
-    ScaffoldMessenger.of(context).showSnackBar(
-      SnackBar(content: Text(message), duration: const Duration(seconds: 2)),
-    );
+    AppToast.auto(context, message, duration: const Duration(seconds: 2));
   }
 
   @override

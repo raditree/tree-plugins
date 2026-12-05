@@ -5,6 +5,7 @@ import 'package:flutter/material.dart';
 
 import '../../io/api_service.dart';
 import '../../io/platform_support.dart';
+import 'app_toast.dart';
 
 /// 文件同步按钮组件
 ///
@@ -188,15 +189,13 @@ class FileSyncButton extends StatelessWidget {
       }
     } on FileSystemException {
       if (context.mounted) {
-        ScaffoldMessenger.of(context)
-            .showSnackBar(const SnackBar(content: Text('读取文件夹失败，可能无访问权限')));
+        AppToast.auto(context, '读取文件夹失败，可能无访问权限');
       }
       return;
     }
     if (files.isEmpty) {
       if (context.mounted) {
-        ScaffoldMessenger.of(context)
-            .showSnackBar(const SnackBar(content: Text('文件夹内没有可上传的文件')));
+        AppToast.auto(context, '文件夹内没有可上传的文件');
       }
       return;
     }
@@ -266,11 +265,8 @@ class FileSyncButton extends StatelessWidget {
   }
 
   /// 移动端提示功能不支持
-  void _showUnsupported(BuildContext context) {
-    ScaffoldMessenger.of(context).showSnackBar(
-      const SnackBar(content: Text('移动端暂不支持该操作，请使用「上传文件」或到桌面端操作')),
-    );
-  }
+  void _showUnsupported(BuildContext context) =>
+      AppToast.auto(context, '移动端暂不支持该操作，请使用「上传文件」或到桌面端操作');
 
   @override
   Widget build(BuildContext context) {

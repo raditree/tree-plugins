@@ -24,6 +24,7 @@ import 'package:flutter/services.dart';
 import '../../services/code_highlight.dart';
 import '../../services/editor_settings.dart';
 import '../../services/file_open_request.dart';
+import '../../widgets/app_toast.dart';
 // 依赖 latex 模块，见 lib/ui/text/latex（M3）
 import '../latex/latex_view.dart';
 import 'ast.dart';
@@ -119,11 +120,10 @@ class _MdBodyState extends State<_MdBody> {
     if (path == null) return;
     if (FileOpenRequest.instance.open(path)) return;
     if (!mounted) return;
-    ScaffoldMessenger.maybeOf(context)?.showSnackBar(
-      SnackBar(
-        content: Text('无法在当前工作区打开：$path'),
-        duration: const Duration(seconds: 2),
-      ),
+    AppToast.auto(
+      context,
+      '无法在当前工作区打开：$path',
+      duration: const Duration(seconds: 2),
     );
   }
 
@@ -693,7 +693,7 @@ class _MdCodeBlockViewState extends State<_MdCodeBlockView> {
                   ),
                 ),
                 // 「复制」键（用户 2026-11-28 要求加回）：点完就地翻「已复制」，
-                // 不弹 SnackBar；代码块本身仍可框选，两条路并存。
+                // 不弹 AppToast；代码块本身仍可框选，两条路并存。
                 InkWell(
                   borderRadius: BorderRadius.circular(4),
                   onTap: _copy,

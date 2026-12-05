@@ -9,6 +9,7 @@ import '../app_radius.dart';
 import '../services/code_highlight.dart';
 import '../services/editor_settings.dart';
 import '../services/file_open_request.dart';
+import 'app_toast.dart';
 
 /// 统一 Markdown 渲染（中栏消息 / 思考详情 / Markdown 文件预览共用）。
 ///
@@ -119,11 +120,10 @@ class MarkdownView extends StatelessWidget {
     }
     final bool ok = FileOpenRequest.instance.open(raw, baseDir: baseDir);
     if (ok || !context.mounted) return;
-    ScaffoldMessenger.maybeOf(context)?.showSnackBar(
-      SnackBar(
-        content: Text('无法在当前工作区打开：$raw'),
-        duration: const Duration(seconds: 2),
-      ),
+    AppToast.auto(
+      context,
+      '无法在当前工作区打开：$raw',
+      duration: const Duration(seconds: 2),
     );
   }
 }

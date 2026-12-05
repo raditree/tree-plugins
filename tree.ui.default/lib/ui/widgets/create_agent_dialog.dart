@@ -4,6 +4,7 @@ import 'package:shared_preferences/shared_preferences.dart';
 import '../../io/api_service.dart';
 import '../app_radius.dart';
 import '../services/model_pool.dart';
+import 'app_toast.dart';
 
 /// 创建 Agent 配置对话框
 ///
@@ -126,15 +127,11 @@ class _CreateAgentDialogState extends State<CreateAgentDialog> {
   void _submit() {
     final String name = _nameController.text.trim();
     if (name.isEmpty) {
-      ScaffoldMessenger.of(context).showSnackBar(
-        const SnackBar(content: Text('请填写 Agent 名称')),
-      );
+      AppToast.auto(context, '请填写 Agent 名称');
       return;
     }
     if (_selectedModelId == null) {
-      ScaffoldMessenger.of(context).showSnackBar(
-        const SnackBar(content: Text('请选择模型')),
-      );
+      AppToast.auto(context, '请选择模型');
       return;
     }
 
@@ -144,9 +141,7 @@ class _CreateAgentDialogState extends State<CreateAgentDialog> {
     if (countText.isNotEmpty) {
       final int? v = int.tryParse(countText);
       if (v == null || v < 1) {
-        ScaffoldMessenger.of(context).showSnackBar(
-          const SnackBar(content: Text('初始成员数需为 ≥1 的整数')),
-        );
+        AppToast.auto(context, '初始成员数需为 ≥1 的整数');
         return;
       }
       teamMemberCount = v;
@@ -156,9 +151,7 @@ class _CreateAgentDialogState extends State<CreateAgentDialog> {
     if (levelText.isNotEmpty) {
       final int? v = int.tryParse(levelText);
       if (v == null || v < 1) {
-        ScaffoldMessenger.of(context).showSnackBar(
-          const SnackBar(content: Text('团队层级需为 ≥1 的整数')),
-        );
+        AppToast.auto(context, '团队层级需为 ≥1 的整数');
         return;
       }
       maxLevel = v;
@@ -168,17 +161,13 @@ class _CreateAgentDialogState extends State<CreateAgentDialog> {
     if (membersText.isNotEmpty) {
       final int? v = int.tryParse(membersText);
       if (v == null || v < 1) {
-        ScaffoldMessenger.of(context).showSnackBar(
-          const SnackBar(content: Text('每层成员上限需为 ≥1 的整数')),
-        );
+        AppToast.auto(context, '每层成员上限需为 ≥1 的整数');
         return;
       }
       maxMembers = v;
     }
     if (teamMemberCount != null && teamMemberCount > maxMembers) {
-      ScaffoldMessenger.of(context).showSnackBar(
-        const SnackBar(content: Text('初始成员数不能超过每层成员上限')),
-      );
+      AppToast.auto(context, '初始成员数不能超过每层成员上限');
       return;
     }
 

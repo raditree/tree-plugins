@@ -2,6 +2,7 @@ import 'package:flutter/material.dart';
 
 import '../../io/memory_api.dart';
 import '../app_radius.dart';
+import 'app_toast.dart';
 
 /// 「agent 配置 → 记忆管理」页（AGENT-MEM M5，方案 §4.4 / §9.1）。
 ///
@@ -140,7 +141,7 @@ class _AgentMemoryPanelState extends State<AgentMemoryPanel> {
       });
     } catch (e) {
       if (!mounted) return;
-      _showSnackBar('列表刷新失败：$e');
+      _toast('列表刷新失败：$e');
     }
   }
 
@@ -261,7 +262,7 @@ class _AgentMemoryPanelState extends State<AgentMemoryPanel> {
     try {
       patch = _configPatch();
     } on FormatException catch (e) {
-      _showSnackBar('${e.message}（请填写数字）');
+      _toast('${e.message}（请填写数字）');
       return;
     }
     setState(() => _savingConfig = true);
@@ -278,10 +279,10 @@ class _AgentMemoryPanelState extends State<AgentMemoryPanel> {
             _config;
       });
       _fillConfigControllers(_config);
-      _showSnackBar('记忆配置已保存（下一次 tick / 快照重建生效）');
+      _toast('记忆配置已保存（下一次 tick / 快照重建生效）');
     } catch (e) {
       if (!mounted) return;
-      _showSnackBar('保存失败：$e');
+      _toast('保存失败：$e');
     } finally {
       if (mounted) setState(() => _savingConfig = false);
     }
@@ -294,10 +295,10 @@ class _AgentMemoryPanelState extends State<AgentMemoryPanel> {
       await MemoryApi.updateConfig(widget.agentId, _defaults);
       await _loadAll();
       if (!mounted) return;
-      _showSnackBar('已恢复默认记忆配置');
+      _toast('已恢复默认记忆配置');
     } catch (e) {
       if (!mounted) return;
-      _showSnackBar('恢复默认失败：$e');
+      _toast('恢复默认失败：$e');
     } finally {
       if (mounted) setState(() => _savingConfig = false);
     }
@@ -308,7 +309,7 @@ class _AgentMemoryPanelState extends State<AgentMemoryPanel> {
   Future<void> _search() async {
     final String query = _searchController.text.trim();
     if (query.isEmpty) {
-      _showSnackBar('请输入检索内容');
+      _toast('请输入检索内容');
       return;
     }
     setState(() {
@@ -350,11 +351,11 @@ class _AgentMemoryPanelState extends State<AgentMemoryPanel> {
     try {
       await MemoryApi.create(widget.agentId, draft);
       if (!mounted) return;
-      _showSnackBar('已新建记忆');
+      _toast('已新建记忆');
       await _reloadRecords();
     } catch (e) {
       if (!mounted) return;
-      _showSnackBar('新建失败：$e');
+      _toast('新建失败：$e');
     }
   }
 
@@ -369,11 +370,11 @@ class _AgentMemoryPanelState extends State<AgentMemoryPanel> {
     try {
       await MemoryApi.update(widget.agentId, id, draft);
       if (!mounted) return;
-      _showSnackBar('已保存（version 自增，旧版进 L4）');
+      _toast('已保存（version 自增，旧版进 L4）');
       await _reloadRecords();
     } catch (e) {
       if (!mounted) return;
-      _showSnackBar('保存失败：$e');
+      _toast('保存失败：$e');
     }
   }
 
@@ -404,19 +405,18 @@ class _AgentMemoryPanelState extends State<AgentMemoryPanel> {
     try {
       await MemoryApi.archive(widget.agentId, id);
       if (!mounted) return;
-      _showSnackBar('已移入 L4 归档');
+      _toast('已移入 L4 归档');
       await _reloadRecords();
     } catch (e) {
       if (!mounted) return;
-      _showSnackBar('归档失败：$e');
+      _toast('归档失败：$e');
     }
   }
 
-  void _showSnackBar(String message) {
+  /// 统一的轻量提示（右下角 Toast，见 [AppToast]）。
+  void _toast(String message) {
     if (!mounted) return;
-    ScaffoldMessenger.of(context).showSnackBar(
-      SnackBar(content: Text(message), duration: const Duration(seconds: 2)),
-    );
+    AppToast.auto(context, message, duration: const Duration(seconds: 2));
   }
 
   // ── 视图 ──────────────────────────────────────────────────────────────

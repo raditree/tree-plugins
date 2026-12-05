@@ -4,6 +4,7 @@ import '../../io/api_service.dart';
 import '../../io/memory_api.dart';
 import '../app_radius.dart';
 import '../services/model_pool.dart';
+import 'app_toast.dart';
 
 /// agent 配置页里本面板负责的段（AGENT-MEM M5）。
 ///
@@ -312,11 +313,11 @@ class _ModelInfoPanelState extends State<ModelInfoPanel> {
           clearToolPolicy: _toolsResetToDefault,
         );
         if (!mounted) return;
-        _showSnackBar('工具配置已保存');
+        _toast('工具配置已保存');
         _load();
       } catch (e) {
         if (!mounted) return;
-        _showSnackBar('保存失败：$e');
+        _toast('保存失败：$e');
       } finally {
         if (mounted) {
           setState(() {
@@ -357,11 +358,11 @@ class _ModelInfoPanelState extends State<ModelInfoPanel> {
         });
       }
       if (!mounted) return;
-      _showSnackBar(clearOverrides ? '已恢复模型默认参数' : '保存成功');
+      _toast(clearOverrides ? '已恢复模型默认参数' : '保存成功');
       _load();
     } catch (e) {
       if (!mounted) return;
-      _showSnackBar('保存失败：$e');
+      _toast('保存失败：$e');
     } finally {
       if (mounted) {
         setState(() {
@@ -371,11 +372,10 @@ class _ModelInfoPanelState extends State<ModelInfoPanel> {
     }
   }
 
-  void _showSnackBar(String message) {
+  /// 统一的轻量提示（右下角 Toast，见 [AppToast]）。
+  void _toast(String message) {
     if (!mounted) return;
-    ScaffoldMessenger.of(context).showSnackBar(
-      SnackBar(content: Text(message), duration: const Duration(seconds: 2)),
-    );
+    AppToast.auto(context, message, duration: const Duration(seconds: 2));
   }
 
   /// base_url 脱敏：去掉协议前缀，便于展示

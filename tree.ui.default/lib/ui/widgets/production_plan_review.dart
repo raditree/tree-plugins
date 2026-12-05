@@ -3,6 +3,7 @@ import 'dart:convert';
 import 'package:flutter/material.dart';
 
 import '../../io/api_service.dart';
+import 'app_toast.dart';
 import 'production_line_utils.dart';
 
 /// 计划审查（Task 10.3）：7 块 + findings + 追踪断链 + 门控清单 + 批次 + plan diff。
@@ -137,9 +138,7 @@ class _ProductionPlanReviewState extends State<ProductionPlanReview> {
       await _load();
     } catch (error) {
       if (!mounted) return;
-      ScaffoldMessenger.maybeOf(context)?.showSnackBar(
-        SnackBar(content: Text(productionReadable(error, '落档失败'))),
-      );
+      AppToast.auto(context, productionReadable(error, '落档失败'));
     } finally {
       if (mounted) setState(() => _busy = false);
     }

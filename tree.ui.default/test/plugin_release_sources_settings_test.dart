@@ -186,8 +186,8 @@ void main() {
     WidgetTester tester,
   ) async {
     await tester.pumpWidget(
-      // 设置页本身只是长列表（真实应用里由外层 Scaffold 承载）：保存成功的
-      // SnackBar 需要祖先 Scaffold，这里补一个。
+      // 设置页本身只是长列表（真实应用里由外层 Scaffold 承载）：这里补一个，
+      // 与真实布局一致（AppToast 只要求祖先里有 Overlay，MaterialApp 已提供）。
       const MaterialApp(
         home: Scaffold(body: SettingsPage(embedded: true)),
       ),
@@ -255,7 +255,8 @@ void main() {
       () => tester.widget<FilledButton>(saveFinder).onPressed != null,
       reason: '第一次保存回包落地',
     );
-    // 第一次保存的 SnackBar 浮在底部，会截走下面那次点击：先让它自己退场。
+    // 第一次保存的 AppToast 停在右下角，可能截走下面那次点击：先让它自己退场
+    // （info 档 1.6s，这里给到 3s 留余量）。
     await tester.pump(const Duration(seconds: 3));
     final Finder githubRadio = find.byKey(
       const Key('plugin-release-order-github-first'),

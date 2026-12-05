@@ -2,6 +2,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 
 import '../../io/api_service.dart';
+import 'app_toast.dart';
 import 'production_line_utils.dart';
 
 /// 右栏「生产线任务」窗口（Task 10.4）：概览 / 计划 / 打包 / 门控 / 消息专家 / 台账。
@@ -181,8 +182,7 @@ class _ProductionTaskDetailPanelState extends State<ProductionTaskDetailPanel> {
 
   void _notify(String text) {
     if (!mounted) return;
-    ScaffoldMessenger.maybeOf(context)
-        ?.showSnackBar(SnackBar(content: Text(text)));
+    AppToast.auto(context, text);
   }
 
   void _openEvidence(String evidence) {

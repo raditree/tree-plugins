@@ -3,6 +3,7 @@ import 'package:flutter/material.dart';
 import '../../io/api_service.dart';
 import '../../io/mcp_trust_store.dart';
 import '../app_radius.dart';
+import 'app_toast.dart';
 
 /// MCP 配置面板（右栏「MCP 配置」Tab）
 ///
@@ -137,15 +138,15 @@ class _McpConfigPanelState extends State<McpConfigPanel> {
     final String command = _commandController.text.trim();
     final String url = _urlController.text.trim();
     if (name.isEmpty) {
-      _showSnackBar('请填写服务名称');
+      _toast('请填写服务名称');
       return;
     }
     if (!http && command.isEmpty) {
-      _showSnackBar('请填写命令（stdio 传输）');
+      _toast('请填写命令（stdio 传输）');
       return;
     }
     if (http && url.isEmpty) {
-      _showSnackBar('请填写 URL（Streamable HTTP 传输）');
+      _toast('请填写 URL（Streamable HTTP 传输）');
       return;
     }
     final List<String> args = _argsController.text
@@ -175,7 +176,7 @@ class _McpConfigPanelState extends State<McpConfigPanel> {
         env: env,
       );
       if (!mounted) return;
-      _showSnackBar('MCP 服务「$name」注册成功');
+      _toast('MCP 服务「$name」注册成功');
       _nameController.clear();
       _commandController.clear();
       _argsController.clear();
@@ -189,7 +190,7 @@ class _McpConfigPanelState extends State<McpConfigPanel> {
       await _confirmTrustIfNeeded(name);
     } catch (e) {
       if (!mounted) return;
-      _showSnackBar('注册失败：$e');
+      _toast('注册失败：$e');
     } finally {
       if (mounted) {
         setState(() {
@@ -212,7 +213,7 @@ class _McpConfigPanelState extends State<McpConfigPanel> {
       if (trimmed.isEmpty) continue;
       final int idx = trimmed.indexOf('=');
       if (idx <= 0) {
-        _showSnackBar('$label格式应为 KEY=VALUE：$trimmed');
+        _toast('$label格式应为 KEY=VALUE：$trimmed');
         return null;
       }
       out[trimmed.substring(0, idx).trim()] = trimmed.substring(idx + 1);
@@ -276,7 +277,7 @@ class _McpConfigPanelState extends State<McpConfigPanel> {
     if (confirmed != true) return;
     await McpTrustStore.trust(fingerprint);
     if (!mounted) return;
-    _showSnackBar('已信任「$name」的启动命令');
+    _toast('已信任「$name」的启动命令');
     await _load();
   }
 
@@ -286,7 +287,7 @@ class _McpConfigPanelState extends State<McpConfigPanel> {
     if (fingerprint.isEmpty) return;
     await McpTrustStore.revoke(fingerprint);
     if (!mounted) return;
-    _showSnackBar('已撤销「${service['name']}」的启动命令信任');
+    _toast('已撤销「${service['name']}」的启动命令信任');
     await _load();
   }
 
@@ -323,19 +324,18 @@ class _McpConfigPanelState extends State<McpConfigPanel> {
     try {
       await ApiService.deleteMcpService(name);
       if (!mounted) return;
-      _showSnackBar('MCP 服务「$name」已删除');
+      _toast('MCP 服务「$name」已删除');
       await _load();
     } catch (e) {
       if (!mounted) return;
-      _showSnackBar('删除失败：$e');
+      _toast('删除失败：$e');
     }
   }
 
-  void _showSnackBar(String message) {
+  /// 统一的轻量提示（右下角 Toast，见 [AppToast]）。
+  void _toast(String message) {
     if (!mounted) return;
-    ScaffoldMessenger.of(context).showSnackBar(
-      SnackBar(content: Text(message), duration: const Duration(seconds: 2)),
-    );
+    AppToast.auto(context, message, duration: const Duration(seconds: 2));
   }
 
   @override

@@ -11,6 +11,7 @@ import 'package:path_provider/path_provider.dart';
 import '../app_radius.dart';
 import '../../io/ui_state.dart';
 import '../services/onboarding_requests.dart';
+import 'app_toast.dart';
 import 'attachment_preview.dart';
 import 'stop_button.dart';
 import 'input_style.dart';
@@ -613,9 +614,7 @@ class _MessageInputState extends State<MessageInput> {
   /// 粘贴拿不到任何内容时给出可见原因（不静默）。
   void _notifyPasteProblem(String message) {
     if (!mounted) return;
-    ScaffoldMessenger.maybeOf(context)?.showSnackBar(
-      SnackBar(content: Text(message)),
-    );
+    AppToast.auto(context, message);
   }
 
   /// 读取剪贴板图片并保存为临时文件，无图片时返回 null

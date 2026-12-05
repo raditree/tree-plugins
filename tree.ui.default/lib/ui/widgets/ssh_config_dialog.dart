@@ -3,6 +3,7 @@ import 'package:flutter/material.dart';
 
 import '../../io/platform_support.dart';
 import '../../io/ssh_connection_manager.dart';
+import 'app_toast.dart';
 
 /// SSH 连接配置表单对话框。
 ///
@@ -99,24 +100,18 @@ class _SshConfigDialogState extends State<SshConfigDialog> {
     final bool hostFromEnv =
         host.isEmpty && envVar(SshConnectionManager.envHost) != null;
     if (host.isEmpty && !hostFromEnv) {
-      ScaffoldMessenger.of(context).showSnackBar(
-        const SnackBar(
-          content: Text(
-            '主机地址不能为空：请填写，或设置环境变量 TREE_SSH_HOST',
-          ),
-        ),
+      AppToast.auto(
+        context,
+        '主机地址不能为空：请填写，或设置环境变量 TREE_SSH_HOST',
       );
       return;
     }
     final String password =
         _authType == 'password' ? _passwordController.text : '';
     if (_authType == 'password' && password.isEmpty && !_hasEnvPassword) {
-      ScaffoldMessenger.of(context).showSnackBar(
-        const SnackBar(
-          content: Text(
-            '未提供 SSH 密码：请填写，或设置环境变量 TREE_SSH_PASSWORD',
-          ),
-        ),
+      AppToast.auto(
+        context,
+        '未提供 SSH 密码：请填写，或设置环境变量 TREE_SSH_PASSWORD',
       );
       return;
     }
@@ -352,9 +347,7 @@ class _SshPasswordDialogState extends State<SshPasswordDialog> {
   void _submit() {
     final String password = _passwordController.text;
     if (password.isEmpty) {
-      ScaffoldMessenger.of(context).showSnackBar(
-        const SnackBar(content: Text('请输入 SSH 密码')),
-      );
+      AppToast.auto(context, '请输入 SSH 密码');
       return;
     }
     Navigator.of(context).pop(<String, dynamic>{

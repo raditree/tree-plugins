@@ -3,6 +3,7 @@ import 'package:flutter/material.dart';
 import '../../io/plugin_monitor_service.dart';
 import '../app_radius.dart';
 import '../services/detail_selection.dart';
+import 'app_toast.dart';
 import 'plugin_panel.dart';
 
 /// 插件 / 站点的**详情页**（面板卡片点进去的那一层）。
@@ -727,15 +728,12 @@ class _RepoInstallActionState extends State<_RepoInstallAction> {
       final String version = install is Map
           ? (install['version'] ?? '').toString()
           : '';
-      ScaffoldMessenger.maybeOf(context)?.showSnackBar(
-        SnackBar(
-          content: Text(
-            version.isEmpty
-                ? '已从发布仓库安装 ${widget.pluginId}'
-                : '已从发布仓库安装 ${widget.pluginId}（$version）',
-          ),
-          duration: const Duration(seconds: 6),
-        ),
+      AppToast.auto(
+        context,
+        version.isEmpty
+            ? '已从发布仓库安装 ${widget.pluginId}'
+            : '已从发布仓库安装 ${widget.pluginId}（$version）',
+        duration: const Duration(seconds: 6),
       );
       await widget.onInstalled?.call();
     } catch (error) {
@@ -1093,9 +1091,7 @@ class _PluginManageActionsState extends State<_PluginManageActions> {
 
   void _snack(String text) {
     if (text.isEmpty) return;
-    ScaffoldMessenger.maybeOf(context)?.showSnackBar(
-      SnackBar(content: Text(text), duration: const Duration(seconds: 6)),
-    );
+    AppToast.auto(context, text, duration: const Duration(seconds: 6));
   }
 
   static String _reason(Object error) =>
@@ -1506,11 +1502,8 @@ class _StationDetailPageState extends State<StationDetailPage> {
     );
   }
 
-  void _snack(String text) {
-    ScaffoldMessenger.maybeOf(context)?.showSnackBar(
-      SnackBar(content: Text(text), duration: const Duration(seconds: 6)),
-    );
-  }
+  void _snack(String text) =>
+      AppToast.auto(context, text, duration: const Duration(seconds: 6));
 
   static String _reason(Object error) =>
       '$error'.replaceFirst('Exception: ', '');

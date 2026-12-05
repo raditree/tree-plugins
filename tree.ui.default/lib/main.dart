@@ -381,7 +381,7 @@ class _AgentTeamAppState extends State<AgentTeamApp> with WindowListener {
 
 /// 启动期诊断横幅的宿主：把非致命警告显示在主界面顶部，可关闭。
 ///
-/// 为什么不做成 SnackBar：这类问题（核心是旧产物）在整个会话里都成立，一闪而过
+/// 为什么不做成 SnackBar / Toast：这类问题（核心是旧产物）在整个会话里都成立，一闪而过
 /// 的提示等于没提示；横幅留在顶部直到用户主动关掉。
 class _StartupWarningHost extends StatefulWidget {
   const _StartupWarningHost({required this.warning, required this.child});

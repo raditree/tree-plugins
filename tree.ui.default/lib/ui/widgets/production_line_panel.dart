@@ -4,6 +4,7 @@ import 'package:flutter/material.dart';
 
 import '../../io/api_service.dart';
 import '../app_radius.dart';
+import 'app_toast.dart';
 import 'create_production_line_dialog.dart';
 import 'production_line_utils.dart';
 
@@ -147,12 +148,10 @@ class _ProductionLinePanelState extends State<ProductionLinePanel> {
 
   void _notify(String text) {
     if (!mounted) return;
-    ScaffoldMessenger.maybeOf(
-      context,
-    )?.showSnackBar(SnackBar(content: Text(text)));
+    AppToast.auto(context, text);
   }
 
-  /// 统一收口：忙碌标记 + 可读错误（SnackBar，不打断列表）。
+  /// 统一收口：忙碌标记 + 可读错误（AppToast，不打断列表）。
   Future<void> _act(String key, Future<void> Function() action) async {
     if (_actionBusy.contains(key)) return;
     setState(() => _actionBusy.add(key));

@@ -143,6 +143,8 @@ class AppTheme {
         style: TextButton.styleFrom(shape: _controlShape),
       ),
       popupMenuTheme: PopupMenuThemeData(shape: _controlShape),
+      // SnackBar 已全站退役（提示统一走 AppToast，见 lib/README.md 不变量 38）：
+      // 这一条只作兜底口径，万一还有旧代码 / 第三方用 SnackBar 至少不是方角。
       snackBarTheme: SnackBarThemeData(shape: _controlShape),
       tooltipTheme: TooltipThemeData(
         decoration: BoxDecoration(
@@ -247,6 +249,8 @@ class AppTheme {
         style: TextButton.styleFrom(shape: _controlShape),
       ),
       popupMenuTheme: PopupMenuThemeData(shape: _controlShape),
+      // SnackBar 已全站退役（提示统一走 AppToast，见 lib/README.md 不变量 38）：
+      // 这一条只作兜底口径，万一还有旧代码 / 第三方用 SnackBar 至少不是方角。
       snackBarTheme: SnackBarThemeData(shape: _controlShape),
       tooltipTheme: TooltipThemeData(
         decoration: BoxDecoration(

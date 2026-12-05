@@ -1,6 +1,7 @@
 import 'package:flutter/material.dart';
 
 import '../../io/api_service.dart';
+import 'app_toast.dart';
 import 'production_line_utils.dart';
 
 /// 结构整理页（PC-5F / Task 9.3）。
@@ -149,8 +150,7 @@ class _ProductionStructurePageState extends State<ProductionStructurePage> {
 
   void _notify(String text) {
     if (!mounted) return;
-    ScaffoldMessenger.maybeOf(context)
-        ?.showSnackBar(SnackBar(content: Text(text)));
+    AppToast.auto(context, text);
   }
 
   @override

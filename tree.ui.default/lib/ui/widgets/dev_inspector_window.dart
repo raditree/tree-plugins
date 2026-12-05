@@ -5,6 +5,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 
 import '../app_radius.dart';
+import 'app_toast.dart';
 
 /// 右栏「开发控制台」：把 Widget 树当浏览器 DevTools 的「元素」面板翻。
 ///
@@ -531,9 +532,7 @@ class _DevInspectorWindowState extends State<DevInspectorWindow> {
                   onPressed: () {
                     final String text = _describe(node);
                     Clipboard.setData(ClipboardData(text: text));
-                    ScaffoldMessenger.maybeOf(context)?.showSnackBar(
-                      const SnackBar(content: Text('已复制到剪贴板')),
-                    );
+                    AppToast.auto(context, '已复制到剪贴板');
                   },
                 ),
               ],

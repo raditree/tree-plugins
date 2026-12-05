@@ -15,7 +15,7 @@ import 'support/message_feed_test_utils.dart';
 /// - 助手消息 markdown 段落/代码块可框选复制（Ctrl+C 写入剪贴板）；
 /// - 用户消息 SelectableText 可框选复制；
 /// - 助手消息 hover 显示「复制」键，点击复制完整 markdown 原文，键就地翻成
-///   「已复制」（不再弹 SnackBar），1.4s 后自己复位；
+///   「已复制」（就地翻字，不弹窗），1.4s 后自己复位；
 /// - 流式输出中不显示复制键。
 void main() {
   const String mdContent = '第一段文字内容AAAA用于选择测试。\n\n第二段文字内容BBBB用于选择测试。';

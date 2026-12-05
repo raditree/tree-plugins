@@ -472,9 +472,9 @@ void main() {
   });
 
   testWidgets('热重启遇到 resumed=false ⇒ 说“按冷启动”，不当成功报（那确实没续上）', (WidgetTester tester) async {
-    // 单独一个用例而不是同一个里连点两次：SnackBar 是**排队**的，第二句要等第一句
-    // 自己消完才出现（而测试里的时长不会自己流逝）—— 这不是被测代码的毛病，
-    // 但把它当成“验一验能验两条”的陷阱写在一个用例里，就只能靠 pump 时长去猜。
+    // 单独一个用例而不是同一个里连点两次：两次点击会留下两条 AppToast
+    // （文案不同、不会去重），后一条把前一条挤到上面，断言之间互相干扰；
+    // 拆开各自收敛，判据才只关于行为。
     final _FakeAdmin admin = _FakeAdmin()
       ..writeResponse = <String, dynamic>{'ok': true, 'resumed': false};
     await _pumpPanel(tester, svc: await _serviceWith(), admin: admin);

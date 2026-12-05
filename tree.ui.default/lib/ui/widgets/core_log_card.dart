@@ -2,6 +2,7 @@ import 'package:flutter/material.dart';
 
 import '../../app_version.dart';
 import '../services/core_log_files.dart';
+import 'app_toast.dart';
 import 'core_log_viewer_dialog.dart';
 
 /// 设置页「核心日志」卡片：把"核心到底干了什么"从"只能猜"变成"能打开能看"。
@@ -93,8 +94,6 @@ class CoreLogCard extends StatelessWidget {
       CoreLogFiles.logDirOf(path),
     );
     if (!context.mounted || error == null) return;
-    ScaffoldMessenger.of(context).showSnackBar(
-      SnackBar(content: Text(error), duration: const Duration(seconds: 4)),
-    );
+    AppToast.auto(context, error, duration: const Duration(seconds: 4));
   }
 }

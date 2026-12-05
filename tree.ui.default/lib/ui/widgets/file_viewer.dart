@@ -17,6 +17,7 @@ import '../services/download_center.dart';
 import '../services/editor_buffer.dart';
 import '../services/editor_settings.dart';
 import '../services/workspace_paths.dart';
+import 'app_toast.dart';
 import 'input_style.dart';
 import 'markdown_view.dart';
 import 'pdf_preview.dart';
@@ -541,8 +542,10 @@ class FileViewerState extends State<FileViewer> {
   Future<void> _copyContent() async {
     await Clipboard.setData(ClipboardData(text: _content));
     if (!mounted) return;
-    ScaffoldMessenger.of(context).showSnackBar(
-      const SnackBar(content: Text('已复制到剪贴板'), duration: Duration(seconds: 2)),
+    AppToast.auto(
+      context,
+      '已复制到剪贴板',
+      duration: const Duration(seconds: 2),
     );
   }
 
@@ -551,9 +554,10 @@ class FileViewerState extends State<FileViewer> {
   /// M8d：选保存目录后交给 [DownloadCenter] 后台流式落盘，进度与取消都在下载列表里。
   Future<void> _downloadFile() async {
     if (isMobile) {
-      ScaffoldMessenger.of(
+      AppToast.auto(
         context,
-      ).showSnackBar(const SnackBar(content: Text('移动端暂不支持保存到本地文件系统，请到桌面端下载')));
+        '移动端暂不支持保存到本地文件系统，请到桌面端下载',
+      );
       return;
     }
     final String filename = widget.filePath.split('/').last;
@@ -574,8 +578,7 @@ class FileViewerState extends State<FileViewer> {
         teamId: widget.teamId ?? '',
       ),
     );
-    ScaffoldMessenger.of(context)
-        .showSnackBar(SnackBar(content: Text('已加入下载列表：$filename')));
+    AppToast.auto(context, '已加入下载列表：$filename');
   }
 
   @override
@@ -833,7 +836,7 @@ class FileViewerState extends State<FileViewer> {
     } catch (error) {
       _saving = false;
       final String reason = error.toString().replaceFirst('Exception: ', '');
-      // 旧头部的状态行没了：失败原因只剩 SnackBar，静默自动保存失败也要让人看见
+      // 旧头部的状态行没了：失败原因只剩 AppToast，静默自动保存失败也要让人看见
       if (mounted) setState(() {});
       _toast('保存失败：$reason');
       return false;
@@ -928,9 +931,7 @@ class FileViewerState extends State<FileViewer> {
   /// 轻提示（保存成功 / 失败兜底）
   void _toast(String message) {
     if (!mounted) return;
-    ScaffoldMessenger.maybeOf(context)?.showSnackBar(
-      SnackBar(content: Text(message), duration: const Duration(seconds: 2)),
-    );
+    AppToast.auto(context, message, duration: const Duration(seconds: 2));
   }
 
   /// 错误视图（含重试按钮）

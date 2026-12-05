@@ -5,6 +5,7 @@ import '../../io/question_update_service.dart';
 import '../app_radius.dart';
 import '../models/agent.dart';
 import '../models/message.dart';
+import 'app_toast.dart';
 
 /// 单条提问记录（右侧「问题回复」页数据模型）
 ///
@@ -263,9 +264,7 @@ class _QuestionPanelState extends State<QuestionPanel> {
       QuestionUpdateService.instance.notifyChanged();
     } catch (e) {
       if (!mounted) return;
-      ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(content: Text('提交回答失败：$e')),
-      );
+      AppToast.auto(context, '提交回答失败：$e');
     } finally {
       if (mounted) {
         setState(() {

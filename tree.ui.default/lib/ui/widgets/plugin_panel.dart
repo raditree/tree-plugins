@@ -5,6 +5,7 @@ import '../../io/api_service.dart';
 import '../../io/plugin_monitor_service.dart';
 import '../app_radius.dart';
 import '../services/detail_selection.dart';
+import 'app_toast.dart';
 import 'plugin_detail_page.dart';
 import 'plugin_editor_dialog.dart';
 
@@ -607,14 +608,8 @@ class _PluginPanelState extends State<PluginPanel> {
     }
   }
 
-  void _snack(String text) {
-    final ScaffoldMessengerState? messenger = ScaffoldMessenger.maybeOf(
-      context,
-    );
-    messenger?.showSnackBar(
-      SnackBar(content: Text(text), duration: const Duration(seconds: 6)),
-    );
-  }
+  void _snack(String text) =>
+      AppToast.auto(context, text, duration: const Duration(seconds: 6));
 
   // ── 详情页导航 ─────────────────────────────────────────────────────
 

@@ -4,6 +4,7 @@ import '../../io/api_service.dart';
 import '../app_radius.dart';
 import '../models/agent.dart';
 import '../services/model_pool.dart';
+import 'app_toast.dart';
 import 'production_line_utils.dart';
 
 /// 新建 / 编辑产线的配置页。
@@ -460,11 +461,7 @@ class _CreateProductionLineDialogState
     'stop_on_budget': _stopOnBudget,
   };
 
-  void _toast(String text) {
-    ScaffoldMessenger.maybeOf(
-      context,
-    )?.showSnackBar(SnackBar(content: Text(text)));
-  }
+  void _toast(String text) => AppToast.auto(context, text);
 
   @override
   Widget build(BuildContext context) {

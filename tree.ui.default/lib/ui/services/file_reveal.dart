@@ -13,7 +13,7 @@ class FileReveal {
   /// 定位 [path]；成功返回 null，失败返回可直接展示的中文原因。
   ///
   /// 为什么不在这里弹提示：本函数没有 BuildContext，且只有调用方知道该用哪种
-  /// 呈现（下载面板用 SnackBar）。
+  /// 呈现（下载面板用 AppToast）。
   static Future<String?> reveal(String path) async {
     if (path.isEmpty) {
       return '该任务还没有保存路径（尚未选择保存位置）';

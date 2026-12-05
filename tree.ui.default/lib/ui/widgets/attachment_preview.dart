@@ -9,6 +9,7 @@ import 'package:flutter/material.dart';
 import '../../io/attachment_upload_service.dart';
 import '../app_radius.dart';
 import '../services/file_reveal.dart';
+import 'app_toast.dart';
 
 /// 附件预览（本机文件）。
 ///
@@ -505,9 +506,7 @@ class _AttachmentPreviewDialogState extends State<AttachmentPreviewDialog> {
   Future<void> _reveal() async {
     final String? problem = await FileReveal.reveal(widget.path);
     if (problem == null || !mounted) return;
-    ScaffoldMessenger.maybeOf(context)?.showSnackBar(
-      SnackBar(content: Text(problem)),
-    );
+    AppToast.auto(context, problem);
   }
 
   @override

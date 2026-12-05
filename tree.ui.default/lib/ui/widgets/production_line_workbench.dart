@@ -6,6 +6,7 @@ import '../../io/api_service.dart';
 import '../../io/attachment_upload_service.dart';
 import '../../io/protocol_contract.dart';
 import '../../io/station_client.dart';
+import 'app_toast.dart';
 import 'create_production_line_dialog.dart';
 import 'production_line_utils.dart';
 import 'production_normalize_page.dart';
@@ -446,7 +447,7 @@ class _ProductionLineWorkbenchState extends State<ProductionLineWorkbench> {
     });
   }
 
-  /// 统一收口：忙碌标记 + 可读错误（SnackBar，不打断工作台状态）。
+  /// 统一收口：忙碌标记 + 可读错误（AppToast，不打断工作台状态）。
   Future<void> _act(String key, Future<void> Function() action) async {
     if (_actionBusy.contains(key)) return;
     setState(() => _actionBusy.add(key));
@@ -461,8 +462,7 @@ class _ProductionLineWorkbenchState extends State<ProductionLineWorkbench> {
 
   void _notify(String text) {
     if (!mounted) return;
-    ScaffoldMessenger.maybeOf(context)
-        ?.showSnackBar(SnackBar(content: Text(text)));
+    AppToast.auto(context, text);
   }
 
   Future<void> _createTask({String taskType = ''}) async {
@@ -2753,10 +2753,7 @@ class _NewTaskDialogState extends State<_NewTaskDialog> {
       if (item.trim().isNotEmpty) item.trim(),
   ];
 
-  void _toast(String text) {
-    ScaffoldMessenger.maybeOf(context)
-        ?.showSnackBar(SnackBar(content: Text(text)));
-  }
+  void _toast(String text) => AppToast.auto(context, text);
 
   void _submit() {
     final String title = _title.text.trim();
@@ -3089,9 +3086,7 @@ class _IntakeDialogState extends State<_IntakeDialog> {
     final String title = _title.text.trim();
     final String goal = _fields['goal']!.text.trim();
     if (title.isEmpty || goal.isEmpty) {
-      ScaffoldMessenger.maybeOf(context)?.showSnackBar(
-        const SnackBar(content: Text('标题与目标不能为空')),
-      );
+      AppToast.auto(context, '标题与目标不能为空');
       return;
     }
     Navigator.of(context).pop(

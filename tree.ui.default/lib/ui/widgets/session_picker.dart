@@ -2,6 +2,7 @@ import 'package:flutter/material.dart';
 
 import '../app_radius.dart';
 import '../models/session.dart';
+import 'app_toast.dart';
 
 /// 会话选择器（中栏标题栏）
 ///
@@ -88,18 +89,13 @@ class _SessionPickerState extends State<SessionPicker> {
   }
 
   /// 锁定态下点击：只说原因，不弹列表
-  void _showLockedHint() {
-    ScaffoldMessenger.maybeOf(context)?.showSnackBar(
-      SnackBar(
-        content: Text(
-          widget.lockedHint.isEmpty
-              ? '正在看临时员工的过程：先切回主会话再换会话'
-              : widget.lockedHint,
-        ),
+  void _showLockedHint() => AppToast.auto(
+        context,
+        widget.lockedHint.isEmpty
+            ? '正在看临时员工的过程：先切回主会话再换会话'
+            : widget.lockedHint,
         duration: const Duration(seconds: 3),
-      ),
-    );
-  }
+      );
 
   /// 切换下拉开关
   void _toggleDropdown() {

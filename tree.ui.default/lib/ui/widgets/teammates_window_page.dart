@@ -11,6 +11,7 @@ import '../services/teammates_view.dart';
 import '../../io/api_service.dart';
 import '../../io/legacy_frame_bus.dart';
 import '../../io/websocket_service.dart';
+import 'app_toast.dart';
 import 'message_list.dart';
 import 'stop_button.dart';
 
@@ -904,11 +905,8 @@ class _TeammateDetailPageState extends State<TeammateDetailPage> {
     }
   }
 
-  void _showSnack(String message) {
-    ScaffoldMessenger.of(context).showSnackBar(
-      SnackBar(content: Text(message), duration: const Duration(seconds: 2)),
-    );
-  }
+  void _showSnack(String message) =>
+      AppToast.auto(context, message, duration: const Duration(seconds: 2));
 
   @override
   void dispose() {
@@ -1399,9 +1397,7 @@ class _TeammateDetailPageState extends State<TeammateDetailPage> {
       );
     } catch (e) {
       if (!mounted) return;
-      ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(content: Text('发送失败：$e')),
-      );
+      AppToast.auto(context, '发送失败：$e');
     }
   }
 

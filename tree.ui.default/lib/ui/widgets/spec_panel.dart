@@ -3,6 +3,7 @@ import 'package:flutter/material.dart';
 import '../app_radius.dart';
 import '../models/agent.dart';
 import '../../io/api_service.dart';
+import 'app_toast.dart';
 
 /// 任务规范（Spec）面板（P4 前端）
 ///
@@ -106,8 +107,7 @@ class _SpecPanelState extends State<SpecPanel> {
       setState(() {
         _saving = false;
       });
-      ScaffoldMessenger.of(context)
-          .showSnackBar(SnackBar(content: Text('保存 Spec 选择失败: $e')));
+      AppToast.auto(context, '保存 Spec 选择失败: $e');
     }
   }
 

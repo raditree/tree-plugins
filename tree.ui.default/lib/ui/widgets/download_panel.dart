@@ -3,6 +3,7 @@ import 'package:flutter/material.dart';
 import '../app_radius.dart';
 import '../services/download_center.dart';
 import '../services/file_reveal.dart';
+import 'app_toast.dart';
 
 /// 左侧活动栏「下载」面板（M8d）。
 ///
@@ -10,7 +11,7 @@ import '../services/file_reveal.dart';
 /// 同一个列表里会混着不同 agent 工作空间的产物，不标来源就分不清是哪个 agent 下的。
 ///
 /// 每行提供「打开文件所在位置」（M9 Q7）：文件夹任务保存的是 tar.gz，定位到的
-/// 就是这个压缩包本身；产物已被移动/删除时给 SnackBar 提示而不是静默失败。
+/// 就是这个压缩包本身；产物已被移动/删除时给 AppToast 提示而不是静默失败。
 class DownloadPanel extends StatelessWidget {
   const DownloadPanel({super.key, this.onCollapse});
 
@@ -123,13 +124,10 @@ class DownloadPanel extends StatelessWidget {
     BuildContext context,
     DownloadTask task,
   ) async {
-    // await 之前取好 messenger，避免异步间隙后再用 context
-    final ScaffoldMessengerState messenger = ScaffoldMessenger.of(context);
     final String? error = await FileReveal.reveal(task.savePath);
     if (error == null) return;
-    messenger.showSnackBar(
-      SnackBar(content: Text(error), duration: const Duration(seconds: 3)),
-    );
+    if (!context.mounted) return; // 异步间隙后 context 可能已失效（AppToast 也会再判一次）
+    AppToast.auto(context, error, duration: const Duration(seconds: 3));
   }
 
   Widget _buildRow(

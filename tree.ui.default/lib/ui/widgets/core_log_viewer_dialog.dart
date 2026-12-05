@@ -3,6 +3,7 @@ import 'package:flutter/material.dart';
 import '../../app_version.dart';
 import '../app_radius.dart';
 import '../services/core_log_files.dart';
+import 'app_toast.dart';
 
 /// 「看最近 N 行核心日志」弹窗（设置页「核心日志」卡片调起）。
 ///
@@ -96,9 +97,7 @@ class _CoreLogViewerDialogState extends State<CoreLogViewerDialog> {
       CoreLogFiles.logDirOf(widget.logFile),
     );
     if (!mounted || error == null) return;
-    ScaffoldMessenger.of(context).showSnackBar(
-      SnackBar(content: Text(error), duration: const Duration(seconds: 4)),
-    );
+    AppToast.auto(context, error, duration: const Duration(seconds: 4));
   }
 
   @override

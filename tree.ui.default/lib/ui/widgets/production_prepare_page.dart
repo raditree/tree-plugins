@@ -2,6 +2,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 
 import '../../io/api_service.dart';
+import 'app_toast.dart';
 import 'production_line_utils.dart';
 import 'production_plan_review.dart';
 
@@ -220,9 +221,7 @@ class _ProductionPreparePageState extends State<ProductionPreparePage> {
   void _copyEvidence(String value) {
     if (value.trim().isEmpty) return;
     Clipboard.setData(ClipboardData(text: value.trim()));
-    ScaffoldMessenger.maybeOf(context)?.showSnackBar(
-      SnackBar(content: Text('已复制证据路径：${value.trim()}')),
-    );
+    AppToast.auto(context, '已复制证据路径：${value.trim()}');
   }
 
   @override
