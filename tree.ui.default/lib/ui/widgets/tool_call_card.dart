@@ -23,119 +23,212 @@ import 'timeline_row.dart';
 /// 一行之后整轮动作像一份清单，扫一眼就知道发生了什么。
 ///
 /// 完整内容（参数表 + 完整结果）不在中栏展开，而是点这一行 → 右栏「详情」页，
-/// 中栏因此永远保持紧凑；悬停有底色与图标提亮作为"这里可以点"的呼应。
-class ToolCallCard extends StatefulWidget {
+/// 中栏因此永远保持紧凑。
+///
+/// **纯文本口径**（用户 2026-12-05：「工具由卡片改成纯文本（但要保留各工具前的标识）」）：
+/// 这一行没有底、没有壳；悬停 / 选中只换**文字颜色**（[RowInk]），行首那颗彩色图标
+/// 一直都在——它是"这一步在干什么（读 / 写 / 跑命令 / 搜）"的唯一标识。
+///
+/// **编辑 / 写入是两行块**（用户 2026-12-05 定稿的排版）：
+/// ```
+/// ✎ 已编辑                                    >
+/// │ 📄 llm_session.dart              +6 -1
+/// ```
+/// 首行只给"做了什么"（完成时口径），文件名与增删行落在缩进明细行——行距靠这条
+/// 第二行撑开，而不是给所有行硬加空白；块与块之间仍留 [RowStyle.gapTool]。
+/// 形态判定（哪一行有明细行）在 [ToolRowShape]：**widget 与行高标尺共用一份**，
+/// 否则滚动补偿会按单行算、两行块一格一格地偏。
+class ToolCallCard extends StatelessWidget {
   final ChatMessage message;
 
   const ToolCallCard({super.key, required this.message});
 
   @override
-  State<ToolCallCard> createState() => _ToolCallCardState();
-}
-
-class _ToolCallCardState extends State<ToolCallCard> {
-  /// 鼠标是否停在这一行上（图标与行尾标记提亮；整行薄涂由 [TimelineRow] 画）
-  bool _hover = false;
-
-  @override
   Widget build(BuildContext context) {
-    final ChatMessage m = widget.message;
+    final ChatMessage m = message;
     final ToolStyle style = toolStyleOf(m.toolName ?? '');
-    final ColorScheme cs = Theme.of(context).colorScheme;
     final bool running = m.toolRunning;
     final String value = toolLineValue(m);
     final String? diff = toolDiffStat(m.toolName ?? '', m.toolArguments);
+    // 编辑 / 写入且有文件名 ⇒ 两行块（明细行给文件名 + 增量）
+    final bool fileDetail = ToolRowShape.hasFileDetail(m);
+    final String fileName = fileDetail ? ToolRowShape.fileName(m) : '';
 
     return ListenableBuilder(
       listenable: DetailSelection.instance,
       builder: (BuildContext context, Widget? child) {
         final bool isSelected = DetailSelection.instance.selectedId == m.id;
         // 纯文本时间线的一行：没有卡片壳（无 Material / 无圆角 / 无横向内边距），
-        // 悬停与选中只是整行一层薄涂，行高恒定。
+        // 也没有整行薄涂——悬停与选中只让字变色（行首图标照旧全彩）。
         return TimelineRow(
           selected: isSelected,
-          onHoverChanged: (bool value) {
-            if (_hover != value) setState(() => _hover = value);
-          },
           // 点一下选中、再点一下取消（见 DetailSelection.toggle）
           onTap: () => DetailSelection.instance.toggle(m),
-          child: Row(
-            children: <Widget>[
-              Icon(
-                style.icon,
-                size: RowStyle.rowIconSize,
-                color: _hover || isSelected
-                    ? style.color
-                    : style.color.withValues(alpha: 0.75),
-              ),
-              const SizedBox(width: 8),
-              Text(
-                toolLabel(m.toolName ?? ''),
-                style: TextStyle(
-                  fontSize: RowStyle.rowFontSize,
-                  height: RowStyle.rowHeight,
-                  fontWeight: FontWeight.w600,
-                  color: cs.onSurfaceVariant,
+          builder: (BuildContext context, RowEmphasis emphasis) {
+            final RowInk ink = RowInk.of(context, emphasis);
+            final Widget head = Row(
+              children: <Widget>[
+                Icon(
+                  style.icon,
+                  size: RowStyle.rowIconSize,
+                  color: emphasis == RowEmphasis.normal
+                      ? style.color.withValues(alpha: 0.75)
+                      : style.color,
                 ),
-              ),
-              const SizedBox(width: 8),
-              Expanded(
-                child: Text(
-                  value,
-                  maxLines: 1,
-                  overflow: TextOverflow.ellipsis,
+                const SizedBox(width: 8),
+                Text(
+                  // 文件动作说完成时（已读取 / 已编辑 / 已写入），其余工具保留分类名
+                  toolActionLabel(m.toolName ?? '', done: !running),
                   style: TextStyle(
                     fontSize: RowStyle.rowFontSize,
                     height: RowStyle.rowHeight,
-                    fontFamily: 'Consolas',
-                    fontFamilyFallback: const <String>[
-                      'Cascadia Mono',
-                      'monospace',
-                    ],
-                    color: cs.onSurface,
+                    fontWeight: FontWeight.w600,
+                    color: ink.label,
                   ),
                 ),
-              ),
-              if (diff != null) ...<Widget>[
-                const SizedBox(width: 8),
-                Text(
-                  diff,
-                  style: TextStyle(
-                    fontSize: 11.5,
-                    fontFamily: 'Consolas',
-                    color: cs.tertiary,
+                if (fileDetail)
+                  const Spacer()
+                else ...<Widget>[
+                  const SizedBox(width: 8),
+                  Expanded(
+                    child: Text(
+                      value,
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: TextStyle(
+                        fontSize: RowStyle.rowFontSize,
+                        height: RowStyle.rowHeight,
+                        fontFamily: 'Consolas',
+                        fontFamilyFallback: const <String>[
+                          'Cascadia Mono',
+                          'monospace',
+                        ],
+                        color: ink.value(),
+                      ),
+                    ),
+                  ),
+                  if (diff != null) ...<Widget>[
+                    const SizedBox(width: 8),
+                    _diffStat(
+                      diff,
+                      muted: emphasis == RowEmphasis.normal,
+                      messageId: m.id,
+                    ),
+                  ],
+                ],
+                const SizedBox(width: 6),
+                if (running)
+                  SizedBox(
+                    width: 12,
+                    height: 12,
+                    child: CircularProgressIndicator(
+                      strokeWidth: 2,
+                      color: style.color,
+                    ),
+                  )
+                else
+                  // 行尾标记：`>` = 点开进右栏详情（与折叠组控制条同一口径，
+                  // 纯文本口径下不再用图标箭头）
+                  Text(
+                    '>',
+                    key: ValueKey<String>('tool-row-marker-${m.id}'),
+                    style: TextStyle(
+                      fontSize: RowStyle.markerFontSize,
+                      height: RowStyle.markerHeight,
+                      fontWeight: FontWeight.w600,
+                      color: ink.marker,
+                    ),
+                  ),
+              ],
+            );
+            if (!fileDetail) return head;
+            // 明细行：文件名 + 增删行（与详情页 diff 同一套红绿）
+            return Column(
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              mainAxisSize: MainAxisSize.min,
+              children: <Widget>[
+                head,
+                Padding(
+                  padding: const EdgeInsets.only(top: RowStyle.toolDetailGap),
+                  child: TimelineIndent(
+                    child: Row(
+                      children: <Widget>[
+                        Icon(
+                          Icons.insert_drive_file_outlined,
+                          size: RowStyle.toolDetailIconSize,
+                          color: ink.value(muted: true),
+                        ),
+                        const SizedBox(width: 6),
+                        Expanded(
+                          child: Text(
+                            fileName,
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: TextStyle(
+                              fontSize: RowStyle.monoFontSize,
+                              height: RowStyle.monoHeight,
+                              fontFamily: 'Consolas',
+                              fontFamilyFallback: const <String>[
+                                'Cascadia Mono',
+                                'monospace',
+                              ],
+                              color: ink.value(),
+                            ),
+                          ),
+                        ),
+                        if (diff != null) ...<Widget>[
+                          const SizedBox(width: 8),
+                          _diffStat(
+                            diff,
+                            muted: emphasis == RowEmphasis.normal,
+                            messageId: m.id,
+                          ),
+                        ],
+                      ],
+                    ),
                   ),
                 ),
               ],
-              const SizedBox(width: 6),
-              if (running)
-                SizedBox(
-                  width: 12,
-                  height: 12,
-                  child: CircularProgressIndicator(
-                    strokeWidth: 2,
-                    color: style.color,
-                  ),
-                )
-              else
-                // 行尾标记：`>` = 点开进右栏详情（与折叠组控制条同一口径，
-                // 纯文本口径下不再用图标箭头）
-                Text(
-                  '>',
-                  key: ValueKey<String>('tool-row-marker-${m.id}'),
-                  style: TextStyle(
-                    fontSize: RowStyle.markerFontSize,
-                    height: RowStyle.markerHeight,
-                    fontWeight: FontWeight.w600,
-                    color: _hover || isSelected ? cs.primary : cs.outline,
-                  ),
-                ),
-            ],
-          ),
+            );
+          },
         );
       },
     );
   }
+}
+
+/// 行尾增量 `+6 -1`：加行绿、删行红（与详情页 diff 的 `_buildDiffRow` 同一套颜色）。
+///
+/// [muted] = 常态（未悬停 / 未选中）时压暗一档，免得每一行都在喊；强调态回到满色。
+/// [messageId] 进 key：同一屏上会有很多条增量，测试与定位都靠它取这一条。
+Widget _diffStat(String stat, {required bool muted, required String messageId}) {
+  const Color added = Color(0xFF3FB950);
+  const Color removed = Color(0xFFE05252);
+  final List<TextSpan> parts = <TextSpan>[];
+  for (final String part in stat.split(' ')) {
+    if (part.isEmpty) continue;
+    final Color? color = part.startsWith('+')
+        ? added
+        : (part.startsWith('-') ? removed : null);
+    parts.add(
+      TextSpan(
+        text: parts.isEmpty ? part : ' $part',
+        style: TextStyle(
+          color: color?.withValues(alpha: muted ? 0.8 : 1),
+        ),
+      ),
+    );
+  }
+  return Text.rich(
+    TextSpan(children: parts),
+    key: ValueKey<String>('tool-diff-$messageId'),
+    style: const TextStyle(
+      fontSize: RowStyle.monoFontSize,
+      height: RowStyle.monoHeight,
+      fontFamily: 'Consolas',
+      fontFamilyFallback: <String>['Cascadia Mono', 'monospace'],
+    ),
+  );
 }
 
 /// 工具的中文短名：一行行首的标签（也是详情页标题）
@@ -172,6 +265,23 @@ String toolLabel(String name) {
       return '刷新';
     default:
       return name.isEmpty ? '工具' : name;
+  }
+}
+
+/// 行首**动作**文案（完成时口径，用户 2026-12-05）：
+/// 文件动作说"已经做完的事"（`已读取` / `已编辑` / `已写入`，跑着时是 `读取中` …），
+/// 其余工具保留分类名——`运行命令` / `搜索` / `提问` 加个"已"字反而别扭
+/// （`已提问`、`已待办` 读不通），它们的行内正文本来就写着在干什么。
+String toolActionLabel(String name, {required bool done}) {
+  switch (name) {
+    case 'read':
+      return done ? '已读取' : '读取中';
+    case 'edit':
+      return done ? '已编辑' : '编辑中';
+    case 'write':
+      return done ? '已写入' : '写入中';
+    default:
+      return toolLabel(name);
   }
 }
 

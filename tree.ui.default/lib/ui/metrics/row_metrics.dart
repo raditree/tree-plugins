@@ -46,8 +46,17 @@ abstract final class RowStyle {
   /// 行首图标尺寸。
   static const double rowIconSize = 15;
 
+  /// 「编辑 / 写入」块里缩进明细行（`│ 📄 文件名 +N -M`）的参数：
+  /// 与首行的间距、文件图标尺寸、正文用的等宽字号。
+  static const double toolDetailGap = 2;
+  static const double toolDetailIconSize = 12;
+
   /// 行的纵向内边距（横向为 0：纯文本口径）。
-  static const double rowPadV = 2;
+  ///
+  /// 2026-12-05 由 2 提到 4：用户「增加工具调用间的间隔（现在太密了）」——
+  /// 去掉整行底色之后，10 条工具行连成一堵灰墙；行内上下各留 4、行间再留
+  /// [gapTool]，单行节拍从 ~25px 变成 ~33px。
+  static const double rowPadV = 4;
 
   // ── 元信息 / 等宽块 ──
   static const double metaFontSize = 11;
@@ -91,12 +100,15 @@ abstract final class RowStyle {
   static const double submitRowHeight = 6 + submitButtonHeight;
 
   // ── 行间留白（列表里每条消息底部的 Padding(bottom:)） ──
-  static const double gapTool = 4;
-  static const double gapThinking = 4;
-  static const double gapCollapseRun = 4;
+  //
+  // 工具 / 思考 / 折叠条这三类行是**同性行连排**（一轮里几十条挨着），留白就是
+  // 它们的全部呼吸：2026-12-05 由 4 提到 8（用户「太密了」）。
+  static const double gapTool = 8;
+  static const double gapThinking = 8;
+  static const double gapCollapseRun = 8;
 
-  /// 展开组**组员**的行间留白（Task 5.3）：比普通时间线行多 2px 呼吸。
-  static const double gapMember = 6;
+  /// 展开组**组员**的行间留白（Task 5.3）：比普通时间线行再多 4px 呼吸。
+  static const double gapMember = 12;
   static const double gapNotice = 8;
   static const double gapAsk = 12;
   static const double gapText = 12;
@@ -145,6 +157,38 @@ final class RowExpandStore extends ChangeNotifier {
 /// 行类型（标尺按它分派）。
 enum RowKind { user, text, tool, thinking, notice, ask, collapseRun }
 
+/// 工具行的**形态**判定（widget 与标尺共用**一份**）。
+///
+/// 2026-12-05 起「编辑 / 写入」在时间线上占**两行**：
+/// ```
+/// ✎ 已编辑                          >
+/// │ 📄 llm_session.dart    +6 -1
+/// ```
+/// 哪一类算两行、明细行的文件名从哪取，如果 widget 与 [RowMetrics] 各写一份，
+/// 两边一旦漂开就是滚动补偿按单行算、两行块一格一格地偏（RENDER 的既有教训：
+/// 行高只能有一个真源）。
+abstract final class ToolRowShape {
+  /// 这条消息要不要挂缩进明细行：编辑 / 写入类，且拿得到文件名。
+  static bool hasFileDetail(ChatMessage message) {
+    if (message.kind != 'tool') return false;
+    final String name = message.toolName ?? '';
+    if (name != 'edit' && name != 'write') return false;
+    return fileName(message).isNotEmpty;
+  }
+
+  /// 明细行里的文件名。
+  ///
+  /// 显示行（列表端点）**不带 `tool_arguments`**：写入侧已经把关键参数前移成
+  /// `preview`（`conversation_db.toolLinePreviewFromParts` 对 read/write/edit
+  /// 只放文件路径），所以参数缺失时退回 `preview`——两处口径相同。
+  static String fileName(ChatMessage message) {
+    final Map<String, dynamic> args =
+        message.toolArguments ?? const <String, dynamic>{};
+    final String fromArgs = (args['file_path'] ?? args['path'] ?? '').toString();
+    return fromArgs.isNotEmpty ? fromArgs : message.preview;
+  }
+}
+
 /// 一行的高度标尺：**布局之前**就能算出来的行高（不含行间留白）。
 abstract final class RowMetrics {
   /// 单行文字的高度（同一样式、同一字体度量 ⇒ 与 [Text] 渲染一致）。
@@ -162,6 +206,25 @@ abstract final class RowMetrics {
   static double timelineRowHeight() =>
       math.max(RowStyle.rowIconSize, lineHeight(_rowStyle)) +
       RowStyle.rowPadV * 2;
+
+  /// 工具行**块**的高度：单行；编辑 / 写入多一条缩进明细行。
+  static double toolRowHeight(ChatMessage message) =>
+      timelineRowHeight() +
+      (ToolRowShape.hasFileDetail(message) ? toolDetailLineHeight() : 0);
+
+  /// 「编辑 / 写入」的明细行高度（`│ 📄 文件名 +N -M`）：
+  /// 与首行的间距 + 一行等宽正文（图标比行矮，取文本行高）。
+  static double toolDetailLineHeight() =>
+      RowStyle.toolDetailGap +
+      math.max(
+        RowStyle.toolDetailIconSize,
+        lineHeight(
+          const TextStyle(
+            fontSize: RowStyle.monoFontSize,
+            height: RowStyle.monoHeight,
+          ),
+        ),
+      );
 
   /// 一行文字的样式（工具行 / 思考行 / 控制条共用）。
   static const TextStyle _rowStyle = TextStyle(
@@ -307,6 +370,8 @@ abstract final class RowMetrics {
       case RowKind.text:
         return textRowHeight(message.content, width, styles);
       case RowKind.tool:
+        // 编辑 / 写入是两行块（形态判定与 widget 同一份，见 [ToolRowShape]）
+        return toolRowHeight(message);
       case RowKind.thinking:
       case RowKind.collapseRun:
         return timelineRowHeight();

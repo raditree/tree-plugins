@@ -11,6 +11,9 @@ import 'timeline_row.dart';
 /// 与工具行同一套排版：默认只占一行，完整推理内容去右栏「详情」页看（点这一行）。
 /// 理由同工具行——一轮任务里思考与工具交替出现几十次，卡片会把消息流撑散；
 /// 一行之后"想了什么、做了什么"排在一起，像一条时间线。
+///
+/// **纯文本口径**（用户 2026-12-05）：没有底、没有壳，悬停 / 选中只换文字颜色
+/// （[RowInk]），行首那颗「思考」图标一直是这一行的标识。
 class ThinkingCard extends StatefulWidget {
   final ChatMessage message;
 
@@ -21,9 +24,6 @@ class ThinkingCard extends StatefulWidget {
 }
 
 class _ThinkingCardState extends State<ThinkingCard> {
-  /// 鼠标是否停在这一行上（图标与箭头提亮；底色由 InkWell 画）
-  bool _hover = false;
-
   @override
   void initState() {
     super.initState();
@@ -69,70 +69,75 @@ class _ThinkingCardState extends State<ThinkingCard> {
       listenable: DetailSelection.instance,
       builder: (BuildContext context, Widget? child) {
         final bool isSelected = DetailSelection.instance.selectedId == m.id;
-        // 与工具行同一套纯文本行：无卡片壳、无横向内边距，悬停/选中是整行薄涂
+        // 与工具行同一套纯文本行：无卡片壳、无横向内边距、不铺底色，
+        // 悬停 / 选中只让文字换色（图标照旧全彩）。
         return TimelineRow(
           selected: isSelected,
-          onHoverChanged: (bool value) {
-            if (_hover != value) setState(() => _hover = value);
-          },
           // 与工具行同一口径：点一下选中、再点一下取消
           onTap: () => DetailSelection.instance.toggle(m),
-          child: Row(
-            children: <Widget>[
-              Icon(
-                running ? Icons.psychology : Icons.psychology_outlined,
-                size: RowStyle.rowIconSize,
-                color: _hover || isSelected
-                    ? cs.tertiary
-                    : cs.tertiary.withValues(alpha: 0.75),
-              ),
-              const SizedBox(width: 8),
-              Text(
-                running ? '思考中' : '思考',
-                style: TextStyle(
-                  fontSize: RowStyle.rowFontSize,
-                  height: RowStyle.rowHeight,
-                  fontWeight: FontWeight.w600,
-                  color: cs.onSurfaceVariant,
+          builder: (BuildContext context, RowEmphasis emphasis) {
+            final RowInk ink = RowInk.of(context, emphasis);
+            return Row(
+              children: <Widget>[
+                Icon(
+                  running ? Icons.psychology : Icons.psychology_outlined,
+                  size: RowStyle.rowIconSize,
+                  color: emphasis == RowEmphasis.normal
+                      ? cs.tertiary.withValues(alpha: 0.75)
+                      : cs.tertiary,
                 ),
-              ),
-              const SizedBox(width: 8),
-              Expanded(
-                child: Text(
-                  summary,
-                  maxLines: 1,
-                  overflow: TextOverflow.ellipsis,
+                const SizedBox(width: 8),
+                Text(
+                  running ? '思考中' : '思考',
                   style: TextStyle(
                     fontSize: RowStyle.rowFontSize,
                     height: RowStyle.rowHeight,
-                    color: cs.onSurfaceVariant,
-                  ),
-                ),
-              ),
-              const SizedBox(width: 6),
-              if (running)
-                SizedBox(
-                  width: 12,
-                  height: 12,
-                  child: CircularProgressIndicator(
-                    strokeWidth: 2,
-                    color: cs.tertiary,
-                  ),
-                )
-              else
-                // 行尾标记：`>` = 点开进右栏详情（纯文本口径，不用图标箭头）
-                Text(
-                  '>',
-                  key: ValueKey<String>('thinking-row-marker-${m.id}'),
-                  style: TextStyle(
-                    fontSize: RowStyle.markerFontSize,
-                    height: RowStyle.markerHeight,
                     fontWeight: FontWeight.w600,
-                    color: _hover || isSelected ? cs.primary : cs.outline,
+                    color: ink.label,
                   ),
                 ),
-            ],
-          ),
+                const SizedBox(width: 8),
+                Expanded(
+                  child: Text(
+                    summary,
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: TextStyle(
+                      fontSize: RowStyle.rowFontSize,
+                      height: RowStyle.rowHeight,
+                      // 摘要压暗一档（用户 2026-12-05「保留摘要，但压暗」）：
+                      // 常态比标签还淡，悬停 / 选中才提亮到正文墨色
+                      color: emphasis == RowEmphasis.normal
+                          ? cs.onSurfaceVariant.withValues(alpha: 0.7)
+                          : ink.value(muted: true),
+                    ),
+                  ),
+                ),
+                const SizedBox(width: 6),
+                if (running)
+                  SizedBox(
+                    width: 12,
+                    height: 12,
+                    child: CircularProgressIndicator(
+                      strokeWidth: 2,
+                      color: cs.tertiary,
+                    ),
+                  )
+                else
+                  // 行尾标记：`>` = 点开进右栏详情（纯文本口径，不用图标箭头）
+                  Text(
+                    '>',
+                    key: ValueKey<String>('thinking-row-marker-${m.id}'),
+                    style: TextStyle(
+                      fontSize: RowStyle.markerFontSize,
+                      height: RowStyle.markerHeight,
+                      fontWeight: FontWeight.w600,
+                      color: ink.marker,
+                    ),
+                  ),
+              ],
+            );
+          },
         );
       },
     );

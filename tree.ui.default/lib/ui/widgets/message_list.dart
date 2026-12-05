@@ -1132,6 +1132,10 @@ class _MessageListViewState extends State<_MessageListView>
     final String key =
         '${message.id}|${message.kind}|${message.content.hashCode}|'
         '${message.answered}|${message.toolRunning}|${width.round()}|'
+        // 工具行的形态（单行 / 编辑写入的两行块）由工具名与参数决定：
+        // 参数或 preview 后到一步就要换一份行高，键里必须带上，否则会拿旧值
+        '${message.toolName}|${message.toolArguments?.length ?? -1}|'
+        '${message.preview.length}|'
         '${expanded ? 1 : 0}|$textScale';
     final double? hit = _predictedRowHeights[key];
     if (hit != null) return hit;
@@ -2421,7 +2425,8 @@ class _MessageListViewState extends State<_MessageListView>
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: <Widget>[
         Padding(
-          padding: const EdgeInsets.only(bottom: 4),
+          // 留白取自 RowStyle（标尺 `RowMetrics.gapOf(collapseRun)` 读的是同一个常量）
+          padding: const EdgeInsets.only(bottom: RowStyle.gapCollapseRun),
           child: CollapsedRunRow(
             key: ValueKey<String>('collapsed-run-${run.runId}'),
             toolCount: run.toolCount,
@@ -2447,7 +2452,7 @@ class _MessageListViewState extends State<_MessageListView>
         byLabel[label] = (byLabel[label] ?? 0) + e.value;
       }
       return Padding(
-        padding: const EdgeInsets.only(bottom: 4),
+        padding: const EdgeInsets.only(bottom: RowStyle.gapCollapseRun),
         child: CollapsedRunRow(
           key: ValueKey<String>('collapsed-run-${run.runId}'),
           toolCount: run.toolCount,
@@ -2723,17 +2728,19 @@ class _MessageListViewState extends State<_MessageListView>
     Widget child;
     if (message.kind == 'tool') {
       child = Padding(
-        padding: const EdgeInsets.only(bottom: 4),
+        // 留白取自 RowStyle：标尺 `RowMetrics.gapOf(tool)` 读的是同一个常量，
+        // 改密度只改一处（2026-12-05 由 4 提到 8）
+        padding: const EdgeInsets.only(bottom: RowStyle.gapTool),
         child: ToolCallCard(message: message),
       );
     } else if (message.kind == 'thinking') {
       child = Padding(
-        padding: const EdgeInsets.only(bottom: 4),
+        padding: const EdgeInsets.only(bottom: RowStyle.gapThinking),
         child: ThinkingCard(message: message),
       );
     } else if (message.kind == 'ask_user_question') {
       child = Padding(
-        padding: const EdgeInsets.only(bottom: 12),
+        padding: const EdgeInsets.only(bottom: RowStyle.gapAsk),
         child: _AskQuestionBlock(
           message: message,
           onAnswer: widget.onAskAnswer,
@@ -2743,7 +2750,7 @@ class _MessageListViewState extends State<_MessageListView>
       );
     } else if (message.kind == 'notice') {
       child = Padding(
-        padding: const EdgeInsets.only(bottom: 8),
+        padding: const EdgeInsets.only(bottom: RowStyle.gapNotice),
         child: HookNoticeCard(
           message: message,
           onWillToggle: onToggle,
@@ -2751,7 +2758,9 @@ class _MessageListViewState extends State<_MessageListView>
       );
     } else {
       child = Padding(
-        padding: const EdgeInsets.only(bottom: 12),
+        padding: EdgeInsets.only(
+          bottom: message.isUser ? RowStyle.gapUser : RowStyle.gapText,
+        ),
         child: _MessageBubble(message: message),
       );
       // 用户消息格的底部顶一条身份条 = 整轮 assistant 回复的起始位置。

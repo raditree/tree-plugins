@@ -157,6 +157,87 @@ void main() {
     }
   });
 
+  testWidgets('编辑 / 写入的两行块：标尺 = 实测（≤1px）', (WidgetTester tester) async {
+    // 两行块（首行动作 + 缩进明细行）是 2026-12-05 的排版：行高标尺必须跟着变成
+    // 「单行 + 明细行」，否则滚动补偿会按一行算、每个编辑块偏一整行的高度。
+    ChatMessage tool(String id, String name, Map<String, dynamic> args) =>
+        ChatMessage(
+          id: id,
+          role: 'agent',
+          content: '',
+          timestamp: DateTime(2026, 11, 27),
+          kind: 'tool',
+          toolName: name,
+          toolArguments: args,
+        );
+    final ChatMessage edit = tool('e1', 'edit', <String, dynamic>{
+      'file_path': 'lib/a.dart',
+      'old_text': 'a\nb',
+      'new_text': 'a\nb\nc',
+    });
+    final ChatMessage write = tool('w1', 'write', <String, dynamic>{
+      'file_path': 'lib/b.dart',
+      'content': 'x\n',
+    });
+    // 没有文件名（参数被截断的历史数据）⇒ 退回单行
+    final ChatMessage editNoPath = tool('e2', 'edit', <String, dynamic>{
+      'old_text': 'a',
+      'new_text': 'b',
+    });
+    await tester.pumpWidget(
+      MaterialApp(
+        theme: AppTheme.light(const Color(0xFF00FF8C)),
+        home: Scaffold(
+          body: SizedBox(
+            width: width,
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: <Widget>[
+                for (final ChatMessage m in <ChatMessage>[
+                  edit,
+                  write,
+                  editNoPath,
+                ])
+                  ToolCallCard(message: m),
+              ],
+            ),
+          ),
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+
+    final List<Size> sizes = tester
+        .widgetList<ToolCallCard>(find.byType(ToolCallCard))
+        .map((ToolCallCard card) {
+          return tester.getSize(
+            find.byWidget(card),
+          );
+        })
+        .toList();
+    final List<ChatMessage> messages = <ChatMessage>[
+      edit,
+      write,
+      editNoPath,
+    ];
+    for (int i = 0; i < messages.length; i++) {
+      expect(
+        sizes[i].height,
+        moreOrLessEquals(RowMetrics.toolRowHeight(messages[i]), epsilon: 1),
+        reason: '${messages[i].id} 的行高标尺与实测不一致',
+      );
+    }
+    // 有文件名的两行块比单行高出一整条明细行；没文件名的仍是单行
+    expect(
+      RowMetrics.toolRowHeight(edit) - RowMetrics.timelineRowHeight(),
+      moreOrLessEquals(RowMetrics.toolDetailLineHeight(), epsilon: 0.01),
+    );
+    expect(
+      RowMetrics.toolRowHeight(editNoPath),
+      moreOrLessEquals(RowMetrics.timelineRowHeight(), epsilon: 0.01),
+    );
+  });
+
   testWidgets('agent 正文：标尺 = 实测（≤1px）', (WidgetTester tester) async {
     const String content =
         '# 标题\n\n第一段正文，带 `行内代码`，长度足够折一到两行。\n\n- 甲\n- 乙\n';

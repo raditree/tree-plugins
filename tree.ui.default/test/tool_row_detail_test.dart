@@ -10,13 +10,15 @@ import 'package:tree_ui_default/ui/services/detail_selection.dart';
 import 'package:tree_ui_default/ui/text/markdown/render.dart';
 import 'package:tree_ui_default/ui/widgets/detail_panel.dart';
 import 'package:tree_ui_default/ui/widgets/thinking_card.dart';
+import 'package:tree_ui_default/ui/widgets/timeline_row.dart';
 import 'package:tree_ui_default/ui/widgets/tool_call_card.dart';
 
 /// 消息流的两行式排版 + 右栏「详情」页。
 ///
 /// 口径（[lib/README.md](../lib/README.md) 不变量 11）：工具调用与思考默认各占**一行**
 /// （中文标签 + 关键参数），完整内容不在中栏就地展开，而是点这一行 → 右栏「详情」页；
-/// 悬停要有呼应（图标提亮 + 底色）。
+/// 悬停要有呼应——**只换文字颜色**（图标提亮 + 标签转正文色），不铺任何底色
+/// （用户 2026-12-05：「工具由卡片改成纯文本（但要保留各工具前的标识）」）。
 ChatMessage toolMessage({
   String id = 't1',
   String name = 'read',
@@ -74,6 +76,16 @@ Future<void> pumpRowWithDetail(WidgetTester tester, ChatMessage m) async {
       ),
     ),
   ));
+}
+
+/// 行尾增量（`+3 -2`）的纯文本；没有这一块时给 null。
+///
+/// 增量是**分段着色**的富文本（加行绿 / 删行红，见 `_diffStat`），所以断言走
+/// `TextSpan.toPlainText()`，与着色方式无关。
+String? diffStatOf(WidgetTester tester, {String id = 't1'}) {
+  final Finder f = find.byKey(ValueKey<String>('tool-diff-$id'));
+  if (f.evaluate().isEmpty) return null;
+  return tester.widget<Text>(f).textSpan?.toPlainText();
 }
 
 /// 详情页里出现过的某段可选文本
@@ -185,7 +197,7 @@ void main() {
     });
   });
 
-  group('工具行只占一行', () {
+  group('工具行只占一行（编辑 / 写入是两行块）', () {
     testWidgets('中文标签 + 关键参数，不把参数表和结果铺开',
         (WidgetTester tester) async {
       await pumpRow(
@@ -193,14 +205,15 @@ void main() {
         toolMessage(result: '第一行\n第二行不该出现在行里'),
       );
 
-      expect(find.text('读取'), findsOneWidget);
+      // 文件动作说完成时口径（用户 2026-12-05）：读取 → 已读取
+      expect(find.text('已读取'), findsOneWidget);
       expect(find.text('lib/main.dart'), findsOneWidget);
       expect(find.textContaining('第二行不该出现在行里'), findsNothing,
           reason: '一行只给关键参数，完整结果去详情页');
       expect(find.byType(SelectableText), findsNothing);
     });
 
-    testWidgets('编辑类工具行尾给行数增量（键名按核心 schema）',
+    testWidgets('编辑类工具：首行动作 + 缩进明细行给文件名与增量',
         (WidgetTester tester) async {
       await pumpRow(
         tester,
@@ -214,9 +227,18 @@ void main() {
         ),
       );
 
-      expect(find.text('编辑'), findsOneWidget);
-      expect(find.text('a.dart'), findsOneWidget, reason: '行正文取 file_path');
-      expect(find.text('+3 -2'), findsOneWidget);
+      // 数量与文件名落在明细行（用户 2026-12-05），首行只说做了什么
+      expect(find.text('已编辑'), findsOneWidget);
+      expect(find.text('a.dart'), findsOneWidget, reason: '明细行取 file_path');
+      expect(diffStatOf(tester), '+3 -2');
+      // 明细行挂在时间线竖线下面（`│ 📄 文件名`）
+      expect(
+        find.descendant(
+          of: find.byType(TimelineIndent),
+          matching: find.text('a.dart'),
+        ),
+        findsOneWidget,
+      );
     });
 
     testWidgets('edit 单行替换 ⇒ +1 -1', (WidgetTester tester) async {
@@ -232,7 +254,7 @@ void main() {
         ),
       );
 
-      expect(find.text('+1 -1'), findsOneWidget);
+      expect(diffStatOf(tester), '+1 -1');
     });
 
     testWidgets('write ⇒ +N（整段内容行数），行尾没有 - 一侧',
@@ -248,8 +270,8 @@ void main() {
         ),
       );
 
-      expect(find.text('+2'), findsOneWidget);
-      expect(find.textContaining('-'), findsNothing, reason: 'write 没有减号一侧');
+      expect(find.text('已写入'), findsOneWidget);
+      expect(diffStatOf(tester), '+2');
     });
 
     testWidgets('取不到参数时行尾不显示 +0 -0（只显示能确定的一侧或什么都不显示）',
@@ -262,11 +284,9 @@ void main() {
           args: const <String, dynamic>{'file_path': 'a.dart'},
         ),
       );
-      expect(find.text('+0 -0'), findsNothing);
-      expect(find.textContaining('+0'), findsNothing);
-      expect(find.textContaining('-0'), findsNothing);
+      expect(diffStatOf(tester), isNull);
 
-      // 只拿到旧文本：只显示 -N
+      // 只拿到旧文本：只显示 -N（没有文件名 ⇒ 退回单行，增量落在行尾）
       await pumpRow(
         tester,
         toolMessage(
@@ -274,8 +294,7 @@ void main() {
           args: const <String, dynamic>{'old_text': 'l1\nl2\nl3'},
         ),
       );
-      expect(find.text('-3'), findsOneWidget);
-      expect(find.textContaining('+'), findsNothing);
+      expect(diffStatOf(tester), '-3');
     });
 
     testWidgets('运行中的工具行给进度圈', (WidgetTester tester) async {
@@ -481,25 +500,60 @@ void main() {
       expect(find.text('点中栏的工具调用或思考'), findsOneWidget);
     });
 
-    testWidgets('选中的那一行有底色（选中态可见）', (WidgetTester tester) async {
+    testWidgets('选中的那一行只换文字颜色（不铺底色）', (WidgetTester tester) async {
       await pumpRowWithDetail(tester, toolMessage());
-      // 纯文本口径下"底色"由行自己的 AnimatedContainer 画（不再有 Material 卡片底）
-      Color? rowColor() {
-        final AnimatedContainer row = tester.widget<AnimatedContainer>(
-          find.descendant(
-            of: find.byType(ToolCallCard),
-            matching: find.byType(AnimatedContainer),
-          ).first,
-        );
-        final Decoration? decoration = row.decoration;
-        return decoration is BoxDecoration ? decoration.color : null;
-      }
-      expect(rowColor(), Colors.transparent);
+      final ColorScheme cs = Theme.of(
+        tester.element(find.byType(ToolCallCard)),
+      ).colorScheme;
 
-      await tester.tap(find.byType(ToolCallCard));
+      // 纯文本口径（用户 2026-12-05「工具由卡片改成纯文本 / 文本高亮，非背景」）：
+      // 行里没有任何画底的容器——既没有 Material 卡片底，也没有整行薄涂
+      expect(
+        find.descendant(
+          of: find.byType(ToolCallCard),
+          matching: find.byType(AnimatedContainer),
+        ),
+        findsNothing,
+      );
+
+      // 标签是这一行的"叫什么"：常态是次级灰
+      Text labelOf() => tester.widget<Text>(
+        find.descendant(
+          of: find.byType(ToolCallCard),
+          matching: find.text('已读取'),
+        ),
+      );
+      expect(labelOf().style?.color, cs.onSurfaceVariant);
+
+      // 悬停：提亮到正文墨色（仍然不铺底）
+      final TestGesture mouse = await tester.createGesture(
+        kind: PointerDeviceKind.mouse,
+      );
+      await mouse.addPointer(location: tester.getCenter(find.byType(ToolCallCard)));
+      await tester.pumpAndSettle();
+      expect(labelOf().style?.color, cs.onSurface);
+      await mouse.moveTo(Offset.zero);
+      await mouse.removePointer();
       await tester.pumpAndSettle();
 
-      expect(rowColor(), isNot(Colors.transparent));
+      // 选中：换成主题色；行首工具标识（图标）照旧在
+      await tester.tap(find.byType(ToolCallCard));
+      await tester.pumpAndSettle();
+      expect(labelOf().style?.color, cs.primary);
+      expect(
+        find.descendant(
+          of: find.byType(ToolCallCard),
+          matching: find.byType(Icon),
+        ),
+        findsWidgets,
+      );
+      expect(
+        find.descendant(
+          of: find.byType(ToolCallCard),
+          matching: find.byType(AnimatedContainer),
+        ),
+        findsNothing,
+      );
     });
   });
 
