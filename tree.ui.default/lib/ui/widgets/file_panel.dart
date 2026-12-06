@@ -309,7 +309,25 @@ class _FilePanelState extends State<FilePanel> {
     if (request.path.isEmpty) return;
     if (request.workspaceId != widget.workspaceId) return;
     if (!request.claim(request.revision)) return;
-    _openFile(request.path);
+    final String path = request.path;
+    final int line = request.line;
+    _openFile(path);
+    if (line > 0) _revealLineWhenReady(path, line);
+  }
+
+  /// 打开后把视图**定位到第 [line] 行**（工具行 / 详情页「打开 <文件名>」的要求）。
+  ///
+  /// 为什么要等一帧：[_openFile] 只是 setState 出一个新 tab，查看器要到下一帧才挂载
+  /// （而且它自己还在异步加载文件内容——加载没完就没有滚动范围可跳，见
+  /// [FileViewerState.revealLine]，那里会把行号记下来等加载完）。
+  void _revealLineWhenReady(String path, int line) {
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted) return;
+      final FileViewerState? state =
+          path == _activeFile ? _activePaneState : null;
+      if (state == null) return;
+      unawaited(state.revealLine(line));
+    });
   }
 
   /// 打开文件：已开着就切过去，否则加一个 tab 并切过去（别的文件一个字都不丢）。

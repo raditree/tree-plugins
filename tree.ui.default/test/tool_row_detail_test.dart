@@ -3,10 +3,14 @@ import 'dart:io';
 import 'package:flutter/gestures.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:shared_preferences/shared_preferences.dart';
 
 import 'package:tree_ui_default/ui/app_radius.dart';
 import 'package:tree_ui_default/ui/models/message.dart';
 import 'package:tree_ui_default/ui/services/detail_selection.dart';
+import 'package:tree_ui_default/ui/services/editor_settings.dart';
+import 'package:tree_ui_default/ui/services/file_open_request.dart';
+import 'package:tree_ui_default/ui/services/tool_row_facts.dart';
 import 'package:tree_ui_default/ui/text/markdown/render.dart';
 import 'package:tree_ui_default/ui/widgets/detail_panel.dart';
 import 'package:tree_ui_default/ui/widgets/thinking_card.dart';
@@ -96,7 +100,17 @@ bool hasSelectableText(WidgetTester tester, String expected) => tester
     );
 
 void main() {
-  setUp(DetailSelection.instance.clear);
+  setUp(() async {
+    DetailSelection.instance.clear();
+    // 同一条工具行会跨用例复用同一个消息 id（'t1'）：增量缓存按 id 记账，
+    // 不清就会串味（上一个用例的 `+3 -2` 跑到下一个用例的空行上）
+    ToolDiffStatCache.clear();
+    // 「打开文件」是全局请求：作用域按用例显式给，跑完还原成"没有作用域"
+    FileOpenRequest.instance.updateScope(workspaceId: '', workspaceRoot: '');
+    // 文本高亮色也是全局单例：每个用例都从出厂值（#6FB8F1）出发
+    SharedPreferences.setMockInitialValues(<String, Object>{});
+    await EditorSettings.instance.load();
+  });
 
   group('临时员工（subagent）工具行', () {
     testWidgets('详情页摊开**完整 task**：长任务不再打省略号（右侧详情就是看全文的地方）',
@@ -206,7 +220,10 @@ void main() {
 
       // 文件动作说完成时口径（用户 2026-12-05）：读取 → 已读取
       expect(find.text('已读取'), findsOneWidget);
-      expect(find.text('lib/main.dart'), findsOneWidget);
+      // 用户 2026-12-06：「文件只留文件名，不带完整路径」
+      expect(find.text('main.dart'), findsOneWidget);
+      expect(find.text('lib/main.dart'), findsNothing,
+          reason: '完整路径只留在悬停提示与详情页里');
       expect(find.textContaining('第二行不该出现在行里'), findsNothing,
           reason: '一行只给关键参数，完整结果去详情页');
       expect(find.byType(SelectableText), findsNothing);
@@ -323,6 +340,204 @@ void main() {
       await tester.pump();
 
       expect(icon().color, isNot(idle), reason: '鼠标附上来要有变化');
+    });
+  });
+
+  group('文件类工具行（用户 2026-12-06：只留文件名 + 前面加文件标识 + 增量挨着）', () {
+    toolFixture() => toolMessage(
+      id: 'f1',
+      name: 'edit',
+      args: <String, dynamic>{
+        'file_path': 'proj/app/lib/src/harness.js',
+        'old_text': List<String>.filled(44, 'old();').join('\n'),
+        'new_text': 'new();',
+      },
+    );
+
+    testWidgets('行里只有文件名，完整路径一个字都不露', (WidgetTester tester) async {
+      await pumpRow(tester, toolFixture());
+
+      expect(find.text('已编辑'), findsOneWidget);
+      expect(find.text('harness.js'), findsOneWidget);
+      expect(
+        find.textContaining('proj/app/lib/src/harness.js'),
+        findsNothing,
+        reason: '完整路径只挂在悬停提示（Tooltip）与详情页上，不占行里的宽度',
+      );
+    });
+
+    testWidgets('文件名前面有文件标识（与文件树同一套类型图标）',
+        (WidgetTester tester) async {
+      await pumpRow(tester, toolFixture());
+
+      // .js 在文件树里是「源码」一档（Icons.code）
+      expect(
+        find.descendant(
+          of: find.byType(ToolCallCard),
+          matching: find.byIcon(Icons.code),
+        ),
+        findsOneWidget,
+        reason: '文件标识必须和右栏文件树同口径（靠形状区分，颜色跟主题走）',
+      );
+    });
+
+    testWidgets('增量紧跟在文件名后面，不被推到行尾', (WidgetTester tester) async {
+      await pumpRow(tester, toolFixture());
+
+      final double nameRight = tester.getTopRight(find.text('harness.js')).dx;
+      final double statLeft = tester
+          .getTopLeft(find.byKey(const ValueKey<String>('tool-diff-f1')))
+          .dx;
+      expect(statLeft - nameRight, lessThan(16),
+          reason: '「+x -x」不要隔太远（旧实现被 Expanded 顶到了行尾）');
+      expect(diffStatOf(tester, id: 'f1'), '+1 -44');
+    });
+
+    testWidgets('切一次会话也不丢增量：显示行没有参数时按消息 id 取缓存',
+        (WidgetTester tester) async {
+      // ① 先来一条**全量**消息（流式 / 详情端点都是这个形状）：这一刻增量被记账
+      await pumpRow(tester, toolFixture());
+      expect(ToolDiffStatCache.of('f1'), '+1 -44');
+
+      // ② 切会话后再回来：列表端点回的是显示行（没有 tool_arguments，只有 preview）
+      final ChatMessage displayRow = ChatMessage(
+        id: 'f1',
+        role: 'assistant',
+        content: '',
+        timestamp: DateTime(2026, 12, 6, 16, 0),
+        kind: 'tool',
+        toolName: 'edit',
+        preview: 'proj/app/lib/src/harness.js',
+      );
+      await pumpRow(tester, displayRow);
+
+      expect(diffStatOf(tester, id: 'f1'), '+1 -44',
+          reason: '用户 2026-12-06：「加缓存（不要切一次会话就丢）」');
+      expect(find.text('harness.js'), findsOneWidget,
+          reason: '文件名也得从 preview 兜底取回来');
+    });
+
+    testWidgets('文件名用「文本高亮颜色」（出厂 #6FB8F1），与主题色解耦',
+        (WidgetTester tester) async {
+      await pumpRow(tester, toolFixture());
+
+      Color nameColor() =>
+          tester.widget<Text>(find.text('harness.js')).style!.color!;
+
+      // 常态压暗一档（0.92），只看色相
+      expect(nameColor().withValues(alpha: 1), const Color(0xFF6FB8F1));
+      expect(nameColor().withValues(alpha: 1), isNot(
+        Theme.of(tester.element(find.byType(ToolCallCard))).colorScheme.primary,
+      ), reason: '不再继承全局高亮色（默认荧光绿）');
+
+      // 设置一改，行里立刻跟上（ToolCallCard 监听着 EditorSettings）
+      await EditorSettings.instance.setTextHighlightHex('E05252');
+      await tester.pump();
+      expect(nameColor().withValues(alpha: 1), const Color(0xFFE05252));
+    });
+
+    testWidgets('read 点了直接在「文件」页打开，并定位到 start_line',
+        (WidgetTester tester) async {
+      FileOpenRequest.instance
+          .updateScope(workspaceId: 'ws-1', workspaceRoot: '/ws');
+      final int before = FileOpenRequest.instance.revision;
+
+      await pumpRow(
+        tester,
+        toolMessage(
+          id: 'r1',
+          name: 'read',
+          args: const <String, dynamic>{
+            'path': 'lib/harness.js',
+            'start_line': 12,
+            'line_count': 40,
+          },
+        ),
+      );
+      await tester.tap(find.byType(ToolCallCard));
+      await tester.pumpAndSettle();
+
+      expect(FileOpenRequest.instance.revision, before + 1);
+      expect(FileOpenRequest.instance.path, 'lib/harness.js');
+      expect(FileOpenRequest.instance.line, 12);
+      expect(DetailSelection.instance.message, isNull,
+          reason: 'read 不再绕详情页（用户 2026-12-06 定稿）');
+    });
+
+    testWidgets('write 点了也直接打开文件（从第 1 行看起）',
+        (WidgetTester tester) async {
+      FileOpenRequest.instance
+          .updateScope(workspaceId: 'ws-1', workspaceRoot: '/ws');
+
+      await pumpRow(
+        tester,
+        toolMessage(
+          id: 'w1',
+          name: 'write',
+          args: const <String, dynamic>{
+            'path': 'notes/todo.md',
+            'content': '第一行\n',
+          },
+        ),
+      );
+      await tester.tap(find.byType(ToolCallCard));
+      await tester.pumpAndSettle();
+
+      expect(FileOpenRequest.instance.path, 'notes/todo.md');
+      expect(FileOpenRequest.instance.line, 1);
+    });
+
+    testWidgets('edit 点了仍然进详情页（diff 才是它的价值）',
+        (WidgetTester tester) async {
+      FileOpenRequest.instance
+          .updateScope(workspaceId: 'ws-1', workspaceRoot: '/ws');
+
+      await pumpRowWithDetail(tester, toolFixture());
+      await tester.tap(find.byType(ToolCallCard));
+      await tester.pumpAndSettle();
+
+      expect(DetailSelection.instance.selectedId, 'f1');
+      expect(find.text('调用参数'), findsOneWidget);
+    });
+
+    testWidgets('详情页有「打开 <文件名>」按钮：点了在「文件」页打开同一个文件',
+        (WidgetTester tester) async {
+      FileOpenRequest.instance
+          .updateScope(workspaceId: 'ws-1', workspaceRoot: '/ws');
+      final int before = FileOpenRequest.instance.revision;
+
+      await pumpRowWithDetail(tester, toolFixture());
+      await tester.tap(find.byType(ToolCallCard));
+      await tester.pumpAndSettle();
+
+      final Finder openButton =
+          find.byKey(const ValueKey<String>('tool-detail-open-file'));
+      expect(openButton, findsOneWidget);
+      expect(find.text('打开 harness.js'), findsOneWidget,
+          reason: '按钮文案是「打开 <file_name>」');
+
+      await tester.tap(openButton);
+      await tester.pumpAndSettle();
+
+      expect(FileOpenRequest.instance.revision, before + 1);
+      expect(FileOpenRequest.instance.path, 'proj/app/lib/src/harness.js');
+    });
+
+    testWidgets('不是文件类工具就没有这个按钮', (WidgetTester tester) async {
+      await pumpRowWithDetail(
+        tester,
+        toolMessage(name: 'terminal', args: const <String, dynamic>{
+          'purpose': '跑测试',
+          'command': 'flutter test',
+        }),
+      );
+      await tester.tap(find.byType(ToolCallCard));
+      await tester.pumpAndSettle();
+
+      expect(
+        find.byKey(const ValueKey<String>('tool-detail-open-file')),
+        findsNothing,
+      );
     });
   });
 
@@ -534,10 +749,16 @@ void main() {
       await mouse.removePointer();
       await tester.pumpAndSettle();
 
-      // 选中：换成主题色；行首工具标识（图标）照旧在
+      // 选中：换成**文本高亮色**（用户 2026-12-06：不再借用主题色 —
+      // 「点击工具查看详情后文本变绿不是很好看」）；行首工具标识（图标）照旧在
       await tester.tap(find.byType(ToolCallCard));
       await tester.pumpAndSettle();
-      expect(labelOf().style?.color, cs.primary);
+      expect(labelOf().style?.color, EditorSettings.instance.textHighlightColor);
+      expect(
+        labelOf().style?.color,
+        isNot(cs.primary),
+        reason: '高亮色与主题色是两项设置，默认值不同（#6FB8F1 vs 荧光绿）',
+      );
       expect(
         find.descendant(
           of: find.byType(ToolCallCard),

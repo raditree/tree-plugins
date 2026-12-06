@@ -2,6 +2,7 @@ import 'package:flutter/material.dart';
 
 import '../metrics/row_metrics.dart';
 import '../rail_style_service.dart';
+import '../services/editor_settings.dart';
 
 /// 时间线竖线的颜色：**连接轨**（[TimelineSpine]）与「下一级」缩进（[TimelineIndent]）共用。
 ///
@@ -32,37 +33,54 @@ enum RowEmphasis {
 ///
 /// 为什么不再有"背景高亮"：卡片去掉之后，剩下的那层整行薄涂仍然读起来像一块底片
 /// （用户 2026-12-05：「工具由卡片改成纯文本」「文本高亮，非背景」）。所以强调
-/// 只走文字——常态是次级灰、悬停提亮到正文墨色、选中换成主题色，行首图标照旧
-/// 全彩（那是"这是什么工具"的唯一标识，必须留）。
+/// 只走文字——常态是次级灰、悬停提亮到正文墨色、选中换成**文本高亮色**，
+/// 行首图标照旧全彩（那是"这是什么工具"的唯一标识，必须留）。
+///
+/// 高亮色为什么不是 `colorScheme.primary`（用户 2026-12-06）：「点击工具查看详情后
+/// 文本变绿不是很好看」——主题色默认荧光绿，还随用户换色；文本高亮因此单列成一项
+/// 设置（[EditorSettings.textHighlightColor]，出厂 `#6FB8F1`）。
 class RowInk {
-  const RowInk._(this.emphasis, this.cs);
+  const RowInk._(this.emphasis, this.cs, this.highlight);
 
   /// 按当前主题与强调档位取墨色。
-  factory RowInk.of(BuildContext context, RowEmphasis emphasis) =>
-      RowInk._(emphasis, Theme.of(context).colorScheme);
+  ///
+  /// [highlight] 就是「设置 → 编辑器 → 文本高亮颜色」，默认取当前设置值；测试可以
+  /// 传一个显式颜色来钉取色口径，不必去动全局单例。
+  factory RowInk.of(
+    BuildContext context,
+    RowEmphasis emphasis, {
+    Color? highlight,
+  }) => RowInk._(
+    emphasis,
+    Theme.of(context).colorScheme,
+    highlight ?? EditorSettings.instance.textHighlightColor,
+  );
 
   final RowEmphasis emphasis;
   final ColorScheme cs;
+
+  /// 文本高亮色（选中态的墨色；悬停时行尾标记也用它）
+  final Color highlight;
 
   /// 行首中文短名（`运行命令` / `思考` / `读取`…）。
   Color get label => switch (emphasis) {
     RowEmphasis.normal => cs.onSurfaceVariant,
     RowEmphasis.hover => cs.onSurface,
-    RowEmphasis.selected => cs.primary,
+    RowEmphasis.selected => highlight,
   };
 
   /// 行内正文（路径 / 命令 / 摘要）。[muted] = 常态用次级色（思考摘要这类陪衬文字）。
   Color value({bool muted = false}) => switch (emphasis) {
     RowEmphasis.normal => muted ? cs.onSurfaceVariant : cs.onSurface,
     RowEmphasis.hover => cs.onSurface,
-    RowEmphasis.selected => cs.primary,
+    RowEmphasis.selected => highlight,
   };
 
   /// 行尾标记 `>`（`V` 由调用方自己按展开态取色）。
   Color get marker => switch (emphasis) {
     RowEmphasis.normal => cs.outline,
-    RowEmphasis.hover => cs.primary,
-    RowEmphasis.selected => cs.primary,
+    RowEmphasis.hover => highlight,
+    RowEmphasis.selected => highlight,
   };
 }
 

@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:io';
 
 import 'package:flutter/material.dart';
@@ -15,6 +16,7 @@ import '../services/editor_settings.dart';
 import '../services/model_pool.dart';
 import '../scroll_damping_service.dart';
 import '../rail_style_service.dart';
+import '../run_window_service.dart';
 import '../theme_service.dart';
 import '../widgets/core_log_card.dart';
 import '../widgets/plugin_settings_card.dart';
@@ -34,6 +36,7 @@ import '../metrics/row_metrics.dart';
 /// - 界面字体：字体族 + 字重（FontService 注入 ThemeData.textTheme，改完即时生效）
 /// - 滚动阻尼：消息列表滚轮系数（ScrollDampingService）
 /// - 时间线连接线：中栏连接轨 / 分级线**各自**的线宽（RailStyleService）
+/// - 工具组展开窗口：展开折叠组后组员区那块固定窗口的高度（RunWindowService）
 /// - 窗口与托盘：关闭按钮行为的开关 + 真正的退出入口
 /// - 插件开发：文档入口（打开 `plugins/README.md`）+ 插件目录定位
 /// - 版本信息：应用 / 核心 / 接口契约 / 核心进程与产物（含"核心比界面旧"告警）
@@ -688,6 +691,7 @@ class _SettingsPageState extends State<SettingsPage> {
         () => _section('界面字体', _buildFontCard()),
         () => _section('滚动阻尼', _buildScrollDampingCard()),
         () => _section('时间线连接线', _buildRailWidthCard()),
+        () => _section('工具组展开窗口', _buildRunWindowCard()),
       ],
     ),
     _SettingsCategory(
@@ -696,6 +700,10 @@ class _SettingsPageState extends State<SettingsPage> {
       icon: Icons.code,
       sections: <Widget Function()>[
         () => _section('编辑器', _buildEditorCard()),
+        // 文本高亮颜色（点开工具 / 思考行后那些字的高亮色、工具行里的文件名、
+        // 详情页「打开 <文件名>」）：用户 2026-12-06 要求它**不再继承全局高亮色**
+        // （点击详情后文字变绿不好看），单独一项，出厂 #6FB8F1
+        () => _section('文本高亮颜色', const _TextHighlightColorCard()),
       ],
     ),
     _SettingsCategory(
@@ -2880,6 +2888,83 @@ class _SettingsPageState extends State<SettingsPage> {
     );
   }
 
+  /// 工具组展开窗口高度卡片（用户 2026-12-06：「查看改成滑动窗口（固定高度，高度可在
+  /// 设置页外观中配置）」）。
+  ///
+  /// 作用点只有一个：中栏**展开的折叠组**里那块组员区。组员不再按「展开更多
+  /// （20/22）」一页页往下摊，而是落在一块固定高度的窗口里自己滚；组员比窗口矮时
+  /// 窗口缩到内容高（几行的小组不留空白）。滑杆拖动即时生效——窗口高度是每帧现读的
+  /// （[RunWindowService.instance]），不用回去翻消息流。
+  Widget _buildRunWindowCard() {
+    final ColorScheme cs = Theme.of(context).colorScheme;
+    return Card(
+      margin: EdgeInsets.zero,
+      child: ListenableBuilder(
+        listenable: RunWindowService.instance,
+        builder: (BuildContext context, Widget? child) {
+          final double height = RunWindowService.instance.height;
+          return Padding(
+            padding: const EdgeInsets.all(16),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: <Widget>[
+                const Text(
+                  '展开组的窗口高度',
+                  style: TextStyle(fontSize: 15, fontWeight: FontWeight.w500),
+                ),
+                const SizedBox(height: 4),
+                const Text(
+                  '点开一组工具 / 思考之后，组员摊在一块固定高度的窗口里自己滚'
+                  '（组员比窗口矮就缩到内容高）。调高＝一次看更多行。',
+                  style: TextStyle(fontSize: 12, color: Color(0xFF94A3B8)),
+                ),
+                const SizedBox(height: 8),
+                Row(
+                  children: <Widget>[
+                    Icon(
+                      Icons.unfold_more_outlined,
+                      size: 14,
+                      color: cs.onSurfaceVariant,
+                    ),
+                    const SizedBox(width: 6),
+                    Expanded(
+                      child: Slider(
+                        key: const Key('run-window-height-slider'),
+                        value: height,
+                        min: RunWindowService.minHeight,
+                        max: RunWindowService.maxHeight,
+                        divisions: ((RunWindowService.maxHeight -
+                                    RunWindowService.minHeight) /
+                                RunWindowService.step)
+                            .round(),
+                        label: '${height.round()}px',
+                        onChanged: RunWindowService.instance.setHeight,
+                      ),
+                    ),
+                    SizedBox(
+                      width: 52,
+                      child: Text(
+                        '${height.round()}px',
+                        textAlign: TextAlign.right,
+                        style: TextStyle(
+                          fontSize: 13,
+                          color: cs.onSurfaceVariant,
+                          fontFeatures: const <FontFeature>[
+                            FontFeature.tabularFigures(),
+                          ],
+                        ),
+                      ),
+                    ),
+                  ],
+                ),
+              ],
+            ),
+          );
+        },
+      ),
+    );
+  }
+
   /// 主题管理卡片
   ///
   /// Flutter 3.32+ 起 Radio 的 groupValue/onChanged 迁移到 [RadioGroup] 祖先：
@@ -4151,6 +4236,166 @@ class _SwatchChip extends StatelessWidget {
         borderRadius: BorderRadius.circular(AppRadius.xs),
         border: Border.all(color: cs.outlineVariant),
       ),
+    );
+  }
+}
+
+/// 文本高亮颜色卡片：**点开一条工具 / 思考行之后那些字的高亮色**，外加工具行里的
+/// 文件名与详情页「打开 <文件名>」按钮。
+///
+/// 为什么单独一项（用户 2026-12-06）：「点击工具查看详情后文本变绿不是很好看」——
+/// 高亮态原先借的是 `colorScheme.primary`（主题色，默认荧光绿，还随用户换色）。
+/// 泛化成「文本高亮颜色」之后：默认 `#6FB8F1`，与主题色彻底解耦。
+///
+/// 提交时机与主题色输入框同一套：输入时只校验格式（实时预览色块 + 报错），
+/// 回车 / 失焦 / 点「应用」才落盘；「恢复默认」回到 #6FB8F1。
+class _TextHighlightColorCard extends StatefulWidget {
+  const _TextHighlightColorCard();
+
+  @override
+  State<_TextHighlightColorCard> createState() => _TextHighlightColorCardState();
+}
+
+class _TextHighlightColorCardState extends State<_TextHighlightColorCard> {
+  final TextEditingController _hexController = TextEditingController();
+  final FocusNode _hexFocus = FocusNode();
+
+  /// 当前输入的十六进制是否合法（只管报错展示，非法时不应用）
+  bool _hexValid = true;
+
+  @override
+  void initState() {
+    super.initState();
+    // 初始化只做一次：在 build 里写 controller 会在构建期触发一次通知
+    // （"setState() called during build"），也会把用户正在敲的草稿顶掉
+    _hexController.text = EditorSettings.instance.textHighlightHex;
+    _hexController.addListener(_onHexChanged);
+    _hexFocus.addListener(_onFocusChanged);
+  }
+
+  @override
+  void dispose() {
+    _hexController.removeListener(_onHexChanged);
+    _hexFocus.removeListener(_onFocusChanged);
+    _hexController.dispose();
+    _hexFocus.dispose();
+    super.dispose();
+  }
+
+  void _onHexChanged() {
+    setState(() {
+      _hexValid = ThemeService.parseUserHex(_hexController.text) != null;
+    });
+  }
+
+  /// 失焦即提交（与主题色输入框同口径：打了半天不按回车也不该丢）
+  void _onFocusChanged() {
+    if (!_hexFocus.hasFocus) _submitHex();
+  }
+
+  void _submitHex() {
+    final String text = _hexController.text.trim();
+    if (text.isEmpty) return;
+    unawaited(EditorSettings.instance.setTextHighlightHex(text));
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final ColorScheme cs = Theme.of(context).colorScheme;
+    return ListenableBuilder(
+      listenable: EditorSettings.instance,
+      builder: (BuildContext context, Widget? child) {
+        final EditorSettings settings = EditorSettings.instance;
+        // 预览色：输入合法用输入值，否则回退到当前生效色
+        final Color previewColor =
+            ThemeService.parseUserHex(_hexController.text) ??
+                settings.textHighlightColor;
+        return Card(
+          margin: EdgeInsets.zero,
+          child: Padding(
+            padding: const EdgeInsets.fromLTRB(12, 12, 12, 12),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: <Widget>[
+                Text(
+                  '点开中栏的工具 / 思考行之后，那几行文字的高亮色（悬停时行尾的 `>` 也用它）；'
+                  '工具行里的文件名（已读取 / 已写入 / 已编辑）与详情页「打开 <文件名>」'
+                  '按钮同样用这个颜色。它**不跟主题色走**。',
+                  style: TextStyle(
+                    fontSize: 12,
+                    color: cs.onSurfaceVariant,
+                    height: 1.35,
+                  ),
+                ),
+                const SizedBox(height: 10),
+                Row(
+                  children: <Widget>[
+                    _SwatchChip(color: previewColor),
+                    const SizedBox(width: 10),
+                    Expanded(
+                      child: TextField(
+                        key: const Key('text-highlight-color-field'),
+                        controller: _hexController,
+                        focusNode: _hexFocus,
+                        maxLength: 7,
+                        inputFormatters: <TextInputFormatter>[
+                          FilteringTextInputFormatter.allow(
+                            RegExp(r'[0-9a-fA-F#]'),
+                          ),
+                        ],
+                        textCapitalization: TextCapitalization.characters,
+                        style: const TextStyle(fontSize: 13),
+                        decoration: InputDecoration(
+                          isDense: true,
+                          counterText: '',
+                          hintText: '#RRGGBB',
+                          errorText: _hexValid ? null : '格式非法，应为 #RRGGBB',
+                          border: const OutlineInputBorder(),
+                        ),
+                        onSubmitted: (_) => _submitHex(),
+                      ),
+                    ),
+                    const SizedBox(width: 8),
+                    SizedBox(
+                      width: 92,
+                      child: FilledButton(
+                        key: const Key('text-highlight-color-apply'),
+                        style: FilledButton.styleFrom(
+                          backgroundColor: cs.primary,
+                          foregroundColor: cs.onPrimary,
+                        ),
+                        onPressed: _hexValid ? _submitHex : null,
+                        child: const Text('应用'),
+                      ),
+                    ),
+                  ],
+                ),
+                const SizedBox(height: 8),
+                Row(
+                  children: <Widget>[
+                    OutlinedButton(
+                      key: const Key('text-highlight-color-reset'),
+                      onPressed: () {
+                        _hexController.text =
+                            EditorSettings.kDefaultTextHighlightHex;
+                        unawaited(
+                          EditorSettings.instance.resetTextHighlightColor(),
+                        );
+                      },
+                      child: const Text('恢复默认（#6FB8F1）'),
+                    ),
+                    const SizedBox(width: 10),
+                    Text(
+                      '当前：#${settings.textHighlightHex}',
+                      style: TextStyle(fontSize: 12, color: cs.onSurfaceVariant),
+                    ),
+                  ],
+                ),
+              ],
+            ),
+          ),
+        );
+      },
     );
   }
 }

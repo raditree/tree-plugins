@@ -21,7 +21,14 @@ class FileOpenRequest extends ChangeNotifier {
   static final FileOpenRequest instance = FileOpenRequest._();
 
   /// 行号后缀：`foo.dart:12` / `foo.dart:12:5`（Windows 盘符的冒号不在结尾）。
-  static final RegExp _lineSuffix = RegExp(r':\d+(?::\d+)?$');
+  static final RegExp _lineSuffix = RegExp(r':(\d+)(?::\d+)?$');
+
+  /// 路径文本里的行号后缀（没有 ⇒ 0）。
+  static int _lineSuffixIn(String rawPath) {
+    final RegExpMatch? m = _lineSuffix.firstMatch(rawPath.trim());
+    if (m == null) return 0;
+    return int.tryParse(m.group(1) ?? '') ?? 0;
+  }
 
   /// 绝对路径（Windows 盘符或 POSIX 根）。
   static final RegExp _absolute = RegExp(r'^(?:[A-Za-z]:/|/)');
@@ -31,6 +38,7 @@ class FileOpenRequest extends ChangeNotifier {
   String _workspaceRoot = '';
 
   String _path = '';
+  int _line = 0;
   int _revision = 0;
 
   /// 已经落地的请求序号（[claim] 用，避免同一个请求被重复打开）。
@@ -41,6 +49,12 @@ class FileOpenRequest extends ChangeNotifier {
 
   /// 请求要打开的工作区相对路径。
   String get path => _path;
+
+  /// 打开后要**定位到第几行**（1 基；0 = 不定位，从文件开头看）。
+  ///
+  /// 来源有两种：调用方显式给的（工具行 / 详情页知道这次改动落在第几行），
+  /// 以及路径文本自带的 `foo.dart:12` 后缀（Markdown 里点的那条路径）。
+  int get line => _line;
 
   /// 请求序号（每次 [open] 自增；监听方据此判断「这是一次新请求」）。
   int get revision => _revision;
@@ -62,11 +76,15 @@ class FileOpenRequest extends ChangeNotifier {
   ///
   /// [baseDir] 是「相对路径的基准目录」（工作区相对路径）：Markdown 文件预览里
   /// 的相对链接按该文件所在目录解析；中栏对话没有这个概念（null = 工作区根）。
-  bool open(String rawPath, {String? baseDir}) {
+  ///
+  /// [line] 是打开后要定位到的行（1 基；0 = 不定位）。传 0 时仍认路径文本自带的
+  /// `foo.dart:12` 后缀——那是 Markdown 里点路径时的口径。
+  bool open(String rawPath, {String? baseDir, int line = 0}) {
     if (_workspaceId.isEmpty) return false;
     final String? resolved = resolve(rawPath, baseDir: baseDir);
     if (resolved == null) return false;
     _path = resolved;
+    _line = line > 0 ? line : _lineSuffixIn(rawPath);
     _revision++;
     notifyListeners();
     return true;

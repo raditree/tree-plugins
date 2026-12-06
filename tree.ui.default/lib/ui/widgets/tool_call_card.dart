@@ -9,10 +9,16 @@ import '../metrics/row_metrics.dart';
 import '../models/message.dart';
 import '../services/code_highlight.dart';
 import '../services/code_highlight_lines.dart';
+import '../services/conversation_view.dart';
 import '../services/detail_selection.dart';
+import '../services/editor_settings.dart';
+import '../services/file_open_request.dart';
 import '../services/subagent_transcript.dart';
 import '../services/tool_change_view.dart';
-import '../services/conversation_view.dart';
+import '../services/tool_row_facts.dart';
+import '../services/workspace_paths.dart';
+import 'app_toast.dart';
+import 'file_tree_icon.dart';
 import 'subagent_process_list.dart';
 import 'timeline_row.dart';
 
@@ -40,23 +46,60 @@ class ToolCallCard extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final ChatMessage m = message;
-    final ToolStyle style = toolStyleOf(m.toolName ?? '');
+    final String name = m.toolName ?? '';
+    final ToolStyle style = toolStyleOf(name);
     final bool running = m.toolRunning;
-    final String value = toolLineValue(m);
-    final String? diff = toolDiffStat(m.toolName ?? '', m.toolArguments);
+    // 文件类工具动的是**哪个文件**（参数缺失的历史显示行按 preview 兜底，见 toolFilePath）
+    final String filePath = toolFilePath(name, m.toolArguments, preview: m.preview);
+    // 行正文：文件类只给**文件名**（用户 2026-12-06：「文件只留文件名，不带完整路径」）——
+    // 一行里塞满 `proj/app/lib/src/...` 会把后面真正要看的东西挤出屏幕；
+    // 完整路径留在悬停提示与详情页里。
+    final String value =
+        filePath.isEmpty ? toolLineValue(m) : workspacePathName(filePath);
+    // 增量：有参数就现算（顺手记账），没有参数（切过会话的显示行）就用账上那一份——
+    // 否则同一条工具行切回来 `+44 -0` 就没了。
+    final String? diff =
+        toolDiffStat(name, m.toolArguments) ?? ToolDiffStatCache.of(m.id);
+    // 点这一行就是"打开那个文件"的（read / write）：文件名带下划线，像用户给的图那样
+    // 一眼看出它是**可以去文件的入口**。edit 不加：它点开是详情页（看 diff），
+    // 给个链接样式会误导。
+    final bool opensFile = name == 'read' || name == 'write';
 
     return ListenableBuilder(
-      listenable: DetailSelection.instance,
+      // 选中态（DetailSelection）+ 文件名颜色（EditorSettings：「设置 → 编辑器」可改）
+      listenable: Listenable.merge(<Listenable>[
+        DetailSelection.instance,
+        EditorSettings.instance,
+      ]),
       builder: (BuildContext context, Widget? child) {
+        final ColorScheme cs = Theme.of(context).colorScheme;
         final bool isSelected = DetailSelection.instance.selectedId == m.id;
+        // 高亮墨色**不再跟主题色走**（用户 2026-12-06：「点击工具查看详情后文本变绿不是
+        // 很好看」）：改成「设置 → 编辑器 → 文本高亮颜色」，出厂 #6FB8F1。
+        final Color highlight = EditorSettings.instance.textHighlightColor;
         // 纯文本时间线的一行：没有卡片壳（无 Material / 无圆角 / 无横向内边距），
         // 也没有整行薄涂——悬停与选中只让字变色（行首图标照旧全彩）。
         return TimelineRow(
           selected: isSelected,
-          // 点一下选中、再点一下取消（见 DetailSelection.toggle）
-          onTap: () => DetailSelection.instance.toggle(m),
+          onTap: () => _handleRowTap(m),
           builder: (BuildContext context, RowEmphasis emphasis) {
             final RowInk ink = RowInk.of(context, emphasis);
+            TextStyle valueStyle(Color color) => TextStyle(
+              fontSize: RowStyle.rowFontSize,
+              height: RowStyle.rowHeight,
+              fontFamily: 'Consolas',
+              fontFamilyFallback: const <String>[
+                'Cascadia Mono',
+                'monospace',
+              ],
+              color: color,
+            );
+            final Widget valueText = Text(
+              value,
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis,
+              style: valueStyle(ink.value()),
+            );
             return Row(
               children: <Widget>[
                 Icon(
@@ -70,7 +113,7 @@ class ToolCallCard extends StatelessWidget {
                 Text(
                   // 文件动作 / 命令说完成时（已读取 / 已编辑 / 命令已执行），
                   // 其余工具保留分类名
-                  toolActionLabel(m.toolName ?? '', done: !running),
+                  toolActionLabel(name, done: !running),
                   style: TextStyle(
                     fontSize: RowStyle.rowFontSize,
                     height: RowStyle.rowHeight,
@@ -79,24 +122,59 @@ class ToolCallCard extends StatelessWidget {
                   ),
                 ),
                 const SizedBox(width: 8),
-                Expanded(
-                  child: Text(
-                    value,
-                    maxLines: 1,
-                    overflow: TextOverflow.ellipsis,
-                    style: TextStyle(
-                      fontSize: RowStyle.rowFontSize,
-                      height: RowStyle.rowHeight,
-                      fontFamily: 'Consolas',
-                      fontFamilyFallback: const <String>[
-                        'Cascadia Mono',
-                        'monospace',
+                if (value.isEmpty)
+                  const Spacer()
+                else if (filePath.isEmpty)
+                  // 非文件类：正文自己吃掉剩余宽度（命令 / 查询词需要地方铺开）
+                  Expanded(child: valueText)
+                else
+                  // 文件类：**文件名与增量挤在一起**（用户 2026-12-06：「+x -x 不要隔太远」）。
+                  // 外层 Expanded 只负责占住剩余宽度，内层是 min 尺寸的 Row，
+                  // 所以增量紧跟在文件名后面，而不是被推到行尾。
+                  Expanded(
+                    child: Row(
+                      children: <Widget>[
+                        // 文件标识：与右栏文件树同一套类型图标（灰、跟主题走，靠形状区分类型）
+                        Icon(
+                          fileTreeVisualFor(filePath).icon,
+                          size: RowStyle.rowIconSize - 2,
+                          color: fileTreeIconColor(cs),
+                        ),
+                        const SizedBox(width: 5),
+                        Flexible(
+                          // 文件名用**文本高亮色**（设置里那一项）：常态压暗一档，
+                          // 悬停 / 选中回到满色——文字色的呼应还在，但不跟主题色走。
+                          // 这里**不挂 Tooltip**：一条会话里工具行动辄几十条，每行一个
+                          // overlay 级提示会把语义树撑爆（visual_row_test 现场：
+                          // "traversalParentIdentifier must be unique"）；完整路径在详情页。
+                          child: Text(
+                            value,
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: valueStyle(
+                              emphasis == RowEmphasis.normal
+                                  ? highlight.withValues(alpha: 0.92)
+                                  : highlight,
+                            ).copyWith(
+                              // 下划线 = "点得到"（read / write 整行点了就去「文件」页打开它）
+                              decoration: opensFile ? TextDecoration.underline : null,
+                              decorationColor: highlight.withValues(alpha: 0.55),
+                              decorationThickness: 1,
+                            ),
+                          ),
+                        ),
+                        if (diff != null) ...<Widget>[
+                          const SizedBox(width: 8),
+                          _diffStat(
+                            diff,
+                            muted: emphasis == RowEmphasis.normal,
+                            messageId: m.id,
+                          ),
+                        ],
                       ],
-                      color: ink.value(),
                     ),
                   ),
-                ),
-                if (diff != null) ...<Widget>[
+                if (diff != null && filePath.isEmpty) ...<Widget>[
                   const SizedBox(width: 8),
                   _diffStat(
                     diff,
@@ -115,8 +193,8 @@ class ToolCallCard extends StatelessWidget {
                     ),
                   )
                 else
-                  // 行尾标记：`>` = 点开进右栏详情（与折叠组控制条同一口径，
-                  // 纯文本口径下不再用图标箭头）
+                  // 行尾标记：`>` = 点开右栏（详情页 / 文件页，见 [_handleRowTap]；
+                  // 与折叠组控制条同一口径，纯文本口径下不再用图标箭头）
                   Text(
                     '>',
                     key: ValueKey<String>('tool-row-marker-${m.id}'),
@@ -134,6 +212,29 @@ class ToolCallCard extends StatelessWidget {
       },
     );
   }
+}
+
+/// 点这一行要做什么。
+///
+/// 用户 2026-12-06 定稿：**文件类工具的行正文就是那个文件**，`read` / `write` 点了
+/// 直接在右栏「文件」页打开它（`read` 定位到 `start_line`）——想看内容就去看文件本身，
+/// 不要再绕一层详情页；`edit` 仍然进详情（它的价值是"改了什么"，带上下文的 diff 在那里），
+/// 详情页顶上单独给一个「打开 <文件名>」按钮去文件页定位。
+///
+/// 打开失败（认不出路径 / 右栏没有工作区作用域）就退回详情页——点了没反应比走错路更糟。
+void _handleRowTap(ChatMessage m) {
+  final String name = m.toolName ?? '';
+  if (name == 'read' || name == 'write') {
+    final String path = toolFilePath(name, m.toolArguments, preview: m.preview);
+    if (path.isNotEmpty &&
+        FileOpenRequest.instance.open(
+          path,
+          line: toolFileLine(name, m.toolArguments),
+        )) {
+      return;
+    }
+  }
+  DetailSelection.instance.toggle(m);
 }
 
 /// 行尾增量 `+6 -1`：加行绿、删行红（与详情页 diff 的 `_buildDiffRow` 同一套颜色）。
@@ -322,85 +423,6 @@ String toolLineValue(ChatMessage m) {
       }
       return toolResultPreview(m.toolResult);
   }
-}
-
-/// 编辑类工具的行尾增量（+39 -0）。
-///
-/// 数据来源只有一个：**assistant 这次工具调用的参数**里的新旧两段文本。核心 `edit`
-/// 的结果只有「已替换 N 处」，没有行数，不能当行数来源（也不必去解析结果文本）。
-///
-/// 参数键名以核心工具 schema 为准（packages/tree_core/lib/src/tool/builtin_tools.dart：
-/// write 在 162-169 行、edit 在 176-194 行）：
-/// - `edit`：`file_path` / `old_text`（详情页标签「查找」）/ `new_text`（「替换」）
-/// - `write`：`file_path` / `content`
-/// 这里曾经写成 `path` / `old_string` / `new_string`（别的生态的键名），于是每次
-/// 编辑都取不到参数、行尾恒显示 `+0 -0`——键名必须与核心对齐。
-///
-/// 行数口径见 [countTextLines]（与核心 `_write` 用的 `LineSplitter` 一致）。
-///
-/// 取不到必要参数（历史消息里的旧格式、非编辑类工具、参数被模型截断）时返回 null：
-/// 行尾宁可什么都不显示，也不显示误导的 `+0 -0`。只拿到一侧时只报告能确定的
-/// 那一侧——只有 `old_text` ⇒ `-3`、只有 `new_text` ⇒ `+2`。
-String? toolDiffStat(String name, Map<String, dynamic>? args) {
-  final Map<String, dynamic> a = args ?? <String, dynamic>{};
-
-  switch (name) {
-    case 'edit': {
-      final String oldText = _argText(a, 'old_text');
-      final String newText = _argText(a, 'new_text');
-      // 空 old_text 不可能是真的「查找」（核心要求唯一匹配），按"没给"处理；
-      // new_text 故意允许空串——那是删除整段，是有效的一次编辑。
-      final bool hasOld = oldText.isNotEmpty;
-      final bool hasNew = a.containsKey('new_text');
-      if (!hasOld && !hasNew) return null;
-      final int removed = hasOld ? countTextLines(oldText) : 0;
-      final int added = hasNew ? countTextLines(newText) : 0;
-      if (added == 0 && removed == 0) return null;
-      if (!hasNew) return '-$removed';
-      if (!hasOld) return '+$added';
-      return '+$added -$removed';
-    }
-    case 'write': {
-      if (!a.containsKey('content')) return null;
-      final int added = countTextLines(_argText(a, 'content'));
-      return added == 0 ? null : '+$added';
-    }
-    default:
-      return null;
-  }
-}
-
-/// 文本的行数口径——与核心 `_write` 的 `LineSplitter` 完全一致。
-///
-/// - 空串 = 0 行；
-/// - **末尾换行符不算多一行**：`"a"` 与 `"a\n"` 都是 1 行；
-/// - 空行照算：`"a\n\nb"` = 3 行；
-/// - LF / CRLF / CR 同权：`"a\r\nb\r\n"` = 2 行。
-///
-/// 为什么不用 `split('\n').length`：那会把末尾的 `\n` 算成多一个空行，于是"写入
-/// 3 行文本（末尾带换行）"会显示 `+4`，与核心结果里的「已写入 …（N 字节，3 行）」
-/// 对不上。
-int countTextLines(String text) {
-  if (text.isEmpty) return 0;
-  int lines = 1;
-  for (int i = 0; i < text.length; i++) {
-    final int c = text.codeUnitAt(i);
-    if (c == 0x0A) {
-      lines++;
-    } else if (c == 0x0D) {
-      lines++;
-      if (i + 1 < text.length && text.codeUnitAt(i + 1) == 0x0A) i++;
-    }
-  }
-  final int last = text.codeUnitAt(text.length - 1);
-  if (last == 0x0A || last == 0x0D) lines--;
-  return lines;
-}
-
-/// 参数里的字符串值；键不存在时给空串（"没给"要另外判 `containsKey`）。
-String _argText(Map<String, dynamic> args, String key) {
-  final dynamic value = args[key];
-  return value == null ? '' : value.toString();
 }
 
 /// 结果的单行摘要（把换行压成空格）
@@ -612,8 +634,7 @@ class _ToolDetailState extends State<ToolDetail> {
   /// `edit`：读一次当前文件内容，好把这次替换放回上下文里显示。
   Future<void> _loadFileForDiff() async {
     if (_name != 'edit') return;
-    final Map<String, dynamic> args = widget.message.toolArguments ?? const <String, dynamic>{};
-    final String path = (args['file_path'] ?? '').toString();
+    final String path = _filePath;
     if (widget.workspaceId.isEmpty || path.isEmpty) return;
     setState(() => _loading = true);
     try {
@@ -671,10 +692,18 @@ class _ToolDetailState extends State<ToolDetail> {
       hasDiff: hasChange,
     );
     final Widget? change = _buildChange(context, name, fileHunk, argsHunk);
+    final Widget? openFile = _buildOpenFileButton(context, fileHunk);
     return Column(
       crossAxisAlignment: CrossAxisAlignment.start,
       mainAxisSize: MainAxisSize.min,
       children: <Widget>[
+        // 「打开 <文件名>」放在最上面：点它就在右栏「文件」页打开这个文件并定位到行
+        // （用户 2026-12-06：「详情页增加「打开 <file_name>」按钮，在「文件」页打开对应
+        // 文件并导航到对应行」）——不放最底下，是因为 diff 长的时候要一路滚回去才点得到
+        if (openFile != null) ...<Widget>[
+          openFile,
+          const SizedBox(height: 12),
+        ],
         if (params.isNotEmpty) ...<Widget>[
           _sectionLabel(context, '调用参数'),
           const SizedBox(height: 6),
@@ -722,6 +751,78 @@ class _ToolDetailState extends State<ToolDetail> {
     );
   }
 
+  /// 这次调用动的是哪个文件（工作空间相对路径；空串 = 认不出来 / 不是文件类工具）。
+  ///
+  /// 参数缺失的历史显示行按 `preview` 兜底（列表端点不带 `tool_arguments`，见
+  /// `ChatMessage.preview`）——否则切一次会话之后，详情页连"打开哪个文件"都不知道。
+  String get _filePath =>
+      toolFilePath(_name, widget.message.toolArguments,
+          preview: widget.message.preview);
+
+  /// 详情页顶上的「打开 <文件名>」：在右栏「文件」页打开同一个文件，并**定位到这次改动的行**。
+  ///
+  /// 行号来源：
+  /// - `edit`：[fileHunk] 的 `startLine`——它是拿**磁盘当前内容**定位 `new_text` 得到的，
+  ///   也就是这次改动现在落在第几行；定位不到（文件之后又被改过 / 读不到）就只开文件不跳；
+  /// - `read` / `write`：见 [toolFileLine]（`read` 用 `start_line`，`write` 回第 1 行）。
+  ///
+  /// 返回 null = 不是文件类工具 / 认不出路径（那一行本来也没有"打开"可言）。
+  Widget? _buildOpenFileButton(BuildContext context, ToolDiffHunk? fileHunk) {
+    final String path = _filePath;
+    if (!isFileTool(_name) || path.isEmpty) return null;
+    final ColorScheme cs = Theme.of(context).colorScheme;
+    final String fileName = workspacePathName(path);
+    final FileTreeVisual visual = fileTreeVisualFor(path);
+    final int line = _name == 'edit'
+        ? (fileHunk?.startLine ?? 0)
+        : toolFileLine(_name, widget.message.toolArguments);
+    return Align(
+      alignment: Alignment.centerLeft,
+      child: ListenableBuilder(
+        listenable: EditorSettings.instance,
+        builder: (BuildContext context, Widget? child) {
+          // 文件名用**设置里那一项颜色**（出厂 #6FB8F1），不再借主题色（默认荧光绿）：
+          // 文件名的颜色与"全局高亮"是两件事，用户 2026-12-06 要求拆开
+          final Color highlight = EditorSettings.instance.textHighlightColor;
+          return Tooltip(
+            message: line > 0 ? '$path:$line' : path,
+            waitDuration: const Duration(milliseconds: 400),
+            child: OutlinedButton.icon(
+              key: const ValueKey<String>('tool-detail-open-file'),
+              onPressed: () {
+                if (FileOpenRequest.instance.open(path, line: line)) return;
+                // 开不了（认不出路径 / 右栏没有工作区作用域）：如实说，不装作点了就好
+                if (context.mounted) {
+                  AppToast.warning(
+                    context,
+                    '无法在「文件」页打开：$path（可能不在当前工作空间里）',
+                  );
+                }
+              },
+              icon: Icon(visual.icon, size: 14, color: highlight),
+              label: Text(
+                '打开 $fileName',
+                style: TextStyle(fontSize: 12, color: highlight),
+              ),
+              style: OutlinedButton.styleFrom(
+                foregroundColor: highlight,
+                side: BorderSide(color: cs.outlineVariant),
+                padding:
+                    const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
+                minimumSize: const Size(0, 28),
+                tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                visualDensity: VisualDensity.compact,
+                shape: RoundedRectangleBorder(
+                  borderRadius: BorderRadius.circular(AppRadius.sm),
+                ),
+              ),
+            ),
+          );
+        },
+      ),
+    );
+  }
+
   /// 按工具类型构建参数展示（人类可读，非原始 JSON）
   List<Widget> _buildParams(
     BuildContext context,
@@ -733,22 +834,24 @@ class _ToolDetailState extends State<ToolDetail> {
     String arg(String key) => (args[key] ?? '').toString();
     switch (name) {
       case 'read':
-        return <Widget>[_paramRow(context, '文件', arg('file_path'))];
+        // `read` 的 schema 键是 `path`（不是 `file_path`，见 station_tool_runner 的声明）：
+        // 只认 `file_path` 时这里永远是"-"，而这一行正是详情页里说"改的是哪个文件"的地方
+        return <Widget>[_paramRow(context, '文件', _filePath)];
       case 'write':
         // 内容本身在「变更」一段里摊开了，这里只留文件与体量摘要
         return <Widget>[
-          _paramRow(context, '文件', arg('file_path')),
+          _paramRow(context, '文件', _filePath),
           _paramRow(context, '内容长度', '${arg('content').length} 字符'),
         ];
       case 'edit':
-        // 键名与核心 edit schema 对齐（builtin_tools.dart:176-194）。
+        // 键名与核心 edit schema 对齐（station_tool_runner 的 `edit`）。
         // 有变更块时**不再并列「查找 / 替换」两段原文**（那是"两段碎片"，读不出它在文件哪儿）；
         // 定位不到（文件后来又被改过 / 读不到）才退回这两行，并如实说明。
         if (hasDiff) {
-          return <Widget>[_paramRow(context, '文件', arg('file_path'))];
+          return <Widget>[_paramRow(context, '文件', _filePath)];
         }
         return <Widget>[
-          _paramRow(context, '文件', arg('file_path')),
+          _paramRow(context, '文件', _filePath),
           _paramRow(context, '查找', _truncate(arg('old_text'), 400)),
           _paramRow(context, '替换', _truncate(arg('new_text'), 400)),
         ];
@@ -1045,11 +1148,10 @@ class _ToolDetailState extends State<ToolDetail> {
     ToolDiffHunk? fileHunk,
     ToolDiffHunk? argsHunk,
   ) {
-    final Map<String, dynamic> args =
-        widget.message.toolArguments ?? const <String, dynamic>{};
-    final String path = (args['file_path'] ?? '').toString();
+    final String path = _filePath;
     if (name == 'write') {
-      final String content = (args['content'] ?? '').toString();
+      final String content =
+          (widget.message.toolArguments?['content'] ?? '').toString();
       if (content.isEmpty) return null;
       return _buildWriteBlock(context, buildWriteContent(content), path);
     }

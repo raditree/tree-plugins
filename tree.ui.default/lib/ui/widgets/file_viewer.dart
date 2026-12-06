@@ -222,6 +222,17 @@ class FileViewerState extends State<FileViewer> {
   /// 因此共用同一个滚动位置——各挂一个 Scrollable 迟早会不同步（惯性、夹取各跳各的）。
   final ScrollController _codeScroll = ScrollController();
 
+  /// 待落地的**定位行**（1 基；0 = 没有）。见 [revealLine]。
+  ///
+  /// 文件还在加载时只能先记着：内容没下来就没有滚动范围，跳了也是白跳。
+  int _pendingRevealLine = 0;
+
+  /// 最近一次布局里**正文**的可用宽度（像素，已扣掉行号槽与左右 padding）。
+  ///
+  /// 只在只读正文跳行时用：软换行的行高要按同一套度量重量一遍（见 [_scrollToLine]），
+  /// 复用布局里已经算好的那个宽度，才不会跟正文的折行点差半个字。
+  double _codeTextWidth = 0;
+
   /// 预览（Markdown / SVG）那一层的滚动控制器：桌面端滚动条要常驻，
   /// 得有一条明确的控制器（见 [_buildMarkdownPreview]）。
   final ScrollController _previewScroll = ScrollController();
@@ -301,6 +312,8 @@ class FileViewerState extends State<FileViewer> {
     _truncated = false;
     _isBinary = false;
     _showPreview = true;
+    // 定位行是**上一个文件**的事，换文件不能带着它跳
+    _pendingRevealLine = 0;
     // 不在这里写共享缓冲的只读理由：此刻本窗格还没加载，算出来的"可编辑"可能是错的，
     // 而 target 缓冲对同一个路径本来就存着正确的那条（没有就等加载完成后再写，见
     // [_publishBufferReason]）。
@@ -473,6 +486,8 @@ class FileViewerState extends State<FileViewer> {
         });
         _publishBufferReason();
         _prepareEditor(reload: reload);
+        // 打开时如果带着"定位到第 N 行"的请求，现在内容到了，补一次（见 revealLine）
+        unawaited(_applyPendingReveal());
       }
     } on Exception catch (e) {
       if (!mounted) return;
@@ -974,6 +989,87 @@ class FileViewerState extends State<FileViewer> {
   /// 行号必须与正文**同一套度量**（同一 TextStyle / textScaler / 内容宽度），见
   /// [CodeGutterLayout]：正文是软换行的，一条逻辑行可能占多个视觉行，量宽差几像素就会
   /// 挪动折行点、整块数字跟着错位（lib/README.md 不变量 12）。
+  /// 把视图**定位到第 [line] 行**（1 基）并把光标落到行首（可编辑时）。
+  ///
+  /// 为什么要有它（用户 2026-12-06）：工具行 / 详情页的「打开 <文件名>」是"去看**这次
+  /// 改动的那一行**"，只把文件打开等于把人丢在两千行的开头。文件还在加载就把行号记下来
+  /// （[_pendingRevealLine]），加载完成后由 [_loadContent] 补一次。
+  Future<void> revealLine(int line) async {
+    if (line <= 0) return;
+    _pendingRevealLine = line;
+    // Markdown / SVG 默认停在预览（预览里没有行号可言）：要看某一行就得切回源码视图
+    if (_showPreview && canTogglePreview) {
+      setState(() {
+        _showPreview = false;
+      });
+    }
+    await _applyPendingReveal();
+  }
+
+  /// 落地待定位行；加载没完 / 出错就留到下一次（内容到了会再调一次）。
+  Future<void> _applyPendingReveal() async {
+    final int line = _pendingRevealLine;
+    if (!mounted || line <= 0 || _isLoading || _error != null) return;
+    _pendingRevealLine = 0;
+    // 内容刚 setState 出来：等这一帧把文本域 / 只读正文建出来，才有滚动范围与可用宽度
+    await WidgetsBinding.instance.endOfFrame;
+    if (!mounted) return;
+    final CodeEditingController? editor = _editor;
+    if (_editableFile && editor != null) {
+      editor.selection = TextSelection.collapsed(
+        offset: _lineStartOffsetIn(editor.text, line),
+      );
+      // 文本域拿到焦点后会自己把光标滚进视野：软换行的行高由它自己算，比这里猜更准
+      _editorFocus.requestFocus();
+      return;
+    }
+    _scrollToLine(line);
+  }
+
+  /// 只读正文：按**与正文同一套度量**算出目标行的位置再跳。
+  ///
+  /// 不能按"行号 × 行高"估：软换行让每行高度都可能不同（一行长代码能占 3 个视觉行），
+  /// 估出来的位置会差出几屏。所以借 [CodeGutterMeasurer]（行号槽用的就是它）量到那一行为止。
+  void _scrollToLine(int line) {
+    if (!_codeScroll.hasClients || _codeTextWidth <= 0) return;
+    final CodeGutterMeasurer measurer = CodeGutterMeasurer(
+      text: _content,
+      style: _codeTextStyle(Theme.of(context).colorScheme),
+      maxWidth: _codeTextWidth,
+      textScaler: MediaQuery.textScalerOf(context),
+    );
+    // + 正文的 contentPadding.top：measurer 的坐标从文本块顶边算起
+    final double top = measurer.topOfLine(line) + kCodeViewPadding;
+    final double viewport = _codeScroll.position.viewportDimension;
+    // 目标行放在视口上缘往下 1/4 处：上面留几行上下文，看得出"这里是怎么走到这一步的"
+    final double target = (top - viewport * 0.25).clamp(
+      0.0,
+      _codeScroll.position.maxScrollExtent,
+    );
+    _codeScroll.jumpTo(target);
+  }
+
+  /// 第 [line] 行（1 基）行首在 [text] 里的字符偏移（越界收到开头 / 末尾）。
+  static int _lineStartOffsetIn(String text, int line) {
+    if (line <= 1) return 0;
+    int seen = 1;
+    for (int i = 0; i < text.length; i++) {
+      if (text.codeUnitAt(i) != 0x0A) continue;
+      seen++;
+      if (seen == line) return i + 1;
+    }
+    return text.length;
+  }
+
+  /// 代码正文的文本样式（行号槽、正文、只读正文、跳行度量**四处共用这一份**）。
+  TextStyle _codeTextStyle(ColorScheme cs) => TextStyle(
+    fontSize: 13,
+    height: 1.5,
+    fontFamily: 'Consolas',
+    fontFamilyFallback: const <String>['Cascadia Mono', 'monospace'],
+    color: cs.onSurface,
+  );
+
   Widget _buildCodeView() {
     if (_content.isEmpty && !_editableFile) {
       return Center(
@@ -1011,13 +1107,7 @@ class FileViewerState extends State<FileViewer> {
     required bool editable,
   }) {
     final ColorScheme cs = Theme.of(context).colorScheme;
-    final TextStyle baseStyle = TextStyle(
-      fontSize: 13,
-      height: 1.5,
-      fontFamily: 'Consolas',
-      fontFamilyFallback: const <String>['Cascadia Mono', 'monospace'],
-      color: cs.onSurface,
-    );
+    final TextStyle baseStyle = _codeTextStyle(cs);
     final TextScaler textScaler = MediaQuery.textScalerOf(context);
     final String text = editable ? editor!.text : _content;
     final String reason = _readOnlyReason;
@@ -1031,6 +1121,8 @@ class FileViewerState extends State<FileViewer> {
               2 * kCodeViewPadding -
               kCodeCaretMargin,
         );
+        // 只读正文跳行时按这个宽度重量（见 _scrollToLine）：与正文折行点必须一致
+        _codeTextWidth = contentWidth;
         final Widget area = Row(
           crossAxisAlignment: CrossAxisAlignment.stretch,
           children: <Widget>[

@@ -14,13 +14,13 @@
 | [io/websocket_service.dart](io/websocket_service.dart) | WS 连接与重连、**10s 心跳**、帧分发 |
 | [io/local_executor_service.dart](io/local_executor_service.dart) · [io/ssh_executor_service.dart](io/ssh_executor_service.dart) | per-team 执行模式配置（local/ssh 的读写与注册）；命令本身由核心执行 |
 | [ui/pages/main_page.dart](ui/pages/main_page.dart) | 三栏骨架、**左栏常驻「会话」+ 按需挤出的「Agent 列表」列**（见不变量 36）、插件槽位作用域 |
-| [ui/widgets/message_panel.dart](ui/widgets/message_panel.dart) | 中栏消息流：分段渲染、工具/思考**一行式**（完整内容见右栏「详情」窗）、提问卡片（**一次可问多道题**：逐题作答后一次交齐）、断线重播去重、按 agent+会话过滤；**会话状态的真源**（底下经 [session_list_bridge.dart](ui/services/session_list_bridge.dart) 发布给左栏会话列表） |
-| [ui/widgets/session_list_panel.dart](ui/widgets/session_list_panel.dart) | 左栏常驻「会话」面板：标题 + 最后活跃时间、新建 / 重命名 / 删除；**自己不存状态**，数据与操作全经 [session_list_bridge.dart](ui/services/session_list_bridge.dart) 与中栏往返（见不变量 36） |
+| [ui/widgets/message_panel.dart](ui/widgets/message_panel.dart) | 中栏消息流：分段渲染、工具/思考**一行式**（完整内容见右栏「详情」窗）、提问卡片（**一次可问多道题**：逐题作答后一次交齐）、断线重播去重、按 agent+会话过滤；**会话状态的真源**（底下经 [session_list_bridge.dart](ui/services/session_list_bridge.dart) 发布给左栏会话列表、经 [context_reading_store.dart](ui/services/context_reading_store.dart) 发布上下文读数给右栏「LLM 调用」窗）；标题栏只有「+」新建会话（会话选择 / 临时员工入口按用户 2026-12-06 摘掉） |
+| [ui/widgets/session_list_panel.dart](ui/widgets/session_list_panel.dart) | 左栏常驻「会话」面板：**两级树**（置顶 / 未置顶 × 今天 / 一周内 / 一月内 / 更早）+ 列表第一行的「创建会话」+ 标题 / 最后活跃时间 / 重命名 / 删除；**自己不存状态**，数据与操作全经 [session_list_bridge.dart](ui/services/session_list_bridge.dart) 与中栏往返（见不变量 36） |
 | [ui/widgets/teammates_window_page.dart](ui/widgets/teammates_window_page.dart) | 团队成员拓扑与成员工作进度窗口 |
 | [ui/scroll_damping_service.dart](ui/scroll_damping_service.dart) | 消息列表滚轮阻尼（设置页「滚动阻尼」；只缩放 `pointerScroll`，不动拖拽/滑条/程序跳转） |
 | [ui/rail_style_service.dart](ui/rail_style_service.dart) | 时间线结构线的两个线宽（设置页「外观 → 时间线连接线」的**连接轨 / 分级线两个滑杆**；见不变量 39） |
 | [ui/widgets/](ui/widgets/) | **右栏窗口宿主（[right_panel_host.dart](ui/widgets/right_panel_host.dart)，见不变量 28）** / 文件面板（**VS Code 型资源管理器** [file_tree.dart](ui/widgets/file_tree.dart) + 类型图标纯函数 [file_tree_icon.dart](ui/widgets/file_tree_icon.dart)）/ 查看器（源码高亮 + 编辑保存 + 分屏，见 [split_panes.dart](ui/widgets/split_panes.dart)）/ **集成终端（[terminal_panel.dart](ui/widgets/terminal_panel.dart)，Ctrl+J）**/ 消息输入框（[message_input.dart](ui/widgets/message_input.dart) + [attachment_preview.dart](ui/widgets/attachment_preview.dart) + 无边框输入样式 [input_style.dart](ui/widgets/input_style.dart)）/ 右栏详情（[detail_panel.dart](ui/widgets/detail_panel.dart)）、PDF 预览、Spec、待办、提问、插件（面板 + **插件/站点详情页** [plugin_detail_page.dart](ui/widgets/plugin_detail_page.dart)，见不变量 27）、MCP、**agent 配置（四 tab：模型 / 工具 / 记忆 / 提示词，[agent_config_panel.dart](ui/widgets/agent_config_panel.dart)）**、设置页 |
-| [ui/services/](ui/services/) | 重播守卫、下载中心、会话重命名、插件 UI 槽位注册、主题、**会话列表数据桥（[session_list_bridge.dart](ui/services/session_list_bridge.dart)：中栏发布、左栏只读）**、**共享编辑缓冲（[editor_buffer.dart](ui/services/editor_buffer.dart)）**、**代码高亮（[code_highlight.dart](ui/services/code_highlight.dart)）**、**行号槽布局（[code_gutter_layout.dart](ui/services/code_gutter_layout.dart)：逐视觉行给号，软换行的续行留空）**、**编辑器偏好（[editor_settings.dart](ui/services/editor_settings.dart)）**、详情选中（[detail_selection.dart](ui/services/detail_selection.dart)）、**团队级模式与目录合成（[team_scope_view.dart](ui/services/team_scope_view.dart)）**、**工作空间相对路径纯函数与条目名校验（[workspace_paths.dart](ui/services/workspace_paths.dart)）** |
+| [ui/services/](ui/services/) | 重播守卫、下载中心、会话重命名、插件 UI 槽位注册、主题、**会话列表数据桥（[session_list_bridge.dart](ui/services/session_list_bridge.dart)：中栏发布、左栏只读）**、**会话树分组纯函数（[session_tree.dart](ui/services/session_tree.dart)：置顶/未置顶 × 今天/一周内/一月内/更早）**、**上下文读数桥（[context_reading_store.dart](ui/services/context_reading_store.dart)：中栏发布、右栏「LLM 调用」窗只读）**、**共享编辑缓冲（[editor_buffer.dart](ui/services/editor_buffer.dart)）**、**代码高亮（[code_highlight.dart](ui/services/code_highlight.dart)）**、**行号槽布局（[code_gutter_layout.dart](ui/services/code_gutter_layout.dart)：逐视觉行给号，软换行的续行留空）**、**编辑器偏好（[editor_settings.dart](ui/services/editor_settings.dart)）**、详情选中（[detail_selection.dart](ui/services/detail_selection.dart)）、**团队级模式与目录合成（[team_scope_view.dart](ui/services/team_scope_view.dart)）**、**工作空间相对路径纯函数与条目名校验（[workspace_paths.dart](ui/services/workspace_paths.dart)）** |
 
 ## 不变量（assertions）
 
@@ -97,6 +97,19 @@
     **动作类工具说完成时**（`已读取` / `已编辑` / `已写入` / `命令已执行` / `已搜索`，跑着时 `读取中`…
     口径见 `toolActionLabel`），其余工具保留分类名（`MCP` / `团队` / `临时员工` 是名词短语，加"已"读不通）；
     工具行**永远一行**：`命令已执行  <自述>` / `已编辑  <文件>  +6 -1`（用户 2026-12-06 定稿）；
+    其中**文件类工具（`read` / `write` / `edit`）的行正文只给文件名**（用户 2026-12-06：
+    「文件只留文件名，不带完整路径」「前面加一个文件标识」）：`[类型图标] harness.js  +44 -0`
+    ——类型图标复用右栏文件树的纯函数 [fileTreeVisualFor](ui/widgets/file_tree_icon.dart)
+    （单色、跟主题走、靠形状区分），完整路径只挂在悬停 `Tooltip` 与详情页上；
+    增量**紧跟在文件名后面**（不许被 `Expanded` 顶到行尾，用户：「+x -x 不要隔太远」），
+    并且**按消息 id 缓存**（`ToolDiffStatCache`，见 [tool_row_facts.dart](ui/services/tool_row_facts.dart)）：
+    切一次会话之后列表端点回的是不带参数的显示行，没有这层账就再也算不出增量
+    （用户：「加缓存（不要切一次会话就丢）」）；
+    文件类工具的点击路由（用户 2026-12-06）：`read` / `write` **整行点了直接在右栏「文件」页
+    打开那个文件**（`read` 定位到 `start_line`，走 [FileOpenRequest](ui/services/file_open_request.dart)
+    的 `line`），`edit` 仍进「详情」（diff 才是它的价值），详情页顶上另有一个
+    「打开 <文件名>」按钮去文件页定位（行号 = 带上下文 diff 的 `startLine`）；
+    打开失败（认不出路径 / 右栏没有工作区作用域）就退回详情页或如实提示，不装作点了就好；
     **行与行之间的留白由竖向连接线穿过**——
     ```
     (I) 思考  ›
@@ -118,7 +131,11 @@
     增量 `+N -M` 仍按加行绿 `0xFF3FB950` / 删行红 `0xFFE05252` 分段着色（与详情页 diff 同一套）；
     **工具行 / 思考行 / 折叠控制条共用 [TimelineRow](ui/widgets/timeline_row.dart)**（RENDER M1.1）：
     常态无底色、无描边、无圆角、**无横向内边距**；悬停与选中**只换文字颜色、不铺任何底色**
-    （`builder` 纯文本模式 + [RowInk](ui/widgets/timeline_row.dart)：常态次级灰 → 悬停正文墨色 → 选中主题色；
+    （`builder` 纯文本模式 + [RowInk](ui/widgets/timeline_row.dart)：常态次级灰 → 悬停正文墨色 →
+    选中换成**文本高亮色**——用户 2026-12-06：「点击工具查看详情后文本变绿不是很好看」，
+    所以高亮态不再借 `colorScheme.primary`，而是取「设置 → 编辑器 → 文本高亮颜色」
+    （[EditorSettings.textHighlightColor](ui/services/editor_settings.dart)，出厂 `#6FB8F1`，
+    可自定义、与主题色解耦）；工具行里的文件名与详情页「打开 <文件名>」按钮同用这个颜色；
     行首那颗彩色工具图标是「这一步在干什么」的唯一标识，三种档位下都保留、只是常态压到 75% 透明度），
     行高恒定——`Material + InkWell` 的卡片壳与整行薄涂都已撤除（用户 2026-12-05：「工具由卡片改成纯文本，
     但要保留各工具前的标识」）；行节拍由 `RowStyle.rowPadV`（上下各 4）+ `gapTool` / `gapThinking`（各 10）
@@ -413,7 +430,7 @@
     `visibleStreamMessages` 仍是无服务端过滤的消费方（teammates 窗口 / 视角切换）的纯函数落点；
     ② 两处能看它的过程，且**共用同一份渲染**（[SubagentProcessList]）：**调用它的那次 `subagent` 工具调用的详情页**
     （就地看，里面的工具行还能再点进去看那条工具的详情），以及**中栏就地切换的「临时员工视角」**；
-    ③ **进它的视角不新开窗口**（**用户断言 2026-10-04**）：借父 agent 那个窗口，只把**对话数据**与**上下文长度条**
+    ③ **进它的视角不新开窗口**（**用户断言 2026-10-04**）：借父 agent 那个窗口，只把**对话数据**
     换成它的（[ui/services/conversation_view.dart](ui/services/conversation_view.dart) 的 `viewMessages` / `viewContext` 是
     这条口径的唯一落点，面板只做接线）：消息区换成它的完整过程（顶部一行身份条：由「X」召来 · 第 N 层 · sub_… + 它自己的
     上下文读数 + 它自己的「工作中/空闲」），标题栏写「临时员工「名字」」；**输入框照常可用**
@@ -422,15 +439,18 @@
     它在跑时右下角那颗键是**只停它**的停止键；**用户停止/插话中止的那一轮不向发起者注入结束提示**
     （原因由用户自己说，用户往往马上又发一条让它接着干），而**出错导致的中止必须注入**；
     切 session / 换 agent / 整表重拉一律回到主会话，过程分栏里不存在的 id 也回主会话（`_effectiveViewId`）；
-    ④ **切换的 UI 在输入框右下、发送键左侧**（[ui/widgets/subagent_view_switcher.dart](ui/widgets/subagent_view_switcher.dart)，
-    与会话切换同族的胶囊 + 下拉，列出「主会话」与每一个临时员工）；**进入视角后锁定会话切换**
-    （[SessionPicker](ui/widgets/session_picker.dart) 的 `locked`：图标变锁、点它只说原因、右键重命名/删除一并关掉）；
-    ⑤ **语义对齐——它与「发出这次调用的那个 agent」同级**（用户更正：**不是**与 teammates 同级）：入口挂在那个 agent 的
-    会话头上（「「凌川」召来的临时员工（N 名）」→ 选一个进它的视角），措辞一律「由「X」召来 · 第 N 层」，**不复用团队的
-    「层级」一词**；父级名字从过程消息的 `subagent_parent_id` 认（认不出就写「（未知调用方）」——**不编名字**）；
+    ④ **切换的 UI 只有一处**：输入框右下、发送键左侧（[ui/widgets/subagent_view_switcher.dart](ui/widgets/subagent_view_switcher.dart)，
+    与会话切换同族的胶囊 + 下拉，列出「主会话」与每一个临时员工）。标题栏那颗 badge 入口
+    （与 teammates 平级的那颗）**已按用户 2026-12-06 摘掉**——同一个切换器在输入框右下就有，
+    顶部不留两次；**进入视角后锁定会话切换**（对话页标题栏那颗「+」新建键与左栏「创建会话」行
+    都会拒绝并说明原因：那个过程属于当前会话，切走这一屏就没意义了）；
+    ⑤ **语义对齐——它与「发出这次调用的那个 agent」同级**（用户更正：**不是**与 teammates 同级），
+    措辞一律「由「X」召来 · 第 N 层」，**不复用团队的「层级」一词**；父级名字从过程消息的
+    `subagent_parent_id` 认（认不出就写「（未知调用方）」——**不编名字**）；
     ⑥ **它的上下文长度不计入主 agent 的读数**：中栏的「上下文」实时帧**不认**带 `subagent_id` 的（`_recordUsage` 直接返回），
     历史恢复用量也跳过带标记的消息；这个数字只在它自己的视图里显示（「它的上下文：1200 / 64000 tokens（不并进主 agent
-    的统计）」）——临时员工是**另一个 LLM 上下文**，混进来会把主 agent 的读数带偏。
+    的统计）」）——临时员工是**另一个 LLM 上下文**，混进来会把主 agent 的读数带偏。主 agent 自己的
+    上下文读数自 2026-12-06 起显示在右栏「LLM 调用」窗（见不变量 20 ⑥）。
 
 19. **中栏消息流是"反向 ListView + 向上分页"的连续窗口**（用户 2026-11-22 拍板路线 2：反向列表 +
     向上分页 + 锚点保持；[ui/services/message_feed.dart](ui/services/message_feed.dart)、
@@ -512,9 +532,13 @@
     列表**每页 20 条**、从最近一页开始的页码翻页；折线的分组键恒为 `(source, model)`，
     同一模型的不同来源、同一来源的不同模型各画一条线，图例逐组列出（[ui/services/usage_stats.dart](ui/services/usage_stats.dart)）；
     来源 / 模型筛选同时作用于图与表 —— 图上是全部、表上是筛选后是禁止的；
-    ⑥ **上下文长度条切会话 / 切 agent 不许丢**：历史显示行不带 `usage`（核心
-    `displayRowToJson` 恒为 null），所以 `_restoreUsageFromDetail` 按最后一条主 agent 文本消息
-    即查详情补读数（详情也没有时退回账本里最近一次非估算的 `turn` 输入长度），
+    ⑥ **上下文读数不再占中栏一条横条**（用户 2026-12-06：「将对话页的上下文数据显示移到右侧的
+    LLM 调用页」）：读数仍由中栏算（只有它有实时 usage 帧 + 详情 / 账本的兜底），经
+    [context_reading_store.dart](ui/services/context_reading_store.dart) 按 `(agent, 会话)` 发布，
+    右栏「LLM 调用」窗在汇总条上方画「上下文」一行（有上限才有进度条与分母）；右栏自己还留一条
+    账本兜底（最近一次 `turn` 的输入长度，只有分子）。切会话 / 切 agent 不许丢读数：历史显示行不带
+    `usage`（核心 `displayRowToJson` 恒为 null），所以 `_restoreUsageFromDetail` 按最后一条主 agent
+    文本消息即查详情补读数（详情也没有时退回账本里最近一次非估算的 `turn` 输入长度），
     读数缓存按 `agent::session` 分键、跨切换保留（`_usageByAgent`）。
 
 21. **临时员工的入口列表取自落盘名册，不随消息窗口抖动**（用户 2026-10-03：「进入某个临时成员的
@@ -799,9 +823,21 @@
       `session_created`、`session_renamed` 全部路径；快照没变不发通知；`release(owner)` 只认自己
       那一份发布权，旧实例清不掉新实例的数据）。会话列表项**只有标题 + 最后活跃时间**
       （用户选的是"简洁"这一档），右键 / 长按给重命名 / 删除（默认会话不给）；
-    - **锁定态与标题栏同口径**：正在看临时员工的过程时（`_modeLocked`，同一份快照经 bridge 传下来）
-      点会话或「+」都**只提示原因、不执行**——那个过程属于当前会话，切走这一屏就没有意义了；
-      左栏列表与标题栏下拉是同一个动作的两个入口，不许一个拦一个不拦；
+    - **列表是两级树**（用户 2026-12-06：「做树状列表，不再扁平铺开，按类型（pinned/未置顶）、
+      时间（今天/一周内/一月内/更早）做两级」；分组口径是纯函数
+      [session_tree.dart](ui/services/session_tree.dart)，`test/session_tree_test.dart` 钉边界）：
+      一级 = **类型**（`置顶` / `未置顶`，没有置顶会话时**不出现**空标题），二级 = **时间桶**
+      （`今天` / `一周内` / `一月内` / `更早`，按**本地日历日**判今天、`updatedAt = 0` 的老数据落
+      「更早」、时间戳在未来也算今天）。**置顶组不再分桶**（用户亲手挑的一小撮，语义是"我说了算"），
+      桶内**保持中栏发布的活跃倒序**（分组函数只分组、不重排）。组标题可点折叠（键
+      `session-group-*` / `session-bucket-*`，默认全展开，折叠状态只活在内存里）；
+    - **「创建会话」占列表第一行**（`session-create`，用户 2026-12-06）：它与对话框顶部那颗「+」
+      **是两个入口**（用户明确要求都留）——这里是"我在看列表、想再开一个"的顺手位置，那颗是
+      对话页的操作键；动作仍转交中栏（[SessionListBridge.createSession]），不另立一套。
+      没选 agent / 中栏没挂载时置灰，锁定态点它只提示原因；
+    - **锁定态与对话页同口径**：正在看临时员工的过程时（中栏经 bridge 发布的那份锁）点会话或
+      「创建会话」行都**只提示原因、不执行**——那个过程属于当前会话，切走这一屏就没有意义了；
+      左栏列表 / 左栏「创建会话」/ 对话页「+」是同一类动作的三个入口，不许一个拦一个不拦；
     - **列表靠底色分隔，不画横线**（用户 2026-12-06：「改成无分割线，移上去做接应」→「还是背景高亮」→
       「不做文本高亮了吧（有背景即可）」）：行与行之间**没有 `Divider`**，当前会话铺一档更亮的淡主色底
       （`primaryContainer` @0.40）、悬停一档更淡（@0.18），**文字不变色也不加粗**——"我在哪一行 /
@@ -809,7 +845,7 @@
       右移、行不抖；底色铺在行内 `Container` 上而 `InkWell.hoverColor` 置透明（两层 alpha 叠加会脏）；
     - **行左侧是 pin 键**（顶替原来的"会话标识"图标）：未置顶只在悬停时插入空心 `push_pin_outlined`
       （标题随之右移），已置顶常驻实心 `push_pin`；点一下即置顶 / 取消置顶（右键 / 长按菜单里的同一
-      动作仍在）。置顶按 agent 分键（`SessionPinStore`），置顶项排到列表最前；
+      动作仍在）。置顶按 agent 分键（`SessionPinStore`），置顶项整体进最前面的「置顶」组；
     - **空态都要能折叠左栏**：没选 agent（给「打开 Agent 列表」直达键）、没有会话、会话列表
       加载失败（如实写原因，不显示「暂无会话」）三种空态里点任意空白处都触发折叠，与有列表时
       同一套手势语言。
@@ -892,11 +928,15 @@ flutter test                 # 仓库根的 test/：组件 + 假核心 HTTP/WS �
 内置站只改上限）、`test/plugin_admin_api_test.dart`（真起假核心：新增插件带 `description`、站点三端点的路径转义与 body 形状）、
 `test/main_page_sidebar_width_test.dart`（三栏宽度：只有下限、合计预算、拖一侧对侧让位）、
 `test/main_page_session_rail_test.dart`（左栏改造：Agent 列默认收着、点活动栏挤出且会话列表被往右挤、
-选完 agent 自动收起、最小窗口下先收窄自己不溢出、会话列表「+」直接建会话）、
+选完 agent 自动收起、最小窗口下先收窄自己不溢出、会话列表「创建会话」行直接建会话）、
 `test/session_list_panel_test.dart`（会话面板：标题 + 相对时间、点项转交中栏、没选 agent 置灰新建、
+「创建会话」是列表第一行、**两级树**（置顶在最前且不分桶 / 未置顶按今天·一周内·一月内·更早分桶）、
+组标题可折叠（一级收全部、二级只收一桶）、
 三种空态都能点空白处折叠、加载失败如实说、bridge 的内容去重与 owner 身份校验、**行间没有 Divider**、
 悬停只铺一档淡底并在左侧插入 pin 键且标题随之右移、移开收回、当前会话只靠更亮一档底色（文字不变色不加粗）、
 已置顶常驻实心 pin 且点一下即取消置顶）、
+`test/session_tree_test.dart`（会话树口径：今天按日历日、一周 / 一月边界、`updatedAt=0` 落「更早」、
+未来时间戳算今天、置顶组不分桶、桶内顺序不重排、空组不出现）、
 `test/timeline_rail_test.dart`（时间线结构线：连接轨 / 分级线出厂 1.5 与 1.0、夹取与 0.5 步进**互不干扰**、
 两个键各自存盘、老版本只存一个宽度时它归连接轨而分级线取出厂值、渲染时各读自己的宽度、分级线加粗不挪内容、
 两种主题下结构线对比度 ≥ 2 且仍比正文淡）、

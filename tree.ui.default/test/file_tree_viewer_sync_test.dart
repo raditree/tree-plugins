@@ -359,4 +359,85 @@ void main() {
 
     expect(panePaths(tester), isEmpty);
   });
+
+  group('打开请求带行号 → 定位到那一行（工具行 / 详情页「打开 <文件名>」）', () {
+    /// 200 行的文件：定位到第 [line] 行时，行首的字符偏移
+    int lineStartOffset(String text, int line) =>
+        text.split('\n').take(line - 1).join('\n').length + 1;
+
+    testWidgets('可编辑正文：光标落到目标行行首', (WidgetTester tester) async {
+      final String text = List<String>.generate(
+        200,
+        (int i) => 'line ${i + 1}',
+      ).join('\n');
+      core.content = text;
+      core.contentSize = text.length;
+      FileOpenRequest.instance.updateScope(workspaceId: 'ws1', workspaceRoot: '');
+      await pumpPanel(tester);
+
+      FileOpenRequest.instance.open('src/inner.txt', line: 120);
+
+      bool caretAtLine120() {
+        final Finder field = find.descendant(
+          of: find.byType(FileViewer),
+          matching: find.byType(EditableText),
+        );
+        if (field.evaluate().isEmpty) return false;
+        return tester.widget<EditableText>(field).controller.selection.baseOffset ==
+            lineStartOffset(text, 120);
+      }
+
+      await pumpUntil(tester, caretAtLine120);
+      expect(caretAtLine120(), isTrue,
+          reason: '打开就该停在这一行，而不是把用户丢在文件开头');
+    });
+
+    testWidgets('只读正文（截断的大文件）：按同一套度量算出位置并滚过去', (
+      WidgetTester tester,
+    ) async {
+      final String text = List<String>.generate(
+        400,
+        (int i) => 'line ${i + 1}',
+      ).join('\n');
+      core.content = text;
+      core.contentSize = text.length;
+      // 截断 ⇒ 只读正文（走的是 CodeGutterMeasurer 那条跳行路径，不是光标）
+      core.contentTruncated = true;
+      FileOpenRequest.instance.updateScope(workspaceId: 'ws1', workspaceRoot: '');
+      await pumpPanel(tester);
+
+      FileOpenRequest.instance.open('src/inner.txt', line: 300);
+
+      ScrollPosition? codeScroll() {
+        final Finder box = find.descendant(
+          of: find.byType(FileViewer),
+          matching: find.byType(SingleChildScrollView),
+        );
+        if (box.evaluate().isEmpty) return null;
+        final Finder scrollable = find.descendant(
+          of: box.first,
+          matching: find.byType(Scrollable),
+        );
+        if (scrollable.evaluate().isEmpty) return null;
+        // 取最外层那一个：它就是只读正文自己的滚动容器（里面还可能挂着别的可滚动件）
+        return tester.state<ScrollableState>(scrollable.first).position;
+      }
+
+      await pumpUntil(tester, () => (codeScroll()?.pixels ?? 0) > 0);
+      expect(codeScroll()?.pixels ?? 0, greaterThan(0),
+          reason: '定位到第 300 行必须真的滚下去');
+    });
+
+    testWidgets('路径文本自带 :N 时也当行号（Markdown 里点 foo.md:12 的口径）', (
+      WidgetTester tester,
+    ) async {
+      FileOpenRequest.instance.updateScope(workspaceId: 'ws1', workspaceRoot: '');
+      await pumpPanel(tester);
+
+      FileOpenRequest.instance.open('src/inner.txt:7');
+
+      expect(FileOpenRequest.instance.path, 'src/inner.txt');
+      expect(FileOpenRequest.instance.line, 7);
+    });
+  });
 }

@@ -128,6 +128,25 @@ class CodeGutterMeasurer {
   /// 全篇是否量完
   bool get complete => _measuredLines >= _lines.length;
 
+  /// 第 [lineNumber] 行（1 基）**第一个视觉行**的顶边偏移（像素，相对文本块顶边）。
+  ///
+  /// 供「跳到某一行」用（工具行 / 详情页在右栏文件窗定位到这次改动的行）：只量到那
+  /// 一行为止——长文件里跳一次不必把全篇都量了。越界按最后一行的位置收尾（调用方
+  /// 拿到的位置再被滚动范围夹一次，不会跳飞）。
+  double topOfLine(int lineNumber) {
+    if (_lines.isEmpty) return 0;
+    final int target = lineNumber < 1
+        ? 1
+        : (lineNumber > _lines.length ? _lines.length : lineNumber);
+    while (!complete && _measuredLines < target) {
+      _measureNextLine();
+    }
+    for (final CodeGutterRow row in rows) {
+      if (row.number == target) return row.top;
+    }
+    return _height;
+  }
+
   /// 已量出的累计高度（像素）
   double get height => _height;
 

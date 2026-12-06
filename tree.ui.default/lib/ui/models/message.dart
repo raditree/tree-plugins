@@ -1,5 +1,7 @@
 import 'package:flutter/foundation.dart';
 
+import '../services/tool_row_facts.dart';
+
 /// 提问里的一道题（`kind == "ask_user_question"` 时有效）
 ///
 /// 与核心 `packages/tree_core/lib/src/tool/question_channel.dart` 的 `AskedQuestion`
@@ -155,7 +157,13 @@ class ChatMessage {
                  ? <AskQuestionItem>[
                      AskQuestionItem(question: content, options: options),
                    ]
-                 : const <AskQuestionItem>[]);
+                 : const <AskQuestionItem>[]) {
+    // 行尾增量只算得出来一次：参数（`old_text` / `new_text` / `content`）只有
+    // **带全量数据的那条消息**才有，历史列表回的是显示行（不带 `tool_arguments`）。
+    // 所以在消息成型这一刻把算好的 `+N -M` 记进 [ToolDiffStatCache]，
+    // 切会话 / 重新排版时按消息 id 取回（用户 2026-12-06：「不要切一次会话就丢」）。
+    ToolDiffStatCache.remember(id, toolDiffStat(toolName ?? '', toolArguments));
+  }
 
   /// 是不是一次问了多道题（界面据此决定"点选项即作答"还是"逐题作答后提交"）。
   bool get hasMultipleQuestions => questions.length > 1;

@@ -3,6 +3,7 @@ import 'package:flutter/material.dart';
 import '../metrics/row_metrics.dart';
 import '../models/message.dart';
 import '../services/detail_selection.dart';
+import '../services/editor_settings.dart';
 import '../text/markdown/render.dart';
 import 'timeline_row.dart';
 
@@ -66,7 +67,11 @@ class _ThinkingCardState extends State<ThinkingCard> {
               : (running ? '正在分析问题…' : '点击查看详情'));
 
     return ListenableBuilder(
-      listenable: DetailSelection.instance,
+      // 选中态（DetailSelection）+ 文本高亮色（EditorSettings，设置里可改）
+      listenable: Listenable.merge(<Listenable>[
+        DetailSelection.instance,
+        EditorSettings.instance,
+      ]),
       builder: (BuildContext context, Widget? child) {
         final bool isSelected = DetailSelection.instance.selectedId == m.id;
         // 与工具行同一套纯文本行：无卡片壳、无横向内边距、不铺底色，
