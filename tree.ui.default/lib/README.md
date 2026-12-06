@@ -890,6 +890,14 @@
       「外观 → 工具组展开窗口」一根滑杆即时生效），几行的小组缩到内容高、长组停在设置值。组员仍按
       **200 条/页**异步到货：滚到最旧端那行「上滑加载更早的组员」才要下一页（构建到才要），
       失败那行可点重试。窗口的滚动通知**到窗口边界为止**，不算"用户上滚了正文"；
+      **滚轮撞边界"卡一发"**（`_RunMemberWindowState._onPointerSignal`，用户 2026-12-06：「鼠标在
+      滑动窗口内时滚到底了外层别动」→「改成滚动本次卡住，但若仍继续滚动允许滚」，
+      `test/run_window_scroll_isolation_test.dart` 钉住）：滚轮是 `PointerSignalEvent`，沿命中路径
+      分发给路径上每个 Scrollable，谁能滚谁先向 `PointerSignalResolver` 报名（first wins）；窗口在
+      自己 Scrollable 的**父层**挂了个 `Listener`，注册顺序正好卡在"窗口自己"之后、"外层中栏列表"
+      之前——窗口能滚时不插手（窗口照常滚、外层拿不到），**撞边界的第一发抢注空 handler 吞掉**
+      （外层动不了），**用户继续滚的第二发不注册**（外层这才接走 delta）；往回滚（窗口又能滚了）
+      重置标记。`ScrollNotification` 仍由窗口边界的 `NotificationListener` 拦住，两件事互不干扰；
     - **最底下那组在工作期默认展开**（`_isRunExpanded`，替代已删除的 `kWorkingTailExempt` 豁免：
       用户 2026-12-06「最底下的默认展开，移除底部工具调用的折叠豁免」）：底部几张工具卡不再单独
       摊在流里（照常折进组），改由"最新一组默认展开"把它们显示出来；**只在工作期间**（与原豁免
@@ -971,6 +979,8 @@ flutter test                 # 仓库根的 test/：组件 + 假核心 HTTP/WS �
 `test/scroll_damping_service_test.dart`（滚动阻尼：默认 0.8、越界夹紧、写盘键名稳定）、
 `test/run_window_test.dart`（展开组的滑动窗口：长组停在设置高度、小组缩到内容高、没有「展开更多」与分段线、
 改设置值窗口高度当场跟着变、组员未到货时按条数先估一块、工作期只有最底下那组默认展开、用户收掉后不自动弹回）、
+`test/run_window_scroll_isolation_test.dart`（窗口内滚轮：没到边界只滚窗口、**撞边界第一发卡住外层、
+继续滚才放行**，顶 / 底两端各验一次）、
 `test/settings_run_window_test.dart`（设置页「工具组展开窗口」：出厂 400px、拖滑杆改高度并落盘到
 `ui_run_window_height`、区间外的存量值读回来夹到 200~800）、
 `test/message_collapse_test.dart`（折叠：至多两个同时展开、工作期最底下那组默认展开（原「底部 5 张豁免」

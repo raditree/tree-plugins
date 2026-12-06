@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'dart:math' as math;
 
+import 'package:flutter/gestures.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/rendering.dart';
 import 'package:flutter/scheduler.dart';
@@ -2971,10 +2972,60 @@ class _RunMemberWindowState extends State<_RunMemberWindow> {
   /// 已经为"要下一页"安排过一次（同帧去重）
   bool _requestScheduled = false;
 
+  /// 撞到窗口边界时**已经吞掉过一发**滚轮（用户 2026-12-06：「滚动本次卡住，但若
+  /// 仍继续滚动允许滚」）。
+  ///
+  /// 第一发撞墙 ⇒ 吞掉（外层中栏不许跟着动）；用户**继续**滚下一发 ⇒ 放行给外层。
+  /// 只要有一发窗口自己能滚（含反向滚回窗口内），就重置为 false。
+  bool _boundaryAbsorbed = false;
+
   @override
   void dispose() {
     _controller.dispose();
     super.dispose();
+  }
+
+  /// 滚轮仲裁（用户 2026-12-06：「鼠标在滑动窗口内时滚到底了外层别动」+「滚动本次
+  /// 卡住，但若仍继续滚动允许滚」）。
+  ///
+  /// Flutter 的滚轮是 [PointerSignalEvent]：沿命中路径分发给路径上**每一个**
+  /// Scrollable，谁能滚谁先向 [PointerSignalResolver] 报名（first wins，最深命中
+  /// 的先注册）。本 Listener 包在窗口 Scrollable 的**父层**，注册顺序排在"窗口自己
+  /// 的 Scrollable"之后、"外层中栏列表"之前，正好卡在中间：
+  /// - 窗口还能滚 ⇒ 窗口 Scrollable 已报名，我们的 `register` 被 resolver 忽略
+  ///   （窗口照常滚，外层也拿不到事件）；
+  /// - 窗口撞了边界 ⇒ 窗口 Scrollable 不报名，**第一发**我们注册一个空 handler 把
+  ///   事件消费掉（外层动不了）；**继续滚的第二发**我们不注册，事件落到外层列表，
+  ///   外层这才跟着滚。
+  void _onPointerSignal(PointerSignalEvent event) {
+    if (event is! PointerScrollEvent ||
+        !_controller.hasClients ||
+        event.scrollDelta.dy == 0) {
+      return;
+    }
+    final ScrollPosition position = _controller.position;
+    // 窗口是 reverse 列表：框架对滚轮 delta 取反（与 Scrollable._pointerSignalEventDelta
+    // 同口径），这里也要取反才对得上它的边界判定。
+    final double delta = -event.scrollDelta.dy;
+    final double target = (position.pixels + delta)
+        .clamp(position.minScrollExtent, position.maxScrollExtent)
+        .toDouble();
+    final bool atBoundary = (target - position.pixels).abs() < 0.5;
+    if (!atBoundary) {
+      // 窗口自己能滚：重置"吞过一发"的标记（反向滚回窗口内也算）
+      _boundaryAbsorbed = false;
+      return;
+    }
+    if (_boundaryAbsorbed) {
+      // 用户还在同一边继续滚 ⇒ 不插手，让外层列表接走这一发
+      return;
+    }
+    _boundaryAbsorbed = true;
+    GestureBinding.instance.pointerSignalResolver.register(event, (_) {
+      // 抢先注册 = 消费这一发：窗口不动、外层也拿不到事件。
+      // 这里刻意不调 position.pointerScroll —— 撞墙那一下是真的"卡住"。
+      event.respond(allowPlatformDefault: false);
+    });
   }
 
   /// 最旧端那行被构建出来 ⇒ 帧后要下一页（build 里不改数据）。
@@ -3001,30 +3052,36 @@ class _RunMemberWindowState extends State<_RunMemberWindow> {
     return SizedBox(
       height: widget.height,
       child: ClipRect(
-        child: NotificationListener<ScrollNotification>(
-          // 到这一层为止：窗口里的滚动不是"用户上滚了正文"
-          onNotification: (ScrollNotification notification) => true,
-          child: ScrollConfiguration(
-            behavior:
-                ScrollConfiguration.of(context).copyWith(scrollbars: false),
-            child: ListView.builder(
-              key: const ValueKey<String>('run-window-list'),
-              controller: _controller,
-              primary: false,
-              reverse: true,
-              padding: EdgeInsets.zero,
-              physics: const ClampingScrollPhysics(),
-              itemCount: count,
-              itemBuilder: (BuildContext context, int i) {
-                if (i >= memberCount) {
-                  // reverse 列表里它是**最后一项** = 屏幕最上面 = 最旧端
-                  if (widget.hasMore && !widget.loading && widget.error.isEmpty) {
-                    _scheduleMore();
+        // 滚轮仲裁：比窗口 Scrollable 浅一层、比外层中栏列表深一层（见方法注释）
+        child: Listener(
+          onPointerSignal: _onPointerSignal,
+          child: NotificationListener<ScrollNotification>(
+            // 到这一层为止：窗口里的滚动不是"用户上滚了正文"
+            onNotification: (ScrollNotification notification) => true,
+            child: ScrollConfiguration(
+              behavior:
+                  ScrollConfiguration.of(context).copyWith(scrollbars: false),
+              child: ListView.builder(
+                key: const ValueKey<String>('run-window-list'),
+                controller: _controller,
+                primary: false,
+                reverse: true,
+                padding: EdgeInsets.zero,
+                physics: const ClampingScrollPhysics(),
+                itemCount: count,
+                itemBuilder: (BuildContext context, int i) {
+                  if (i >= memberCount) {
+                    // reverse 列表里它是**最后一项** = 屏幕最上面 = 最旧端
+                    if (widget.hasMore &&
+                        !widget.loading &&
+                        widget.error.isEmpty) {
+                      _scheduleMore();
+                    }
+                    return _buildStatusRow(context);
                   }
-                  return _buildStatusRow(context);
-                }
-                return widget.itemBuilder(context, memberCount - 1 - i);
-              },
+                  return widget.itemBuilder(context, memberCount - 1 - i);
+                },
+              ),
             ),
           ),
         ),
