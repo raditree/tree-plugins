@@ -29,15 +29,9 @@ import 'timeline_row.dart';
 /// 这一行没有底、没有壳；悬停 / 选中只换**文字颜色**（[RowInk]），行首那颗彩色图标
 /// 一直都在——它是"这一步在干什么（读 / 写 / 跑命令 / 搜）"的唯一标识。
 ///
-/// **编辑 / 写入是两行块**（用户 2026-12-05 定稿的排版）：
-/// ```
-/// ✎ 已编辑                                    >
-/// │ 📄 llm_session.dart              +6 -1
-/// ```
-/// 首行只给"做了什么"（完成时口径），文件名与增删行落在缩进明细行——行距靠这条
-/// 第二行撑开，而不是给所有行硬加空白；块与块之间仍留 [RowStyle.gapTool]。
-/// 形态判定（哪一行有明细行）在 [ToolRowShape]：**widget 与行高标尺共用一份**，
-/// 否则滚动补偿会按单行算、两行块一格一格地偏。
+/// 版式（用户 2026-12-06 定稿）：**一行**——`命令已执行  <自述>` / `已编辑  <文件>  +6 -1`。
+/// 行与行之间的留白由[竖向连接线](TimelineSpine)串起来（那是**连接**，不是层级缩进），
+/// 所以行距可以松，却不会读成"硬切开的空白"。
 class ToolCallCard extends StatelessWidget {
   final ChatMessage message;
 
@@ -50,9 +44,6 @@ class ToolCallCard extends StatelessWidget {
     final bool running = m.toolRunning;
     final String value = toolLineValue(m);
     final String? diff = toolDiffStat(m.toolName ?? '', m.toolArguments);
-    // 编辑 / 写入且有文件名 ⇒ 两行块（明细行给文件名 + 增量）
-    final bool fileDetail = ToolRowShape.hasFileDetail(m);
-    final String fileName = fileDetail ? ToolRowShape.fileName(m) : '';
 
     return ListenableBuilder(
       listenable: DetailSelection.instance,
@@ -66,7 +57,7 @@ class ToolCallCard extends StatelessWidget {
           onTap: () => DetailSelection.instance.toggle(m),
           builder: (BuildContext context, RowEmphasis emphasis) {
             final RowInk ink = RowInk.of(context, emphasis);
-            final Widget head = Row(
+            return Row(
               children: <Widget>[
                 Icon(
                   style.icon,
@@ -77,7 +68,8 @@ class ToolCallCard extends StatelessWidget {
                 ),
                 const SizedBox(width: 8),
                 Text(
-                  // 文件动作说完成时（已读取 / 已编辑 / 已写入），其余工具保留分类名
+                  // 文件动作 / 命令说完成时（已读取 / 已编辑 / 命令已执行），
+                  // 其余工具保留分类名
                   toolActionLabel(m.toolName ?? '', done: !running),
                   style: TextStyle(
                     fontSize: RowStyle.rowFontSize,
@@ -86,35 +78,31 @@ class ToolCallCard extends StatelessWidget {
                     color: ink.label,
                   ),
                 ),
-                if (fileDetail)
-                  const Spacer()
-                else ...<Widget>[
-                  const SizedBox(width: 8),
-                  Expanded(
-                    child: Text(
-                      value,
-                      maxLines: 1,
-                      overflow: TextOverflow.ellipsis,
-                      style: TextStyle(
-                        fontSize: RowStyle.rowFontSize,
-                        height: RowStyle.rowHeight,
-                        fontFamily: 'Consolas',
-                        fontFamilyFallback: const <String>[
-                          'Cascadia Mono',
-                          'monospace',
-                        ],
-                        color: ink.value(),
-                      ),
+                const SizedBox(width: 8),
+                Expanded(
+                  child: Text(
+                    value,
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: TextStyle(
+                      fontSize: RowStyle.rowFontSize,
+                      height: RowStyle.rowHeight,
+                      fontFamily: 'Consolas',
+                      fontFamilyFallback: const <String>[
+                        'Cascadia Mono',
+                        'monospace',
+                      ],
+                      color: ink.value(),
                     ),
                   ),
-                  if (diff != null) ...<Widget>[
-                    const SizedBox(width: 8),
-                    _diffStat(
-                      diff,
-                      muted: emphasis == RowEmphasis.normal,
-                      messageId: m.id,
-                    ),
-                  ],
+                ),
+                if (diff != null) ...<Widget>[
+                  const SizedBox(width: 8),
+                  _diffStat(
+                    diff,
+                    muted: emphasis == RowEmphasis.normal,
+                    messageId: m.id,
+                  ),
                 ],
                 const SizedBox(width: 6),
                 if (running)
@@ -139,55 +127,6 @@ class ToolCallCard extends StatelessWidget {
                       color: ink.marker,
                     ),
                   ),
-              ],
-            );
-            if (!fileDetail) return head;
-            // 明细行：文件名 + 增删行（与详情页 diff 同一套红绿）
-            return Column(
-              crossAxisAlignment: CrossAxisAlignment.stretch,
-              mainAxisSize: MainAxisSize.min,
-              children: <Widget>[
-                head,
-                Padding(
-                  padding: const EdgeInsets.only(top: RowStyle.toolDetailGap),
-                  child: TimelineIndent(
-                    child: Row(
-                      children: <Widget>[
-                        Icon(
-                          Icons.insert_drive_file_outlined,
-                          size: RowStyle.toolDetailIconSize,
-                          color: ink.value(muted: true),
-                        ),
-                        const SizedBox(width: 6),
-                        Expanded(
-                          child: Text(
-                            fileName,
-                            maxLines: 1,
-                            overflow: TextOverflow.ellipsis,
-                            style: TextStyle(
-                              fontSize: RowStyle.monoFontSize,
-                              height: RowStyle.monoHeight,
-                              fontFamily: 'Consolas',
-                              fontFamilyFallback: const <String>[
-                                'Cascadia Mono',
-                                'monospace',
-                              ],
-                              color: ink.value(),
-                            ),
-                          ),
-                        ),
-                        if (diff != null) ...<Widget>[
-                          const SizedBox(width: 8),
-                          _diffStat(
-                            diff,
-                            muted: emphasis == RowEmphasis.normal,
-                            messageId: m.id,
-                          ),
-                        ],
-                      ],
-                    ),
-                  ),
-                ),
               ],
             );
           },
@@ -268,10 +207,10 @@ String toolLabel(String name) {
   }
 }
 
-/// 行首**动作**文案（完成时口径，用户 2026-12-05）：
-/// 文件动作说"已经做完的事"（`已读取` / `已编辑` / `已写入`，跑着时是 `读取中` …），
-/// 其余工具保留分类名——`运行命令` / `搜索` / `提问` 加个"已"字反而别扭
-/// （`已提问`、`已待办` 读不通），它们的行内正文本来就写着在干什么。
+/// 行首**动作**文案（完成时口径，用户 2026-12-05 / 2026-12-06）：
+/// 动作类工具说"已经做完的事"——文件动作 `已读取` / `已编辑` / `已写入`，
+/// 命令 `命令已执行`，搜索 `已搜索`（跑着时 `读取中` / `命令执行中`…）；
+/// 其余工具保留分类名（`MCP` / `团队` / `临时员工` 是名词短语，加"已"读不通）。
 String toolActionLabel(String name, {required bool done}) {
   switch (name) {
     case 'read':
@@ -280,6 +219,12 @@ String toolActionLabel(String name, {required bool done}) {
       return done ? '已编辑' : '编辑中';
     case 'write':
       return done ? '已写入' : '写入中';
+    case 'grep':
+      return done ? '已搜索' : '搜索中';
+    case 'embed_search':
+      return done ? '已搜索' : '搜索中';
+    case 'terminal':
+      return done ? '命令已执行' : '命令执行中';
     default:
       return toolLabel(name);
   }

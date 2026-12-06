@@ -231,7 +231,13 @@ void main() {
     await tester.tap(find.byType(CollapsedRunRow));
     await tester.pumpAndSettle();
 
-    expect(line, findsNWidgets(2), reason: '每个展开的组员一行竖线');
+    // 每个展开的组员一行竖线（连接线是 CustomPaint，不在这条谓词里；
+    // 这里数"包住整个 ToolCallCard 的"缩进框）
+    expect(
+      find.ancestor(of: find.byType(ToolCallCard), matching: line),
+      findsNWidgets(2),
+      reason: '每个展开的组员一行竖线',
+    );
     final double rowLeft = tester.getTopLeft(find.byType(CollapsedRunRow)).dx;
     final double memberLeft = tester.getTopLeft(find.byType(ToolCallCard).first).dx;
     expect(
@@ -243,6 +249,53 @@ void main() {
       tester.getTopLeft(line.first).dx,
       moreOrLessEquals(rowLeft, epsilon: 0.5),
       reason: '竖线贴着控制条的左边起（整组的左边框，不是压字）',
+    );
+  });
+
+  testWidgets('相邻时间线行由竖向连接线串起（是连接，不是层级缩进）',
+      (WidgetTester tester) async {
+    await pumpList(tester, <ChatMessage?>[
+      text(0),
+      tool(1, 'read'),
+      thinking(2),
+      text(3),
+    ]);
+    // 有工具/思考就折叠成组：展开后才看得到组员行本身
+    await tester.tap(find.byType(CollapsedRunRow));
+    await tester.pumpAndSettle();
+
+    expect(
+      find.ancestor(
+        of: find.byType(ToolCallCard),
+        matching: find.byType(TimelineSpine),
+      ),
+      findsOneWidget,
+      reason: '工具行走连接线容器',
+    );
+    expect(
+      find.ancestor(
+        of: find.byType(ThinkingCard),
+        matching: find.byType(TimelineSpine),
+      ),
+      findsOneWidget,
+      reason: '思考行走连接线容器',
+    );
+    // 组内这一对是相邻的时间线行 ⇒ 至少有一条线要往下穿过留白
+    expect(
+      tester
+          .widgetList<TimelineSpine>(find.byType(TimelineSpine))
+          .any((TimelineSpine s) => s.down),
+      isTrue,
+      reason: '相邻时间线行之间必须有连接线',
+    );
+    // 连接线**不改变横向位置**：工具行与思考行左边缘对齐（不是"下一级"缩进）
+    expect(
+      tester.getTopLeft(find.byType(ToolCallCard)).dx,
+      moreOrLessEquals(
+        tester.getTopLeft(find.byType(ThinkingCard)).dx,
+        epsilon: 0.5,
+      ),
+      reason: '连接线只是连接，不是层级缩进',
     );
   });
 

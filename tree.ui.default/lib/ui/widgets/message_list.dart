@@ -2667,6 +2667,11 @@ class _MessageListViewState extends State<_MessageListView>
     return null;
   }
 
+  /// 这一行是不是"时间线行"（工具 / 思考）：竖向连接线只在这类相邻行之间画。
+  static bool _isTimelineRow(ChatMessage? message) =>
+      message != null &&
+      (message.kind == 'tool' || message.kind == 'thinking');
+
   /// 一轮回复顶部的身份条：品牌标 + agent 名 + 这一轮起始消息的时间。
   Widget _buildTurnHeader(ChatMessage message) {
     return Padding(
@@ -2726,17 +2731,18 @@ class _MessageListViewState extends State<_MessageListView>
         message.isSubagentMessage &&
         (previous == null || previous.subagentId != message.subagentId);
     Widget child;
-    if (message.kind == 'tool') {
-      child = Padding(
-        // 留白取自 RowStyle：标尺 `RowMetrics.gapOf(tool)` 读的是同一个常量，
-        // 改密度只改一处（2026-12-05 由 4 提到 8）
-        padding: const EdgeInsets.only(bottom: RowStyle.gapTool),
-        child: ToolCallCard(message: message),
-      );
-    } else if (message.kind == 'thinking') {
-      child = Padding(
-        padding: const EdgeInsets.only(bottom: RowStyle.gapThinking),
-        child: ThinkingCard(message: message),
+    if (message.kind == 'tool' || message.kind == 'thinking') {
+      // 工具行 / 思考行：下方留白由**竖向连接线**穿过（[TimelineSpine]），
+      // 相邻两行之间那条线让间隔读起来是一条连续的脊柱，而不是硬切开的空白；
+      // 链条的两端（上下邻居不是时间线行）不画，免得留下悬空的线头。
+      final bool tool = message.kind == 'tool';
+      child = TimelineSpine(
+        gap: tool ? RowStyle.gapTool : RowStyle.gapThinking,
+        up: _isTimelineRow(previous),
+        down: _isTimelineRow(next),
+        child: tool
+            ? ToolCallCard(message: message)
+            : ThinkingCard(message: message),
       );
     } else if (message.kind == 'ask_user_question') {
       child = Padding(

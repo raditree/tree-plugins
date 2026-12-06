@@ -92,27 +92,30 @@
     改成 `selectable: false` + 外层一个 `SelectionArea`——段落 / 标题 / 引用 / 表格 / 代码块
     同属一个选区，一次拖到哪选到哪，Ctrl+C 也是整段；代码块因此用 `Text.rich` 而不是自建
     `SelectableText`（自建会在选择树里另立一块）。链接点击不受影响（有真点击用例钉住）。
-    工具调用一行 =「中文标签 + 关键参数（等宽）」+ 行尾增量（编辑 / 写入按行数给 `+N -M`）、转圈或 `>`；
-    **文件动作说完成时**（`已读取` / `已编辑` / `已写入`，跑着时 `读取中`…），其余工具保留分类名
-    （`运行命令` / `搜索` —— 「已提问」「已待办」读不通），口径见 `toolActionLabel`；
-    **编辑 / 写入是两行块**（用户 2026-12-05 定稿的排版）：
+    工具调用 =「中文标签 + 关键参数（等宽）」+ 行尾增量（编辑 / 写入按行数给 `+N -M`）、转圈或 `>`；
+    **动作类工具说完成时**（`已读取` / `已编辑` / `已写入` / `命令已执行` / `已搜索`，跑着时 `读取中`…
+    口径见 `toolActionLabel`），其余工具保留分类名（`MCP` / `团队` / `临时员工` 是名词短语，加"已"读不通）；
+    工具行**永远一行**：`命令已执行  <自述>` / `已编辑  <文件>  +6 -1`（用户 2026-12-06 定稿）；
+    **行与行之间的留白由竖向连接线穿过**——
     ```
-    ✎ 已编辑                                  >
-    │ 📄 llm_session.dart           +6 -1
+    (I) 思考  ›
+     │
+    [>] 命令已执行  Re-run the flaky message machine test alone
+     │
+    (I) 思考  ›
     ```
-    首行只说"做了什么"，文件名与增删行落在缩进明细行（`TimelineIndent` + 文件图标 + 等宽文件名 +
-    分段着色的 `+N -M`，加行绿 `0xFF3FB950` / 删行红 `0xFFE05252`，与详情页 diff 同一套）；**行距靠
-    这条明细行撑开**，而不是给所有行硬加空白。形态判定（哪条消息有明细行、文件名从哪取）只在
-    [ToolRowShape](ui/metrics/row_metrics.dart) 一处：**widget 与行高标尺（`RowMetrics.toolRowHeight`）
-    共用**——两边各写一份就是滚动补偿按单行算、每个编辑块偏一整行；
+    [TimelineSpine](ui/widgets/timeline_row.dart) 在每个时间线行的下方留白里画一条 1px 竖线
+    （行首图标的中线，跳过图标本体那一段；`up` / `down` 由上下邻居是不是时间线行决定，链条两端不画线头）。
+    这条线是**连接、不是层级缩进**（用户：「用竖线连接以防间隔太过生硬」）：两端的行是同级兄弟，
+    横向位置完全不变；正因为留白被线串起来，`gapTool` / `gapThinking` 才可以给到 10 而不显得"硬切开"。
+    增量 `+N -M` 仍按加行绿 `0xFF3FB950` / 删行红 `0xFFE05252` 分段着色（与详情页 diff 同一套）；
     **工具行 / 思考行 / 折叠控制条共用 [TimelineRow](ui/widgets/timeline_row.dart)**（RENDER M1.1）：
     常态无底色、无描边、无圆角、**无横向内边距**；悬停与选中**只换文字颜色、不铺任何底色**
     （`builder` 纯文本模式 + [RowInk](ui/widgets/timeline_row.dart)：常态次级灰 → 悬停正文墨色 → 选中主题色；
     行首那颗彩色工具图标是「这一步在干什么」的唯一标识，三种档位下都保留、只是常态压到 75% 透明度），
     行高恒定——`Material + InkWell` 的卡片壳与整行薄涂都已撤除（用户 2026-12-05：「工具由卡片改成纯文本，
-    但要保留各工具前的标识」）；行节拍由 `RowStyle.rowPadV`（上下各 4）+ `gapTool` / `gapThinking`（各 8）
-    决定，单行约 33px、编辑块约 50px，**不许在 `message_list` 里另写厂字面量**（标尺 `RowMetrics` 读的是
-    同一份常量，漂了就是滚动补偿误差）；
+    但要保留各工具前的标识」）；行节拍由 `RowStyle.rowPadV`（上下各 4）+ `gapTool` / `gapThinking`（各 10）
+    决定，**不许在 `message_list` 里另写厂字面量**（标尺 `RowMetrics` 读的是同一份常量，漂了就是滚动补偿误差）；
     **临时员工**（`subagent`）的消息与工具行在**这一段开头**画一条标记「临时员工「名」 · 层级 N」
     （[ui/models/message.dart](ui/models/message.dart) 的 `subagentId` / `subagentName` / `subagentParentId` /
     `subagentLevel`，[ui/widgets/message_list.dart](ui/widgets/message_list.dart) 的 `_SubagentTagBar`）：临时员工

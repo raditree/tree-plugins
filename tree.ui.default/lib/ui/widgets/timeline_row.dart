@@ -2,6 +2,14 @@ import 'package:flutter/material.dart';
 
 import '../metrics/row_metrics.dart';
 
+/// 时间线竖线的颜色：**连接轨**（[TimelineSpine]）与「下一级」缩进（[TimelineIndent]）共用。
+///
+/// 口径：用 `outline`（不是更淡的 `outlineVariant`）——用户 2026-12-06 看图：
+/// 「连接轨色太浅了，「下一级」的竖线也太浅了」。这条线负责"把相邻行连起来 / 标出归属"，
+/// 淡到看不见就等于没画；但它仍只是结构线，不能深到抢正文，所以再压一档透明度。
+Color timelineRailColor(BuildContext context) =>
+    Theme.of(context).colorScheme.outline.withValues(alpha: 0.85);
+
 /// 时间线一行当前该有多强调（纯文本口径：全部落在**文字颜色**上，不画底色）。
 enum RowEmphasis {
   /// 常态
@@ -50,6 +58,120 @@ class RowInk {
     RowEmphasis.hover => cs.primary,
     RowEmphasis.selected => cs.primary,
   };
+}
+
+/// 时间线的**竖向连接线**：相邻时间线行之间的一条 1px 竖线，穿过行间留白，
+/// 从上一行图标的正下方连到下一行图标的正上方。
+///
+/// 为什么是"连接线"而不是"缩进"（用户 2026-12-06 的定稿）：
+/// ```
+/// (I) 思考  ›
+///  │
+/// [>] 命令已执行  Re-run the flaky message machine test alone
+///  │
+/// (I) 思考  ›
+/// ```
+/// 行与行之间那点留白如果只是空白，读起来就是"硬切开的间隔"；一条竖线把它连起来，
+/// 间隔就变成了节奏。竖线**不是层级缩进**——两端的行是同级兄弟，所以线既不包围
+/// 任何一方，也不改变它们的横向位置（线走在行首图标的中线上）。
+///
+/// 画法：整行 + 下方 [gap] 都算进本 widget 的高度，竖线按"图标中线"分成上下两段，
+/// 图标本体那一小段跳过（免得一条线从图标中间穿过去）。
+class TimelineSpine extends StatelessWidget {
+  const TimelineSpine({
+    super.key,
+    required this.child,
+    this.gap = 0,
+    this.iconSize = RowStyle.rowIconSize,
+    this.up = true,
+    this.down = true,
+  });
+
+  /// 这一行的内容（[TimelineRow]）。
+  final Widget child;
+
+  /// 这一行下方的留白：竖线要穿过它，把下一行接上。
+  final double gap;
+
+  /// 行首图标尺寸（决定竖线在图标那一段跳过多少）。
+  final double iconSize;
+
+  /// 上面那一行也是时间线行 ⇒ 从本行顶端起画（否则上面是正文/用户气泡，留空）。
+  final bool up;
+
+  /// 下面那一行也是时间线行 ⇒ 画穿留白（否则这是这条链的最后一格，留空）。
+  final bool down;
+
+  /// 竖线的横坐标：行首图标的中线（[TimelineRow] 左右不留内边距，图标从 0 起）。
+  static const double lineCenterX = RowStyle.rowIconSize / 2;
+
+  @override
+  Widget build(BuildContext context) {
+    final Color line = timelineRailColor(context);
+    return CustomPaint(
+      painter: _SpinePainter(
+        color: line,
+        iconSize: iconSize,
+        gap: gap,
+        up: up,
+        down: down,
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        mainAxisSize: MainAxisSize.min,
+        children: <Widget>[
+          child,
+          if (gap > 0) SizedBox(height: gap),
+        ],
+      ),
+    );
+  }
+}
+
+class _SpinePainter extends CustomPainter {
+  const _SpinePainter({
+    required this.color,
+    required this.iconSize,
+    required this.gap,
+    required this.up,
+    required this.down,
+  });
+
+  final Color color;
+  final double iconSize;
+
+  /// 本行下方的留白（从总高里扣掉它，剩下的才是这一行本体）。
+  final double gap;
+  final bool up;
+  final bool down;
+
+  @override
+  void paint(Canvas canvas, Size size) {
+    final double rowHeight = size.height - gap;
+    final double centerY = rowHeight / 2;
+    // 上下两段：图标本体那一截（iconSize + 两端各 spineInset）留空
+    const double half = RowStyle.spineInset;
+    final double topEnd = centerY - iconSize / 2 - half;
+    final double bottomStart = centerY + iconSize / 2 + half;
+    final Paint paint = Paint()
+      ..color = color
+      ..strokeWidth = RowStyle.spineWidth;
+    final double x = TimelineSpine.lineCenterX + RowStyle.spineWidth / 2;
+    if (up && topEnd > 0) {
+      canvas.drawLine(Offset(x, 0), Offset(x, topEnd), paint);
+    }
+    if (down && size.height > bottomStart) {
+      canvas.drawLine(Offset(x, bottomStart), Offset(x, size.height), paint);
+    }
+  }
+
+  @override
+  bool shouldRepaint(_SpinePainter oldDelegate) =>
+      oldDelegate.color != color ||
+      oldDelegate.iconSize != iconSize ||
+      oldDelegate.gap != gap ||
+      oldDelegate.up != up ||
+      oldDelegate.down != down;
 }
 
 /// 时间线上的**一行**（工具行 / 思考行 / 折叠控制条共用）——纯文本口径。
@@ -124,7 +246,7 @@ class TimelineIndent extends StatelessWidget {
   /// 缩进层数（1 = 一条竖线）。
   final int depth;
 
-  /// 竖线颜色（null = 主题 `outlineVariant`）。
+  /// 竖线颜色（null = [timelineRailColor]，与连接轨同一档）。
   final Color? color;
 
   /// 一条竖线的缩进宽度：竖线贴左 9px，线右侧留 11px。
@@ -133,7 +255,7 @@ class TimelineIndent extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    final Color line = color ?? Theme.of(context).colorScheme.outlineVariant;
+    final Color line = color ?? timelineRailColor(context);
     Widget out = child;
     for (int i = 0; i < depth; i++) {
       out = Container(

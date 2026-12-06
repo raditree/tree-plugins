@@ -102,6 +102,8 @@ void main() {
   );
 
   testWidgets('工具行 / 思考行 / 折叠控制条：标尺 = 实测（≤1px）', (WidgetTester tester) async {
+    // 三类行都是**单行**：标签与关键数据同一行（`命令已执行  <自述>`），
+    // 行间距由连接线穿过留白给出（[TimelineSpine]），不是靠行变高。
     final double expected = RowMetrics.timelineRowHeight();
     await tester.pumpWidget(
       MaterialApp(
@@ -148,7 +150,11 @@ void main() {
       ),
     );
     await tester.pumpAndSettle();
-    for (final Type type in <Type>[ToolCallCard, ThinkingCard, CollapsedRunRow]) {
+    for (final Type type in <Type>[
+      ToolCallCard,
+      ThinkingCard,
+      CollapsedRunRow,
+    ]) {
       expect(
         tester.getSize(find.byType(type)).height,
         moreOrLessEquals(expected, epsilon: 1),
@@ -157,9 +163,9 @@ void main() {
     }
   });
 
-  testWidgets('编辑 / 写入的两行块：标尺 = 实测（≤1px）', (WidgetTester tester) async {
-    // 两行块（首行动作 + 缩进明细行）是 2026-12-05 的排版：行高标尺必须跟着变成
-    // 「单行 + 明细行」，否则滚动补偿会按一行算、每个编辑块偏一整行的高度。
+  testWidgets('各类工具行都是单行：标尺 = 实测（≤1px）', (WidgetTester tester) async {
+    // 工具行**没有第二行**（数据与标签同行）：编辑 / 写入 / 无文件名的编辑 /
+    // 读取 / 命令都必须和"单行标尺"对齐，否则滚动补偿会一格一格地偏。
     ChatMessage tool(String id, String name, Map<String, dynamic> args) =>
         ChatMessage(
           id: id,
@@ -170,20 +176,23 @@ void main() {
           toolName: name,
           toolArguments: args,
         );
-    final ChatMessage edit = tool('e1', 'edit', <String, dynamic>{
-      'file_path': 'lib/a.dart',
-      'old_text': 'a\nb',
-      'new_text': 'a\nb\nc',
-    });
-    final ChatMessage write = tool('w1', 'write', <String, dynamic>{
-      'file_path': 'lib/b.dart',
-      'content': 'x\n',
-    });
-    // 没有文件名（参数被截断的历史数据）⇒ 退回单行
-    final ChatMessage editNoPath = tool('e2', 'edit', <String, dynamic>{
-      'old_text': 'a',
-      'new_text': 'b',
-    });
+    final List<ChatMessage> messages = <ChatMessage>[
+      tool('e1', 'edit', <String, dynamic>{
+        'file_path': 'lib/a.dart',
+        'old_text': 'a\nb',
+        'new_text': 'a\nb\nc',
+      }),
+      tool('w1', 'write', <String, dynamic>{
+        'file_path': 'lib/b.dart',
+        'content': 'x\n',
+      }),
+      tool('e2', 'edit', <String, dynamic>{'old_text': 'a', 'new_text': 'b'}),
+      tool('r1', 'read', <String, dynamic>{'file_path': 'docs/a.md'}),
+      tool('t1', 'terminal', <String, dynamic>{
+        'cmd': 'dart test',
+        'purpose': '跑一遍用例',
+      }),
+    ];
     await tester.pumpWidget(
       MaterialApp(
         theme: AppTheme.light(const Color(0xFF00FF8C)),
@@ -193,12 +202,7 @@ void main() {
             child: Column(
               crossAxisAlignment: CrossAxisAlignment.stretch,
               children: <Widget>[
-                for (final ChatMessage m in <ChatMessage>[
-                  edit,
-                  write,
-                  editNoPath,
-                ])
-                  ToolCallCard(message: m),
+                for (final ChatMessage m in messages) ToolCallCard(message: m),
               ],
             ),
           ),
@@ -209,33 +213,15 @@ void main() {
 
     final List<Size> sizes = tester
         .widgetList<ToolCallCard>(find.byType(ToolCallCard))
-        .map((ToolCallCard card) {
-          return tester.getSize(
-            find.byWidget(card),
-          );
-        })
+        .map((ToolCallCard card) => tester.getSize(find.byWidget(card)))
         .toList();
-    final List<ChatMessage> messages = <ChatMessage>[
-      edit,
-      write,
-      editNoPath,
-    ];
     for (int i = 0; i < messages.length; i++) {
       expect(
         sizes[i].height,
-        moreOrLessEquals(RowMetrics.toolRowHeight(messages[i]), epsilon: 1),
-        reason: '${messages[i].id} 的行高标尺与实测不一致',
+        moreOrLessEquals(RowMetrics.timelineRowHeight(), epsilon: 1),
+        reason: '${messages[i].id}（${messages[i].toolName}）的行高标尺与实测不一致',
       );
     }
-    // 有文件名的两行块比单行高出一整条明细行；没文件名的仍是单行
-    expect(
-      RowMetrics.toolRowHeight(edit) - RowMetrics.timelineRowHeight(),
-      moreOrLessEquals(RowMetrics.toolDetailLineHeight(), epsilon: 0.01),
-    );
-    expect(
-      RowMetrics.toolRowHeight(editNoPath),
-      moreOrLessEquals(RowMetrics.timelineRowHeight(), epsilon: 0.01),
-    );
   });
 
   testWidgets('agent 正文：标尺 = 实测（≤1px）', (WidgetTester tester) async {

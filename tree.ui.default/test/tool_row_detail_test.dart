@@ -10,7 +10,6 @@ import 'package:tree_ui_default/ui/services/detail_selection.dart';
 import 'package:tree_ui_default/ui/text/markdown/render.dart';
 import 'package:tree_ui_default/ui/widgets/detail_panel.dart';
 import 'package:tree_ui_default/ui/widgets/thinking_card.dart';
-import 'package:tree_ui_default/ui/widgets/timeline_row.dart';
 import 'package:tree_ui_default/ui/widgets/tool_call_card.dart';
 
 /// 消息流的两行式排版 + 右栏「详情」页。
@@ -197,7 +196,7 @@ void main() {
     });
   });
 
-  group('工具行只占一行（编辑 / 写入是两行块）', () {
+  group('工具行只占一行（数据同行，行间由连接线串起）', () {
     testWidgets('中文标签 + 关键参数，不把参数表和结果铺开',
         (WidgetTester tester) async {
       await pumpRow(
@@ -213,7 +212,7 @@ void main() {
       expect(find.byType(SelectableText), findsNothing);
     });
 
-    testWidgets('编辑类工具：首行动作 + 缩进明细行给文件名与增量',
+    testWidgets('编辑类工具：标签 + 文件名同行，行尾给增量',
         (WidgetTester tester) async {
       await pumpRow(
         tester,
@@ -227,17 +226,16 @@ void main() {
         ),
       );
 
-      // 数量与文件名落在明细行（用户 2026-12-05），首行只说做了什么
       expect(find.text('已编辑'), findsOneWidget);
-      expect(find.text('a.dart'), findsOneWidget, reason: '明细行取 file_path');
+      expect(find.text('a.dart'), findsOneWidget, reason: '行正文取 file_path');
       expect(diffStatOf(tester), '+3 -2');
-      // 明细行挂在时间线竖线下面（`│ 📄 文件名`）
+      // 单行：标签与文件名在同一行里（横向并排，不是上下两行）
       expect(
-        find.descendant(
-          of: find.byType(TimelineIndent),
-          matching: find.text('a.dart'),
-        ),
-        findsOneWidget,
+        (tester.getCenter(find.text('已编辑')).dy -
+                tester.getCenter(find.text('a.dart')).dy)
+            .abs(),
+        lessThan(2),
+        reason: '标签与关键参数必须在同一行（不再拆第二行）',
       );
     });
 
