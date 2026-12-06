@@ -524,7 +524,7 @@ void main() {
     );
   });
 
-  testWidgets('当前会话用主色淡底 + 主题色加粗文字标识',
+  testWidgets('当前会话只靠更亮一档底色标出来，文字不变色不加粗',
       (WidgetTester tester) async {
     publish(
       sessions: <ChatSession>[
@@ -539,11 +539,21 @@ void main() {
         Theme.of(tester.element(find.byType(SessionListPanel))).colorScheme;
     final Finder current =
         find.byKey(const ValueKey<String>('session-row-s1'));
-    final Text title = tester.widget<Text>(
+    final Finder other = find.byKey(const ValueKey<String>('session-row-s2'));
+    final Text currentTitle = tester.widget<Text>(
       find.descendant(of: current, matching: find.text('当前')),
     );
-    expect(title.style!.color, cs.primary);
-    expect(title.style!.fontWeight, FontWeight.w600);
+    final Text otherTitle = tester.widget<Text>(
+      find.descendant(of: other, matching: find.text('别的')),
+    );
+    // 用户 2026-12-06：「不做文本高亮了吧（有背景即可）」
+    expect(currentTitle.style!.color, cs.onSurface, reason: '文字不变主色');
+    expect(currentTitle.style!.fontWeight, FontWeight.normal,
+        reason: '文字不加粗');
+    expect(currentTitle.style!.color, otherTitle.style!.color,
+        reason: '当前会话与别的行文字同一档');
+    expect(currentTitle.style!.fontWeight, otherTitle.style!.fontWeight,
+        reason: '当前会话与别的行字重同一档');
 
     final Iterable<Color?> fills = tester
         .widgetList<Container>(

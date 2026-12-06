@@ -412,7 +412,7 @@ class _SessionRow extends StatefulWidget {
   /// 这一行要展示的会话。
   final ChatSession session;
 
-  /// 是否是当前会话（底色最亮一档 + 主题色加粗文字）。
+  /// 是否是当前会话（只体现为底色最亮一档，文字不动——用户 2026-12-06 的口径）。
   final bool selected;
 
   /// 是否正在生成（行尾转圈）。
@@ -528,11 +528,12 @@ class _SessionRowState extends State<_SessionRow> {
                     session.title.isEmpty ? '新会话' : session.title,
                     maxLines: 1,
                     overflow: TextOverflow.ellipsis,
+                    // 文字一律同一档：当前会话只靠底色认（用户 2026-12-06：
+                    // 「不做文本高亮了吧（有背景即可）」），没有变色、没有加粗。
                     style: TextStyle(
                       fontSize: 13,
-                      color: selected ? cs.primary : cs.onSurface,
-                      fontWeight:
-                          selected ? FontWeight.w600 : FontWeight.normal,
+                      color: cs.onSurface,
+                      fontWeight: FontWeight.normal,
                     ),
                   ),
                 ),
