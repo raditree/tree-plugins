@@ -18,6 +18,7 @@
 | [ui/widgets/session_list_panel.dart](ui/widgets/session_list_panel.dart) | 左栏常驻「会话」面板：标题 + 最后活跃时间、新建 / 重命名 / 删除；**自己不存状态**，数据与操作全经 [session_list_bridge.dart](ui/services/session_list_bridge.dart) 与中栏往返（见不变量 36） |
 | [ui/widgets/teammates_window_page.dart](ui/widgets/teammates_window_page.dart) | 团队成员拓扑与成员工作进度窗口 |
 | [ui/scroll_damping_service.dart](ui/scroll_damping_service.dart) | 消息列表滚轮阻尼（设置页「滚动阻尼」；只缩放 `pointerScroll`，不动拖拽/滑条/程序跳转） |
+| [ui/rail_style_service.dart](ui/rail_style_service.dart) | 时间线结构线的两个线宽（设置页「外观 → 时间线连接线」的**连接轨 / 分级线两个滑杆**；见不变量 39） |
 | [ui/widgets/](ui/widgets/) | **右栏窗口宿主（[right_panel_host.dart](ui/widgets/right_panel_host.dart)，见不变量 28）** / 文件面板（**VS Code 型资源管理器** [file_tree.dart](ui/widgets/file_tree.dart) + 类型图标纯函数 [file_tree_icon.dart](ui/widgets/file_tree_icon.dart)）/ 查看器（源码高亮 + 编辑保存 + 分屏，见 [split_panes.dart](ui/widgets/split_panes.dart)）/ **集成终端（[terminal_panel.dart](ui/widgets/terminal_panel.dart)，Ctrl+J）**/ 消息输入框（[message_input.dart](ui/widgets/message_input.dart) + [attachment_preview.dart](ui/widgets/attachment_preview.dart) + 无边框输入样式 [input_style.dart](ui/widgets/input_style.dart)）/ 右栏详情（[detail_panel.dart](ui/widgets/detail_panel.dart)）、PDF 预览、Spec、待办、提问、插件（面板 + **插件/站点详情页** [plugin_detail_page.dart](ui/widgets/plugin_detail_page.dart)，见不变量 27）、MCP、**agent 配置（四 tab：模型 / 工具 / 记忆 / 提示词，[agent_config_panel.dart](ui/widgets/agent_config_panel.dart)）**、设置页 |
 | [ui/services/](ui/services/) | 重播守卫、下载中心、会话重命名、插件 UI 槽位注册、主题、**会话列表数据桥（[session_list_bridge.dart](ui/services/session_list_bridge.dart)：中栏发布、左栏只读）**、**共享编辑缓冲（[editor_buffer.dart](ui/services/editor_buffer.dart)）**、**代码高亮（[code_highlight.dart](ui/services/code_highlight.dart)）**、**行号槽布局（[code_gutter_layout.dart](ui/services/code_gutter_layout.dart)：逐视觉行给号，软换行的续行留空）**、**编辑器偏好（[editor_settings.dart](ui/services/editor_settings.dart)）**、详情选中（[detail_selection.dart](ui/services/detail_selection.dart)）、**团队级模式与目录合成（[team_scope_view.dart](ui/services/team_scope_view.dart)）**、**工作空间相对路径纯函数与条目名校验（[workspace_paths.dart](ui/services/workspace_paths.dart)）** |
 
@@ -801,6 +802,14 @@
     - **锁定态与标题栏同口径**：正在看临时员工的过程时（`_modeLocked`，同一份快照经 bridge 传下来）
       点会话或「+」都**只提示原因、不执行**——那个过程属于当前会话，切走这一屏就没有意义了；
       左栏列表与标题栏下拉是同一个动作的两个入口，不许一个拦一个不拦；
+    - **列表靠底色分隔，不画横线**（用户 2026-12-06：「改成无分割线，移上去做接应」→「还是背景高亮」→
+      「不做文本高亮了吧（有背景即可）」）：行与行之间**没有 `Divider`**，当前会话铺一档更亮的淡主色底
+      （`primaryContainer` @0.40）、悬停一档更淡（@0.18），**文字不变色也不加粗**——"我在哪一行 /
+      鼠标在哪一行"只由这两档底色表达；行高固定（内容最小 26 + 上下各 5）所以 pin 键出没时只有标题
+      右移、行不抖；底色铺在行内 `Container` 上而 `InkWell.hoverColor` 置透明（两层 alpha 叠加会脏）；
+    - **行左侧是 pin 键**（顶替原来的"会话标识"图标）：未置顶只在悬停时插入空心 `push_pin_outlined`
+      （标题随之右移），已置顶常驻实心 `push_pin`；点一下即置顶 / 取消置顶（右键 / 长按菜单里的同一
+      动作仍在）。置顶按 agent 分键（`SessionPinStore`），置顶项排到列表最前；
     - **空态都要能折叠左栏**：没选 agent（给「打开 Agent 列表」直达键）、没有会话、会话列表
       加载失败（如实写原因，不显示「暂无会话」）三种空态里点任意空白处都触发折叠，与有列表时
       同一套手势语言。
@@ -850,6 +859,26 @@
     - **零命中**：`lib/` 下 `showSnackBar` / `SnackBar(` 必须为 0（`AppTheme` 保留的 `snackBarTheme`
       只是兜底口径，见不变量 33）。
 
+39. **时间线的两根结构线各有一档线宽，真源在设置页，且粗细只动线不动字**（用户 2026-12-06：
+    「分级线和连接轨太细太暗了」→「所有连接轨和分级线用同一个宽度常数，常数放设置的外观」→
+    「分级线太粗了，两个改成分开设置」，[ui/rail_style_service.dart](ui/rail_style_service.dart)、
+    [ui/widgets/timeline_row.dart](ui/widgets/timeline_row.dart)、
+    [ui/metrics/row_metrics.dart](ui/metrics/row_metrics.dart)，
+    `test/timeline_rail_test.dart` 与 `test/settings_rail_width_test.dart` 钉住）：
+    - **两个值两个键**：连接轨（`TimelineSpine`，相邻时间线行之间那条竖线）读 `spineWidth`，存
+      `ui_rail_width`（**沿用拆分前的旧键**，老用户存下的宽度直接成为连接轨宽度、设置不丢），出厂
+      **1.5**（1 逻辑像素在缩放过的 Windows 屏上会被抗锯齿打薄成"半透明一根"）；分级线
+      （`TimelineIndent`，展开组员 / 系统提示子块 / 提问块的左侧竖线）读 `indentWidth`，存
+      `ui_rail_indent_width`，出厂 **1.0**（它离正文更近、又是一整块区域的左边框，同宽会显得更粗）。
+      两个值都夹在 1~3、归到 0.5 步进，`load()` 各读各的键（老版本只有连接轨那个键 ⇒ 分级线取出厂值），
+      **改一根不动另一根**；
+    - **设置页给两个滑杆**：「外观 → 时间线连接线」（内标题「连接轨与分级线」）里一行一根线——
+      图标 + 名字 + 滑杆 + `Npx` 读数，区间 / 步进 / 读数口径完全一致；预览用的就是中栏真组件
+      （`TimelineSpine` / `TimelineIndent`），拖任一滑杆当场变粗变细，不用回消息流翻；
+    - **粗细只动线、不动字**：`TimelineIndent.contentLeft = contentOffset - lineLeft - indentWidth`
+      由 padding 反扣（`contentOffset` 恒 21），所以线加粗 / 变细时内容左缘一动不动、正文折行点不变；
+      连接轨按行首图标中线画、`drawLine` 以线中心向两侧展开，加粗后不会整体偏右半格。
+
 ## 测试
 
 ```bash
@@ -865,7 +894,14 @@ flutter test                 # 仓库根的 test/：组件 + 假核心 HTTP/WS �
 `test/main_page_session_rail_test.dart`（左栏改造：Agent 列默认收着、点活动栏挤出且会话列表被往右挤、
 选完 agent 自动收起、最小窗口下先收窄自己不溢出、会话列表「+」直接建会话）、
 `test/session_list_panel_test.dart`（会话面板：标题 + 相对时间、点项转交中栏、没选 agent 置灰新建、
-三种空态都能点空白处折叠、加载失败如实说、bridge 的内容去重与 owner 身份校验）、
+三种空态都能点空白处折叠、加载失败如实说、bridge 的内容去重与 owner 身份校验、**行间没有 Divider**、
+悬停只铺一档淡底并在左侧插入 pin 键且标题随之右移、移开收回、当前会话只靠更亮一档底色（文字不变色不加粗）、
+已置顶常驻实心 pin 且点一下即取消置顶）、
+`test/timeline_rail_test.dart`（时间线结构线：连接轨 / 分级线出厂 1.5 与 1.0、夹取与 0.5 步进**互不干扰**、
+两个键各自存盘、老版本只存一个宽度时它归连接轨而分级线取出厂值、渲染时各读自己的宽度、分级线加粗不挪内容、
+两种主题下结构线对比度 ≥ 2 且仍比正文淡）、
+`test/settings_rail_width_test.dart`（设置页「时间线连接线」：一节里两个滑杆、拖连接轨只改连接轨、
+拖分级线只改分级线，两行读数各跟各的值）、
 `test/scroll_damping_service_test.dart`（滚动阻尼：默认 0.8、越界夹紧、写盘键名稳定）、
 `test/message_collapse_test.dart`（折叠：至多两个同时展开、工作期底部 5 张豁免、展开区间上报与组首换人）、
 `test/main_page_window_width_test.dart`（右栏按窗口内容自适应：开设置放宽到 720、窄窗口只到预算允许的最大值、
