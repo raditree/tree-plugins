@@ -3399,13 +3399,14 @@ class _MessagePanelState extends State<MessagePanel> {
         _effectiveViewId.isEmpty &&
         _historyError.isEmpty;
     // 空态时整组（输入框 + chip）上移：212px 底部留白（样版定稿值）；
-    // 发出首条消息后 empty 翻假，整组回到底部。
-    return Padding(
-      padding: EdgeInsets.only(bottom: empty ? 212 : 0),
-      child: Column(
+    // 并限宽居中、把输入框加高（改善"又宽又矮"的长宽比）。
+    // 发出首条消息后 empty 翻假：恢复全宽、常规高度、回到底部。
+    final Widget composer = Column(
       mainAxisSize: MainAxisSize.min,
       children: <Widget>[
         MessageInput(
+          // 空会话输入框加高（64），有消息后回落到常规 34
+          fieldMinHeight: empty ? 64 : 34,
                   // 草稿按 team + session 隔离（M9 Q6）：切 agent/会话各自恢复
                   // 自己没发完的文本与附件，互不串味（终端模式期间它被移出树，
                   // 草稿靠缓存活着，切回来原样还在）
@@ -3477,7 +3478,18 @@ class _MessagePanelState extends State<MessagePanel> {
             ),
           ),
       ],
-      ),
+    );
+    // 空态限宽 560px 居中（配合加高改善长宽比）；有消息时不限宽（全宽）。
+    return Padding(
+      padding: EdgeInsets.only(bottom: empty ? 212 : 0),
+      child: empty
+          ? Center(
+              child: ConstrainedBox(
+                constraints: const BoxConstraints(maxWidth: 560),
+                child: composer,
+              ),
+            )
+          : composer,
     );
   }
 

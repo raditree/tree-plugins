@@ -281,6 +281,10 @@ class MessageInput extends StatefulWidget {
   /// 附件接回来（null = 不显示修改键）。
   final void Function(PendingSend pending)? onEditPending;
 
+  /// 收起态文本域的最小高度（用户 2026-12-06：空会话时把输入框做得更高、
+  /// 配合限宽改善长宽比；有消息后回落到常规高度）。默认 34，其它复用方不受影响。
+  final double fieldMinHeight;
+
   const MessageInput({
     super.key,
     required this.onSend,
@@ -295,6 +299,7 @@ class MessageInput extends StatefulWidget {
     this.pendingSends = const <PendingSend>[],
     this.onCancelPending,
     this.onEditPending,
+    this.fieldMinHeight = 34,
   });
 
   @override
@@ -754,7 +759,8 @@ class _MessageInputState extends State<MessageInput> {
                                 ? _expandedFieldHeight(context)
                                 : null,
                             child: ConstrainedBox(
-                              constraints: const BoxConstraints(minHeight: 34),
+                              constraints:
+                                  BoxConstraints(minHeight: widget.fieldMinHeight),
                               child: _buildField(cs),
                             ),
                           ),
