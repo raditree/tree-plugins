@@ -332,17 +332,22 @@ class WindowChromeBar extends StatelessWidget {
               TopMenuItem(icon: Icons.settings_outlined, label: '设置', onTap: onSettings),
             ],
           ),
+          // 拖动区占满中间空白；当前 agent 名（tree）贴到最右侧（用户 2026-12-06）。
           Expanded(
             child: WindowDragArea(
-              child: Center(
-                child: Text(
-                  title,
-                  maxLines: 1,
-                  overflow: TextOverflow.ellipsis,
-                  textAlign: TextAlign.center,
-                  style: TextStyle(
-                    fontSize: 12,
-                    color: Theme.of(context).colorScheme.onSurfaceVariant,
+              child: Align(
+                alignment: Alignment.centerRight,
+                child: Padding(
+                  padding: const EdgeInsets.only(right: 14),
+                  child: Text(
+                    title,
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    textAlign: TextAlign.right,
+                    style: TextStyle(
+                      fontSize: 12,
+                      color: Theme.of(context).colorScheme.onSurfaceVariant,
+                    ),
                   ),
                 ),
               ),

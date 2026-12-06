@@ -2669,11 +2669,20 @@ class _DraggableDividerState extends State<DraggableDivider> {
           });
           widget.onDragEnd?.call();
         },
-        child: Container(
+        // 6px 是拖拽热区（几何/测试依赖，不能改）；视觉只画中间一条 1px
+        // 细线（hover/拖拽时加粗到 2px 并转主色作为反馈），其余透明——
+        // 这样分隔线看着细，拖拽仍然好点（用户 2026-12-06）。
+        child: SizedBox(
           width: 6,
-          decoration: BoxDecoration(
-            color: _getColor(context),
-            borderRadius: BorderRadius.circular(AppRadius.xxs),
+          child: Center(
+            child: AnimatedContainer(
+              duration: const Duration(milliseconds: 100),
+              width: (_isDragging || _isHovering) ? 2 : 1,
+              decoration: BoxDecoration(
+                color: _getColor(context),
+                borderRadius: BorderRadius.circular(AppRadius.pill),
+              ),
+            ),
           ),
         ),
       ),

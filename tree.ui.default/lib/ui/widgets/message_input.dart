@@ -748,11 +748,15 @@ class _MessageInputState extends State<MessageInput> {
                           // 展开态靠一个固定高度的盒子：maxLines 置空让文本域自己滚动，
                           // 而且盒子高度变化不会换掉 TextField 这个 widget——展开/收起时
                           // 焦点与光标位置都不丢。
+                          // 用户 2026-12-06：收起态也保证最小高度，让输入框卡片更高一点。
                           child: SizedBox(
                             height: _expanded
                                 ? _expandedFieldHeight(context)
                                 : null,
-                            child: _buildField(cs),
+                            child: ConstrainedBox(
+                              constraints: const BoxConstraints(minHeight: 34),
+                              child: _buildField(cs),
+                            ),
                           ),
                         ),
                 ),

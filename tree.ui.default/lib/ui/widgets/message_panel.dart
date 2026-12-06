@@ -3481,30 +3481,11 @@ class _MessagePanelState extends State<MessagePanel> {
     );
   }
 
-  /// 一颗「点击即发出」的快捷指令 chip。
-  Widget _quickPrompt(String label, String prompt) {
-    final ColorScheme cs = Theme.of(context).colorScheme;
-    return InkWell(
-      onTap: () => unawaited(_handleSend(prompt, const <String>[])),
-      borderRadius: BorderRadius.circular(999),
-      child: Container(
-        padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 9),
-        decoration: BoxDecoration(
-          borderRadius: BorderRadius.circular(999),
-          border: Border.all(color: cs.outlineVariant),
-        ),
-        child: Row(
-          mainAxisSize: MainAxisSize.min,
-          children: <Widget>[
-            Icon(Icons.bolt, size: 14, color: cs.primary),
-            const SizedBox(width: 7),
-            Text(label,
-                style: TextStyle(fontSize: 13, color: cs.onSurfaceVariant)),
-          ],
-        ),
-      ),
-    );
-  }
+  /// 一颗「点击即发出」的快捷指令 chip（hover 有反馈，见 [_QuickPromptChip]）。
+  Widget _quickPrompt(String label, String prompt) => _QuickPromptChip(
+        label: label,
+        onTap: () => unawaited(_handleSend(prompt, const <String>[])),
+      );
 
   /// 全局驿站转来的切换请求（焦点不在中栏时；见 [TerminalToggleRequest]）。
   ///
@@ -4495,5 +4476,54 @@ class _MiddleStatePart extends UiStatePart {
     ExpandedRunsViewState.adopt(data['expanded_runs']);
     final String anchor = '${data['anchor_id'] ?? ''}'.trim();
     if (anchor.isNotEmpty) panel._pendingRestoreAnchor = anchor;
+  }
+}
+
+/// 空态里的快捷指令 chip：鼠标悬浮时底色抬升、边框转主色、光标变手型，
+/// 点击即触发 [onTap]（作为用户消息发出）。用户 2026-12-06。
+class _QuickPromptChip extends StatefulWidget {
+  const _QuickPromptChip({required this.label, required this.onTap});
+  final String label;
+  final VoidCallback onTap;
+
+  @override
+  State<_QuickPromptChip> createState() => _QuickPromptChipState();
+}
+
+class _QuickPromptChipState extends State<_QuickPromptChip> {
+  bool _hovered = false;
+
+  @override
+  Widget build(BuildContext context) {
+    final ColorScheme cs = Theme.of(context).colorScheme;
+    return MouseRegion(
+      cursor: SystemMouseCursors.click,
+      onEnter: (_) => setState(() => _hovered = true),
+      onExit: (_) => setState(() => _hovered = false),
+      child: GestureDetector(
+        onTap: widget.onTap,
+        child: AnimatedContainer(
+          duration: const Duration(milliseconds: 120),
+          padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 9),
+          decoration: BoxDecoration(
+            color: _hovered ? cs.primary.withValues(alpha: 0.12) : null,
+            borderRadius: BorderRadius.circular(999),
+            border: Border.all(color: _hovered ? cs.primary : cs.outlineVariant),
+          ),
+          child: Row(
+            mainAxisSize: MainAxisSize.min,
+            children: <Widget>[
+              Icon(Icons.bolt, size: 14, color: cs.primary),
+              const SizedBox(width: 7),
+              Text(widget.label,
+                  style: TextStyle(
+                    fontSize: 13,
+                    color: _hovered ? cs.onSurface : cs.onSurfaceVariant,
+                  )),
+            ],
+          ),
+        ),
+      ),
+    );
   }
 }
