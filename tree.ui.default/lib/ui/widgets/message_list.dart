@@ -2966,18 +2966,58 @@ class _RunMemberWindow extends StatefulWidget {
   State<_RunMemberWindow> createState() => _RunMemberWindowState();
 }
 
+/// 窗口自己的滚动控制器：配一个自定义 [ScrollPosition]，把"弹性空滚一截"封成
+/// public 方法（[forcePixels] / [goBallistic] 都是 @protected，只能在 ScrollPosition
+/// 子类内部调）。
+class _RunWindowController extends ScrollController {
+  @override
+  ScrollPosition createScrollPosition(
+    ScrollPhysics physics,
+    ScrollContext context,
+    ScrollPosition? oldPosition,
+  ) {
+    return _RunWindowPosition(
+      physics: physics,
+      context: context,
+      oldPosition: oldPosition,
+    );
+  }
+
+  /// 从当前位置推 `delta` 像素（可越过边界）并启动弹簧回弹
+  void bounceBy(double delta) => (position as _RunWindowPosition).bounceBy(delta);
+}
+
+class _RunWindowPosition extends ScrollPositionWithSingleContext {
+  _RunWindowPosition({
+    required super.physics,
+    required super.context,
+    super.oldPosition,
+  });
+
+  /// 在子类内部调 protected 成员：先越界，再用弹簧弹回（Bouncing 物理下
+  /// applyBoundaryConditions 返回 0，forcePixels 真正越过边界；goBallistic(0)
+  /// 见到 outOfRange ⇒ 创建 BouncingScrollSimulation 弹回）。
+  void bounceBy(double delta) {
+    forcePixels(pixels + delta);
+    goBallistic(0.0);
+  }
+}
+
 class _RunMemberWindowState extends State<_RunMemberWindow> {
-  final ScrollController _controller = ScrollController();
+  final _RunWindowController _controller = _RunWindowController();
 
   /// 已经为"要下一页"安排过一次（同帧去重）
   bool _requestScheduled = false;
 
-  /// 撞到窗口边界时**已经吞掉过一发**滚轮（用户 2026-12-06：「滚动本次卡住，但若
-  /// 仍继续滚动允许滚」）。
+  /// 撞边界后的**弹性空滚**阶段：0 = 没在边界（窗口照常滚）；1 = 已推了一截越界、
+  /// 正在弹回（外层不许动）；2 = 弹回完成（用户再滚 ⇒ 放行外层）。
   ///
-  /// 第一发撞墙 ⇒ 吞掉（外层中栏不许跟着动）；用户**继续**滚下一发 ⇒ 放行给外层。
-  /// 只要有一发窗口自己能滚（含反向滚回窗口内），就重置为 false。
-  bool _boundaryAbsorbed = false;
+  /// 用户 2026-12-06：「滚动到底时往下滚空的滚一部分（弹性地滚），滚完用户就知道
+  /// 到底了，弹性复原后再滚就外层滚」。
+  int _edgePhase = 0;
+
+  /// 橡皮筋最多空滚这么多逻辑像素（与 [BouncingScrollPhysics] 的弹簧一起给"到底"感）
+  static const double _kBounceExtent = 72;
 
   @override
   void dispose() {
@@ -2985,25 +3025,26 @@ class _RunMemberWindowState extends State<_RunMemberWindow> {
     super.dispose();
   }
 
-  /// 滚轮仲裁（用户 2026-12-06：「鼠标在滑动窗口内时滚到底了外层别动」+「滚动本次
-  /// 卡住，但若仍继续滚动允许滚」）。
+  /// 滚轮仲裁（见 [_edgePhase] 的三段口径）。
   ///
   /// Flutter 的滚轮是 [PointerSignalEvent]：沿命中路径分发给路径上**每一个**
   /// Scrollable，谁能滚谁先向 [PointerSignalResolver] 报名（first wins，最深命中
   /// 的先注册）。本 Listener 包在窗口 Scrollable 的**父层**，注册顺序排在"窗口自己
   /// 的 Scrollable"之后、"外层中栏列表"之前，正好卡在中间：
-  /// - 窗口还能滚 ⇒ 窗口 Scrollable 已报名，我们的 `register` 被 resolver 忽略
+  /// - 窗口还能滚（phase 0）⇒ 窗口 Scrollable 已报名，我们的 `register` 被忽略
   ///   （窗口照常滚，外层也拿不到事件）；
-  /// - 窗口撞了边界 ⇒ 窗口 Scrollable 不报名，**第一发**我们注册一个空 handler 把
-  ///   事件消费掉（外层动不了）；**继续滚的第二发**我们不注册，事件落到外层列表，
-  ///   外层这才跟着滚。
+  /// - 撞边界第一发（phase 0→1）⇒ 我们抢注 handler，用 `forcePixels` 把窗口推一截
+  ///   越界 + `goBallistic(0)` 做弹簧回弹（用户看见"空滚一截又弹回"＝到底了），外层不动；
+  /// - 弹回完成（收到窗口自己的 `ScrollEndNotification` 且 !outOfRange ⇒ phase 2）后再
+  ///   滚 ⇒ 我们不注册，事件落到外层列表，外层这才跟着滚。
   void _onPointerSignal(PointerSignalEvent event) {
     if (event is! PointerScrollEvent ||
         !_controller.hasClients ||
         event.scrollDelta.dy == 0) {
       return;
     }
-    final ScrollPosition position = _controller.position;
+    final ScrollPositionWithSingleContext position =
+        _controller.position as ScrollPositionWithSingleContext;
     // 窗口是 reverse 列表：框架对滚轮 delta 取反（与 Scrollable._pointerSignalEventDelta
     // 同口径），这里也要取反才对得上它的边界判定。
     final double delta = -event.scrollDelta.dy;
@@ -3012,20 +3053,41 @@ class _RunMemberWindowState extends State<_RunMemberWindow> {
         .toDouble();
     final bool atBoundary = (target - position.pixels).abs() < 0.5;
     if (!atBoundary) {
-      // 窗口自己能滚：重置"吞过一发"的标记（反向滚回窗口内也算）
-      _boundaryAbsorbed = false;
+      // 窗口自己能滚：回到 phase 0（反向滚回窗口内也算）
+      _edgePhase = 0;
       return;
     }
-    if (_boundaryAbsorbed) {
-      // 用户还在同一边继续滚 ⇒ 不插手，让外层列表接走这一发
+    if (_edgePhase != 0) {
+      // phase 1（弹回中）吞掉；phase 2（已弹回）放行给外层
+      if (_edgePhase == 1) {
+        GestureBinding.instance.pointerSignalResolver.register(event, (_) {
+          event.respond(allowPlatformDefault: false);
+        });
+      }
       return;
     }
-    _boundaryAbsorbed = true;
+    // first hit：推一截越界做弹性空滚（受 _kBounceExtent 限制）
+    _edgePhase = 1;
     GestureBinding.instance.pointerSignalResolver.register(event, (_) {
-      // 抢先注册 = 消费这一发：窗口不动、外层也拿不到事件。
-      // 这里刻意不调 position.pointerScroll —— 撞墙那一下是真的"卡住"。
+      final double base = position.pixels;
+      final double overscrolled = (base + delta)
+          .clamp(base - _kBounceExtent, base + _kBounceExtent)
+          .toDouble();
+      _controller.bounceBy(overscrolled - base);
       event.respond(allowPlatformDefault: false);
     });
+  }
+
+  /// 窗口自己的滚动结束（含弹簧回弹收尾）⇒ 从 phase 1 进到 phase 2（下次放行外层）。
+  bool _onWindowScrollNotification(ScrollNotification notification) {
+    if (notification is ScrollEndNotification &&
+        _edgePhase == 1 &&
+        _controller.hasClients &&
+        !_controller.position.outOfRange) {
+      _edgePhase = 2;
+    }
+    // 窗口里的滚动通知到这一层为止，不算"用户上滚了正文"
+    return true;
   }
 
   /// 最旧端那行被构建出来 ⇒ 帧后要下一页（build 里不改数据）。
@@ -3056,8 +3118,7 @@ class _RunMemberWindowState extends State<_RunMemberWindow> {
         child: Listener(
           onPointerSignal: _onPointerSignal,
           child: NotificationListener<ScrollNotification>(
-            // 到这一层为止：窗口里的滚动不是"用户上滚了正文"
-            onNotification: (ScrollNotification notification) => true,
+            onNotification: _onWindowScrollNotification,
             child: ScrollConfiguration(
               behavior:
                   ScrollConfiguration.of(context).copyWith(scrollbars: false),
@@ -3067,7 +3128,9 @@ class _RunMemberWindowState extends State<_RunMemberWindow> {
                 primary: false,
                 reverse: true,
                 padding: EdgeInsets.zero,
-                physics: const ClampingScrollPhysics(),
+                // Bouncing：applyBoundaryConditions 返回 0 ⇒ 允许 forcePixels 推到边界外，
+                // goBallistic(0) 再用弹簧把它弹回来（到底的"空滚一截"）
+                physics: const BouncingScrollPhysics(),
                 itemCount: count,
                 itemBuilder: (BuildContext context, int i) {
                   if (i >= memberCount) {

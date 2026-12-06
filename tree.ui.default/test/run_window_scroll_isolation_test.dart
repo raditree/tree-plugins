@@ -7,13 +7,15 @@ import 'package:tree_ui_default/ui/services/message_feed.dart';
 import 'package:tree_ui_default/ui/widgets/collapsed_run_row.dart';
 import 'package:tree_ui_default/ui/widgets/message_list.dart';
 
-/// 鼠标停在展开窗口里滚动：滚到边界那**一发**要卡住（外层中栏不许跟着动），但
-/// 用户**继续滚**就放行给外层（用户 2026-12-06：「鼠标在滑动窗口内时滚到底了外层
-/// 别动」→「改成滚动本次卡住，但若仍继续滚动允许滚」）。
+/// 鼠标停在展开窗口里滚动的边界行为（用户 2026-12-06 定稿）：「滚动到底时往下滚
+/// 空的滚一部分（弹性地滚），滚完用户就知道到底了，弹性复原后再滚就外层滚」。
+///
+/// 即撞边界第一发：窗口内容**弹性空滚一截**（forcePixels 越界 + Bouncing 弹簧回弹），
+/// 外层中栏不动；弹回完成后再滚 ⇒ 放行给外层。窗口还能滚时照常只滚窗口。
 ///
 /// Flutter 的滚轮是 PointerSignalEvent：沿命中路径分发给每个 Scrollable，谁能滚谁
 /// 先向 [PointerSignalResolver] 报名（first wins）。窗口在窗口 Scrollable 的父层
-/// 加了一个 Listener：撞边界时第一发抢注空 handler 吞掉，第二发不插手让外层接走。
+/// 加了一个 Listener 卡在中间，配合 phase 状态机（0 正常 / 1 弹回中 / 2 已弹回）。
 void main() {
   ChatMessage text(String id) => ChatMessage(
         id: id,
@@ -104,7 +106,7 @@ void main() {
     );
   }
 
-  testWidgets('窗口在顶边界：第一发滚轮卡住外层，继续滚才放行', (
+  testWidgets('窗口在顶边界：先弹性空滚一截再弹回，外层不动；弹回后再滚才放行', (
     WidgetTester tester,
   ) async {
     final ({ScrollPosition outer, ScrollPosition inner, Finder window}) app =
@@ -123,20 +125,29 @@ void main() {
       pointer.hover(hoverPoint(tester, app.window)),
     );
 
-    // 第一发撞顶：被窗口吞掉，外层不动
+    // 第一发撞顶：窗口弹性空滚一截（越界），外层不动
     await tester.sendEventToBinding(pointer.scroll(const Offset(0, -240)));
-    await tester.pumpAndSettle();
+    await tester.pump();
+    expect(app.inner.pixels, greaterThan(app.inner.maxScrollExtent),
+        reason: '撞边界先弹性空滚一截（越过 max），用户看出到底了');
     expect(app.outer.pixels, closeTo(before, 0.5),
-        reason: '撞边界这一发要卡住，不许带动外层中栏');
+        reason: '空滚这一发不许带动外层中栏');
 
-    // 继续滚：放行给外层
+    // 弹簧回弹：最终回到边界内
+    await tester.pumpAndSettle();
+    expect(app.inner.outOfRange, isFalse,
+        reason: '弹性复原');
+    expect(app.outer.pixels, closeTo(before, 0.5),
+        reason: '回弹期间外层也不动');
+
+    // 弹回后再滚：放行给外层
     await tester.sendEventToBinding(pointer.scroll(const Offset(0, -240)));
     await tester.pumpAndSettle();
     expect(app.outer.pixels, greaterThan(before + 10),
-        reason: '用户继续滚 ⇒ 外层列表终于能滚');
+        reason: '弹性复原后再滚 ⇒ 外层列表终于能滚');
   });
 
-  testWidgets('窗口在底边界：第一发滚轮卡住外层，继续滚才放行', (
+  testWidgets('窗口在底边界：先弹性空滚一截再弹回，外层不动；弹回后再滚才放行', (
     WidgetTester tester,
   ) async {
     final ({ScrollPosition outer, ScrollPosition inner, Finder window}) app =
@@ -153,15 +164,19 @@ void main() {
     );
 
     await tester.sendEventToBinding(pointer.scroll(const Offset(0, 240)));
+    await tester.pump();
+    expect(app.inner.pixels, lessThan(app.inner.minScrollExtent),
+        reason: '底边界同样先弹性空滚一截（越过 min）');
+    expect(app.outer.pixels, closeTo(before, 0.5), reason: '外层不动');
+
     await tester.pumpAndSettle();
-    expect(app.outer.pixels, closeTo(before, 0.5),
-        reason: '撞边界这一发要卡住');
+    expect(app.inner.outOfRange, isFalse, reason: '弹性复原');
 
     await tester.sendEventToBinding(pointer.scroll(const Offset(0, 240)));
     await tester.pumpAndSettle();
     // 外层是 reverse 列表：向下滚 = 往更新端 = pixels 减小
     expect(app.outer.pixels, lessThan(before - 10),
-        reason: '继续滚 ⇒ 外层放行');
+        reason: '弹性复原后再滚 ⇒ 外层放行');
   });
 
   testWidgets('窗口没到边界时，滚轮仍然只滚窗口、不滚外层', (
