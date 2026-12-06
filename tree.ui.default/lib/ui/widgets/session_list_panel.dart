@@ -6,6 +6,7 @@ import '../app_radius.dart';
 import '../models/session.dart';
 import '../services/session_list_bridge.dart';
 import '../services/session_pin_store.dart';
+import '../services/session_tree.dart';
 import 'agent_list_format.dart';
 import 'app_toast.dart';
 import 'window_chrome.dart';
@@ -18,8 +19,16 @@ import 'window_chrome.dart';
 /// `session_renamed` 时不会出现"左栏与中栏各一份、谁先谁后"的分叉。
 ///
 /// 交互：
-/// - 顶部标题栏：「会话」+ 新建会话（`session-create`）+ 折叠左侧栏；
-/// - 当前 agent 一行（`session-current-agent`，点「切换」去开 Agent 列表）——
+/// - 顶部标题栏：当前 Agent 名 + 折叠左侧栏（**没有**新建键——见下面那条）；
+/// - 列表第一行是「创建会话」（`session-create`）：用户 2026-12-06「让「创建会话」占一行」。
+///   它与对话页标题栏那颗「+」**不是同一个东西**：这里是列表里的一行（滚动区内的
+///   常驻入口），那颗是对话页的操作键；两处各自服务"我在看列表 / 我在看对话"，
+///   用户明确要求两个都留；
+/// - **树状两级**（用户 2026-12-06：「做树状列表，不再扁平铺开」）：
+///   一级按**类型**（`置顶` / `未置顶`），二级按**时间**（`今天` / `一周内` /
+///   `一月内` / `更早`，置顶组不再分桶）；分组口径全在 [buildSessionTree]（纯函数、
+///   可单测），这里只负责画与折叠；
+/// - 当前 agent 一行（`session-switch-agent`，点它去开 Agent 列表）——
 ///   会话是**按 agent** 的，不写清现在是谁的会话，用户只能靠猜；
 /// - 列表项：**标题 + 最后活跃时间**（用户口径：简洁就好），点一下切会话，
 ///   右键 / 长按给「置顶 / 重命名 / 删除」（默认会话不给删除，[ChatSession.isDefault]）；
@@ -28,8 +37,8 @@ import 'window_chrome.dart';
 ///   悬停更淡一档，行与行靠浮起来的底色分开；
 /// - 行左侧是 **pin 键**（顶替原来的"会话标识"图标）：未置顶只在悬停时露出空心图钉、
 ///   已置顶常驻实心图钉，点一下即置顶 / 取消置顶（右键菜单里的同一动作仍在）；
-/// - 排序：**置顶在前，其余按最近活跃倒序**（用户 2026-11-26）——中栏发布的
-///   顺序本身就是活跃倒序，这里只把置顶的提到最前；
+/// - 组标题可点折叠（`session-group-*` / `session-bucket-*`），默认全展开；
+///   组内顺序就是中栏发布的"最近活跃倒序"（[buildSessionTree] 只分组、不重排）；
 /// - 正在生成（`session_running`）的会话在行尾给一个转圈标记（与标题栏
 ///   「工作中」同一口径，数据经 [SessionListBridge.workingSessionIds] 发布）；
 /// - 列表下方空白区：点一下折叠左栏（与 Agent 列表同一套手势语言）。
@@ -57,10 +66,17 @@ class _SessionListPanelState extends State<SessionListPanel> {
     SessionPinStore.instance,
   ]);
 
-  /// 锁定态下的统一回应：只说原因，不切会话（与标题栏 [SessionPicker] 同一句话）。
+  /// 被折起来的组键（[SessionGroup.key] / [SessionBucket.key]）；默认全展开。
+  ///
+  /// 只存在这一屏的内存里：折叠是"我现在想收起谁"的临时状态，跨重启保留没有意义
+  /// （与置顶那种持久偏好不同）。
+  final Set<String> _collapsedGroups = <String>{};
+
+  /// 锁定态下的统一回应：只说原因，不切会话（与对话页标题栏那颗「+」同一句话）。
   ///
   /// 锁定 = 正在看某个临时员工的过程：那一段属于**当前会话**，切走这一屏就没有意义了。
-  /// 左栏会话列表与标题栏下拉是同一个动作的两个入口，口径不能一个拦一个不拦。
+  /// 左栏会话列表（切会话 / 新建）与中栏的新建键是同一类动作的两个入口，口径不能一个
+  /// 拦一个不拦。
   void _showLockedHint() => AppToast.auto(
         context,
         '正在看临时员工的过程：先切回主会话再换会话',
@@ -176,14 +192,16 @@ class _SessionListPanelState extends State<SessionListPanel> {
     );
   }
 
-  /// 标题栏：**当前 Agent 名** + 新建 + 折叠
+  /// 标题栏：**当前 Agent 名** + 折叠
   ///
   /// 用户 2026-12-05：不要单独那一行「会话」标题，也不再多铺一行 Agent 名——
   /// 顶部这一行同时充当窗口拖动区与"这是谁的会话"的身份行（点名字去 Agent 列表）。
   /// 与内容共用同一块底色、不画底线（"上下不切开"），按钮像浮在上面。
+  ///
+  /// 2026-12-06：这里那颗「+」搬进了列表第一行（「创建会话」占一行）——一个动作
+  /// 只留一个入口，标题栏回到"身份 + 折叠"两件事。
   Widget _buildHeader() {
     final ColorScheme cs = Theme.of(context).colorScheme;
-    final bool canCreate = _bridge.hasPublisher && _bridge.hasAgent;
     final bool hasAgent = _bridge.hasAgent;
     final String name = hasAgent
         ? (_bridge.agentName.isEmpty ? '(未命名)' : _bridge.agentName)
@@ -230,13 +248,6 @@ class _SessionListPanelState extends State<SessionListPanel> {
             ),
           ),
           IconButton(
-            key: const ValueKey<String>('session-create'),
-            tooltip: canCreate ? '新建会话' : '先选一个 Agent 再新建会话',
-            onPressed: canCreate ? _createSession : null,
-            icon: const Icon(Icons.add_circle_outline),
-            color: cs.primary,
-          ),
-          IconButton(
             key: const ValueKey<String>('session-collapse'),
             tooltip: '折叠左侧栏',
             icon: const Icon(Icons.chevron_left),
@@ -247,62 +258,174 @@ class _SessionListPanelState extends State<SessionListPanel> {
     );
   }
 
-  /// 显示顺序：**置顶在前，其余在后**（组内保持中栏发布的"最近活跃倒序"）。
+  /// 当前 agent 的会话树（一级类型 / 二级时间，见 [buildSessionTree]）。
   ///
   /// 中栏那份顺序本身就是按 `updatedAt` 倒序的（后端 `sessions()` 的口径，
-  /// 本地新建 / 补录也都插到最前），这里不再重排，只把置顶的提上来——
-  /// 用户 2026-11-26：「会话应该按最近一次活跃时间自上而下排」「支持会话置顶」。
-  List<ChatSession> _orderedSessions() {
-    final List<ChatSession> sessions = _bridge.sessions;
-    final String agentId = _bridge.agentId;
-    final List<ChatSession> pinned = <ChatSession>[];
-    final List<ChatSession> rest = <ChatSession>[];
-    for (final ChatSession s in sessions) {
-      (SessionPinStore.instance.isPinned(agentId, s.sessionId) ? pinned : rest)
-          .add(s);
-    }
-    if (pinned.isEmpty) return sessions;
-    return <ChatSession>[...pinned, ...rest];
-  }
+  /// 本地新建 / 补录也都插到最前），分组函数只分组不重排——用户 2026-11-26：
+  /// 「会话应该按最近一次活跃时间自上而下排」「支持会话置顶」。
+  List<SessionGroup> _tree() => buildSessionTree(
+    _bridge.sessions,
+    isPinned: (ChatSession s) =>
+        SessionPinStore.instance.isPinned(_bridge.agentId, s.sessionId),
+  );
 
   Widget _buildList() {
     final bool hasAgent = _bridge.hasAgent;
-    final List<ChatSession> sessions = _orderedSessions();
+    final List<SessionGroup> groups = hasAgent ? _tree() : const <SessionGroup>[];
+    // 树拍平成一行一项（组标题 = 一级 / 二级节点，会话 = 叶子）：SliverList 才能
+    // 按需构建；折叠只影响拍平结果，不做任何动画（用户没要求，也不该在列表里抖）。
+    final List<Widget> rows = <Widget>[_buildCreateRow()];
+    for (final SessionGroup group in groups) {
+      rows.add(_buildGroupHeader(group));
+      if (_collapsedGroups.contains(group.key)) continue;
+      if (group.kind == SessionGroupKind.pinned) {
+        for (final ChatSession session in group.sessions) {
+          rows.add(_buildSessionRow(session, indent: _pinnedIndent));
+        }
+        continue;
+      }
+      for (final SessionBucket bucket in group.buckets) {
+        rows.add(_buildBucketHeader(bucket));
+        if (_collapsedGroups.contains(bucket.key)) continue;
+        for (final ChatSession session in bucket.sessions) {
+          rows.add(_buildSessionRow(session, indent: _bucketIndent));
+        }
+      }
+    }
     return CustomScrollView(
       slivers: <Widget>[
-        if (hasAgent)
-          SliverList(
-            delegate: SliverChildBuilderDelegate(
-              (BuildContext context, int index) {
-                final ChatSession session = sessions[index];
-                return _SessionRow(
-                  session: session,
-                  selected: session.sessionId == _bridge.currentSessionId,
-                  working:
-                      _bridge.workingSessionIds.contains(session.sessionId),
-                  pinned: SessionPinStore.instance
-                      .isPinned(_bridge.agentId, session.sessionId),
-                  time: relativeTime(
-                    session.updatedAt > 0
-                        ? DateTime.fromMillisecondsSinceEpoch(session.updatedAt)
-                        : null,
-                  ),
-                  onSelect: () => _selectSession(session),
-                  onMenu: (Offset tapPos) => _showItemMenu(session, tapPos),
-                  onTogglePin: () => unawaited(
-                    SessionPinStore.instance
-                        .toggle(_bridge.agentId, session.sessionId),
-                  ),
-                );
-              },
-              childCount: sessions.length,
-            ),
+        SliverList(
+          delegate: SliverChildBuilderDelegate(
+            (BuildContext context, int index) => rows[index],
+            childCount: rows.length,
           ),
+        ),
         SliverFillRemaining(
           hasScrollBody: false,
           child: hasAgent ? _buildPlaceholder() : _buildNoAgentHint(),
         ),
       ],
+    );
+  }
+
+  /// 「创建会话」这一行的左右缩进（与一级组标题对齐）。
+  static const double _groupIndent = 8;
+
+  /// 置顶组里的会话行缩进（叶子挂在一级节点下）。
+  static const double _pinnedIndent = 10;
+
+  /// 未置顶组里的会话行缩进（叶子挂在二级时间节点下，再往里一层）。
+  static const double _bucketIndent = 24;
+
+  /// 列表第一行：**「创建会话」占一行**（用户 2026-12-06）。
+  ///
+  /// 与对话页标题栏那颗「+」是**两个入口**（用户明确要求都留）：这里是"我在看
+  /// 会话列表、想再开一个"的顺手位置，那颗是对话页的操作键；动作本身仍转交中栏
+  /// （[SessionListBridge.createSession]），不另立一套。
+  ///
+  /// 没选 agent / 中栏还没挂载时置灰（新建会话必须知道建给谁）；锁定态（正在看
+  /// 临时员工的过程）点它只提示原因——新建等于切走这一屏，与切换同一口径。
+  Widget _buildCreateRow() {
+    final ColorScheme cs = Theme.of(context).colorScheme;
+    final bool canCreate = _bridge.hasPublisher && _bridge.hasAgent;
+    final bool locked = _bridge.locked;
+    final bool enabled = canCreate && !locked;
+    return Padding(
+      padding: const EdgeInsets.fromLTRB(_groupIndent, 4, _groupIndent, 2),
+      child: Material(
+        color: Colors.transparent,
+        borderRadius: BorderRadius.circular(AppRadius.sm),
+        child: InkWell(
+          key: const ValueKey<String>('session-create'),
+          borderRadius: BorderRadius.circular(AppRadius.sm),
+          onTap: !canCreate
+              ? null
+              : (locked ? _showLockedHint : _createSession),
+          child: Padding(
+            padding: const EdgeInsets.symmetric(horizontal: 2, vertical: 6),
+            child: Row(
+              children: <Widget>[
+                Icon(
+                  Icons.add_circle_outline,
+                  size: 16,
+                  color: enabled ? cs.primary : cs.outline,
+                ),
+                const SizedBox(width: 6),
+                Expanded(
+                  child: Text(
+                    locked ? '先切回主会话再新建' : '创建会话',
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: TextStyle(
+                      fontSize: 13,
+                      color: enabled ? cs.primary : cs.outline,
+                    ),
+                  ),
+                ),
+              ],
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+
+  /// 一级节点（`置顶` / `未置顶`）：标题 + 计数 + 折叠三角。
+  ///
+  /// 它**不是**会话行：不参与"当前会话"高亮，也不吃右键菜单；点一下只折叠这一组。
+  Widget _buildGroupHeader(SessionGroup group) {
+    final bool collapsed = _collapsedGroups.contains(group.key);
+    return _GroupHeaderRow(
+      key: ValueKey<String>('session-group-${group.kind.name}'),
+      label: group.label,
+      count: group.count,
+      collapsed: collapsed,
+      indent: _groupIndent,
+      bold: true,
+      onToggle: () => _toggleGroup(group.key),
+    );
+  }
+
+  /// 二级节点（`今天` / `一周内` / `一月内` / `更早`）。
+  Widget _buildBucketHeader(SessionBucket bucket) {
+    final bool collapsed = _collapsedGroups.contains(bucket.key);
+    return _GroupHeaderRow(
+      key: ValueKey<String>('session-bucket-${bucket.bucket.name}'),
+      label: bucket.label,
+      count: bucket.sessions.length,
+      collapsed: collapsed,
+      indent: _groupIndent + 14,
+      bold: false,
+      onToggle: () => _toggleGroup(bucket.key),
+    );
+  }
+
+  /// 折叠 / 展开某一组（键见 [SessionGroup.key] / [SessionBucket.key]）。
+  void _toggleGroup(String key) {
+    setState(() {
+      if (!_collapsedGroups.remove(key)) _collapsedGroups.add(key);
+    });
+  }
+
+  /// 一个会话叶子行。
+  Widget _buildSessionRow(ChatSession session, {required double indent}) {
+    return _SessionRow(
+      session: session,
+      indent: indent,
+      selected: session.sessionId == _bridge.currentSessionId,
+      working: _bridge.workingSessionIds.contains(session.sessionId),
+      pinned:
+          SessionPinStore.instance.isPinned(_bridge.agentId, session.sessionId),
+      time: relativeTime(
+        session.updatedAt > 0
+            ? DateTime.fromMillisecondsSinceEpoch(session.updatedAt)
+            : null,
+      ),
+      onSelect: () => _selectSession(session),
+      onMenu: (Offset tapPos) => _showItemMenu(session, tapPos),
+      onTogglePin: () => unawaited(
+        SessionPinStore.instance.toggle(_bridge.agentId, session.sessionId),
+      ),
     );
   }
 
@@ -391,6 +514,102 @@ class _SessionListPanelState extends State<SessionListPanel> {
   }
 }
 
+/// 树里的一个**组标题**（一级「置顶 / 未置顶」或二级「今天 / 一周内 / …」）。
+///
+/// 用户 2026-12-06：「按类型、时间做两级」——这一行就是树的枝干：左边折叠三角，
+/// 中间名字，右边计数；点一下只折叠这一组（不切会话、不折叠左栏）。
+/// 不画分割线（与条目同一口径：靠底色与缩进分层），悬停给一档极淡的底色。
+class _GroupHeaderRow extends StatefulWidget {
+  const _GroupHeaderRow({
+    super.key,
+    required this.label,
+    required this.count,
+    required this.collapsed,
+    required this.indent,
+    required this.bold,
+    required this.onToggle,
+  });
+
+  /// 组名（`置顶` / `未置顶` / `今天` / `一周内` / `一月内` / `更早`）。
+  final String label;
+
+  /// 组里的会话数。
+  final int count;
+
+  /// 是否折起来了（三角朝右）。
+  final bool collapsed;
+
+  /// 左侧缩进（二级比一级再进一层，树才有层次）。
+  final double indent;
+
+  /// 一级组用粗一档的字重（二级是它的子节点，同一档小字）。
+  final bool bold;
+
+  /// 点整行折叠 / 展开。
+  final VoidCallback onToggle;
+
+  @override
+  State<_GroupHeaderRow> createState() => _GroupHeaderRowState();
+}
+
+class _GroupHeaderRowState extends State<_GroupHeaderRow> {
+  bool _hovered = false;
+
+  @override
+  Widget build(BuildContext context) {
+    final ColorScheme cs = Theme.of(context).colorScheme;
+    return Padding(
+      padding: EdgeInsets.fromLTRB(widget.indent, 4, widget.indent, 0),
+      child: InkWell(
+        onTap: widget.onToggle,
+        onHover: (bool value) {
+          if (_hovered == value) return;
+          setState(() => _hovered = value);
+        },
+        hoverColor: Colors.transparent,
+        borderRadius: BorderRadius.circular(AppRadius.sm),
+        child: Container(
+          padding: const EdgeInsets.fromLTRB(2, 4, 4, 4),
+          decoration: BoxDecoration(
+            color: _hovered
+                ? cs.primaryContainer.withValues(alpha: 0.12)
+                : null,
+            borderRadius: BorderRadius.circular(AppRadius.sm),
+          ),
+          child: Row(
+            children: <Widget>[
+              Icon(
+                widget.collapsed ? Icons.chevron_right : Icons.expand_more,
+                size: 15,
+                color: cs.onSurfaceVariant,
+              ),
+              const SizedBox(width: 2),
+              Expanded(
+                child: Text(
+                  widget.label,
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: TextStyle(
+                    fontSize: 11,
+                    fontWeight: widget.bold
+                        ? FontWeight.w600
+                        : FontWeight.w500,
+                    color: cs.onSurfaceVariant,
+                  ),
+                ),
+              ),
+              Text(
+                '${widget.count}',
+                style: TextStyle(fontSize: 10, color: cs.outline),
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+}
+
 /// 单个会话项：标题 + 最后活跃时间（简洁口径）；行尾工作中给转圈。
 ///
 /// 用户 2026-12-06：「改成无分割线，移上去做接应」→ 悬停/当前会话用**背景高亮**
@@ -404,6 +623,7 @@ class _SessionRow extends StatefulWidget {
     required this.working,
     required this.pinned,
     required this.time,
+    required this.indent,
     required this.onSelect,
     required this.onMenu,
     required this.onTogglePin,
@@ -423,6 +643,9 @@ class _SessionRow extends StatefulWidget {
 
   /// 行尾相对时间（空串 = 不显示）。
   final String time;
+
+  /// 左侧缩进：叶子挂在哪个枝干下就缩进到那一层（置顶 < 未置顶的二级时间桶）。
+  final double indent;
 
   /// 点一下切会话。
   final VoidCallback onSelect;
@@ -471,7 +694,7 @@ class _SessionRowState extends State<_SessionRow> {
     // 它出现时标题整体右移 26px，行高不变（行内容固定 26 高，不抖）。
     final bool showPin = pinned || _hovered;
     return Padding(
-      padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 2),
+      padding: EdgeInsets.fromLTRB(widget.indent, 2, 8, 2),
       child: GestureDetector(
         onSecondaryTapDown: (TapDownDetails details) {
           _lastTapPos = details.globalPosition;

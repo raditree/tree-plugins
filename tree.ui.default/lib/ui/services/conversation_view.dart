@@ -1,12 +1,14 @@
 /// 中栏"正在看谁的对话"的口径。
 ///
 /// 用户 2026-10-04：「进入对应 subagent 视角**不新开窗口**（借父 agent 窗口，但把对话数据、
-/// 上下文长度条换成 subagent 的）」——所以"看谁"是中栏的一个**视图状态**，不是新页面：
+/// 上下文读数换成 subagent 的）」——所以"看谁"是中栏的一个**视图状态**，不是新页面：
 ///
 /// - **主会话**：主 agent 自己的消息（排掉带临时员工标记的，见 [visibleStreamMessages]）
-///   + 主会话自己的上下文读数；
+///   + 主会话自己的上下文读数（2026-12-06 起显示在右栏「LLM 调用」窗，
+///   见 `ContextReadingStore`）；
 /// - **临时员工视角**：它的完整过程（文本 / 思考 / 工具调用 / 完成报告）+ **它自己的**
-///   上下文读数——绝不并进主 agent 那条读数（同一用户的另一条硬要求）。
+///   上下文读数（跟着它自己的身份条显示）——绝不并进主 agent 那条读数（同一用户的
+///   另一条硬要求）。
 ///
 /// 这个文件只放**纯函数**：面板持有状态、负责渲染，口径在这里，单测钉在口径上。
 library;
@@ -14,7 +16,7 @@ library;
 import '../models/message.dart';
 import 'subagent_transcript.dart';
 
-/// 一条"上下文读数"（上下文长度条的输入）。
+/// 一条"上下文读数"（上下文读数的输入；右栏「LLM 调用」窗与临时员工身份条共用）。
 class ContextReading {
   const ContextReading({required this.promptTokens, required this.maxTokens});
 

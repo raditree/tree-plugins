@@ -12,7 +12,7 @@ import '../services/subagent_transcript.dart';
 /// 用户 2026-10-04：「做成类似切换会话的样式，把切换的 UI 组件放输入框右下部分
 /// （发送按钮左侧）」。它只表达"现在在看谁"并回调切换，不持有状态、不新开窗口。
 ///
-/// 样式与 [SessionPicker]（会话切换器）同族：圆角胶囊 + 图标 + 当前项 + 下拉箭头。
+/// 样式与左栏「创建会话」那一行、以及右栏窗口 chip 同族：圆角胶囊 + 图标 + 当前项 + 下拉箭头。
 class SubagentViewSwitcher extends StatelessWidget {
   const SubagentViewSwitcher({
     super.key,

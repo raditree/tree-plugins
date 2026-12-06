@@ -5,6 +5,8 @@ import 'package:flutter/material.dart';
 
 import '../app_radius.dart';
 import '../models/usage_call.dart';
+import '../services/context_reading_store.dart';
+import '../services/conversation_view.dart';
 import '../services/usage_log_files.dart';
 import '../services/usage_stats.dart';
 
@@ -74,7 +76,21 @@ class _LlmCallsPanelState extends State<LlmCallsPanel> {
   @override
   void initState() {
     super.initState();
+    // 上下文读数由中栏发布（见 [ContextReadingStore]）：它变了要重画这一条。
+    ContextReadingStore.instance.addListener(_onContextReadingChanged);
     unawaited(_reload());
+  }
+
+  @override
+  void dispose() {
+    ContextReadingStore.instance.removeListener(_onContextReadingChanged);
+    super.dispose();
+  }
+
+  /// 中栏发布了新的上下文读数（同一帧里可能来一条）：只重画，不复读账本。
+  void _onContextReadingChanged() {
+    if (!mounted) return;
+    setState(() {});
   }
 
   @override
@@ -166,6 +182,7 @@ class _LlmCallsPanelState extends State<LlmCallsPanel> {
           const LinearProgressIndicator(minHeight: 2)
         else
           const SizedBox(height: 2),
+        _buildContextBar(cs),
         _buildSummary(cs),
         _buildFilters(cs),
         _buildChart(theme),
@@ -176,6 +193,92 @@ class _LlmCallsPanelState extends State<LlmCallsPanel> {
         ),
       ],
     );
+  }
+
+  /// 上下文读数条：**从对话页搬来的那一条**（用户 2026-12-06：「将对话页的上下文
+  /// 数据显示移到右侧的 LLM 调用页」）。
+  ///
+  /// 口径与对话页原来那条完全一致：`prompt_tokens` = 最近一次请求的输入（即当时上下文
+  /// 长度），`max_tokens` = 端点 / 模型给的上限（0 = 没给，只显示绝对值）。
+  ///
+  /// 数据源有两条，按可信度排序：
+  /// 1. [ContextReadingStore]——中栏发布的实时读数（它握着 usage 帧与"详情里补一次"的
+  ///    兜底，也才管得住"临时员工的读数不并进主 agent"这条硬口径）；
+  /// 2. 账本里最近一次 `turn` 调用的输入长度——只看右栏（中栏还没发布过）时的兜底，
+  ///    只有分子、没有分母，降级显示。
+  Widget _buildContextBar(ColorScheme cs) {
+    final ContextReading? reading =
+        ContextReadingStore.instance.readingFor(widget.agentId, widget.sessionId) ??
+        _ledgerContextReading();
+    final int promptTokens = reading?.promptTokens ?? 0;
+    final int maxTokens = reading?.maxTokens ?? 0;
+    return Tooltip(
+      message: '最近一次请求的输入 token（= 当时上下文长度）',
+      waitDuration: const Duration(milliseconds: 600),
+      child: Container(
+        key: const ValueKey<String>('llm-calls-context'),
+        height: 30,
+        padding: const EdgeInsets.symmetric(horizontal: 10),
+        decoration: BoxDecoration(
+          color: cs.surfaceContainerHighest.withValues(alpha: 0.3),
+          border: Border(
+            bottom: BorderSide(color: cs.outlineVariant, width: 0.5),
+          ),
+        ),
+        child: Row(
+          children: <Widget>[
+            Icon(Icons.data_usage, size: 14, color: cs.onSurfaceVariant),
+            const SizedBox(width: 4),
+            Text(
+              '上下文',
+              style: TextStyle(fontSize: 11, color: cs.onSurfaceVariant),
+            ),
+            const SizedBox(width: 8),
+            if (maxTokens > 0)
+              Expanded(
+                child: ClipRRect(
+                  borderRadius: BorderRadius.circular(AppRadius.pill),
+                  child: LinearProgressIndicator(
+                    value: (promptTokens / maxTokens).clamp(0.0, 1.0),
+                    backgroundColor:
+                        cs.surfaceContainerHighest.withValues(alpha: 0.5),
+                    valueColor: AlwaysStoppedAnimation<Color>(
+                      promptTokens > maxTokens * 0.9 ? cs.error : cs.primary,
+                    ),
+                    minHeight: 4,
+                  ),
+                ),
+              ),
+            const SizedBox(width: 8),
+            Text(
+              maxTokens > 0
+                  ? '${formatCompactTokens(promptTokens)} / '
+                        '${formatCompactTokens(maxTokens)}'
+                  : (promptTokens > 0
+                        ? formatCompactTokens(promptTokens)
+                        : '暂无数据'),
+              style: TextStyle(fontSize: 11, color: cs.onSurfaceVariant),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
+  /// 账本兜底读数：最后一条 `turn` 调用的输入长度。
+  ///
+  /// 优先 `turn`（一次对话轮 = 当时主会话上下文）；没有 `turn` 记录时退到任意一次
+  /// 有输入 token 的调用（压缩 / 插件 `llm.call` 也带输入，总比"暂无数据"有用）。
+  ContextReading? _ledgerContextReading() {
+    for (final UsageCallView call in _calls.reversed) {
+      if (call.source != 'turn' || call.promptTokens <= 0) continue;
+      return ContextReading(promptTokens: call.promptTokens, maxTokens: 0);
+    }
+    for (final UsageCallView call in _calls.reversed) {
+      if (call.promptTokens <= 0) continue;
+      return ContextReading(promptTokens: call.promptTokens, maxTokens: 0);
+    }
+    return null;
   }
 
   /// 汇总条：总数 / 输入合计 / 输出合计 / 估算次数（+ 坏行数）。

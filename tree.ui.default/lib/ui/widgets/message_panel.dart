@@ -21,6 +21,7 @@ import '../../io/ssh_executor_service.dart';
 import '../../io/websocket_service.dart';
 import '../../io/ui_state.dart';
 import '../../io/workspace_refresh_service.dart';
+import '../services/context_reading_store.dart';
 import '../services/conversation_view.dart';
 import '../services/detail_selection.dart';
 import '../services/message_feed.dart';
@@ -36,7 +37,6 @@ import 'app_toast.dart';
 import 'message_input.dart';
 import 'message_list.dart';
 import 'mode_switch.dart';
-import 'session_picker.dart';
 import 'subagent_process_list.dart';
 import 'subagent_view_switcher.dart';
 import 'terminal_panel.dart';
@@ -3141,7 +3141,8 @@ class _MessagePanelState extends State<MessagePanel> {
 
   /// 帧后发布会话快照的排期标记（见 [_scheduleSessionPublish]）。
   bool _sessionPublishScheduled = false;
-
+  /// 帧后发布上下文读数的排期标记（见 [_scheduleContextPublish]）。
+  bool _contextPublishScheduled = false;
   /// 把**当前会话状态**发布到 [SessionListBridge]（左栏会话列表的唯一数据源）。
   ///
   /// 为什么在 build 里排一次帧后回调，而不是在每个改 `_sessions` 的地方手写一遍：
@@ -3181,8 +3182,8 @@ class _MessagePanelState extends State<MessagePanel> {
         sessions: _sessions,
         currentSessionId: _currentSessionId,
         workingSessionIds: workingSessionIds,
-        // 左栏把这份锁当「正在看临时员工的过程、不许切会话」用（与标题栏
-        // SessionPicker 同一口径，见那里传的 inSubagentView）。
+        // 左栏把这份锁当「正在看临时员工的过程、不许切会话」用（与标题栏那颗
+        // 「+」新建键同一口径，见 `_buildTitleBar` 里传的 inSubagentView）。
         // **不能**传 `_modeLocked`——那是"运行模式锁定"（agent 有过消息就为真），
         // 语义完全不同：误传会让左栏点任何会话都弹"先切回主会话"且切不动（2026-11-25 报告）。
         locked: _viewSubagentId.isNotEmpty,
@@ -3195,11 +3196,56 @@ class _MessagePanelState extends State<MessagePanel> {
     });
   }
 
+  /// 把**当前会话的上下文读数**发布到 [ContextReadingStore]（右栏「LLM 调用」窗读它）。
+  ///
+  /// 用户 2026-12-06：「将对话页的上下文数据显示移到右侧的 LLM 调用页」——那块读数
+  /// 原来贴着标题栏占一条 32px 的横条，现在只在「LLM 调用」窗里出现。搬家只搬**显示**：
+  /// 读数本身仍由中栏算（它才有实时 usage 帧 / 详情的 usage 兜底，也才管得住
+  /// "临时员工的读数不并进主 agent"这条硬口径）。
+  ///
+  /// 只发布**主会话**那一条：临时员工视角的读数本来就跟着它的过程页显示
+  /// （见 [subagentUsageLine]），不该混进这条按 `(agent, 会话)` 定位的读数里。
+  ///
+  /// 与 [_scheduleSessionPublish] 同一套理由：build 后发一次天然覆盖所有改动路径，
+  /// 帧后发避免"build 期间 setState"，内容没变时 store 自己不发通知。
+  void _scheduleContextPublish() {
+    if (_contextPublishScheduled) return;
+    _contextPublishScheduled = true;
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      _contextPublishScheduled = false;
+      if (!mounted) return;
+      final Agent? agent = widget.selectedAgent;
+      ContextReadingStore.instance.publish(
+        owner: this,
+        agentId: agent?.id ?? '',
+        sessionId: agent == null ? '' : _currentSessionId,
+        reading: agent == null ? null : _mainContextReading(agent),
+      );
+    });
+  }
+
+  /// 当前会话（主 agent）的上下文读数；没有可显示的读数时返回 null。
+  ///
+  /// 口径与 [viewContext] 的主会话分支完全一致：`prompt_tokens` = 最近一次请求的
+  /// 输入（即当时上下文长度），`max_tokens` = 端点 / 模型给的上限（0 = 没给）。
+  ContextReading? _mainContextReading(Agent agent) {
+    final Map<String, dynamic>? usage =
+        _usageByAgent['${agent.id}::$_currentSessionId'];
+    if (usage == null) return null;
+    final ContextReading reading = ContextReading(
+      promptTokens: (usage['prompt_tokens'] as num?)?.toInt() ?? 0,
+      maxTokens: (usage['max_tokens'] as num?)?.toInt() ?? 0,
+    );
+    return reading.isEmpty ? null : reading;
+  }
+
   @override
   void dispose() {
     // 中栏是会话状态的持有者：它没了，左栏的会话列表也就没有真源了
     // （只交还自己那一份发布权，见 [SessionListBridge.release]）。
     SessionListBridge.instance.release(this);
+    // 上下文读数同样只交还发布权：读数本身留着（切回来时右栏不该先空一下）。
+    ContextReadingStore.instance.release(this);
     TerminalToggleRequest.instance.removeListener(_onTerminalToggleRequested);
     WorkspacePickRequest.instance.removeListener(_onWorkspacePickRequested);
     LegacyFrameBus.remove(_handleIncomingMessage);
@@ -3217,6 +3263,9 @@ class _MessagePanelState extends State<MessagePanel> {
   Widget build(BuildContext context) {
     // 左栏会话列表的数据源（见 [_scheduleSessionPublish]）
     _scheduleSessionPublish();
+    // 右栏「LLM 调用」窗的上下文读数（用户 2026-12-06：从对话页搬过去，
+    // 见 [ContextReadingStore]）。发布权仍在中栏：它是这份读数的真源。
+    _scheduleContextPublish();
     // 跑着的工具 / 思考还在长：帧后把右栏详情的同一 id 快照刷新一次。
     // 为什么放帧后：改这个 notifier 会让右栏与工具/思考行重建，在 build 期间
     // 通知就成了「build 期间 setState」。它只读窗口里已加载的消息，不改中栏状态。
@@ -3242,7 +3291,6 @@ class _MessagePanelState extends State<MessagePanel> {
           child: Column(
             children: <Widget>[
               _buildTitleBar(agent),
-              if (agent != null) _buildContextBar(),
               if (agent == null)
                 Expanded(
                   child: Center(
@@ -3449,79 +3497,6 @@ class _MessagePanelState extends State<MessagePanel> {
     );
   }
 
-  /// 构建上下文长度栏：展示当前会话最近一次回复时的上下文长度
-  /// （prompt_tokens / max_tokens），无数据时显示占位提示。
-  Widget _buildContextBar() {
-    final cs = Theme.of(context).colorScheme;
-    final Agent? agent = widget.selectedAgent;
-    // **各看各的**：主会话看自己的 usage，临时员工视角看它自己的（用户硬要求：
-    // 临时员工的统计不并进主 agent 的读数）
-    final String viewId = _effectiveViewId;
-    final ContextReading? reading = viewContext(
-      subagentId: viewId,
-      mainUsage: agent != null
-          ? _usageByAgent['${agent.id}::$_currentSessionId']
-          : null,
-      transcript: _viewTranscript(),
-    );
-    final int promptTokens = reading?.promptTokens ?? 0;
-    final int maxTokens = reading?.maxTokens ?? 0;
-
-    return Container(
-      height: 32,
-      padding: const EdgeInsets.symmetric(horizontal: 8),
-      decoration: BoxDecoration(
-        color: cs.surfaceContainerHighest.withValues(alpha: 0.3),
-        border: Border(
-          bottom: BorderSide(color: Theme.of(context).dividerColor, width: 0.5),
-        ),
-      ),
-      child: Row(
-        children: <Widget>[
-          Icon(Icons.data_usage, size: 14, color: cs.onSurfaceVariant),
-          const SizedBox(width: 4),
-          Text(
-            viewId.isEmpty ? '上下文' : '它的上下文',
-            style: TextStyle(fontSize: 11, color: cs.onSurfaceVariant),
-          ),
-          const SizedBox(width: 8),
-          if (maxTokens > 0)
-            Expanded(
-              child: ClipRRect(
-                borderRadius: BorderRadius.circular(AppRadius.pill),
-                child: LinearProgressIndicator(
-                  value: (promptTokens / maxTokens).clamp(0.0, 1.0),
-                  backgroundColor: cs.surfaceContainerHighest.withValues(
-                    alpha: 0.5,
-                  ),
-                  valueColor: AlwaysStoppedAnimation<Color>(
-                    promptTokens > maxTokens * 0.9 ? cs.error : cs.primary,
-                  ),
-                  minHeight: 4,
-                ),
-              ),
-            ),
-          const SizedBox(width: 8),
-          Text(
-            maxTokens > 0
-                ? '${_formatTokens(promptTokens)} / ${_formatTokens(maxTokens)}'
-                : (promptTokens > 0 ? _formatTokens(promptTokens) : '暂无数据'),
-            style: TextStyle(fontSize: 11, color: cs.onSurfaceVariant),
-          ),
-        ],
-      ),
-    );
-  }
-
-  /// 将 token 数格式化为千分位可读文本（如 12345 -> 12.3k）
-  String _formatTokens(int value) {
-    if (value >= 10000) {
-      final double k = value / 1000.0;
-      return '${k.toStringAsFixed(1)}k';
-    }
-    return value.toString();
-  }
-
   /// 构建标题栏（Agent 名称 + 本地运行开关 + 状态 + 停止/teammates/压缩按钮）
   Widget _buildTitleBar(Agent? agent) {
     final cs = Theme.of(context).colorScheme;
@@ -3644,22 +3619,22 @@ class _MessagePanelState extends State<MessagePanel> {
               ),
               onPressed: () => unawaited(_loadSessions()),
             ),
+          // 新建会话（用户 2026-12-06：对话页顶部不再放「会话选择」——切会话在左栏的
+          // 会话列表里，这里只保留"建一个新的"这一件事，所以只留一颗「+」）。
           if (agent != null)
             Padding(
               padding: const EdgeInsets.only(left: 8),
-              child: SessionPicker(
-                sessions: _sessions,
-                currentSessionId: _currentSessionId,
-                onSelect: _handleSelectSession,
-                onCreate: _handleCreateSession,
-                onRename: _handleRenameSession,
-                onDelete: _handleDeleteSession,
-                // 看临时员工的过程时**锁住会话切换**（用户 2026-10-04 要求）：
-                // 那条过程属于当前会话，切走会话这一屏就没有意义了
-                locked: inSubagentView,
-                lockedHint:
-                    '正在看临时员工的过程：先切回主会话再换会话'
-                    '（切换器在输入框右下）',
+              child: IconButton(
+                key: const ValueKey<String>('message-session-create'),
+                tooltip: inSubagentView
+                    ? '正在看临时员工的过程：先切回主会话再新建会话'
+                    : '新建会话',
+                icon: const Icon(Icons.add_circle_outline, size: 20),
+                color: cs.primary,
+                // 看临时员工的过程时锁住（新建 = 切走这一屏，与左栏同一口径）
+                onPressed: inSubagentView
+                    ? null
+                    : () => unawaited(_handleCreateSession()),
               ),
             ),
           if (agent != null)
@@ -3677,9 +3652,6 @@ class _MessagePanelState extends State<MessagePanel> {
               icon: _buildTeammatesIcon(agent),
               onPressed: () => _openTeammatesWindow(agent),
             ),
-          // 临时员工：与 teammates 入口**平级**（用户 2026-10-04：「应该做和 teammates 同级的热
-          // 工作显示，在对话框支持选择进入 subagent 视角」）——本会话有才出现，点开选一个进去。
-          if (agent != null) _buildSubagentEntry(agent),
           // 停止键**搬到了输入框右下**（占发送键的位置：生成中且没输入内容时出现，
           // 一开始打字就换回发送键）——用户 2026-10-04。标题栏不再重复放一个。
           if (agent != null)
@@ -3806,83 +3778,6 @@ class _MessagePanelState extends State<MessagePanel> {
     if (!mounted) return;
     // 关闭窗口兜底刷新（成员可能被其它入口改动过）
     widget.onAgentsChanged?.call();
-  }
-
-  /// 临时员工入口：**与"发出这次调用的 agent"同级**（用户 2026-10-04 的更正：不是与
-  /// teammates 同级）——它是这个 agent 自己召来的临时员工，入口就挂在它的会话头上，
-  /// 列的是"谁召来的"，深度叫「临时员工层数」而不是团队的「层级」。
-  Widget _buildSubagentEntry(Agent agent) {
-    return ListenableBuilder(
-      listenable: SubagentTranscript.instance,
-      builder: (BuildContext context, Widget? child) {
-        final List<String> ids = SubagentTranscript.instance.ids;
-        if (ids.isEmpty) return const SizedBox.shrink();
-        final String current = _effectiveViewId;
-        return PopupMenuButton<String>(
-          tooltip: current.isEmpty
-              ? '「${agent.name}」召来的临时员工（${ids.length} 名）'
-              : '正在看「${agent.name}」召来的临时员工 · 点这里换一个或回主会话',
-          icon: const Icon(Icons.badge_outlined, size: 20),
-          // 与切换器同一条路：**就地换视角**（不再 push 一个新页面）
-          onSelected: _switchView,
-          itemBuilder: (BuildContext context) => <PopupMenuEntry<String>>[
-            PopupMenuItem<String>(
-              value: '',
-              child: Row(
-                children: <Widget>[
-                  Icon(
-                    current.isEmpty ? Icons.check : Icons.chat_bubble_outline,
-                    size: 15,
-                    color: current.isEmpty
-                        ? Theme.of(context).colorScheme.primary
-                        : Theme.of(context).colorScheme.onSurfaceVariant,
-                  ),
-                  const SizedBox(width: 8),
-                  const Text('主会话'),
-                ],
-              ),
-            ),
-            const PopupMenuDivider(),
-            for (final String id in ids)
-              PopupMenuItem<String>(
-                value: id,
-                child: Row(
-                  children: <Widget>[
-                    Icon(
-                      id == current ? Icons.check : Icons.badge_outlined,
-                      size: 15,
-                      color: id == current
-                          ? Theme.of(context).colorScheme.primary
-                          : Theme.of(context).colorScheme.onSurfaceVariant,
-                    ),
-                    const SizedBox(width: 8),
-                    Flexible(child: Text(_subagentMenuLabel(agent, id))),
-                  ],
-                ),
-              ),
-          ],
-        );
-      },
-    );
-  }
-
-  /// 选择列表里的一行：**谁召来的** + 名字 + 深度 + 已有多少条过程。
-  ///
-  /// 措辞与 teammates 刻意分开（对齐语义）：这里是"某个 agent 召来的临时员工"，
-  /// 深度是**临时员工套娃层数**，不是团队成员的 `level`。
-  String _subagentMenuLabel(Agent agent, String id) {
-    final List<ChatMessage> transcript = SubagentTranscript.instance.of(id);
-    if (transcript.isEmpty) return id;
-    final ChatMessage first = transcript.first;
-    final String name = first.subagentName.isEmpty ? '未命名' : first.subagentName;
-    final String caller = SubagentTranscript.instance.callerNameOf(
-      id,
-      ownerAgentId: agent.id,
-      ownerName: agent.name,
-    );
-    final String who = caller.isEmpty ? '（未知调用方）' : '由「$caller」召来';
-    return '临时员工「$name」 · $who · 第 ${first.subagentLevel} 层 · '
-        '${transcript.length} 条过程';
   }
 
   /// 当前真正生效的视角 id（防御）：要看的临时员工必须还在这一屏的过程分栏里。

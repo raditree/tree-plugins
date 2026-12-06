@@ -8,9 +8,10 @@ import 'package:tree_ui_default/ui/services/subagent_transcript.dart';
 import 'package:tree_ui_default/ui/widgets/subagent_view_switcher.dart';
 
 /// 临时员工视角（用户 2026-10-04 的两条硬要求）：
-/// - **不新开窗口**：借父 agent 的窗口，把"对话数据 + 上下文长度条"换成它的；
+/// - **不新开窗口**：借父 agent 的窗口，把"对话数据 + 上下文读数"换成它的；
 /// - **切换组件放输入框右下（发送键左侧）**，样式与会话切换同族；
-/// - 进入后**锁定会话切换**（那是 [SessionPicker] 的 locked，见 message_panel 的接线）。
+/// - 进入后**锁定会话切换**（对话页标题栏那颗「+」与左栏「创建会话」行都会拒绝，
+///   见 message_panel 的接线；2026-12-06 起标题栏的会话下拉与 badge 入口都摘掉了）。
 ///
 /// 页面级渲染（中栏换列表 + 锁输入框）在 message_panel 里，用这里的纯口径与这个
 /// 切换器组件拼起来——所以测试盯住这两层：口径 + 组件。

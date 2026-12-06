@@ -97,4 +97,4 @@ class SubagentProcessList extends StatelessWidget {
 }
 
 // 上下文读数的口径（含 subagentUsageLine）统一在 services/conversation_view.dart：
-// 中栏的上下文长度条与这里的详情页**必须同源**，否则两处会漂。
+// 右栏「LLM 调用」窗的读数条与这里的详情页**必须同源**，否则两处会漂。

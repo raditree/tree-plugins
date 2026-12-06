@@ -4,9 +4,12 @@ import 'dart:io';
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 
+import 'package:tree_ui_default/ui/services/context_reading_store.dart';
+import 'package:tree_ui_default/ui/services/conversation_view.dart';
 import 'package:tree_ui_default/ui/widgets/llm_calls_panel.dart';
 
-/// 右栏「LLM 调用」窗的接线测试：账本 → 汇总 / 图例（按 来源 × 模型 分组）/ 分页。
+/// 右栏「LLM 调用」窗的接线测试：账本 → 汇总 / 图例（按 来源 × 模型 分组）/ 分页
+/// + **上下文读数条**（用户 2026-12-06：从对话页搬到这一窗）。
 void main() {
   late Directory tempDir;
   late String usagePath;
@@ -14,9 +17,11 @@ void main() {
   setUp(() {
     tempDir = Directory.systemTemp.createTempSync('tree_llm_calls_');
     usagePath = '${tempDir.path}${Platform.pathSeparator}usage.jsonl';
+    ContextReadingStore.instance.resetForTest();
   });
 
   tearDown(() {
+    ContextReadingStore.instance.resetForTest();
     try {
       if (tempDir.existsSync()) tempDir.deleteSync(recursive: true);
     } catch (_) {}
@@ -167,6 +172,130 @@ void main() {
   testWidgets('账本不存在：给可读原因，不抛不红', (WidgetTester tester) async {
     await pumpPanel(tester);
     expect(find.textContaining('还没有 usage.jsonl'), findsOneWidget);
+  });
+
+  group('上下文读数条（用户 2026-12-06：从对话页搬到这一窗）', () {
+    testWidgets('中栏发布的那条优先：显示 输入 / 上限 与进度条',
+        (WidgetTester tester) async {
+      writeLedger(<String>[
+        line(
+          at: '2026-12-06T10:00:00',
+          source: 'turn',
+          model: 'qwen3',
+          prompt: 999,
+        ),
+      ]);
+      await pumpPanel(tester);
+
+      ContextReadingStore.instance.publish(
+        owner: 'panel-test',
+        agentId: 'a1',
+        sessionId: 'session_default',
+        reading: const ContextReading(promptTokens: 1200, maxTokens: 64000),
+      );
+      await tester.pump();
+
+      final Finder bar =
+          find.byKey(const ValueKey<String>('llm-calls-context'));
+      expect(bar, findsOneWidget, reason: '读数条就在这一窗里（对话页不再有它）');
+      expect(find.text('上下文'), findsOneWidget);
+      expect(find.text('1.2k / 64.0k'), findsOneWidget);
+      expect(
+        find.descendant(of: bar, matching: find.byType(LinearProgressIndicator)),
+        findsOneWidget,
+        reason: '有上限才画进度条',
+      );
+    });
+
+    testWidgets('中栏没发布过：退到账本里最近一次 turn 的输入长度（只有分子）',
+        (WidgetTester tester) async {
+      writeLedger(<String>[
+        line(
+          at: '2026-12-06T10:00:00',
+          source: 'turn',
+          model: 'qwen3',
+          prompt: 1000,
+        ),
+        line(
+          at: '2026-12-06T10:05:00',
+          source: 'compact',
+          model: 'qwen3',
+          prompt: 9000,
+        ),
+        line(
+          at: '2026-12-06T10:01:00',
+          source: 'turn',
+          model: 'qwen3',
+          prompt: 2500,
+        ),
+      ]);
+      await pumpPanel(tester);
+
+      expect(find.text('2.5k'), findsOneWidget,
+          reason: '取最近一次 turn 的输入，不被压缩那笔带偏');
+      expect(
+        find.descendant(
+          of: find.byKey(const ValueKey<String>('llm-calls-context')),
+          matching: find.byType(LinearProgressIndicator),
+        ),
+        findsNothing,
+        reason: '账本里没有上限 → 不画进度条，也不编一个分母',
+      );
+    });
+
+    testWidgets('换会话 = 换读数：不把上一个会话的数字留在屏上',
+        (WidgetTester tester) async {
+      writeLedger(<String>[
+        line(
+          at: '2026-12-06T10:00:00',
+          source: 'turn',
+          model: 'qwen3',
+          prompt: 1000,
+        ),
+      ]);
+      await pumpPanel(tester);
+      ContextReadingStore.instance.publish(
+        owner: 'panel-test',
+        agentId: 'a1',
+        sessionId: 'session_default',
+        reading: const ContextReading(promptTokens: 1200, maxTokens: 64000),
+      );
+      await tester.pump();
+      expect(find.text('1.2k / 64.0k'), findsOneWidget);
+
+      // 切到另一个会话（同一个 agent）：那个会话没发布过读数 ⇒ 走这一窗的账本兜底
+      await tester.pumpWidget(
+        MaterialApp(
+          home: Scaffold(
+            body: SizedBox(
+              width: 520,
+              height: 760,
+              child: LlmCallsPanel(
+                agentId: 'a1',
+                sessionId: 'session_other',
+                usageFileOverride: usagePath,
+              ),
+            ),
+          ),
+        ),
+      );
+      for (int i = 0; i < 10; i++) {
+        await tester.runAsync(
+          () => Future<void>.delayed(const Duration(milliseconds: 10)),
+        );
+        await tester.pump();
+      }
+      expect(find.text('1.2k / 64.0k'), findsNothing,
+          reason: '上一个会话的读数不许串到这一屏');
+      expect(
+        find.descendant(
+          of: find.byKey(const ValueKey<String>('llm-calls-context')),
+          matching: find.text('1.0k'),
+        ),
+        findsOneWidget,
+        reason: '退到本会话账本的兜底（汇总条上那个 1.0k 是另一处）',
+      );
+    });
   });
 
   testWidgets('明细默认收起，点行展开全部字段', (WidgetTester tester) async {

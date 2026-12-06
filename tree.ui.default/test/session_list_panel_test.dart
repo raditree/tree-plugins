@@ -140,7 +140,7 @@ void main() {
     expect(selected, <String>['s2']);
   });
 
-  testWidgets('「+」转交新建会话（没选 agent 时置灰，点了也没有回调）',
+  testWidgets('「创建会话」是列表里的一行（不是标题栏的「+」），转交新建；没 agent 时置灰',
       (WidgetTester tester) async {
     int created = 0;
     publish(
@@ -149,16 +149,162 @@ void main() {
     );
     await pumpPanel(tester);
 
-    await tester.tap(find.byKey(const ValueKey<String>('session-create')));
+    // 用户 2026-12-06：「让「创建会话」占一行」——它在列表最上面，是行不是图标键
+    final Finder createRow = find.byKey(const ValueKey<String>('session-create'));
+    expect(createRow, findsOneWidget);
+    expect(find.text('创建会话'), findsOneWidget);
+    expect(
+      tester.getTopLeft(createRow).dy,
+      lessThan(
+        tester.getTopLeft(find.byKey(const ValueKey<String>('session-row-s1'))).dy,
+      ),
+      reason: '创建这一行排在会话之上',
+    );
+
+    await tester.tap(createRow);
     await tester.pump();
     expect(created, 1);
 
-    // 没选 agent：按钮不可用
+    // 没选 agent：这一行点了也没有回调（新建会话必须知道建给谁）
     publish(agentId: '', agentName: '');
     await tester.pump();
     await tester.tap(find.byKey(const ValueKey<String>('session-create')));
     await tester.pump();
-    expect(created, 1, reason: '没有 agent 时新建会话按钮置灰');
+    expect(created, 1, reason: '没有 agent 时创建会话置灰');
+  });
+
+  testWidgets('树状两级：置顶组在最前且不分时间桶，未置顶按今天/一周内/一月内/更早分桶',
+      (WidgetTester tester) async {
+    final DateTime now = DateTime.now();
+    publish(
+      sessions: <ChatSession>[
+        session(
+          'today_a',
+          title: '今天的',
+          updatedAt: now.millisecondsSinceEpoch,
+        ),
+        session(
+          'pinned_a',
+          title: '置顶的',
+          updatedAt: now
+              .subtract(const Duration(days: 300))
+              .millisecondsSinceEpoch,
+        ),
+        session(
+          'week_a',
+          title: '本周的',
+          updatedAt: now
+              .subtract(const Duration(days: 3))
+              .millisecondsSinceEpoch,
+        ),
+        session(
+          'month_a',
+          title: '月内的',
+          updatedAt: now
+              .subtract(const Duration(days: 20))
+              .millisecondsSinceEpoch,
+        ),
+        session('older_a', title: '更早的'),
+      ],
+      currentSessionId: 'today_a',
+    );
+    await pumpPanel(tester);
+    // 置顶走存储（右键菜单那条老路的同一处状态）
+    await SessionPinStore.instance.toggle('agent_a', 'pinned_a');
+    await tester.pumpAndSettle();
+
+    Finder head(String kind, String name) =>
+        find.byKey(ValueKey<String>('session-$kind-$name'));
+    double top(Finder finder) => tester.getTopLeft(finder).dy;
+
+    expect(head('group', 'pinned'), findsOneWidget);
+    expect(head('group', 'unpinned'), findsOneWidget);
+    expect(top(head('group', 'pinned')), lessThan(top(head('group', 'unpinned'))),
+        reason: '一级按类型：置顶在前');
+
+    // 置顶的会话挂在「置顶」这一级下面，且没有二级时间桶
+    expect(
+      top(find.byKey(const ValueKey<String>('session-row-pinned_a'))),
+      greaterThan(top(head('group', 'pinned'))),
+    );
+    expect(
+      top(find.byKey(const ValueKey<String>('session-row-pinned_a'))),
+      lessThan(top(head('group', 'unpinned'))),
+    );
+
+    // 二级按时间：四个桶的先后固定
+    final List<String> bucketNames = <String>['today', 'week', 'month', 'older'];
+    for (int i = 0; i < bucketNames.length; i++) {
+      expect(head('bucket', bucketNames[i]), findsOneWidget,
+          reason: '${bucketNames[i]} 这一桶有会话就该出现');
+      if (i > 0) {
+        expect(
+          top(head('bucket', bucketNames[i - 1])),
+          lessThan(top(head('bucket', bucketNames[i]))),
+          reason: '桶顺序：今天 → 一周内 → 一月内 → 更早',
+        );
+      }
+    }
+    // 每个会话落在自己那一桶里（同一桶内按活跃倒序）
+    expect(
+      top(find.byKey(const ValueKey<String>('session-row-today_a'))),
+      greaterThan(top(head('bucket', 'today'))),
+    );
+    expect(
+      top(find.byKey(const ValueKey<String>('session-row-today_a'))),
+      lessThan(top(head('bucket', 'week'))),
+    );
+    expect(
+      top(find.byKey(const ValueKey<String>('session-row-older_a'))),
+      greaterThan(top(head('bucket', 'older'))),
+    );
+  });
+
+  testWidgets('组标题可折叠：点一级收起它下面的全部，点二级只收那一桶',
+      (WidgetTester tester) async {
+    final DateTime now = DateTime.now();
+    publish(
+      sessions: <ChatSession>[
+        session('today_a', updatedAt: now.millisecondsSinceEpoch),
+        session(
+          'week_a',
+          updatedAt:
+              now.subtract(const Duration(days: 3)).millisecondsSinceEpoch,
+        ),
+      ],
+    );
+    await pumpPanel(tester);
+
+    Finder bucket(String name) =>
+        find.byKey(ValueKey<String>('session-bucket-$name'));
+    expect(bucket('today'), findsOneWidget);
+    expect(bucket('week'), findsOneWidget);
+
+    // 二级：只收「今天」这一桶
+    await tester.tap(bucket('today'));
+    await tester.pump();
+    expect(bucket('today'), findsOneWidget, reason: '桶标题还在（否则没法再展开）');
+    expect(
+      find.byKey(const ValueKey<String>('session-row-today_a')),
+      findsNothing,
+    );
+    expect(find.byKey(const ValueKey<String>('session-row-week_a')),
+        findsOneWidget, reason: '别的桶不受影响');
+
+    await tester.tap(bucket('today'));
+    await tester.pump();
+    expect(find.byKey(const ValueKey<String>('session-row-today_a')),
+        findsOneWidget, reason: '再点一次展开回来');
+
+    // 一级：收起「未置顶」这一组，下面所有桶与行都跟着走
+    await tester.tap(
+      find.byKey(const ValueKey<String>('session-group-unpinned')),
+    );
+    await tester.pump();
+    expect(bucket('today'), findsNothing);
+    expect(bucket('week'), findsNothing);
+    expect(find.byKey(const ValueKey<String>('session-row-week_a')),
+        findsNothing);
   });
 
   testWidgets('没有会话 → 说「暂无会话」，空白处仍可折叠左栏',

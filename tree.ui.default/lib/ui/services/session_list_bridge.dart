@@ -89,7 +89,7 @@ class SessionListBridge extends ChangeNotifier {
   /// 中栏发布一份快照。
   ///
   /// [owner] 是中栏 State 自身（身份校验用）；后台回调是用户操作时转交给中栏的
-  /// 入口（与中栏标题栏那颗 [SessionPicker] 走的是**同一条**函数，不另写一套）。
+  /// 入口（与中栏标题栏那颗「+」走的是**同一条**函数，不另写一套）。
   void publish({
     required Object owner,
     required String agentId,
