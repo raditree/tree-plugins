@@ -23,6 +23,11 @@ import 'window_chrome.dart';
 ///   会话是**按 agent** 的，不写清现在是谁的会话，用户只能靠猜；
 /// - 列表项：**标题 + 最后活跃时间**（用户口径：简洁就好），点一下切会话，
 ///   右键 / 长按给「置顶 / 重命名 / 删除」（默认会话不给删除，[ChatSession.isDefault]）；
+/// - 条目之间**不画分割线**，鼠标移上去改用**背景高亮**接应（用户 2026-12-06：
+///   「改成无分割线，移上去做接应」→「还是背景高亮」）——当前会话淡主色底、
+///   悬停更淡一档，行与行靠浮起来的底色分开；
+/// - 行左侧是 **pin 键**（顶替原来的"会话标识"图标）：未置顶只在悬停时露出空心图钉、
+///   已置顶常驻实心图钉，点一下即置顶 / 取消置顶（右键菜单里的同一动作仍在）；
 /// - 排序：**置顶在前，其余按最近活跃倒序**（用户 2026-11-26）——中栏发布的
 ///   顺序本身就是活跃倒序，这里只把置顶的提到最前；
 /// - 正在生成（`session_running`）的会话在行尾给一个转圈标记（与标题栏
@@ -43,9 +48,6 @@ class SessionListPanel extends StatefulWidget {
 }
 
 class _SessionListPanelState extends State<SessionListPanel> {
-  /// 最近一次右键 / 长按位置（用于菜单定位）
-  Offset? _lastTapPos;
-
   SessionListBridge get _bridge => SessionListBridge.instance;
 
   /// 桥 + 置顶存储的合并监听：置顶翻转后要重排列表，光听桥不够
@@ -84,21 +86,22 @@ class _SessionListPanelState extends State<SessionListPanel> {
   }
 
   /// 右键 / 长按某个会话：弹「重命名 / 删除」
-  Future<void> _showItemMenu(ChatSession session) async {
+  ///
+  /// [tapPos] 是右键 / 长按的全局位置（行内记的）；没有就退到窗口右侧中间。
+  Future<void> _showItemMenu(ChatSession session, Offset? tapPos) async {
     // 默认会话可以重命名（自动命名会改它的标题，用户必须能改回来），但不可删除。
     final bool isDefault = session.isDefault;
     final bool pinned =
         SessionPinStore.instance.isPinned(_bridge.agentId, session.sessionId);
     final RenderBox overlay =
         Overlay.of(context).context.findRenderObject() as RenderBox;
-    final Offset tapPos = _lastTapPos ??
-        Offset(overlay.size.width - 200, overlay.size.height / 2);
-    _lastTapPos = null;
+    final Offset tap =
+        tapPos ?? Offset(overlay.size.width - 200, overlay.size.height / 2);
     final RelativeRect position = RelativeRect.fromLTRB(
-      tapPos.dx,
-      tapPos.dy,
-      overlay.size.width - tapPos.dx,
-      overlay.size.height - tapPos.dy,
+      tap.dx,
+      tap.dy,
+      overlay.size.width - tap.dx,
+      overlay.size.height - tap.dy,
     );
     final ColorScheme cs = Theme.of(context).colorScheme;
     final String? action = await showMenu<String>(
@@ -271,31 +274,28 @@ class _SessionListPanelState extends State<SessionListPanel> {
           SliverList(
             delegate: SliverChildBuilderDelegate(
               (BuildContext context, int index) {
-                // 奇数索引为分隔线，偶数索引为会话项
-                final int itemIndex = index ~/ 2;
-                if (index.isOdd) {
-                  return Divider(
-                    height: 1,
-                    thickness: 1,
-                    color: Theme.of(context).dividerColor,
-                    indent: 4,
-                    endIndent: 12,
-                  );
-                }
-                final ChatSession session = sessions[itemIndex];
-                return GestureDetector(
-                  onSecondaryTapDown: (TapDownDetails details) {
-                    _lastTapPos = details.globalPosition;
-                  },
-                  onSecondaryTap: () => _showItemMenu(session),
-                  onLongPressStart: (LongPressStartDetails details) {
-                    _lastTapPos = details.globalPosition;
-                  },
-                  onLongPress: () => _showItemMenu(session),
-                  child: _buildSessionRow(session),
+                final ChatSession session = sessions[index];
+                return _SessionRow(
+                  session: session,
+                  selected: session.sessionId == _bridge.currentSessionId,
+                  working:
+                      _bridge.workingSessionIds.contains(session.sessionId),
+                  pinned: SessionPinStore.instance
+                      .isPinned(_bridge.agentId, session.sessionId),
+                  time: relativeTime(
+                    session.updatedAt > 0
+                        ? DateTime.fromMillisecondsSinceEpoch(session.updatedAt)
+                        : null,
+                  ),
+                  onSelect: () => _selectSession(session),
+                  onMenu: (Offset tapPos) => _showItemMenu(session, tapPos),
+                  onTogglePin: () => unawaited(
+                    SessionPinStore.instance
+                        .toggle(_bridge.agentId, session.sessionId),
+                  ),
                 );
               },
-              childCount: sessions.isEmpty ? 0 : sessions.length * 2 - 1,
+              childCount: sessions.length,
             ),
           ),
         SliverFillRemaining(
@@ -303,89 +303,6 @@ class _SessionListPanelState extends State<SessionListPanel> {
           child: hasAgent ? _buildPlaceholder() : _buildNoAgentHint(),
         ),
       ],
-    );
-  }
-
-  /// 单个会话项：标题 + 最后活跃时间（简洁口径）；置顶给图钉、工作中给转圈
-  Widget _buildSessionRow(ChatSession session) {
-    final ColorScheme cs = Theme.of(context).colorScheme;
-    final bool selected = session.sessionId == _bridge.currentSessionId;
-    final bool working = _bridge.workingSessionIds.contains(session.sessionId);
-    final bool pinned =
-        SessionPinStore.instance.isPinned(_bridge.agentId, session.sessionId);
-    final String time = relativeTime(
-      session.updatedAt > 0
-          ? DateTime.fromMillisecondsSinceEpoch(session.updatedAt)
-          : null,
-    );
-    return Padding(
-      padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 2),
-      child: InkWell(
-        key: ValueKey<String>('session-row-${session.sessionId}'),
-        onTap: () => _selectSession(session),
-        borderRadius: BorderRadius.circular(AppRadius.sm),
-        child: Container(
-          padding: const EdgeInsets.fromLTRB(10, 9, 10, 9),
-          decoration: BoxDecoration(
-            color: selected
-                ? cs.primaryContainer.withValues(alpha: 0.40)
-                : null,
-            borderRadius: BorderRadius.circular(AppRadius.sm),
-          ),
-          child: Row(
-            children: <Widget>[
-              Icon(
-                session.isDefault
-                    ? Icons.lock_outline
-                    : Icons.chat_bubble_outline,
-                size: 15,
-                color: selected ? cs.primary : cs.onSurfaceVariant,
-              ),
-              const SizedBox(width: 8),
-              if (pinned) ...<Widget>[
-                Tooltip(
-                  message: '已置顶',
-                  child: Icon(Icons.push_pin, size: 12, color: cs.outline),
-                ),
-                const SizedBox(width: 4),
-              ],
-              Expanded(
-                child: Text(
-                  session.title.isEmpty ? '新会话' : session.title,
-                  maxLines: 1,
-                  overflow: TextOverflow.ellipsis,
-                  style: TextStyle(
-                    fontSize: 13,
-                    color: selected ? cs.primary : cs.onSurface,
-                    fontWeight: selected ? FontWeight.w600 : FontWeight.normal,
-                  ),
-                ),
-              ),
-              if (working) ...<Widget>[
-                const SizedBox(width: 6),
-                Tooltip(
-                  message: '工作中',
-                  child: SizedBox(
-                    width: 12,
-                    height: 12,
-                    child: CircularProgressIndicator(
-                      strokeWidth: 2,
-                      color: cs.primary,
-                    ),
-                  ),
-                ),
-              ],
-              if (time.isNotEmpty) ...<Widget>[
-                const SizedBox(width: 6),
-                Text(
-                  time,
-                  style: TextStyle(fontSize: 11, color: cs.onSurfaceVariant),
-                ),
-              ],
-            ],
-          ),
-        ),
-      ),
     );
   }
 
@@ -468,6 +385,184 @@ class _SessionListPanelState extends State<SessionListPanel> {
               style: TextStyle(fontSize: 11, color: cs.outline),
             ),
           ],
+        ),
+      ),
+    );
+  }
+}
+
+/// 单个会话项：标题 + 最后活跃时间（简洁口径）；行尾工作中给转圈。
+///
+/// 用户 2026-12-06：「改成无分割线，移上去做接应」→ 悬停/当前会话用**背景高亮**
+/// （行与行之间不画横线，靠那块淡底色的浮现来分隔），并且左侧那个"会话标识"
+/// 图标换成 **pin 键**：未置顶的行只在悬停时把它插进来（空心图钉，标题随之右移），
+/// 已置顶的行常驻实心图钉，点一下就能置顶 / 取消置顶（原来要靠右键菜单）。
+class _SessionRow extends StatefulWidget {
+  const _SessionRow({
+    required this.session,
+    required this.selected,
+    required this.working,
+    required this.pinned,
+    required this.time,
+    required this.onSelect,
+    required this.onMenu,
+    required this.onTogglePin,
+  });
+
+  /// 这一行要展示的会话。
+  final ChatSession session;
+
+  /// 是否是当前会话（底色最亮一档 + 主题色加粗文字）。
+  final bool selected;
+
+  /// 是否正在生成（行尾转圈）。
+  final bool working;
+
+  /// 是否已置顶（左侧图钉实心常驻）。
+  final bool pinned;
+
+  /// 行尾相对时间（空串 = 不显示）。
+  final String time;
+
+  /// 点一下切会话。
+  final VoidCallback onSelect;
+
+  /// 右键 / 长按：把全局位置交给面板弹菜单。
+  final ValueChanged<Offset> onMenu;
+
+  /// 点左侧图钉：置顶 / 取消置顶。
+  final VoidCallback onTogglePin;
+
+  @override
+  State<_SessionRow> createState() => _SessionRowState();
+}
+
+class _SessionRowState extends State<_SessionRow> {
+  bool _hovered = false;
+
+  /// 最近一次右键 / 长按的全局位置（菜单定位用；是 state 而不是 build 里的局部量，
+  /// 因为按下到弹菜单之间可能插进一次 hover 重建）。
+  Offset? _lastTapPos;
+
+  void _setHovered(bool value) {
+    if (_hovered == value) return;
+    setState(() => _hovered = value);
+  }
+
+  /// 弹菜单并把位置清掉（下一次右键重新记）
+  void _openMenu() {
+    final Offset? pos = _lastTapPos;
+    _lastTapPos = null;
+    widget.onMenu(pos ?? Offset.zero);
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final ColorScheme cs = Theme.of(context).colorScheme;
+    final ChatSession session = widget.session;
+    final bool selected = widget.selected;
+    final bool pinned = widget.pinned;
+    // 背景高亮两档（用户 2026-12-06：不用文本高亮，回到底色）：当前会话最亮，
+    // 悬停次之——列表里没有分割线，行与行就靠这块浮起来的淡底色分开。
+    final Color? rowFill = selected
+        ? cs.primaryContainer.withValues(alpha: 0.40)
+        : (_hovered ? cs.primaryContainer.withValues(alpha: 0.18) : null);
+    // 左侧 pin 键：已置顶常驻（实心），未置顶悬停才露出来（空心）——
+    // 它出现时标题整体右移 26px，行高不变（行内容固定 26 高，不抖）。
+    final bool showPin = pinned || _hovered;
+    return Padding(
+      padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 2),
+      child: GestureDetector(
+        onSecondaryTapDown: (TapDownDetails details) {
+          _lastTapPos = details.globalPosition;
+        },
+        onSecondaryTap: _openMenu,
+        onLongPressStart: (LongPressStartDetails details) {
+          _lastTapPos = details.globalPosition;
+        },
+        onLongPress: _openMenu,
+        child: InkWell(
+          key: ValueKey<String>('session-row-${session.sessionId}'),
+          onTap: widget.onSelect,
+          onHover: _setHovered,
+          // 底色由行内 Container 统一定（选中/悬停两档），InkWell 自己不再铺
+          // hover 层，否则两层 alpha 叠加会脏。
+          hoverColor: Colors.transparent,
+          borderRadius: BorderRadius.circular(AppRadius.sm),
+          child: Container(
+            padding: const EdgeInsets.fromLTRB(10, 5, 10, 5),
+            // 行高固定（内容最小 26 + 上下 5）：pin 键出没时只有标题右移，行不抖
+            constraints: const BoxConstraints(minHeight: 36),
+            decoration: BoxDecoration(
+              color: rowFill,
+              borderRadius: BorderRadius.circular(AppRadius.sm),
+            ),
+            child: Row(
+              children: <Widget>[
+                // 悬停才把 pin 键插进来（标题随之右移）；已置顶的常驻在图钉上，
+                // 所以那几行的标题一直是右移后的位置（用户 2026-12-06 的口径）。
+                if (showPin) ...<Widget>[
+                  SizedBox(
+                    width: 22,
+                    height: 26,
+                    child: IconButton(
+                      key: ValueKey<String>('session-pin-${session.sessionId}'),
+                      tooltip: pinned ? '取消置顶' : '置顶会话',
+                      onPressed: widget.onTogglePin,
+                      padding: EdgeInsets.zero,
+                      constraints: const BoxConstraints.tightFor(
+                        width: 22,
+                        height: 26,
+                      ),
+                      iconSize: 14,
+                      color: pinned ? cs.primary : cs.onSurfaceVariant,
+                      icon: Icon(
+                        pinned ? Icons.push_pin : Icons.push_pin_outlined,
+                      ),
+                    ),
+                  ),
+                  const SizedBox(width: 4),
+                ],
+                Expanded(
+                  child: Text(
+                    session.title.isEmpty ? '新会话' : session.title,
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: TextStyle(
+                      fontSize: 13,
+                      color: selected ? cs.primary : cs.onSurface,
+                      fontWeight:
+                          selected ? FontWeight.w600 : FontWeight.normal,
+                    ),
+                  ),
+                ),
+                if (widget.working) ...<Widget>[
+                  const SizedBox(width: 6),
+                  Tooltip(
+                    message: '工作中',
+                    child: SizedBox(
+                      width: 12,
+                      height: 12,
+                      child: CircularProgressIndicator(
+                        strokeWidth: 2,
+                        color: cs.primary,
+                      ),
+                    ),
+                  ),
+                ],
+                if (widget.time.isNotEmpty) ...<Widget>[
+                  const SizedBox(width: 6),
+                  Text(
+                    widget.time,
+                    style: TextStyle(
+                      fontSize: 11,
+                      color: cs.onSurfaceVariant,
+                    ),
+                  ),
+                ],
+              ],
+            ),
+          ),
         ),
       ),
     );

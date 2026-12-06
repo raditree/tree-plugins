@@ -1,3 +1,4 @@
+import 'package:flutter/gestures.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:shared_preferences/shared_preferences.dart';
@@ -379,6 +380,182 @@ void main() {
       greaterThan(
         tester.getTopLeft(find.byKey(const ValueKey<String>('session-row-s1'))).dy,
       ),
+    );
+  });
+
+  testWidgets('会话项之间没有分割线，悬停铺淡底色并在左侧露出 pin 键',
+      (WidgetTester tester) async {
+    final int justNow =
+        DateTime.now().subtract(const Duration(seconds: 10)).millisecondsSinceEpoch;
+    publish(
+      sessions: <ChatSession>[
+        session('s1', title: '第一条'),
+        session('s2', title: '第二条', updatedAt: justNow),
+        session('s3', title: '第三条'),
+      ],
+      currentSessionId: 'session_default', // 三条都不是当前会话
+    );
+    await pumpPanel(tester);
+
+    expect(
+      find.descendant(
+        of: find.byType(SessionListPanel),
+        matching: find.byType(Divider),
+      ),
+      findsNothing,
+      reason: '用户 2026-12-06：条目之间的横线去掉',
+    );
+
+    final Finder s2 = find.byKey(const ValueKey<String>('session-row-s2'));
+    final Finder s2Pin =
+        find.byKey(const ValueKey<String>('session-pin-s2'));
+    final ColorScheme cs = Theme.of(tester.element(s2)).colorScheme;
+
+    // 行底色取自行内 Container 的 decoration（InkWell 自己不再铺 hover 层）
+    Color? rowFill() {
+      final Iterable<Container> boxes = tester.widgetList<Container>(
+        find.descendant(of: s2, matching: find.byType(Container)),
+      );
+      for (final Container c in boxes) {
+        final Decoration? d = c.decoration;
+        if (d is BoxDecoration && d.color != null) return d.color;
+      }
+      return null;
+    }
+
+    expect(rowFill(), isNull, reason: '没悬停：不铺底色');
+    expect(s2Pin, findsNothing, reason: '没悬停且没置顶：左侧不显示 pin 键');
+    final double idleTitleLeft = tester.getTopLeft(find.text('第二条')).dx;
+    expect(
+      find.descendant(of: s2, matching: find.byIcon(Icons.chat_bubble_outline)),
+      findsNothing,
+      reason: '会话标识图标已被 pin 键取代',
+    );
+
+    final TestGesture mouse =
+        await tester.createGesture(kind: PointerDeviceKind.mouse);
+    await mouse.addPointer(location: Offset.zero);
+    addTearDown(mouse.removePointer);
+    await mouse.moveTo(tester.getCenter(s2));
+    await tester.pump();
+
+    expect(
+      rowFill(),
+      cs.primaryContainer.withValues(alpha: 0.18),
+      reason: '悬停：铺一档淡底色接应',
+    );
+    expect(s2Pin, findsOneWidget, reason: '悬停：左侧露出 pin 键');
+    expect(
+      tester.widget<IconButton>(s2Pin).tooltip,
+      '置顶会话',
+    );
+    expect(
+      find.descendant(of: s2Pin, matching: find.byIcon(Icons.push_pin_outlined)),
+      findsOneWidget,
+      reason: '未置顶：空心图钉',
+    );
+    // pin 键是"插进来"的，不是常驻占位：标题随之后移（用户 2026-12-06 的口径）
+    expect(
+      tester.getTopLeft(find.text('第二条')).dx,
+      greaterThan(idleTitleLeft),
+      reason: '悬停后标题右移让位给 pin 键',
+    );
+
+    await mouse.moveTo(Offset.zero);
+    await tester.pump();
+    expect(rowFill(), isNull, reason: '移开：底色收回');
+    expect(s2Pin, findsNothing, reason: '移开：pin 键收回');
+    expect(
+      tester.getTopLeft(find.text('第二条')).dx,
+      idleTitleLeft,
+      reason: '移开：标题回到原位',
+    );
+  });
+
+  testWidgets('已置顶的行常驻实心 pin 键，点一下取消置顶',
+      (WidgetTester tester) async {
+    publish(
+      sessions: <ChatSession>[
+        session('s1', title: '第一条'),
+        session('s2', title: '第二条'),
+      ],
+      currentSessionId: 's1',
+    );
+    // 先把 s2 置顶（右键菜单这条老路仍在）
+    await pumpPanel(tester);
+    await tester.longPress(find.byKey(const ValueKey<String>('session-row-s2')));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('置顶会话'));
+    await tester.pump();
+    await tester.pumpAndSettle();
+
+    final Finder s2 = find.byKey(const ValueKey<String>('session-row-s2'));
+    final Finder s2Pin =
+        find.byKey(const ValueKey<String>('session-pin-s2'));
+    expect(s2Pin, findsOneWidget, reason: '已置顶：pin 键常驻（不用悬停）');
+    expect(
+      find.descendant(of: s2Pin, matching: find.byIcon(Icons.push_pin)),
+      findsOneWidget,
+      reason: '已置顶：实心图钉',
+    );
+    expect(
+      tester.getTopLeft(s2).dy,
+      lessThan(
+        tester.getTopLeft(find.byKey(const ValueKey<String>('session-row-s1'))).dy,
+      ),
+      reason: '置顶后排到最前',
+    );
+
+    // 点左侧 pin 键 → 取消置顶（同一个动作的第二个入口）
+    await tester.tap(s2Pin);
+    await tester.pump();
+    await tester.pumpAndSettle();
+    expect(
+      find.byIcon(Icons.push_pin),
+      findsNothing,
+      reason: '取消置顶后不再有实心图钉',
+    );
+    expect(
+      tester.getTopLeft(find.byKey(const ValueKey<String>('session-row-s2'))).dy,
+      greaterThan(
+        tester.getTopLeft(find.byKey(const ValueKey<String>('session-row-s1'))).dy,
+      ),
+      reason: '取消置顶后顺序还原',
+    );
+  });
+
+  testWidgets('当前会话用主色淡底 + 主题色加粗文字标识',
+      (WidgetTester tester) async {
+    publish(
+      sessions: <ChatSession>[
+        session('s1', title: '当前'),
+        session('s2', title: '别的'),
+      ],
+      currentSessionId: 's1',
+    );
+    await pumpPanel(tester);
+
+    final ColorScheme cs =
+        Theme.of(tester.element(find.byType(SessionListPanel))).colorScheme;
+    final Finder current =
+        find.byKey(const ValueKey<String>('session-row-s1'));
+    final Text title = tester.widget<Text>(
+      find.descendant(of: current, matching: find.text('当前')),
+    );
+    expect(title.style!.color, cs.primary);
+    expect(title.style!.fontWeight, FontWeight.w600);
+
+    final Iterable<Color?> fills = tester
+        .widgetList<Container>(
+          find.descendant(of: current, matching: find.byType(Container)),
+        )
+        .map((Container c) => c.decoration is BoxDecoration
+            ? (c.decoration! as BoxDecoration).color
+            : c.color);
+    expect(
+      fills,
+      contains(cs.primaryContainer.withValues(alpha: 0.40)),
+      reason: '当前会话靠那一档更亮的底色标出来',
     );
   });
 
