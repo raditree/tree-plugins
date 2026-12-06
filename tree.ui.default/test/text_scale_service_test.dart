@@ -19,7 +19,7 @@ void main() {
     SharedPreferences.setMockInitialValues(<String, Object>{});
   });
 
-  test('首次启动无持久化值时 load 回落到默认 1.0', () async {
+  test('首次启动无持久化值时 load 回落到出厂默认缩放', () async {
     await TextScaleService.instance.load();
     expect(TextScaleService.instance.scale, TextScaleService.defaultScale);
   });

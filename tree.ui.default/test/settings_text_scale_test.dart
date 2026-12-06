@@ -80,7 +80,8 @@ void main() {
     await tester.pumpWidget(const MaterialApp(home: SettingsPage()));
     await tester.pumpAndSettle();
 
-    expect(find.text('100%'), findsOneWidget);
+    // 出厂默认缩放是 1.15（用户 2026-12-06 调大），常显应为 115%。
+    expect(find.text('115%'), findsOneWidget);
 
     await tester.drag(
       find.byKey(const Key('text-scale-slider')),

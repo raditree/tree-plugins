@@ -263,6 +263,59 @@ class _DotSymbolPainter extends CustomPainter {
       oldDelegate.symbol != symbol;
 }
 
+/// 贯穿窗口的通栏顶栏（用户 2026-12-06）。
+///
+/// 一条横跨全宽的带子，底色与分隔线一致：最左端是红黄绿窗口键（从活动栏
+/// 顶部移上来），中间是当前会话 / 项目名。中间的文字区兼作窗口拖动区
+/// （拖 = 移动窗口，双击 = 最大化）。它的存在让三栏上沿有一个统一、明确的
+/// "顶"——分隔线因此从顶栏下沿才开始，不再从窗口最顶端一路切到底。
+class WindowChromeBar extends StatelessWidget {
+  const WindowChromeBar({super.key, required this.title});
+
+  /// 中间显示的标题（当前会话 / 项目名）。
+  final String title;
+
+  /// 顶栏高度（与各栏标题行 44 对齐）。
+  static const double height = 44;
+
+  /// 左侧红黄绿那块占据的总宽（给右侧对称补偿，让标题真正居中）。
+  static const double _leadingWidth = 12 + WindowTrafficLights.width + 8;
+
+  @override
+  Widget build(BuildContext context) {
+    final ThemeData theme = Theme.of(context);
+    return Container(
+      height: height,
+      color: theme.dividerColor,
+      child: Row(
+        children: <Widget>[
+          const Padding(
+            padding: EdgeInsets.only(left: 12, right: 8),
+            child: WindowTrafficLights(),
+          ),
+          Expanded(
+            child: WindowDragArea(
+              child: Center(
+                child: Text(
+                  title,
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: TextStyle(
+                    fontSize: 13,
+                    fontWeight: FontWeight.w500,
+                    color: theme.colorScheme.onSurface,
+                  ),
+                ),
+              ),
+            ),
+          ),
+          const SizedBox(width: _leadingWidth),
+        ],
+      ),
+    );
+  }
+}
+
 /// 把一块区域变成"窗口拖动区"：拖 = 移动窗口，双击 = 最大化 / 还原。
 ///
 /// 为什么不用 runner 里的 `WM_NCHITTEST`：Flutter 的内容是独立子窗口，鼠标

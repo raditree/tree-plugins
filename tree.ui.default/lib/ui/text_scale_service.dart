@@ -20,8 +20,9 @@ class TextScaleService extends ChangeNotifier {
   static const double minScale = 0.8;
   static const double maxScale = 1.5;
 
-  /// 默认缩放（= 系统原样）
-  static const double defaultScale = 1.0;
+  /// 默认缩放（用户 2026-12-06：界面字偏小，出厂抬到 115%；落在 divisions=14
+  /// 的 0.05 格子上，滑杆一拖不会跳值。用户仍可在设置里调回 100%）
+  static const double defaultScale = 1.15;
 
   double _scale = defaultScale;
 

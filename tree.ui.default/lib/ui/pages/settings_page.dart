@@ -2549,7 +2549,8 @@ class _SettingsPageState extends State<SettingsPage> {
                         value: scale,
                         min: TextScaleService.minScale,
                         max: TextScaleService.maxScale,
-                        divisions: 7,
+                        // 0.05 一格：出厂默认 1.15 正好落在格上，一拖不跳值。
+                        divisions: 14,
                         label: '${(scale * 100).round()}%',
                         onChanged: (double value) {
                           TextScaleService.instance.setScale(value);

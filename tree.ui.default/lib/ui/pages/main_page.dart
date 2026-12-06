@@ -13,6 +13,7 @@ import '../../io/station_client.dart';
 import '../../io/ui_state.dart';
 import '../../io/workspace_refresh_service.dart';
 import '../app_radius.dart';
+import '../app_theme.dart';
 import '../services/detail_selection.dart';
 import '../services/file_open_request.dart';
 import '../services/onboarding_requests.dart';
@@ -784,8 +785,14 @@ class _MainPageState extends State<MainPage> with WidgetsBindingObserver {
         skipTraversal: true,
         includeSemantics: false,
         child: Scaffold(
+      // 面板之外的外壳用更深一档（深空灰），衬出三栏圆角容器的卡片感。
+      backgroundColor: Theme.of(context).brightness == Brightness.dark
+          ? AppTheme.shellBg
+          : AppTheme.lightShellBg,
       body: Column(
         children: <Widget>[
+          // 贯穿窗口的通栏顶栏（红黄绿 + 当前会话名），分隔线从它下沿才开始。
+          WindowChromeBar(title: _selectedAgent?.name ?? 'Tree'),
           // U4：站点 closed / 连接断开时，界面必须显式说"服务下线"，不能静默卡住。
           ValueListenableBuilder<String?>(
             valueListenable: StationClient.instance.offlineReason,
@@ -1674,8 +1681,13 @@ class _MainPageState extends State<MainPage> with WidgetsBindingObserver {
       width: collapsed
           ? _collapsedWidth
           : (fill ? double.infinity : expandedWidth),
-      child: ClipRRect(
-        borderRadius: BorderRadius.circular(AppRadius.xxs),
+      // 每个面板是浮在深壳上的一块深空灰卡片（用户 2026-12-06）：统一圆角 +
+      // 表面底色；几何仍由外层 SizedBox 决定、key 留在它上面，不影响折叠/宽度测试。
+      child: Container(
+        decoration: BoxDecoration(
+          color: Theme.of(context).colorScheme.surface,
+          borderRadius: BorderRadius.circular(AppRadius.md),
+        ),
         clipBehavior: Clip.hardEdge,
         child: Stack(
           children: [
@@ -1736,18 +1748,13 @@ class _MainPageState extends State<MainPage> with WidgetsBindingObserver {
     return Container(
       width: _activityBarWidth,
       decoration: BoxDecoration(
-        color: Theme.of(context).scaffoldBackgroundColor,
-        borderRadius: BorderRadius.circular(AppRadius.xxs),
+        color: Theme.of(context).colorScheme.surface,
+        borderRadius: BorderRadius.circular(AppRadius.md),
       ),
       child: Column(
         children: [
-          // 窗口外壳（用户 2026-12-05）：红黄绿坐在活动栏顶部——系统标题栏已经
-          // 摘掉，所以窗口最顶上就是这一行内容，不再有"标题栏 + 功能栏"两条带。
-          // 高度与各栏标题行（44）对齐：三颗键的垂直中心正好落在标题文字那条线上。
-          const SizedBox(
-            height: 44,
-            child: Center(child: WindowTrafficLights()),
-          ),
+          // 窗口顶部的红黄绿已移到 [WindowChromeBar] 通栏最左端（用户 2026-12-06）：
+          // 通栏贯穿全宽，活动栏不再让出 44px，图标从通栏下沿直接排起。
           ActivityBarItem(
             icon: Icons.forum_outlined,
             selectedIcon: Icons.forum,
