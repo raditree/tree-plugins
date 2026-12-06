@@ -3,6 +3,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 
 import 'package:tree_ui_default/ui/app_theme.dart';
+import 'package:tree_ui_default/ui/metrics/row_metrics.dart';
 import 'package:tree_ui_default/ui/models/message.dart';
 import 'package:tree_ui_default/ui/text/markdown/render.dart';
 import 'package:tree_ui_default/ui/widgets/collapsed_run_row.dart';
@@ -221,7 +222,7 @@ void main() {
       if (d is! BoxDecoration) return false;
       final BoxBorder? border = d.border;
       return border is Border &&
-          border.left.width == 1 &&
+          border.left.width == RowStyle.indentWidth &&
           border.top.width == 0 &&
           border.right.width == 0 &&
           border.bottom.width == 0;

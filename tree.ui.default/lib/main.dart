@@ -21,6 +21,7 @@ import 'ui/app_radius.dart';
 import 'ui/app_theme.dart';
 import 'ui/font_service.dart';
 import 'ui/pages/main_page.dart';
+import 'ui/rail_style_service.dart';
 import 'ui/scroll_damping_service.dart';
 import 'ui/services/editor_settings.dart';
 import 'ui/services/session_pin_store.dart';
@@ -98,6 +99,8 @@ Future<void> main() async {
   await FontService.instance.load();
   // 滚动阻尼：消息列表滚轮系数（读了才画界面，免得首帧按默认值滚一下再跳）
   await ScrollDampingService.instance.load();
+  // 时间线连接线宽度（外观设置）：画第一帧就要对，否则线的粗细会跳一下
+  await RailStyleService.instance.load();
   // 会话置顶记录：左栏画列表前就要拿到，免得置顶项先画在下面再跳上去
   await SessionPinStore.instance.load();
 

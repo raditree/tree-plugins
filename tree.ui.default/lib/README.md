@@ -104,8 +104,14 @@
      │
     (I) 思考  ›
     ```
-    [TimelineSpine](ui/widgets/timeline_row.dart) 在每个时间线行的下方留白里画一条 1px 竖线
+    [TimelineSpine](ui/widgets/timeline_row.dart) 在每个时间线行的下方留白里画一条 1.5px 竖线
     （行首图标的中线，跳过图标本体那一段；`up` / `down` 由上下邻居是不是时间线行决定，链条两端不画线头）。
+    线宽与取色各只有一份真源：`RowStyle.spineWidth`（**1.5**，连接轨）与 `RowStyle.indentWidth`
+    （**1**，展开组员的分级线 `TimelineIndent`；用户 2026-12-06：「分级线太粗了，两个改成分开设置」，
+    两根线在「设置 → 外观 → 时间线连接线」里各有一个滑杆），取色只有 `timelineRailColor`
+    （`onSurfaceVariant`@0.55）一份——用户 2026-12-06 两次看图：「连接轨色太浅了」→
+    「分级线和连接轨太细太暗了」，根因是 `outline`(#3C3C3C) 与窗口底(#1E1E1E) 只差一档灰，
+    再叠透明度就等于没画；分级线加粗用 `padding` 反扣，内容左缘仍是 21px，正文折行口径不变。
     这条线是**连接、不是层级缩进**（用户：「用竖线连接以防间隔太过生硬」）：两端的行是同级兄弟，
     横向位置完全不变；正因为留白被线串起来，`gapTool` / `gapThinking` 才可以给到 10 而不显得"硬切开"。
     增量 `+N -M` 仍按加行绿 `0xFF3FB950` / 删行红 `0xFFE05252` 分段着色（与详情页 diff 同一套）；

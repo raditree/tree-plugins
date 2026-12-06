@@ -14,9 +14,12 @@ import '../services/code_highlight.dart';
 import '../services/editor_settings.dart';
 import '../services/model_pool.dart';
 import '../scroll_damping_service.dart';
+import '../rail_style_service.dart';
 import '../theme_service.dart';
 import '../widgets/core_log_card.dart';
 import '../widgets/plugin_settings_card.dart';
+import '../widgets/timeline_row.dart';
+import '../metrics/row_metrics.dart';
 
 /// 设置页面（desktop 分支：账号/等级/密码/后端地址/注销 五组设置已删除）
 ///
@@ -29,6 +32,8 @@ import '../widgets/plugin_settings_card.dart';
 /// - 主题色：荧光绿 / 豆沙绿 / 薄荷绿 / 自定义十六进制（晃眼可换护眼色）
 /// - 文字大小：全局文字缩放（MediaQuery.textScaler，叠加在系统无障碍缩放之上）
 /// - 界面字体：字体族 + 字重（FontService 注入 ThemeData.textTheme，改完即时生效）
+/// - 滚动阻尼：消息列表滚轮系数（ScrollDampingService）
+/// - 时间线连接线：中栏连接轨 / 分级线**各自**的线宽（RailStyleService）
 /// - 窗口与托盘：关闭按钮行为的开关 + 真正的退出入口
 /// - 插件开发：文档入口（打开 `plugins/README.md`）+ 插件目录定位
 /// - 版本信息：应用 / 核心 / 接口契约 / 核心进程与产物（含"核心比界面旧"告警）
@@ -682,6 +687,7 @@ class _SettingsPageState extends State<SettingsPage> {
         () => _section('文字大小', _buildTextScaleCard()),
         () => _section('界面字体', _buildFontCard()),
         () => _section('滚动阻尼', _buildScrollDampingCard()),
+        () => _section('时间线连接线', _buildRailWidthCard()),
       ],
     ),
     _SettingsCategory(
@@ -2695,6 +2701,181 @@ class _SettingsPageState extends State<SettingsPage> {
             ),
           );
         },
+      ),
+    );
+  }
+
+  /// 时间线连接线宽度卡片（用户 2026-12-06：「分级线和连接轨太细太暗了」→
+  /// 「所有连接轨和分级线用同一个宽度常数，常数放设置的外观」）。
+  ///
+  /// **两根线两个滑杆**（用户 2026-12-06：「分级线太粗了，两个改成分开设置」）：
+  /// **连接轨**（相邻时间线行之间那条竖线，[RailStyleService.spineWidth]）与
+  /// **分级线**（展开组员 / 系统提示子块 / 提问块左侧的竖线，
+  /// [RailStyleService.indentWidth]）各管各的。
+  /// 下面那块预览用的就是中栏的真组件（[TimelineSpine] / [TimelineIndent]），
+  /// 拖动任一滑杆当场变粗变细，不用回去翻消息流。
+  Widget _buildRailWidthCard() {
+    final ColorScheme cs = Theme.of(context).colorScheme;
+    return Card(
+      margin: EdgeInsets.zero,
+      child: ListenableBuilder(
+        listenable: RailStyleService.instance,
+        builder: (BuildContext context, Widget? child) {
+          final RailStyleService service = RailStyleService.instance;
+          return Padding(
+            padding: const EdgeInsets.all(16),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: <Widget>[
+                const Text(
+                  '连接轨与分级线',
+                  style: TextStyle(fontSize: 15, fontWeight: FontWeight.w500),
+                ),
+                const SizedBox(height: 4),
+                const Text(
+                  '中栏时间线两根竖线的粗细，分开调：连接轨是相邻行之间那条线；分级线是展开组员 / '
+                  '系统提示 / 提问块左侧那条线（它离正文更近，同宽会显得更粗）。',
+                  style: TextStyle(fontSize: 12, color: Color(0xFF94A3B8)),
+                ),
+                const SizedBox(height: 8),
+                _railWidthSlider(
+                  cs,
+                  sliderKey: const Key('rail-spine-width-slider'),
+                  icon: Icons.more_vert,
+                  label: '连接轨',
+                  value: service.spineWidth,
+                  onChanged: service.setSpineWidth,
+                ),
+                _railWidthSlider(
+                  cs,
+                  sliderKey: const Key('rail-indent-width-slider'),
+                  icon: Icons.subdirectory_arrow_right,
+                  label: '分级线',
+                  value: service.indentWidth,
+                  onChanged: service.setIndentWidth,
+                ),
+                const SizedBox(height: 8),
+                _railWidthPreview(cs),
+              ],
+            ),
+          );
+        },
+      ),
+    );
+  }
+
+  /// 一根线的滑杆：图标 + 名字 + 滑杆 + 读数
+  ///
+  /// 连接轨与分级线的区间 / 步进 / 读数口径完全一致，只是各管各的值与回调——
+  /// 排在一起读起来是"同一组设置里的两项"，不会让人以为是两个不相干的功能。
+  Widget _railWidthSlider(
+    ColorScheme cs, {
+    required Key sliderKey,
+    required IconData icon,
+    required String label,
+    required double value,
+    required ValueChanged<double> onChanged,
+  }) {
+    return Row(
+      children: <Widget>[
+        Icon(icon, size: 14, color: cs.onSurfaceVariant),
+        const SizedBox(width: 6),
+        SizedBox(
+          width: 44,
+          child: Text(
+            label,
+            style: TextStyle(fontSize: 12.5, color: cs.onSurfaceVariant),
+          ),
+        ),
+        Expanded(
+          child: Slider(
+            key: sliderKey,
+            value: value,
+            min: RailStyleService.minWidth,
+            max: RailStyleService.maxWidth,
+            divisions: ((RailStyleService.maxWidth - RailStyleService.minWidth) /
+                    RailStyleService.step)
+                .round(),
+            label: '${_railWidthLabel(value)}px',
+            onChanged: onChanged,
+          ),
+        ),
+        SizedBox(
+          width: 44,
+          child: Text(
+            '${_railWidthLabel(value)}px',
+            textAlign: TextAlign.right,
+            style: TextStyle(
+              fontSize: 13,
+              color: cs.onSurfaceVariant,
+              fontFeatures: const <FontFeature>[
+                FontFeature.tabularFigures(),
+              ],
+            ),
+          ),
+        ),
+      ],
+    );
+  }
+
+  /// 滑杆读数：1 / 1.5 / 2 / 2.5 / 3（整数不带 `.0`）
+  static String _railWidthLabel(double v) =>
+      v == v.roundToDouble() ? '${v.toInt()}' : '$v';
+
+  /// 线宽的实时预览：用的就是中栏那几个真组件，宽度即当前设置值。
+  Widget _railWidthPreview(ColorScheme cs) {
+    Widget row(String text) => Padding(
+      padding: const EdgeInsets.symmetric(vertical: RowStyle.rowPadV),
+      child: Row(
+        children: <Widget>[
+          Icon(
+            Icons.description_outlined,
+            size: RowStyle.rowIconSize,
+            color: cs.onSurfaceVariant,
+          ),
+          const SizedBox(width: 8),
+          Expanded(
+            child: Text(
+              text,
+              overflow: TextOverflow.ellipsis,
+              style: TextStyle(
+                fontSize: RowStyle.rowFontSize,
+                color: cs.onSurfaceVariant,
+              ),
+            ),
+          ),
+        ],
+      ),
+    );
+    return Container(
+      padding: const EdgeInsets.fromLTRB(8, 4, 8, 4),
+      decoration: BoxDecoration(
+        border: Border.all(color: cs.outlineVariant),
+        borderRadius: BorderRadius.circular(AppRadius.sm),
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: <Widget>[
+          TimelineSpine(
+            up: false,
+            gap: RowStyle.gapTool,
+            child: row('已写入  lib/a.dart'),
+          ),
+          TimelineSpine(
+            gap: RowStyle.gapTool,
+            child: row('命令已执行  flutter test'),
+          ),
+          TimelineSpine(down: false, child: row('思考')),
+          TimelineIndent(
+            child: Padding(
+              padding: const EdgeInsets.symmetric(vertical: 2),
+              child: Text(
+                '分级线（展开组员 / 系统提示 / 提问块）',
+                style: TextStyle(fontSize: 11, color: cs.onSurfaceVariant),
+              ),
+            ),
+          ),
+        ],
       ),
     );
   }

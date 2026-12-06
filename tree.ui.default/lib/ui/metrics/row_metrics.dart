@@ -26,6 +26,7 @@ import 'package:flutter/painting.dart';
 import 'package:flutter/foundation.dart';
 
 import '../models/message.dart';
+import '../rail_style_service.dart';
 import '../text/markdown/metrics.dart';
 import '../text/markdown/styles.dart';
 
@@ -46,9 +47,18 @@ abstract final class RowStyle {
   /// 行首图标尺寸。
   static const double rowIconSize = 15;
 
-  /// 行与行之间的**竖向连接线**（[TimelineSpine]）：
+  /// 行与行之间的**竖向连接线**（[TimelineSpine]）与「下一级」缩进（[TimelineIndent]）：
   /// 线宽、线在行内的横坐标（= 行首图标中线）、两端的收口留白（不顶到图标上）。
-  static const double spineWidth = 1;
+  ///
+  /// 线宽**真源在「设置 → 外观 → 时间线连接线」**（[RailStyleService.instance]）：
+  /// - 连接轨与分级线**各有自己的宽度**（用户 2026-12-06：「分级线太粗了，两个改成
+  ///   分开设置」）：[spineWidth] 管行间那条竖线，[indentWidth] 管缩进块的左侧竖线；
+  /// - 出厂 1.5 / 1.0：连接轨 1px 在缩放过的 Windows 屏上会被抗锯齿打薄成"半透明
+  ///   一根"（用户原话「太细太暗了」），所以给 1.5；分级线离正文更近、又是一整块的
+  ///   左边框，同宽显得更粗，出厂回到 1.0；
+  /// - 都是运行期可改的值，所以这里只能是 getter（不能 const）。
+  static double get spineWidth => RailStyleService.instance.spineWidth;
+  static double get indentWidth => RailStyleService.instance.indentWidth;
   static const double spineInset = 5;
 
   /// 行的纵向内边距（横向为 0：纯文本口径）。

@@ -1,14 +1,20 @@
 import 'package:flutter/material.dart';
 
 import '../metrics/row_metrics.dart';
+import '../rail_style_service.dart';
 
 /// 时间线竖线的颜色：**连接轨**（[TimelineSpine]）与「下一级」缩进（[TimelineIndent]）共用。
 ///
-/// 口径：用 `outline`（不是更淡的 `outlineVariant`）——用户 2026-12-06 看图：
-/// 「连接轨色太浅了，「下一级」的竖线也太浅了」。这条线负责"把相邻行连起来 / 标出归属"，
-/// 淡到看不见就等于没画；但它仍只是结构线，不能深到抢正文，所以再压一档透明度。
+/// 口径：以**次要文字色** `onSurfaceVariant` 为基准压一档透明度（0.55）。
+///
+/// 为什么不再用 `outline`：用户 2026-12-06 先后两次看图——先说「连接轨色太浅了」，
+/// 提到 `outline`@0.85 之后仍是「分级线和连接轨太细太暗了」。根因在色阶本身：
+/// 深色主题的 `outline`（#3C3C3C）与窗口底（#1E1E1E）只差一档灰，那条边是给
+/// **输入框描边**用的，拿来当穿过留白的结构线，一叠透明度就等于没画。
+/// 换成次要文字色（深色 #9E9E9E / 浅色 #616161）压到 0.55，落到一条读得出来的
+/// 中灰，又不会去抢正文（正文深色下 #E6E6E6）。
 Color timelineRailColor(BuildContext context) =>
-    Theme.of(context).colorScheme.outline.withValues(alpha: 0.85);
+    Theme.of(context).colorScheme.onSurfaceVariant.withValues(alpha: 0.55);
 
 /// 时间线一行当前该有多强调（纯文本口径：全部落在**文字颜色**上，不画底色）。
 enum RowEmphasis {
@@ -108,13 +114,20 @@ class TimelineSpine extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final Color line = timelineRailColor(context);
-    return CustomPaint(
-      painter: _SpinePainter(
-        color: line,
-        iconSize: iconSize,
-        gap: gap,
-        up: up,
-        down: down,
+    // 订阅外观设置：设置页拖动「时间线连接线」滑杆时，这条线当场变粗变细
+    // （painter 的 width 已进 shouldRepaint，重建即重画）。
+    return ListenableBuilder(
+      listenable: RailStyleService.instance,
+      builder: (BuildContext context, Widget? child) => CustomPaint(
+        painter: TimelineSpinePainter(
+          color: line,
+          width: RowStyle.spineWidth,
+          iconSize: iconSize,
+          gap: gap,
+          up: up,
+          down: down,
+        ),
+        child: child,
       ),
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.stretch,
@@ -128,9 +141,15 @@ class TimelineSpine extends StatelessWidget {
   }
 }
 
-class _SpinePainter extends CustomPainter {
-  const _SpinePainter({
+/// [TimelineSpine] 的画笔：两段竖线（跳过行首图标本体），中间那条留白由 gap 撑开。
+///
+/// 公开（而不是 `_` 私有）只是为了**可被测试直接读到宽度**：线宽是外观设置
+/// （[RowStyle.spineWidth]，与分级线 [RowStyle.indentWidth] 分开调），
+/// 这条不变量得有一条能断言的用例守着。
+class TimelineSpinePainter extends CustomPainter {
+  const TimelineSpinePainter({
     required this.color,
+    required this.width,
     required this.iconSize,
     required this.gap,
     required this.up,
@@ -138,6 +157,10 @@ class _SpinePainter extends CustomPainter {
   });
 
   final Color color;
+
+  /// 线宽（来自外观设置，见 [RowStyle.spineWidth]）；进 `shouldRepaint` 的比较，
+  /// 否则在设置页拖动滑杆时这条线不会跟着变粗变细。
+  final double width;
   final double iconSize;
 
   /// 本行下方的留白（从总高里扣掉它，剩下的才是这一行本体）。
@@ -155,8 +178,10 @@ class _SpinePainter extends CustomPainter {
     final double bottomStart = centerY + iconSize / 2 + half;
     final Paint paint = Paint()
       ..color = color
-      ..strokeWidth = RowStyle.spineWidth;
-    final double x = TimelineSpine.lineCenterX + RowStyle.spineWidth / 2;
+      ..strokeWidth = width;
+    // drawLine 以横坐标为**线中心**向两侧各展开 strokeWidth/2：所以直接取图标中线，
+    // 不再加半个线宽（那会让线整体偏右半格，细的时候看不出来，加粗后就看得出错位）。
+    final double x = TimelineSpine.lineCenterX;
     if (up && topEnd > 0) {
       canvas.drawLine(Offset(x, 0), Offset(x, topEnd), paint);
     }
@@ -166,8 +191,9 @@ class _SpinePainter extends CustomPainter {
   }
 
   @override
-  bool shouldRepaint(_SpinePainter oldDelegate) =>
+  bool shouldRepaint(TimelineSpinePainter oldDelegate) =>
       oldDelegate.color != color ||
+      oldDelegate.width != width ||
       oldDelegate.iconSize != iconSize ||
       oldDelegate.gap != gap ||
       oldDelegate.up != up ||
@@ -249,25 +275,42 @@ class TimelineIndent extends StatelessWidget {
   /// 竖线颜色（null = [timelineRailColor]，与连接轨同一档）。
   final Color? color;
 
-  /// 一条竖线的缩进宽度：竖线贴左 9px，线右侧留 11px。
+  /// 一条竖线的缩进：竖线贴左 [lineLeft]，线右侧留出到内容的一截（[contentLeft]），
+  /// 两者加上**线宽**正好是内容左缘 [contentOffset]。
+  ///
+  /// 线宽由 [RowStyle.indentWidth] 单独给（与连接轨分开设置：用户 2026-12-06
+  /// 「分级线太粗了，两个改成分开设置」）；[contentLeft] 由 [contentOffset] 反推
+  /// 出来，所以线加粗后内容位置**一动不动**——行宽可用量不变，正文折行口径
+  /// （标尺里的 `width - 20`）也就不受影响。
   static const double lineLeft = 9;
-  static const double contentLeft = 11;
+  static const double contentOffset = 21;
+  static double get contentLeft =>
+      contentOffset - lineLeft - RowStyle.indentWidth;
 
   @override
   Widget build(BuildContext context) {
     final Color line = color ?? timelineRailColor(context);
-    Widget out = child;
-    for (int i = 0; i < depth; i++) {
-      out = Container(
-        margin: EdgeInsets.only(left: i == 0 ? lineLeft : 0),
-        padding: const EdgeInsets.only(left: contentLeft),
-        decoration: BoxDecoration(
-          border: Border(left: BorderSide(color: line, width: 1)),
-        ),
-        child: out,
-      );
-    }
-    return out;
+    // 与连接轨同一个真源（外观设置），但是**分开的一档**：滑杆一动这条分级线
+    // 当场变粗变细，且 [contentLeft] 同步反扣，内容左缘仍钉在 [contentOffset]。
+    return ListenableBuilder(
+      listenable: RailStyleService.instance,
+      builder: (BuildContext context, Widget? _) {
+        Widget out = child;
+        for (int i = 0; i < depth; i++) {
+          out = Container(
+            margin: EdgeInsets.only(left: i == 0 ? lineLeft : 0),
+            padding: EdgeInsets.only(left: contentLeft),
+            decoration: BoxDecoration(
+              border: Border(
+                left: BorderSide(color: line, width: RowStyle.indentWidth),
+              ),
+            ),
+            child: out,
+          );
+        }
+        return out;
+      },
+    );
   }
 }
 
