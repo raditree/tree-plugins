@@ -152,8 +152,15 @@ Future<Map<String, dynamic>?> handleRequest(
       'reply': <String, dynamic>{'payload': result},
     };
   } catch (error) {
+    // **码必须原样递出去**（契约 §4.3 环 2）：`ExecutorError` 自带的稳定码是调用方
+    // 唯一可分支的依据——`lease_unknown` ⇒ tree.agent 丢弃缓存租约、重登记并只重试一次。
+    // 过去这里写死 `'unknown'`，于是执行器换代后"租约未登记"永远认不出来，重登记从不发生，
+    // 全机文件/终端工具一路失败到上层插件被重启为止（known-issues #66 的真根因）。
     return <String, dynamic>{
-      'reply': <String, dynamic>{'error': error.toString(), 'code': 'unknown'},
+      'reply': <String, dynamic>{
+        'error': error.toString(),
+        'code': error is ExecutorError ? error.code : 'unknown',
+      },
     };
   }
 }
@@ -344,10 +351,26 @@ Future<void> main(List<String> args) async {
     exitCode = await selfTest();
     return;
   }
-  await buildServer().run(stdin);
-  try {
-    await stdout.flush();
-  } catch (_) {}
+  // 未捕获异常**不再打死插件**（known-issues #71）。
+  //
+  // 本插件是所有 agent 工具链的唯一出口：一个写日志的边角竞态（`StreamSink is bound
+  // to a stream`）过去会以"未捕获异步异常"直接终止进程，于是并行跑测试/构建的所有
+  // agent 同时失去文件与终端工具，且只有重启上层插件才能救回来。这里把顶层异常收成
+  // 一行带栈诊断，进程继续服务——单条请求该失败的还是失败（核心按超时收），
+  // 但不再扩大成全机故障。
+  await runZonedGuarded<Future<void>>(
+    () async {
+      await buildServer().run(stdin);
+      try {
+        await stdout.flush();
+      } catch (_) {}
+    },
+    (Object error, StackTrace stack) {
+      stderr.writeln(
+        '[local_executor] 未捕获异常（已吞下，插件继续运行）：$error\n$stack',
+      );
+    },
+  );
 }
 
 Future<int> selfTest() async {
@@ -499,6 +522,31 @@ Future<int> selfTest() async {
       unknownSeen = error.code == kLeaseUnknownCode;
     }
     check.that(unknownSeen, '未登记的租约回 lease_unknown 码');
+
+    // **线上那一跳的码**（契约 §4.3 环 2）：只验对象层 `error.code` 是不够的——
+    // 回包把码改写成 `unknown` 时对象层照样绿，调用方的重登记语义却整条死掉
+    //（#66 就是这么漏掉的：tree.agent 只按 `code == 'lease_unknown'` 分支）。
+    final Map<String, dynamic>? wire = await handleRequest(
+      M.stationRequest,
+      <String, dynamic>{
+        'station_id': 'plugin.local_executor.execute.local',
+        'payload': <String, dynamic>{
+          'command': 'local.file.read',
+          'arguments': <String, dynamic>{'local_lease_id': 'never_registered'},
+        },
+        'meta': <String, dynamic>{'source_plugin_id': owner},
+      },
+    );
+    final Map<String, dynamic> reply = asMap(wire?['reply']);
+    check.check(
+      asString(reply['code']),
+      kLeaseUnknownCode,
+      '未登记租约经执行站回包**原样带** lease_unknown（环 2，调用方据此重登记）',
+    );
+    check.that(
+      asString(reply['error']).contains('未登记'),
+      '回包同时带可读原因（码与人话不互替）',
+    );
     check.that(
       (await why('local.file.read', <String, dynamic>{
             'local_lease_id': '',

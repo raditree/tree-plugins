@@ -919,8 +919,23 @@ class LocalExecutor {
       startedAt: DateTime.now(),
     );
     _hooks[id] = task;
-    process.stdout.listen(sink.add, onError: (_) {});
-    process.stderr.listen(sink.add, onError: (_) {});
+    // 两路输出都经 `task.appendLog`：add 抛异常时只留痕、不外抛（见该方法的注释）。
+    // 同时在 listen 时就挂上"读完了"的 Completer —— `closeSink` 用它决定何时可以 flush。
+    void wire(Stream<List<int>> stream) {
+      final Completer<void> done = Completer<void>();
+      final StreamSubscription<List<int>> sub = stream.listen(
+        task.appendLog,
+        onError: (Object _) {},
+        onDone: () {
+          if (!done.isCompleted) done.complete();
+        },
+      );
+      task.subscriptions.add(sub);
+      task.drained.add(done.future);
+    }
+
+    wire(process.stdout);
+    wire(process.stderr);
     task.exitCode = process.exitCode.then((int code) async {
       task.running = false;
       task.code = code;
@@ -1025,13 +1040,61 @@ class _HookTask {
   final String logRelative;
   final IOSink sink;
   final DateTime startedAt;
+
+  /// 两路输出（stdout / stderr）的订阅：`closeSink` 靠它们判断"数据是否真的读完"。
+  final List<StreamSubscription<List<int>>> subscriptions =
+      <StreamSubscription<List<int>>>[];
+
+  /// 两路输出"读完了"的信号，**在 `listen` 时挂上**。
+  ///
+  /// 不能事后用 `subscription.asFuture()`：订阅已经 onDone 之后它永远不完成
+  /// （实测 3s 硬超时挂住，把软超时路径整条打成"转后台"）。
+  final List<Future<void>> drained = <Future<void>>[];
   bool running = true;
   int? code;
   Future<int>? exitCode;
+  bool _sinkDropLogged = false;
+
+  /// 把一路输出安全地追加进日志 sink —— **绝不外抛**。
+  ///
+  /// `IOSink.flush()` 会把 sink 标成 `_isBound = true`，直到挂起数据全部 dispatch 完
+  /// 才复位（SDK `io_sink.dart:191`）；这期间任何 `add` 都抛
+  /// `Bad state: StreamSink is bound to a stream`。该异常发生在**订阅回调里**，
+  /// `closeSink` 的 try/catch 抓不到 ⇒ 未捕获异步异常 ⇒ 整个插件进程直接退出
+  /// （现场 4 次崩溃栈同形，见 known-issues #71：并行跑测试/构建的 agent 一起失去
+  /// 文件与终端工具）。日志少写一段是小事，执行器死掉是大事。
+  void appendLog(List<int> bytes) {
+    try {
+      sink.add(bytes);
+    } catch (error) {
+      if (!_sinkDropLogged) {
+        _sinkDropLogged = true;
+        stderr.writeln(
+          '[local_executor] 后台任务 $id 日志写入跳过（sink 正在收尾）：$error',
+        );
+      }
+    }
+  }
 
   Future<void> closeSink() async {
+    // 先等两路输出真正读完，再 flush/close。
+    //
+    // 实测 `process.exitCode` 通常在 stdout/stderr 关闭之后完成，但这条保证不写在
+    // API 契约里，而 flush 的 bound 窗口正是崩溃的来源——所以收尾一律以"订阅已 onDone"
+    // 为准。上限 10s 兜底"子进程已退、管道仍被孙进程持有"：等不到就跳过 flush 直接
+    // close（flush 在 bound/closed 下会抛，close 的异常已在 catch 内）。
+    bool drainedOk = true;
+    if (drained.isNotEmpty) {
+      try {
+        await Future.wait<void>(drained).timeout(
+          const Duration(seconds: 10),
+        );
+      } catch (_) {
+        drainedOk = false;
+      }
+    }
     try {
-      await sink.flush();
+      if (drainedOk) await sink.flush();
       await sink.close();
     } catch (_) {}
   }

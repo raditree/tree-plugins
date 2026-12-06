@@ -66,6 +66,19 @@ check in` 刷屏），插件主 isolate 被拖死 ⇒ 心跳丢失 ⇒ UI 建会
   `local_lease_id` 来问 ⇒ `lease_denied`，不去猜、不静默回退；租约表里没有 ⇒
   `lease_unknown` 码（调用方据此重登记并只重试一次）。
 
+## 不变量（2026-12-06 加）
+
+- **失败回包必须原样递出 `ExecutorError.code`**（执行站契约 §4.3 环 2）：调用方（`tree.agent` / `files`）
+  只按 `code` 分支，`lease_unknown` 是"丢弃缓存租约、重登记、只重试一次"的唯一凭据。回包把码写成
+  `unknown` 时对象层测试照样全绿，而重登记永不发生 ⇒ 执行器换代后全机工具链挂死、只能重启上层插件
+  （known-issues #66 的真根因）。自检里有一条**走 station 回包**的用例钉住它。
+- **`closeSink` 必须先等两路输出 `onDone` 再 flush**：`IOSink.flush()` 期间 sink 处于 bound，迟到的 chunk
+  走 `sink.add` 会抛 `Bad state: StreamSink is bound to a stream`；该异常在订阅回调里，`closeSink` 的
+  try/catch 抓不到 ⇒ 未捕获 ⇒ 整个插件进程退出（现场 4 次，known-issues #71）。为此日志写入统一走
+  `appendLog`（内部 try/catch，只留一行痕，绝外抛）；等待上限 10s，等不到就跳过 flush 直接 close。
+- **入口的未捕获异步异常不再打死进程**：`main` 套 `runZonedGuarded`，只记一行带栈诊断并继续服务——
+  本插件是所有 agent 工具链的唯一出口，一个边角竞态不该让并行跑测试/构建的所有 agent 同时失去工具。
+
 ## 限制
 
 - **PTY 只有 ConPTY（Windows）与系统 `script`（POSIX）两条后端**：ConPTY 不是逐字节透传（它自己维护屏幕缓冲、
