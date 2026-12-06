@@ -74,6 +74,20 @@ class Win32Window {
  private:
   friend class WindowClassRegistrar;
 
+  /// 子类化的窗口过程：只干一件事——把最大化矩形钉在**工作区**上。
+  ///
+  /// 为什么不用 [WM_GETMINMAXINFO] 分支：`window_manager` 插件通过
+  /// `TopLevelWindowProcDelegate` **无条件**接管这条消息（它 `return 0`），
+  /// runner 的消息处理根本轮不到，最大化矩形就还是系统默认的"整屏 + 边框"，
+  /// 结果内容盖住任务栏（用户 2026-12-06：「全屏时把 Taskbar 都给遮掉了」）。
+  /// 换成 WNDPROC 子类化：我们排在整条链的最前面，改完 mmi 再原样往下传。
+  static LRESULT CALLBACK WorkAreaWindowProc(HWND hwnd, UINT message,
+                                             WPARAM wparam,
+                                             LPARAM lparam) noexcept;
+
+  /// 子类化之前的窗口过程（本窗口类共用同一个）。
+  static WNDPROC original_window_proc_;
+
   // OS callback called by message pump. Handles the WM_NCCREATE message which
   // is passed when the non-client area is being created and enables automatic
   // non-client DPI scaling so that the non-client area automatically
@@ -104,6 +118,17 @@ class Win32Window {
 
   // 带标题栏时窗口顶边到客户区顶边的物理像素高度（见 [CaptureNonClientTop]）。
   int non_client_top_ = 0;
+
+  // 最近一次 [WM_NCCALCSIZE] 里定下来的客户区尺寸（物理像素）。
+  //
+  // 为什么不用 `GetClientRect()`：跨进程 `SetWindowPos` 期间，窗口过程收到
+  // `WM_SIZE` 时 `GetClientRect()/GetWindowRect()` 读到的还是**旧**矩形
+  // （2026-12-05 实测：窗口已经是 1000×720@(150,120)，读出来仍是
+  // 900×700@(120,90)）。照它 MoveWindow，Flutter 视图就永远比窗口慢一步，
+  // 表现为"窗口顶部一段内容看不见 / 内容整块错位"。所以以自己算的为准。
+  int client_width_ = 0;
+  int client_height_ = 0;
+  bool has_client_size_ = false;
 
   // window handle for top level window.
   HWND window_handle_ = nullptr;

@@ -27,6 +27,7 @@ import 'ui/services/session_pin_store.dart';
 import 'ui/theme_service.dart';
 import 'ui/text_scale_service.dart';
 import 'ui/widgets/close_to_tray_dialog.dart';
+import 'ui/widgets/window_chrome.dart';
 
 /// 应用入口（UI 插件形态：无登录、无后端地址配置）。
 ///
@@ -167,6 +168,10 @@ Future<void> _restoreWindowGeometry() async {
   final UiStateRegistry registry = UiStateRegistry.instance;
   final List<double>? bounds = registry.windowBounds();
   if (bounds == null) return;
+  // 坏几何直接丢弃：最小化时存的 -32000 / 160×28 会把窗口放到屏幕外，
+  // 表现为"重启后窗口不见了、点任务栏也回不来"。
+  if (bounds[0] <= -30000 || bounds[1] <= -30000) return;
+  if (bounds[2] < 100 || bounds[3] < 100) return;
   try {
     await windowManager.setBounds(
       Rect.fromLTWH(bounds[0], bounds[1], bounds[2], bounds[3]),
@@ -365,7 +370,11 @@ class _AgentTeamAppState extends State<AgentTeamApp> with WindowListener {
               data: media.copyWith(
                 textScaler: TextScaler.linear(TextScaleService.instance.scale),
               ),
-              child: child ?? const SizedBox.shrink(),
+              // 自绘标题栏之后窗口四边不再可拖（客户区铺满整窗，Flutter 子窗口
+              // 把边框那圈鼠标事件全吃了）——在应用根上补一圈边缘热区。
+              child: WindowResizeEdge(
+                child: child ?? const SizedBox.shrink(),
+              ),
             );
           },
           // 单一入口：桌面分支没有登录页

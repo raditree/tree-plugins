@@ -16,6 +16,18 @@ namespace {
 #define DWMWA_USE_IMMERSIVE_DARK_MODE 20
 #endif
 
+/// Windows 11 的窗口圆角偏好（窗口属性 33）。
+///
+/// 旧 SDK 里没有这个常量，手动定义，免得为了一个圆角抬高 SDK 版本要求。
+#ifndef DWMWA_WINDOW_CORNER_PREFERENCE
+#define DWMWA_WINDOW_CORNER_PREFERENCE 33
+#endif
+
+/// DWM_WINDOW_CORNER_PREFERENCE 的取值：要圆角。
+#ifndef DWMWCP_ROUND
+#define DWMWCP_ROUND 2
+#endif
+
 constexpr const wchar_t kWindowClassName[] = L"FLUTTER_RUNNER_WIN32_WINDOW";
 
 /// Registry key for app theme preference.
@@ -114,7 +126,6 @@ void WindowClassRegistrar::UnregisterWindowClass() {
 Win32Window::Win32Window() {
   ++g_active_window_count;
 }
-
 Win32Window::~Win32Window() {
   --g_active_window_count;
   Destroy();
@@ -151,7 +162,49 @@ bool Win32Window::Create(const std::wstring& title,
   CaptureNonClientTop();
   RemoveCaption();
 
+  // 子类化窗口过程：抢在 window_manager 的 TopLevelWindowProcDelegate 前面把
+  // 最大化尺寸钉到工作区（见 [WorkAreaWindowProc] 的注释）。
+  original_window_proc_ = reinterpret_cast<WNDPROC>(SetWindowLongPtr(
+      window_handle_, GWLP_WNDPROC,
+      reinterpret_cast<LONG_PTR>(&Win32Window::WorkAreaWindowProc)));
+
   return OnCreate();
+}
+
+// static
+WNDPROC Win32Window::original_window_proc_ = nullptr;
+
+// static
+LRESULT CALLBACK Win32Window::WorkAreaWindowProc(
+    HWND const hwnd,
+    UINT const message,
+    WPARAM const wparam,
+    LPARAM const lparam) noexcept {
+  // 只插手"最大化到多大"这一件事：Windows 默认把最大化窗口放成整屏（含任务栏
+  // 那 48px），内容就会盖住任务栏。这里把最大化矩形压回工作区，其余消息原样
+  // 往下传。
+  //
+  // 为什么必须在这一层：`window_manager` 插件通过 `TopLevelWindowProcDelegate`
+  // 无条件接管 `WM_GETMINMAXINFO`（它直接 `return 0`），runner 自己的消息分支
+  // 永远轮不到——2026-12-06 实测，加了日志也一条没打到。
+  if (message == WM_GETMINMAXINFO) {
+    auto* mmi = reinterpret_cast<MINMAXINFO*>(lparam);
+    MONITORINFO info{};
+    info.cbSize = sizeof(info);
+    if (GetMonitorInfo(MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST),
+                       &info)) {
+      const RECT& work = info.rcWork;
+      const RECT& screen = info.rcMonitor;
+      mmi->ptMaxPosition.x = work.left - screen.left;
+      mmi->ptMaxPosition.y = work.top - screen.top;
+      mmi->ptMaxSize.x = work.right - work.left;
+      mmi->ptMaxSize.y = work.bottom - work.top;
+    }
+  }
+  if (original_window_proc_ == nullptr) {
+    return DefWindowProc(hwnd, message, wparam, lparam);
+  }
+  return CallWindowProc(original_window_proc_, hwnd, message, wparam, lparam);
 }
 
 bool Win32Window::Show() {
@@ -203,11 +256,25 @@ Win32Window::MessageHandler(HWND hwnd,
       return 0;
     }
     case WM_SIZE: {
-      RECT rect = GetClientArea();
+      // 最小化：窗口被系统挪到屏幕外显示成一条，客户区尺寸没有意义。
+      // 拿它去缩 Flutter 视图，恢复后内容会按小尺寸重排（2026-12-05 现场：
+      // 最小化再恢复，界面缩成一小块）。
+      if (wparam == SIZE_MINIMIZED) return 0;
+      // 客户区尺寸以 [WM_NCCALCSIZE] 里自己算的为准（见 client_width_）：
+      // 跨进程 resize 期间 GetClientRect() 读到的可能还是旧值。
+      int cw;
+      int ch;
+      if (has_client_size_) {
+        cw = client_width_;
+        ch = client_height_;
+      } else {
+        RECT rect = GetClientArea();
+        cw = rect.right - rect.left;
+        ch = rect.bottom - rect.top;
+      }
       if (child_content_ != nullptr) {
-        // Size and position the child window.
-        MoveWindow(child_content_, rect.left, rect.top, rect.right - rect.left,
-                   rect.bottom - rect.top, TRUE);
+        // 子窗口铺满客户区：坐标相对客户区左上角，恒为 (0,0)。
+        MoveWindow(child_content_, 0, 0, cw, ch, TRUE);
       }
       return 0;
     }
@@ -222,45 +289,105 @@ Win32Window::MessageHandler(HWND hwnd,
       UpdateTheme(hwnd);
       return 0;
 
+    case WM_GETMINMAXINFO: {
+      // 自绘标题栏（用户 2026-12-05）：把最大化矩形钉在工作区上。
+      //
+      // Windows 默认把最大化窗口放成"屏幕 + 每边 7px 边框"（矩形比工作区
+      // 大一圈）。客户区的算法见 [WM_NCCALCSIZE]（我们按屏幕矩形算，那条缝
+      // 已经不存在了），这里再把窗口本身收到工作区，任务栏不会被内容压住。
+      auto* mmi = reinterpret_cast<MINMAXINFO*>(lparam);
+      MONITORINFO info{};
+      info.cbSize = sizeof(info);
+      const HMONITOR monitor =
+          MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+      if (GetMonitorInfo(monitor, &info)) {
+        const RECT& work = info.rcWork;
+        const RECT& screen = info.rcMonitor;
+        mmi->ptMaxPosition.x = work.left - screen.left;
+        mmi->ptMaxPosition.y = work.top - screen.top;
+        mmi->ptMaxSize.x = work.right - work.left;
+        mmi->ptMaxSize.y = work.bottom - work.top;
+      }
+      return 0;
+    }
+
     case WM_NCCALCSIZE: {
       // 自绘标题栏（用户 2026-12-05）：把标题栏那条非客户区并进客户区，
       // 窗口顶部直接就是 Flutter 内容——红黄绿三颗窗口键由 Dart 侧画。
       //
-      // 只改客户区大小，不改窗口样式：缩放边框（WS_THICKFRAME）与 DWM 阴影、
-      // 圆角、Aero Snap 仍然由系统负责，鼠标拖到窗口边缘照样能缩放。
+      // **客户区一律自己算，不再沿用系统传进来的 rgrc[0]。** 系统给的值在
+      // 两个时刻都是错的（2026-12-05 实测日志）：
+      //   1. 从最大化还原/缩放的那一帧，它送的还是上一次（最大化时）的客户区；
+      //   2. 最大化那一帧 IsZoomed() 还残留 true，按它分支会把"窗口 900×700、
+      //      客户区 1920×1032"这种错配写进去。
+      // 两种错配的表现都是**窗口顶部一段内容看不见**（客户区原点跑到窗口外面）。
+      //
+      // 规则改成纯几何：
+      //   - 窗口没盖满屏幕 → 客户区 = 窗口矩形（顶部就是窗口顶边）；
+      //   - 窗口盖满屏幕（最大化）→ 客户区 = 屏幕可见矩形。最大化时窗口矩形
+      //     比屏幕大一圈边框（-7,-7 ~ +7,+7），若照窗口矩形算，客户区会伸出
+      //     屏幕，顶部 7px 内容画在屏幕外看不见；而如果像早先那样收到 rcWork，
+      //     底部又会空出一条没有内容覆盖的非客户区（"最底下有一块白色"）。
+      //     取屏幕矩形，上下都刚好贴边。
       if (wparam == TRUE) {
         auto* params = reinterpret_cast<NCCALCSIZE_PARAMS*>(lparam);
+        // **窗口矩形以 lppos 为准，不用 GetWindowRect。**
+        //
+        // 跨进程 SetWindowPos 期间，窗口过程处理 NCCALCSIZE 时内核里的窗口
+        // 矩形还是旧值（实测：lppos 已是 1000×720@(150,120)，GetWindowRect
+        // 仍返回 900×700@(120,90)）。用旧值算客户区，系统就照着错值定客户区，
+        // 于是客户区永远比窗口慢一步——这正是"顶部一段内容看不见"的根因。
         RECT window_rect{};
-        GetWindowRect(hwnd, &window_rect);
+        const WINDOWPOS* pos = params->lppos;
+        if (pos != nullptr) {
+          RECT cur{};
+          GetWindowRect(hwnd, &cur);
+          if (pos->flags & SWP_NOMOVE) {
+            window_rect.left = cur.left;
+            window_rect.top = cur.top;
+          } else {
+            window_rect.left = pos->x;
+            window_rect.top = pos->y;
+          }
+          const int cw =
+              (pos->flags & SWP_NOSIZE) ? (cur.right - cur.left) : pos->cx;
+          const int ch =
+              (pos->flags & SWP_NOSIZE) ? (cur.bottom - cur.top) : pos->cy;
+          window_rect.right = window_rect.left + cw;
+          window_rect.bottom = window_rect.top + ch;
+        } else {
+          GetWindowRect(hwnd, &window_rect);
+        }
+        // 最小化（含"伪最小化"：窗口被放到 -32000、IsIconic 却还是 false）：
+        // 不要碰客户区，也不要更新缓存。窗口这时只有 160×28 那条，拿它算客户区
+        // 会把缓存写脏（恢复后内容错乱），还会打乱系统对还原矩形的记录——
+        // 现象就是"最小化后点任务栏图标恢复不了"（2026-12-05 用户报告）。
+        if (IsIconic(hwnd) || window_rect.left <= -30000 ||
+            window_rect.top <= -30000) {
+          return 0;
+        }
         MONITORINFO info{};
         info.cbSize = sizeof(info);
         const bool has_monitor =
             GetMonitorInfo(MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST),
                            &info) != 0;
-        // 判断最大化不能只看 IsZoomed：切到最大化那一帧它还是 false。
-        // 几何兜底：窗口四边贴满工作区**且**尺寸不小于工作区（Aero Snap 的半屏
-        // 虽然贴齐但尺寸只有一半，靠尺寸这条排除）。
-        const bool zoomed =
-            IsZoomed(hwnd) != 0 ||
-            (has_monitor && window_rect.left <= info.rcWork.left &&
-             window_rect.top <= info.rcWork.top &&
-             window_rect.right >= info.rcWork.right &&
-             window_rect.bottom >= info.rcWork.bottom &&
-             (window_rect.right - window_rect.left) >=
-                 (info.rcWork.right - info.rcWork.left) &&
-             (window_rect.bottom - window_rect.top) >=
-                 (info.rcWork.bottom - info.rcWork.top));
-        if (zoomed && has_monitor) {
-          // 最大化时窗口矩形比显示器工作区大一圈边框，把整窗当客户区会把内容
-          // 顶出屏幕：这里显式收到工作区（含任务栏自动隐藏的情形）。
-          params->rgrc[0] = info.rcWork;
-          return 0;
+        RECT area = window_rect;
+        bool maximized = false;
+        if (has_monitor) {
+          const RECT& work = info.rcWork;
+          // 窗口盖满**工作区** = 最大化（Aero Snap 半屏只盖一半，不成立）。
+          // 客户区收到工作区：底部那 48px 留给任务栏，不再被内容遮住
+          // （用户 2026-12-06：「全屏时把 Taskbar 都给遮掉了」）。
+          maximized = window_rect.left <= work.left &&
+                      window_rect.top <= work.top &&
+                      window_rect.right >= work.right &&
+                      window_rect.bottom >= work.bottom;
+          if (maximized) area = work;
         }
-        // **非最大化：不要再减任何东西**。
-        // WS_CAPTION 已经摘掉，系统算出的 rgrc[0] 本身就是"无标题栏的客户区"
-        // （只保留左右下的缩放边框）；早先这里又减了一次标题栏高度，把整条
-        // 自绘标题栏（红黄绿 + 栏头）顶到窗口顶部之外——2026-12-05 现场：
-        // 顶部约 40px 内容看不见。原样返回即可。
+        params->rgrc[0] = area;
+        client_width_ = area.right - area.left;
+        client_height_ = area.bottom - area.top;
+        has_client_size_ = client_width_ > 0 && client_height_ > 0;
         return 0;
       }
       break;
@@ -296,6 +423,11 @@ void Win32Window::RemoveCaption() {
   SetWindowPos(window_handle_, nullptr, 0, 0, 0, 0,
                SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE |
                    SWP_FRAMECHANGED);
+
+  // 样式变更会让 DWM 重算边框，顺手再声明一次圆角，免得这一下回落到直角。
+  const int corner_preference = DWMWCP_ROUND;
+  DwmSetWindowAttribute(window_handle_, DWMWA_WINDOW_CORNER_PREFERENCE,
+                        &corner_preference, sizeof(corner_preference));
 }
 
 void Win32Window::Destroy() {
@@ -318,10 +450,18 @@ Win32Window* Win32Window::GetThisFromHandle(HWND const window) noexcept {
 void Win32Window::SetChildContent(HWND content) {
   child_content_ = content;
   SetParent(content, window_handle_);
-  RECT frame = GetClientArea();
-
-  MoveWindow(content, frame.left, frame.top, frame.right - frame.left,
-             frame.bottom - frame.top, true);
+  // 同上：尺寸优先用 [WM_NCCALCSIZE] 里算好的值。
+  int cw;
+  int ch;
+  if (has_client_size_) {
+    cw = client_width_;
+    ch = client_height_;
+  } else {
+    RECT frame = GetClientArea();
+    cw = frame.right - frame.left;
+    ch = frame.bottom - frame.top;
+  }
+  MoveWindow(content, 0, 0, cw, ch, true);
 
   SetFocus(child_content_);
 }
@@ -362,4 +502,14 @@ void Win32Window::UpdateTheme(HWND const window) {
     DwmSetWindowAttribute(window, DWMWA_USE_IMMERSIVE_DARK_MODE,
                           &enable_dark_mode, sizeof(enable_dark_mode));
   }
+
+  // 圆角（用户 2026-12-06：「四角是尖角，期望圆角」）。
+  //
+  // Windows 11 的 DWM 只给"看起来像普通窗口"的窗口画圆角；WS_CAPTION 摘掉
+  // 之后它把我们的窗口当成无边框窗口，四角就变成直角。这里显式要求圆角：
+  // 半径由系统给（Win11 是 8px），最大化 / 贴边时系统自己会切成直角，不用
+  // 我们判断。Windows 10 没有这个属性，调用会失败——忽略即可。
+  const int corner_preference = DWMWCP_ROUND;
+  DwmSetWindowAttribute(window, DWMWA_WINDOW_CORNER_PREFERENCE,
+                        &corner_preference, sizeof(corner_preference));
 }

@@ -310,3 +310,190 @@ class WindowDragArea extends StatelessWidget {
     );
   }
 }
+
+/// 窗口四边 / 四角的缩放手势层。
+///
+/// 背景（用户 2026-12-05：「鼠标移到边界处不变成拉大 / 缩小的那样」）：
+/// 自绘标题栏之后客户区铺满整个窗口（见 `windows/runner/win32_window.cpp`），
+/// 而 Flutter 的内容是一个**独立子窗口**——它把边框那圈鼠标消息全吃了，
+/// 系统收不到 non-client 命中，`WS_THICKFRAME` 的缩放边框等于失效。
+///
+/// Flutter 做不到 Electron 那种"同一个 HWND 里处理 `WM_NCHITTEST`"，所以只能
+/// 在 Dart 侧补一圈薄热区：鼠标进去换成对应方向的缩放光标，按下拖动就
+/// `windowManager.startResizing` 交给系统的 `SC_SIZE` 循环——贴边吸附、
+/// 最大化 / 还原等语义仍然是系统自己的行为，不在这里另造一套。
+///
+/// 最大化时窗口没有可拖的边框，热区不装。
+class WindowResizeEdge extends StatefulWidget {
+  const WindowResizeEdge({super.key, required this.child});
+
+  final Widget child;
+
+  /// 边缘热区厚度（逻辑像素）。与 Windows 自带边框的抓取宽度接近：
+  /// 太薄不好点，太厚会盖住内容边缘的按钮。
+  static const double thickness = 6;
+
+  @override
+  State<WindowResizeEdge> createState() => _WindowResizeEdgeState();
+}
+
+class _WindowResizeEdgeState extends State<WindowResizeEdge>
+    with WindowListener {
+  bool _maximized = false;
+
+  @override
+  void initState() {
+    super.initState();
+    try {
+      windowManager.addListener(this);
+    } catch (_) {
+      // 非窗口环境（单测）：没有窗口可监听，热区照常画（但点了也不会缩）。
+    }
+    _syncMaximized();
+  }
+
+  @override
+  void dispose() {
+    try {
+      windowManager.removeListener(this);
+    } catch (_) {}
+    super.dispose();
+  }
+
+  Future<void> _syncMaximized() async {
+    try {
+      final bool value = await windowManager.isMaximized();
+      if (!mounted) return;
+      setState(() => _maximized = value);
+    } catch (_) {
+      // 非窗口环境：保持"未最大化"。
+    }
+  }
+
+  @override
+  void onWindowMaximize() {
+    if (mounted) setState(() => _maximized = true);
+  }
+
+  @override
+  void onWindowUnmaximize() {
+    if (mounted) setState(() => _maximized = false);
+  }
+
+  Future<void> _begin(ResizeEdge edge) async {
+    try {
+      await windowManager.startResizing(edge);
+    } catch (_) {
+      // 非窗口环境：拖不动就当普通区域。
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return Stack(
+      children: <Widget>[
+        Positioned.fill(child: widget.child),
+        if (!_maximized) ..._handles(),
+      ],
+    );
+  }
+
+  List<Widget> _handles() {
+    const double t = WindowResizeEdge.thickness;
+    Widget handle(
+      ResizeEdge edge,
+      MouseCursor cursor, {
+      double? left,
+      double? top,
+      double? right,
+      double? bottom,
+      double? width,
+      double? height,
+    }) {
+      return Positioned(
+        left: left,
+        top: top,
+        right: right,
+        bottom: bottom,
+        width: width,
+        height: height,
+        child: MouseRegion(
+          cursor: cursor,
+          child: GestureDetector(
+            behavior: HitTestBehavior.opaque,
+            onPanStart: (_) => _begin(edge),
+          ),
+        ),
+      );
+    }
+
+    return <Widget>[
+      // 四条边：首尾各让出厚度，四角由下面四个方块独占（避免重叠区抢手势）
+      handle(
+        ResizeEdge.left,
+        SystemMouseCursors.resizeLeftRight,
+        left: 0,
+        top: t,
+        bottom: t,
+        width: t,
+      ),
+      handle(
+        ResizeEdge.right,
+        SystemMouseCursors.resizeLeftRight,
+        right: 0,
+        top: t,
+        bottom: t,
+        width: t,
+      ),
+      handle(
+        ResizeEdge.top,
+        SystemMouseCursors.resizeUpDown,
+        top: 0,
+        left: t,
+        right: t,
+        height: t,
+      ),
+      handle(
+        ResizeEdge.bottom,
+        SystemMouseCursors.resizeUpDown,
+        bottom: 0,
+        left: t,
+        right: t,
+        height: t,
+      ),
+      // 四角
+      handle(
+        ResizeEdge.topLeft,
+        SystemMouseCursors.resizeUpLeftDownRight,
+        left: 0,
+        top: 0,
+        width: t * 2,
+        height: t * 2,
+      ),
+      handle(
+        ResizeEdge.topRight,
+        SystemMouseCursors.resizeUpRightDownLeft,
+        right: 0,
+        top: 0,
+        width: t * 2,
+        height: t * 2,
+      ),
+      handle(
+        ResizeEdge.bottomLeft,
+        SystemMouseCursors.resizeUpRightDownLeft,
+        left: 0,
+        bottom: 0,
+        width: t * 2,
+        height: t * 2,
+      ),
+      handle(
+        ResizeEdge.bottomRight,
+        SystemMouseCursors.resizeUpLeftDownRight,
+        right: 0,
+        bottom: 0,
+        width: t * 2,
+        height: t * 2,
+      ),
+    ];
+  }
+}

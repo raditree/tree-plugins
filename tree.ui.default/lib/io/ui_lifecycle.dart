@@ -153,7 +153,15 @@ class UiLifecycleClient {
       bool maximized = false;
       try {
         final Rect rect = await windowManager.getBounds();
-        bounds = <double>[rect.left, rect.top, rect.width, rect.height];
+        // 最小化时 win32 会把窗口挪到屏幕外（经典坐标 -32000），getBounds()
+        // 读到的就是这个假几何。存下去下次启动 setBounds 会把窗口放到屏幕外，
+        // 用户看到的是"最小化后点任务栏恢复不了 / 重启后窗口不见了"。
+        // 只存屏幕上的合理几何：位置不为 -32000、尺寸也不是最小化那条。
+        final bool offScreen = rect.left <= -30000 || rect.top <= -30000;
+        final bool tiny = rect.width < 100 || rect.height < 100;
+        if (!offScreen && !tiny) {
+          bounds = <double>[rect.left, rect.top, rect.width, rect.height];
+        }
         maximized = await windowManager.isMaximized();
       } catch (ignored) {
         // 窗口 API 不可用（测试 / 无窗口宿主）：几何就不写，别拖住握手。
