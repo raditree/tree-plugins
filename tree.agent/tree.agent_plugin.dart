@@ -1799,6 +1799,8 @@ Future<int> selfTest() async {
         'options': <String>['A', 'B'],
         'answered': true,
         'preview': '',
+        // 行尾增量随显示行回来（2026-12-06：工具行的 `+N -M` 要落库，切会话不丢）
+        'diff': '',
         'seq': 3,
         'is_streaming': false,
         'answer': 'B',

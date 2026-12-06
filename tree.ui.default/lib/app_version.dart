@@ -39,7 +39,9 @@ import 'io/core_attachment.dart';
 /// 对隐藏行透明 ⇒ 升 `1.0.36`。
 /// 2026-12-06：AppToast 轻提示（SnackBar 退役）+ 自绘标题栏与窄窗自适应 +
 /// RENDER M5 工具行纯文本化 ⇒ 升 `1.0.37`。
-const String kAppVersion = '1.0.37';
+/// 2026-12-06：REL-1.0.23 发版——工具行文件类只留文件名 + 增量落库、展开组固定高度
+/// 滑动窗口、滚轮撞窗口边界"卡一发"、对话页顶部收敛 / 左栏两级树 ⇒ 升 `1.0.38`。
+const String kAppVersion = '1.0.38';
 
 /// 应用构建号（pubspec `version:` 的 `+` 后半段，同一处测试钉住）。
 ///
