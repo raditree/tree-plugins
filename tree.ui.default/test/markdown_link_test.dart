@@ -3,6 +3,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 
 import 'package:tree_ui_default/ui/app_theme.dart';
+import 'package:tree_ui_default/ui/services/editor_settings.dart';
 import 'package:tree_ui_default/ui/services/file_open_request.dart';
 import 'package:tree_ui_default/ui/text/markdown/ast.dart';
 import 'package:tree_ui_default/ui/text/markdown/inline_parser.dart';
@@ -88,6 +89,30 @@ void main() {
     expect(linkLeaves, isNotEmpty, reason: '叶子 span 上才挂得住识别器');
     expect(linkLeaves.first.style?.color, styles.link.color,
         reason: '链接用弱色（MdStyles.link）');
+  });
+
+  testWidgets('链接 / 工作区路径用「文件名高亮」（#6FB8F1），不走主题色那条路',
+      (WidgetTester tester) async {
+    // 用户 2026-12-06：「markdown 渲染的路径发现还是走的绿色那条路（包括对话页与右侧的
+    // 「文件」的 markdown 渲染）」——路径/文件名这一类的强调色已单列成设置项
+    await tester.pumpWidget(host('[打开文档](docs/a.md)'));
+    await tester.pumpAndSettle();
+
+    final MdStyles styles =
+        MdStyles.of(tester.element(find.byType(MarkdownText)), fontSize: 14, height: 1.55);
+    expect(styles.link.color, EditorSettings.instance.fileNameColor);
+    expect(styles.link.color, const Color(0xFF6FB8F1),
+        reason: '出厂淡蓝，与「文件名高亮」同一项');
+    expect(
+      styles.link.color,
+      isNot(Theme.of(tester.element(find.byType(MarkdownText)))
+          .colorScheme
+          .primary),
+      reason: '不再跟主题色（默认荧光绿）走',
+    );
+    // 真的画在屏幕上：链接文字的 color 就是这一色
+    final List<TextSpan> linkLeaves = linkLeavesOf(tester, '打开文档');
+    expect(linkLeaves.first.style?.color, const Color(0xFF6FB8F1));
   });
 
   testWidgets('http(s) 外链不抢行为：不挂识别器、点了也不发请求',

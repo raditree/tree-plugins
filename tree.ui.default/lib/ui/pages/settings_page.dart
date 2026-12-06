@@ -700,10 +700,35 @@ class _SettingsPageState extends State<SettingsPage> {
       icon: Icons.code,
       sections: <Widget Function()>[
         () => _section('编辑器', _buildEditorCard()),
-        // 文本高亮颜色（点开工具 / 思考行后那些字的高亮色、工具行里的文件名、
-        // 详情页「打开 <文件名>」）：用户 2026-12-06 要求它**不再继承全局高亮色**
-        // （点击详情后文字变绿不好看），单独一项，出厂 #6FB8F1
-        () => _section('文本高亮颜色', const _TextHighlightColorCard()),
+        // 两个高亮色（用户 2026-12-06 追加拆分：「还是再拆一类：「文件名高亮」#6FB8F1 /
+        // 「文本高亮」白色」）——都不跟主题色走，前者只画文件名，后者画点开后的行内文字
+        () => _section(
+          '文本高亮',
+          _HighlightColorCard(
+            keyPrefix: 'text-highlight',
+            description:
+                '点开中栏的工具 / 思考行之后，那几行文字的墨色（悬停时行尾的 `>` 也用它）。'
+                '它与主题色无关；浅色主题下用白色会看不清，可在此调深。',
+            defaultHex: EditorSettings.kDefaultTextHighlightHex,
+            readHex: (EditorSettings s) => s.textHighlightHex,
+            readColor: (EditorSettings s) => s.textHighlightColor,
+            applyHex: EditorSettings.instance.setTextHighlightHex,
+            reset: EditorSettings.instance.resetTextHighlightColor,
+          ),
+        ),
+        () => _section(
+          '文件名高亮',
+          _HighlightColorCard(
+            keyPrefix: 'file-name',
+            description: '工具行里的文件名（已读取 / 已写入 / 已编辑）与详情页'
+                '「打开 <文件名>」按钮的颜色，同样与主题色无关。',
+            defaultHex: EditorSettings.kDefaultFileNameHex,
+            readHex: (EditorSettings s) => s.fileNameHex,
+            readColor: (EditorSettings s) => s.fileNameColor,
+            applyHex: EditorSettings.instance.setFileNameHex,
+            reset: EditorSettings.instance.resetFileNameColor,
+          ),
+        ),
       ],
     ),
     _SettingsCategory(
@@ -4240,23 +4265,53 @@ class _SwatchChip extends StatelessWidget {
   }
 }
 
-/// 文本高亮颜色卡片：**点开一条工具 / 思考行之后那些字的高亮色**，外加工具行里的
-/// 文件名与详情页「打开 <文件名>」按钮。
+/// 一种「高亮色」的通用卡片：色块预览 + 十六进制输入 + 应用 + 恢复默认。
 ///
-/// 为什么单独一项（用户 2026-12-06）：「点击工具查看详情后文本变绿不是很好看」——
-/// 高亮态原先借的是 `colorScheme.primary`（主题色，默认荧光绿，还随用户换色）。
-/// 泛化成「文本高亮颜色」之后：默认 `#6FB8F1`，与主题色彻底解耦。
+/// 用户 2026-12-06 把高亮**拆成两类**（原话：「还是再拆一类：「文件名高亮」#6FB8F1 /
+/// 「文本高亮」白色」），两处共用这一份实现，只是参数不同：
+/// - 「文本高亮」`text-highlight-*`：点开工具 / 思考行后那些字的墨色，出厂**白**；
+/// - 「文件名高亮」`file-name-*`：工具行里的文件名与详情页「打开 <文件名>」按钮，出厂 `#6FB8F1`。
 ///
-/// 提交时机与主题色输入框同一套：输入时只校验格式（实时预览色块 + 报错），
-/// 回车 / 失焦 / 点「应用」才落盘；「恢复默认」回到 #6FB8F1。
-class _TextHighlightColorCard extends StatefulWidget {
-  const _TextHighlightColorCard();
+/// 两者都**不跟主题色走**（背景：点击详情后文字变绿不好看，主题色还随用户换）。
+/// 提交时机与主题色输入框同一套：输入时只校验格式（实时预览 + 报错），
+/// 回车 / 失焦 / 点「应用」才落盘；「恢复默认」回到各自的出厂值。
+class _HighlightColorCard extends StatefulWidget {
+  const _HighlightColorCard({
+    required this.keyPrefix,
+    required this.description,
+    required this.defaultHex,
+    required this.readHex,
+    required this.readColor,
+    required this.applyHex,
+    required this.reset,
+  });
+
+  /// 输入框 / 应用 / 恢复默认三颗控件的 key 前缀（`<prefix>-field` / `-apply` / `-reset`）
+  final String keyPrefix;
+
+  /// 这张卡片在讲什么（给用户看的一句话）
+  final String description;
+
+  /// 出厂值的十六进制（`RRGGBB`）
+  final String defaultHex;
+
+  /// 当前生效值（十六进制，回填输入框与读数）
+  final String Function(EditorSettings settings) readHex;
+
+  /// 当前生效色（预览色块的兜底色）
+  final Color Function(EditorSettings settings) readColor;
+
+  /// 提交一个十六进制（非法时内部拒绝并返回 false）
+  final Future<bool> Function(String hex) applyHex;
+
+  /// 恢复出厂值
+  final Future<void> Function() reset;
 
   @override
-  State<_TextHighlightColorCard> createState() => _TextHighlightColorCardState();
+  State<_HighlightColorCard> createState() => _HighlightColorCardState();
 }
 
-class _TextHighlightColorCardState extends State<_TextHighlightColorCard> {
+class _HighlightColorCardState extends State<_HighlightColorCard> {
   final TextEditingController _hexController = TextEditingController();
   final FocusNode _hexFocus = FocusNode();
 
@@ -4266,9 +4321,9 @@ class _TextHighlightColorCardState extends State<_TextHighlightColorCard> {
   @override
   void initState() {
     super.initState();
-    // 初始化只做一次：在 build 里写 controller 会在构建期触发一次通知
+    // 初始化只做一次：在 build 里写 controller 会在构建期触发通知
     // （"setState() called during build"），也会把用户正在敲的草稿顶掉
-    _hexController.text = EditorSettings.instance.textHighlightHex;
+    _hexController.text = widget.readHex(EditorSettings.instance);
     _hexController.addListener(_onHexChanged);
     _hexFocus.addListener(_onFocusChanged);
   }
@@ -4296,7 +4351,7 @@ class _TextHighlightColorCardState extends State<_TextHighlightColorCard> {
   void _submitHex() {
     final String text = _hexController.text.trim();
     if (text.isEmpty) return;
-    unawaited(EditorSettings.instance.setTextHighlightHex(text));
+    unawaited(widget.applyHex(text));
   }
 
   @override
@@ -4309,7 +4364,7 @@ class _TextHighlightColorCardState extends State<_TextHighlightColorCard> {
         // 预览色：输入合法用输入值，否则回退到当前生效色
         final Color previewColor =
             ThemeService.parseUserHex(_hexController.text) ??
-                settings.textHighlightColor;
+                widget.readColor(settings);
         return Card(
           margin: EdgeInsets.zero,
           child: Padding(
@@ -4318,9 +4373,7 @@ class _TextHighlightColorCardState extends State<_TextHighlightColorCard> {
               crossAxisAlignment: CrossAxisAlignment.start,
               children: <Widget>[
                 Text(
-                  '点开中栏的工具 / 思考行之后，那几行文字的高亮色（悬停时行尾的 `>` 也用它）；'
-                  '工具行里的文件名（已读取 / 已写入 / 已编辑）与详情页「打开 <文件名>」'
-                  '按钮同样用这个颜色。它**不跟主题色走**。',
+                  widget.description,
                   style: TextStyle(
                     fontSize: 12,
                     color: cs.onSurfaceVariant,
@@ -4334,7 +4387,7 @@ class _TextHighlightColorCardState extends State<_TextHighlightColorCard> {
                     const SizedBox(width: 10),
                     Expanded(
                       child: TextField(
-                        key: const Key('text-highlight-color-field'),
+                        key: Key('${widget.keyPrefix}-field'),
                         controller: _hexController,
                         focusNode: _hexFocus,
                         maxLength: 7,
@@ -4359,7 +4412,7 @@ class _TextHighlightColorCardState extends State<_TextHighlightColorCard> {
                     SizedBox(
                       width: 92,
                       child: FilledButton(
-                        key: const Key('text-highlight-color-apply'),
+                        key: Key('${widget.keyPrefix}-apply'),
                         style: FilledButton.styleFrom(
                           backgroundColor: cs.primary,
                           foregroundColor: cs.onPrimary,
@@ -4374,19 +4427,16 @@ class _TextHighlightColorCardState extends State<_TextHighlightColorCard> {
                 Row(
                   children: <Widget>[
                     OutlinedButton(
-                      key: const Key('text-highlight-color-reset'),
+                      key: Key('${widget.keyPrefix}-reset'),
                       onPressed: () {
-                        _hexController.text =
-                            EditorSettings.kDefaultTextHighlightHex;
-                        unawaited(
-                          EditorSettings.instance.resetTextHighlightColor(),
-                        );
+                        _hexController.text = widget.defaultHex;
+                        unawaited(widget.reset());
                       },
-                      child: const Text('恢复默认（#6FB8F1）'),
+                      child: Text('恢复默认（#${widget.defaultHex}）'),
                     ),
                     const SizedBox(width: 10),
                     Text(
-                      '当前：#${settings.textHighlightHex}',
+                      '当前：#${widget.readHex(settings)}',
                       style: TextStyle(fontSize: 12, color: cs.onSurfaceVariant),
                     ),
                   ],

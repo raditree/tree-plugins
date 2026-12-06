@@ -87,6 +87,15 @@ class ChatMessage {
   /// 个键上；实时帧构造的消息没有它（参数本来就在内存里），渲染时退回现算。
   final String preview;
 
+  /// 工具行的**行尾增量**（`+44 -0`，写入侧算好随显示行回）。
+  ///
+  /// 为什么要有它（用户 2026-12-06：「「+x -x」要点开看一次详情才会被缓存」）：
+  /// 增量只算得出来一次（参数只在全量消息里），而列表端点回的是显示行——
+  /// 不落库就切一次会话丢一次、非点开详情才补上。现在 `tree.agent` 写显示行时
+  /// 就算好存着（`ConversationDb.buildDisplayRecord` 的 `diff`），
+  /// 老库由 `backfillPreviews` 回填。
+  final String diff;
+
   /// 消息归属的 agent id（显示行/详情端点都带；实时帧由面板补上）。
   ///
   /// 点开即查详情端点要按 `(agent, 会话, 消息 id)` 寻址，快照里必须带着这两个坐标。
@@ -140,6 +149,7 @@ class ChatMessage {
     this.toolArguments,
     this.toolResult = '',
     this.preview = '',
+    this.diff = '',
     this.agentId = '',
     this.sessionId = '',
     this.toolRunning = false,
@@ -204,6 +214,7 @@ class ChatMessage {
       toolArguments: toolArgs,
       toolResult: json['tool_result'] as String? ?? '',
       preview: json['preview'] as String? ?? '',
+      diff: json['diff'] as String? ?? '',
       agentId: json['agent_id'] as String? ?? '',
       sessionId: json['session_id'] as String? ?? '',
       subagentId: json['subagent_id'] as String? ?? '',

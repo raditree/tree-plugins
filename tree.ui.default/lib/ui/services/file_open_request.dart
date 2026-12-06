@@ -39,6 +39,8 @@ class FileOpenRequest extends ChangeNotifier {
 
   String _path = '';
   int _line = 0;
+  String _needle = '';
+  bool _selectLine = false;
   int _revision = 0;
 
   /// 已经落地的请求序号（[claim] 用，避免同一个请求被重复打开）。
@@ -52,9 +54,24 @@ class FileOpenRequest extends ChangeNotifier {
 
   /// 打开后要**定位到第几行**（1 基；0 = 不定位，从文件开头看）。
   ///
-  /// 来源有两种：调用方显式给的（工具行 / 详情页知道这次改动落在第几行），
-  /// 以及路径文本自带的 `foo.dart:12` 后缀（Markdown 里点的那条路径）。
+  /// 来源有三种：调用方显式给的（`read` 的 `start_line`、详情页 diff 的 `startLine`）、
+  /// 路径文本自带的 `foo.dart:12` 后缀（Markdown 里点的那条路径），以及
+  /// [needle] 在文件里现找出来的那一行（`edit` 的行内点击——它事先不知道行号）。
   int get line => _line;
+
+  /// 「到了文件里再自己找这一行」用的锚点文本（`edit` 的 `new_text`）。
+  ///
+  /// 为什么要它：工具行里点 `edit` 的文件名时，行号要读文件后才算得出来
+  /// （`buildEditDiff` 那套定位在详情页里做）。把锚点交给右栏、由
+  /// [FileViewerState.revealLine] 在加载完内容后 indexOf 一次，比在点击处同步读一次
+  /// 文件更快也更准（读的是**用户马上要看的**那份内容）。空串 = 不用锚点。
+  String get needle => _needle;
+
+  /// 定位到那一行之后要不要**框选整行**（用户 2026-12-06：「对应行要框选」）。
+  ///
+  /// `read` / `edit` 打开是为了"看这一处"，框选住才好一眼找到；`write` 是整篇新写，
+  /// 框第 1 行没有意义，所以它是 false。
+  bool get selectLine => _selectLine;
 
   /// 请求序号（每次 [open] 自增；监听方据此判断「这是一次新请求」）。
   int get revision => _revision;
@@ -79,12 +96,21 @@ class FileOpenRequest extends ChangeNotifier {
   ///
   /// [line] 是打开后要定位到的行（1 基；0 = 不定位）。传 0 时仍认路径文本自带的
   /// `foo.dart:12` 后缀——那是 Markdown 里点路径时的口径。
-  bool open(String rawPath, {String? baseDir, int line = 0}) {
+  /// [needle] / [selectLine] 见同名 getter。
+  bool open(
+    String rawPath, {
+    String? baseDir,
+    int line = 0,
+    String needle = '',
+    bool selectLine = false,
+  }) {
     if (_workspaceId.isEmpty) return false;
     final String? resolved = resolve(rawPath, baseDir: baseDir);
     if (resolved == null) return false;
     _path = resolved;
     _line = line > 0 ? line : _lineSuffixIn(rawPath);
+    _needle = needle;
+    _selectLine = selectLine;
     _revision++;
     notifyListeners();
     return true;

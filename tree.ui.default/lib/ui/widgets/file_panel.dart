@@ -311,22 +311,31 @@ class _FilePanelState extends State<FilePanel> {
     if (!request.claim(request.revision)) return;
     final String path = request.path;
     final int line = request.line;
+    final String needle = request.needle;
+    final bool selectLine = request.selectLine;
     _openFile(path);
-    if (line > 0) _revealLineWhenReady(path, line);
+    if (line > 0 || needle.isNotEmpty) {
+      _revealLineWhenReady(path, line, select: selectLine, needle: needle);
+    }
   }
 
   /// 打开后把视图**定位到第 [line] 行**（工具行 / 详情页「打开 <文件名>」的要求）。
   ///
   /// 为什么要等一帧：[_openFile] 只是 setState 出一个新 tab，查看器要到下一帧才挂载
   /// （而且它自己还在异步加载文件内容——加载没完就没有滚动范围可跳，见
-  /// [FileViewerState.revealLine]，那里会把行号记下来等加载完）。
-  void _revealLineWhenReady(String path, int line) {
+  /// [FileViewerState.revealLine]，那里会把行号 / 锚点记下来等加载完）。
+  void _revealLineWhenReady(
+    String path,
+    int line, {
+    required bool select,
+    required String needle,
+  }) {
     WidgetsBinding.instance.addPostFrameCallback((_) {
       if (!mounted) return;
       final FileViewerState? state =
           path == _activeFile ? _activePaneState : null;
       if (state == null) return;
-      unawaited(state.revealLine(line));
+      unawaited(state.revealLine(line, select: select, needle: needle));
     });
   }
 

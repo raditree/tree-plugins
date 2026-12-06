@@ -247,6 +247,10 @@ class ConversationDb {
       'preview': m.isTool
           ? toolLinePreview(m)
           : (m.isThinking ? thinkingLinePreview(m.content) : ''),
+      // 行尾增量（`+44 -0`）**落库**：用户 2026-12-06 报「「+x -x」要点开看一次详情才会
+      // 被缓存」——增量本来只算得出来一次（参数只在全量消息里），而列表端点回的是显示行，
+      // 于是切会话就没了、非要点开详情才补上。写在显示行里 ⇒ 任何一次历史加载都带着它。
+      'diff': m.isTool ? toolDiffStatFromParts(m.toolName ?? '', m.toolArguments) : '',
       'content': isBubble ? m.content : '',
       'answered': m.answered,
       'llm_hidden': m.llmHidden,
@@ -265,6 +269,60 @@ class ConversationDb {
     m.toolArguments,
     m.toolResult,
   );
+
+  /// 行尾增量（`+44 -0`）的**写入侧**版本：口径与主仓
+  /// `lib/ui/services/tool_row_facts.dart` 的 `toolDiffStat` 逐字一致。
+  ///
+  /// - `edit`：`old_text` / `new_text` 的行数 → `+N -M`（只给一侧就只报那一侧）；
+  /// - `write`：`content` 的行数 → `+N`；
+  /// - 其余工具 / 参数不全 ⇒ 空串（宁缺勿假，`+0 -0` 是假信息）；
+  /// - 行数与核心 `_write` 的 `LineSplitter` 同口径：末尾换行不多算一行。
+  static String toolDiffStatFromParts(
+    String name,
+    Map<String, dynamic>? arguments,
+  ) {
+    final Map<String, dynamic> args = arguments ?? <String, dynamic>{};
+    String arg(String key) => (args[key] ?? '').toString();
+    switch (name) {
+      case 'edit':
+        final String oldText = arg('old_text');
+        final String newText = arg('new_text');
+        final bool hasOld = oldText.isNotEmpty;
+        final bool hasNew = args.containsKey('new_text');
+        if (!hasOld && !hasNew) return '';
+        final int removed = hasOld ? countPreviewLines(oldText) : 0;
+        final int added = hasNew ? countPreviewLines(newText) : 0;
+        if (added == 0 && removed == 0) return '';
+        if (!hasNew) return '-$removed';
+        if (!hasOld) return '+$added';
+        return '+$added -$removed';
+      case 'write':
+        if (!args.containsKey('content')) return '';
+        final int added = countPreviewLines(arg('content'));
+        return added == 0 ? '' : '+$added';
+      default:
+        return '';
+    }
+  }
+
+  /// 文本行数（与核心 `LineSplitter` 同口径：空串 0 行、末尾换行不多算一行、
+  /// CRLF / CR 与 LF 同权）。与主仓 `countTextLines` 同一份实现。
+  static int countPreviewLines(String text) {
+    if (text.isEmpty) return 0;
+    int lines = 1;
+    for (int i = 0; i < text.length; i++) {
+      final int c = text.codeUnitAt(i);
+      if (c == 0x0A) {
+        lines++;
+      } else if (c == 0x0D) {
+        lines++;
+        if (i + 1 < text.length && text.codeUnitAt(i + 1) == 0x0A) i++;
+      }
+    }
+    final int last = text.codeUnitAt(text.length - 1);
+    if (last == 0x0A || last == 0x0D) lines--;
+    return lines;
+  }
 
   /// [toolLinePreview] 的纯字段形态：旧数据回填时只有详细 payload（没有
   /// `CoreMessage` 实例），也要能按同一口径重算。
@@ -390,9 +448,14 @@ class ConversationDb {
         <({int seq, Map<String, Object?> row})>[];
     for (final Map<String, dynamic> row in rows) {
       if (updates.length >= limit) break;
-      if ('${row['preview'] ?? ''}'.isNotEmpty) continue;
       final String kind = '${row['kind'] ?? ''}';
       if (kind != 'tool' && kind != 'thinking') continue;
+      // 工具行还要看增量（`diff`）有没有：老库只有 preview、没有 diff——
+      // 不回填的话那些历史的 `+N -M` 永远缺着（用户 2026-12-06 报的正是这个）
+      final bool needPreview = '${row['preview'] ?? ''}'.isEmpty;
+      final bool needDiff =
+          kind == 'tool' && '${row['diff'] ?? ''}'.isEmpty;
+      if (!needPreview && !needDiff) continue;
       final String id = '${row['msg_id'] ?? ''}';
       if (id.isEmpty) continue;
       final Map<String, dynamic>? detail = await detailRow(id);
@@ -400,17 +463,33 @@ class ConversationDb {
       final Map<String, dynamic> payload = Map<String, dynamic>.from(
         detail['payload'] as Map,
       );
-      final String preview = kind == 'thinking'
-          ? thinkingLinePreview(payload['content'] as String? ?? '')
-          : toolLinePreviewFromParts(
-              payload['tool_name'] as String? ?? '',
-              (payload['tool_arguments'] as Map?)?.map(
-                (Object? k, Object? v) => MapEntry(k.toString(), v),
-              ),
-              payload['tool_result'] as String? ?? '',
-            );
-      if (preview.isEmpty) continue;
-      row['preview'] = preview;
+      final Map<String, dynamic>? args = (payload['tool_arguments'] as Map?)
+          ?.map((Object? k, Object? v) => MapEntry(k.toString(), v));
+      bool changed = false;
+      if (needPreview) {
+        final String preview = kind == 'thinking'
+            ? thinkingLinePreview(payload['content'] as String? ?? '')
+            : toolLinePreviewFromParts(
+                payload['tool_name'] as String? ?? '',
+                args,
+                payload['tool_result'] as String? ?? '',
+              );
+        if (preview.isNotEmpty) {
+          row['preview'] = preview;
+          changed = true;
+        }
+      }
+      if (needDiff) {
+        final String diff = toolDiffStatFromParts(
+          payload['tool_name'] as String? ?? '',
+          args,
+        );
+        if (diff.isNotEmpty) {
+          row['diff'] = diff;
+          changed = true;
+        }
+      }
+      if (!changed) continue;
       final num? seq = row['seq'] as num?;
       if (seq == null) continue;
       updates.add((
@@ -472,6 +551,8 @@ Map<String, dynamic> displayRowToJson(
       'subagent_level': (row['subagent_level'] as num?)?.toInt() ?? 0,
     },
     'preview': '${row['preview'] ?? ''}',
+    // 行尾增量（`+44 -0`）：显示行自带，切会话 / 重启后不用再点开详情才算得出来
+    'diff': '${row['diff'] ?? ''}',
     'seq': (row['seq'] as num?)?.toInt(),
     'is_streaming': false,
   };

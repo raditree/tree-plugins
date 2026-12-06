@@ -70,6 +70,14 @@ class MarkdownText extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
+    // 「文件名高亮」色参与样式（链接 / 路径）：设置一改就得重算，否则停在旧色上
+    return ListenableBuilder(
+      listenable: EditorSettings.instance,
+      builder: (BuildContext context, Widget? child) => _buildContent(context),
+    );
+  }
+
+  Widget _buildContent(BuildContext context) {
     if (data.trim().isEmpty) return const SizedBox.shrink();
     final MdStyles styles = MdStyles.of(
       context,

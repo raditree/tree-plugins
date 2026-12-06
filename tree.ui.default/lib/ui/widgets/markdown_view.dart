@@ -64,6 +64,14 @@ class MarkdownView extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
+    // 链接 / 路径取「文件名高亮」色（EditorSettings）：设置一改就重算样式表
+    return ListenableBuilder(
+      listenable: EditorSettings.instance,
+      builder: (BuildContext context, Widget? child) => _buildBody(context),
+    );
+  }
+
+  Widget _buildBody(BuildContext context) {
     final ColorScheme cs = Theme.of(context).colorScheme;
     final Widget body = MarkdownBody(
       data: data,
@@ -210,7 +218,7 @@ MarkdownStyleSheet _buildStyleSheet(
 
   return MarkdownStyleSheet.fromTheme(theme).copyWith(
     p: text(fontSize, weight: weight),
-    a: text(fontSize, color: cs.primary),
+    a: text(fontSize, color: EditorSettings.instance.fileNameColor),
     strong: text(fontSize, weight: FontWeight.w700),
     em: text(fontSize, fontStyle: FontStyle.italic),
     del: text(fontSize, decoration: TextDecoration.lineThrough),

@@ -37,8 +37,9 @@ enum RowEmphasis {
 /// 行首图标照旧全彩（那是"这是什么工具"的唯一标识，必须留）。
 ///
 /// 高亮色为什么不是 `colorScheme.primary`（用户 2026-12-06）：「点击工具查看详情后
-/// 文本变绿不是很好看」——主题色默认荧光绿，还随用户换色；文本高亮因此单列成一项
-/// 设置（[EditorSettings.textHighlightColor]，出厂 `#6FB8F1`）。
+/// 文本变绿不是很好看」——主题色默认荧光绿，还随用户换色；文字的高亮因此单列成一项
+/// 设置（[EditorSettings.textHighlightColor]「文本高亮」，出厂**白**；工具行里的文件名
+/// 与详情页「打开 <文件名>」按钮另用 [EditorSettings.fileNameColor]「文件名高亮」= `#6FB8F1`）。
 class RowInk {
   const RowInk._(this.emphasis, this.cs, this.highlight);
 

@@ -439,5 +439,74 @@ void main() {
       expect(FileOpenRequest.instance.path, 'src/inner.txt');
       expect(FileOpenRequest.instance.line, 7);
     });
+
+    testWidgets('要求框选时：整行被选中（不是只落一个光标）', (
+      WidgetTester tester,
+    ) async {
+      final String text = List<String>.generate(
+        60,
+        (int i) => 'line ${i + 1}',
+      ).join('\n');
+      core.content = text;
+      core.contentSize = text.length;
+      FileOpenRequest.instance.updateScope(workspaceId: 'ws1', workspaceRoot: '');
+      await pumpPanel(tester);
+
+      // read / edit 的口径：定位 + 框选整行（用户 2026-12-06）
+      FileOpenRequest.instance.open('src/inner.txt', line: 30, selectLine: true);
+
+      TextSelection? selection() {
+        final Finder field = find.descendant(
+          of: find.byType(FileViewer),
+          matching: find.byType(EditableText),
+        );
+        if (field.evaluate().isEmpty) return null;
+        return tester.widget<EditableText>(field).controller.selection;
+      }
+
+      final int start = text.split('\n').take(29).join('\n').length + 1;
+      final int end = start + 'line 30'.length;
+      await pumpUntil(
+        tester,
+        () => selection()?.baseOffset == start && selection()?.extentOffset == end,
+      );
+      expect(selection()?.baseOffset, start);
+      expect(selection()?.extentOffset, end,
+          reason: '框住第 30 行整行（不含换行符）');
+    });
+
+    testWidgets('只给锚点文本（edit 的行内点击）：自己在文件里找到那一行', (
+      WidgetTester tester,
+    ) async {
+      final String text = List<String>.generate(
+        80,
+        (int i) => 'line ${i + 1}',
+      ).join('\n');
+      core.content = text;
+      core.contentSize = text.length;
+      FileOpenRequest.instance.updateScope(workspaceId: 'ws1', workspaceRoot: '');
+      await pumpPanel(tester);
+
+      FileOpenRequest.instance.open(
+        'src/inner.txt',
+        needle: 'line 57',
+        selectLine: true,
+      );
+
+      TextSelection? selection() {
+        final Finder field = find.descendant(
+          of: find.byType(FileViewer),
+          matching: find.byType(EditableText),
+        );
+        if (field.evaluate().isEmpty) return null;
+        return tester.widget<EditableText>(field).controller.selection;
+      }
+
+      final int start = text.split('\n').take(56).join('\n').length + 1;
+      await pumpUntil(tester, () => selection()?.baseOffset == start);
+      expect(selection()?.baseOffset, start,
+          reason: '锚点落在第 57 行 ⇒ 就定位到第 57 行');
+      expect(selection()?.extentOffset, start + 'line 57'.length);
+    });
   });
 }

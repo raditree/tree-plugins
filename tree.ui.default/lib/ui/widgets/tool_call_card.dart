@@ -56,10 +56,10 @@ class ToolCallCard extends StatelessWidget {
     // 完整路径留在悬停提示与详情页里。
     final String value =
         filePath.isEmpty ? toolLineValue(m) : workspacePathName(filePath);
-    // 增量：有参数就现算（顺手记账），没有参数（切过会话的显示行）就用账上那一份——
-    // 否则同一条工具行切回来 `+44 -0` 就没了。
-    final String? diff =
-        toolDiffStat(name, m.toolArguments) ?? ToolDiffStatCache.of(m.id);
+    // 增量：有参数就现算（顺手记账）；显示行没参数时用**写入侧落库的那一份**
+    // （`m.diff`，切会话 / 重启都还在），最后才退回本进程的缓存。
+    final String? diff = toolDiffStat(name, m.toolArguments) ??
+        (m.diff.isNotEmpty ? m.diff : ToolDiffStatCache.of(m.id));
     // 点这一行就是"打开那个文件"的（read / write）：文件名带下划线，像用户给的图那样
     // 一眼看出它是**可以去文件的入口**。edit 不加：它点开是详情页（看 diff），
     // 给个链接样式会误导。
@@ -75,8 +75,9 @@ class ToolCallCard extends StatelessWidget {
         final ColorScheme cs = Theme.of(context).colorScheme;
         final bool isSelected = DetailSelection.instance.selectedId == m.id;
         // 高亮墨色**不再跟主题色走**（用户 2026-12-06：「点击工具查看详情后文本变绿不是
-        // 很好看」）：改成「设置 → 编辑器 → 文本高亮颜色」，出厂 #6FB8F1。
-        final Color highlight = EditorSettings.instance.textHighlightColor;
+        // 很好看」）：行内文字的高亮色取「设置 → 编辑器 → 文本高亮」（出厂白），
+        // 文件名与「打开 <文件名>」按钮取另一项「文件名高亮」（出厂 #6FB8F1）。
+        final Color fileNameColor = EditorSettings.instance.fileNameColor;
         // 纯文本时间线的一行：没有卡片壳（无 Material / 无圆角 / 无横向内边距），
         // 也没有整行薄涂——悬停与选中只让字变色（行首图标照旧全彩）。
         return TimelineRow(
@@ -142,24 +143,44 @@ class ToolCallCard extends StatelessWidget {
                         ),
                         const SizedBox(width: 5),
                         Flexible(
-                          // 文件名用**文本高亮色**（设置里那一项）：常态压暗一档，
+                          // 文件名用**文件名高亮色**（设置里那一项）：常态压暗一档，
                           // 悬停 / 选中回到满色——文字色的呼应还在，但不跟主题色走。
                           // 这里**不挂 Tooltip**：一条会话里工具行动辄几十条，每行一个
                           // overlay 级提示会把语义树撑爆（visual_row_test 现场：
                           // "traversalParentIdentifier must be unique"）；完整路径在详情页。
-                          child: Text(
-                            value,
-                            maxLines: 1,
-                            overflow: TextOverflow.ellipsis,
-                            style: valueStyle(
-                              emphasis == RowEmphasis.normal
-                                  ? highlight.withValues(alpha: 0.92)
-                                  : highlight,
-                            ).copyWith(
-                              // 下划线 = "点得到"（read / write 整行点了就去「文件」页打开它）
-                              decoration: opensFile ? TextDecoration.underline : null,
-                              decorationColor: highlight.withValues(alpha: 0.55),
-                              decorationThickness: 1,
+                          //
+                          // `edit` 行**只有文件名**是"去文件"的入口（点行内其它地方照旧进
+                          // 详情页），所以这里单独包一层点击并换成手型光标（用户 2026-12-06：
+                          // 「edit 改成点文件名打开文件并定位到对应行（对应行要框选），否则打开
+                          // 详情页」）。
+                          child: MouseRegion(
+                            cursor: name == 'edit'
+                                ? SystemMouseCursors.click
+                                : MouseCursor.defer,
+                            child: GestureDetector(
+                              behavior: HitTestBehavior.opaque,
+                              onTap: name == 'edit'
+                                  ? () => _openFileForEdit(m)
+                                  : null,
+                              child: Text(
+                                value,
+                                maxLines: 1,
+                                overflow: TextOverflow.ellipsis,
+                                style: valueStyle(
+                                  emphasis == RowEmphasis.normal
+                                      ? fileNameColor.withValues(alpha: 0.92)
+                                      : fileNameColor,
+                                ).copyWith(
+                                  // 下划线 = "点得到"（三个文件类工具的文件名都能开到文件）
+                                  decoration: opensFile
+                                      ? TextDecoration.underline
+                                      : null,
+                                  decorationColor: fileNameColor.withValues(
+                                    alpha: 0.55,
+                                  ),
+                                  decorationThickness: 1,
+                                ),
+                              ),
                             ),
                           ),
                         ),
@@ -216,10 +237,10 @@ class ToolCallCard extends StatelessWidget {
 
 /// 点这一行要做什么。
 ///
-/// 用户 2026-12-06 定稿：**文件类工具的行正文就是那个文件**，`read` / `write` 点了
-/// 直接在右栏「文件」页打开它（`read` 定位到 `start_line`）——想看内容就去看文件本身，
-/// 不要再绕一层详情页；`edit` 仍然进详情（它的价值是"改了什么"，带上下文的 diff 在那里），
-/// 详情页顶上单独给一个「打开 <文件名>」按钮去文件页定位。
+/// 用户 2026-12-06 的定稿分两步：
+/// 1. `read` / `write` **整行点击**就进右栏「文件」页打开它（`read` 定位到 `start_line`）；
+/// 2. `edit` **点文件名**才打开文件并定位到这次改动的那一行（**框选整行**），点行内其它
+///    地方照旧进详情页（diff 在那里看）。
 ///
 /// 打开失败（认不出路径 / 右栏没有工作区作用域）就退回详情页——点了没反应比走错路更糟。
 void _handleRowTap(ChatMessage m) {
@@ -230,9 +251,38 @@ void _handleRowTap(ChatMessage m) {
         FileOpenRequest.instance.open(
           path,
           line: toolFileLine(name, m.toolArguments),
+          // read 是"看这一处"，到位后框住那一行；write 是整篇新写，框第 1 行没意义
+          selectLine: name == 'read',
         )) {
       return;
     }
+  }
+  DetailSelection.instance.toggle(m);
+}
+
+/// `edit` 行点文件名：打开文件并**定位到这次改动的那一行**（并框选它）。
+///
+/// 行号这里算不出来——它要拿磁盘当前内容去定位 `new_text`（详情页的
+/// `buildEditDiff` 才做这件事）。所以把**锚点文本**交给右栏：查看器加载完内容后
+/// 自己 indexOf 一次（[FileViewerState.revealLine] 的 `needle`）。
+///
+/// 返回 false（认不出路径 / 右栏没有作用域）时退回详情页，不装作"打开了"。
+void _openFileForEdit(ChatMessage m) {
+  final String path = toolFilePath('edit', m.toolArguments, preview: m.preview);
+  if (path.isEmpty) {
+    DetailSelection.instance.toggle(m);
+    return;
+  }
+  final Map<String, dynamic> args = m.toolArguments ?? <String, dynamic>{};
+  final String newText = (args['new_text'] ?? '').toString();
+  final String oldText = (args['old_text'] ?? '').toString();
+  final String needle = newText.isNotEmpty ? newText : oldText;
+  if (FileOpenRequest.instance.open(
+    path,
+    needle: needle,
+    selectLine: true,
+  )) {
+    return;
   }
   DetailSelection.instance.toggle(m);
 }
@@ -783,7 +833,7 @@ class _ToolDetailState extends State<ToolDetail> {
         builder: (BuildContext context, Widget? child) {
           // 文件名用**设置里那一项颜色**（出厂 #6FB8F1），不再借主题色（默认荧光绿）：
           // 文件名的颜色与"全局高亮"是两件事，用户 2026-12-06 要求拆开
-          final Color highlight = EditorSettings.instance.textHighlightColor;
+          final Color fileNameColor = EditorSettings.instance.fileNameColor;
           return Tooltip(
             message: line > 0 ? '$path:$line' : path,
             waitDuration: const Duration(milliseconds: 400),
@@ -799,13 +849,13 @@ class _ToolDetailState extends State<ToolDetail> {
                   );
                 }
               },
-              icon: Icon(visual.icon, size: 14, color: highlight),
+              icon: Icon(visual.icon, size: 14, color: fileNameColor),
               label: Text(
                 '打开 $fileName',
-                style: TextStyle(fontSize: 12, color: highlight),
+                style: TextStyle(fontSize: 12, color: fileNameColor),
               ),
               style: OutlinedButton.styleFrom(
-                foregroundColor: highlight,
+                foregroundColor: fileNameColor,
                 side: BorderSide(color: cs.outlineVariant),
                 padding:
                     const EdgeInsets.symmetric(horizontal: 10, vertical: 4),

@@ -417,7 +417,78 @@ void main() {
           reason: '文件名也得从 preview 兜底取回来');
     });
 
-    testWidgets('文件名用「文本高亮颜色」（出厂 #6FB8F1），与主题色解耦',
+    testWidgets('增量的**权威来源是显示行自带的 diff**（切会话 / 重启都在，不必点开详情）',
+        (WidgetTester tester) async {
+      // 用户 2026-12-06：「发现现在 「+x -x」要点开看一次详情才会被缓存」——
+      // 现在 `tree.agent` 把增量写进显示行（`ChatMessage.diff`），首屏就有
+      ToolDiffStatCache.clear();
+      final ChatMessage displayRow = ChatMessage(
+        id: 'f2',
+        role: 'assistant',
+        content: '',
+        timestamp: DateTime(2026, 12, 6, 16, 0),
+        kind: 'tool',
+        toolName: 'edit',
+        preview: 'proj/app/lib/src/harness.js',
+        diff: '+44 -0',
+      );
+      await pumpRow(tester, displayRow);
+
+      expect(diffStatOf(tester, id: 'f2'), '+44 -0');
+      // 参数在场时以现算为准（详情端点回来的全量消息）
+      final ChatMessage full = ChatMessage(
+        id: 'f2',
+        role: 'assistant',
+        content: '',
+        timestamp: DateTime(2026, 12, 6, 16, 0),
+        kind: 'tool',
+        toolName: 'edit',
+        preview: 'proj/app/lib/src/harness.js',
+        diff: '+44 -0',
+        toolArguments: <String, dynamic>{
+          'file_path': 'proj/app/lib/src/harness.js',
+          'old_text': 'a\nb',
+          'new_text': 'c',
+        },
+      );
+      await pumpRow(tester, full);
+      expect(diffStatOf(tester, id: 'f2'), '+1 -2');
+    });
+
+    testWidgets('edit 点**文件名**：打开文件 + 带上锚点 + 要求框选对应行',
+        (WidgetTester tester) async {
+      FileOpenRequest.instance
+          .updateScope(workspaceId: 'ws-1', workspaceRoot: '/ws');
+
+      await pumpRow(tester, toolFixture());
+      await tester.tap(find.text('harness.js'));
+      await tester.pumpAndSettle();
+
+      expect(FileOpenRequest.instance.path, 'proj/app/lib/src/harness.js');
+      expect(FileOpenRequest.instance.selectLine, isTrue,
+          reason: '用户 2026-12-06：「对应行要框选」');
+      expect(FileOpenRequest.instance.needle, isNotEmpty,
+          reason: '行号要读文件后才算得出来，所以把 new_text 交给右栏去定位');
+      expect(DetailSelection.instance.message, isNull,
+          reason: '点文件名走文件页，不进详情');
+    });
+
+    testWidgets('edit 点行内其它地方：仍然进详情页', (WidgetTester tester) async {
+      FileOpenRequest.instance
+          .updateScope(workspaceId: 'ws-1', workspaceRoot: '/ws');
+      final int before = FileOpenRequest.instance.revision;
+
+      await pumpRowWithDetail(tester, toolFixture());
+      // 点标签（不在文件名上）
+      await tester.tap(find.text('已编辑'));
+      await tester.pumpAndSettle();
+
+      expect(FileOpenRequest.instance.revision, before);
+      expect(DetailSelection.instance.selectedId, 'f1');
+      expect(find.text('调用参数'), findsOneWidget);
+    });
+
+    testWidgets('文件名用「文件名高亮」（出厂 #6FB8F1），与主题色、「文本高亮」都解耦',
         (WidgetTester tester) async {
       await pumpRow(tester, toolFixture());
 
@@ -429,11 +500,37 @@ void main() {
       expect(nameColor().withValues(alpha: 1), isNot(
         Theme.of(tester.element(find.byType(ToolCallCard))).colorScheme.primary,
       ), reason: '不再继承全局高亮色（默认荧光绿）');
+      expect(nameColor().withValues(alpha: 1), isNot(
+        EditorSettings.instance.textHighlightColor,
+      ), reason: '用户 2026-12-06：「还是再拆一类」——文件名与文本高亮是两个色');
 
       // 设置一改，行里立刻跟上（ToolCallCard 监听着 EditorSettings）
-      await EditorSettings.instance.setTextHighlightHex('E05252');
+      await EditorSettings.instance.setFileNameHex('E05252');
       await tester.pump();
       expect(nameColor().withValues(alpha: 1), const Color(0xFFE05252));
+    });
+
+    testWidgets('点开详情后：行内文字用「文本高亮」（白），文件名仍是「文件名高亮」（蓝）',
+        (WidgetTester tester) async {
+      await pumpRowWithDetail(tester, toolFixture());
+      await tester.tap(find.byType(ToolCallCard));
+      await tester.pumpAndSettle();
+
+      final Text label = tester.widget<Text>(
+        find.descendant(
+          of: find.byType(ToolCallCard),
+          matching: find.text('已编辑'),
+        ),
+      );
+      expect(label.style?.color, EditorSettings.instance.textHighlightColor);
+      expect(label.style?.color, const Color(0xFFFFFFFF),
+          reason: '「文本高亮」出厂白（用户：点击工具查看详情后文本变绿不好看）');
+      expect(
+        tester.widget<Text>(find.text('harness.js')).style!.color!
+            .withValues(alpha: 1),
+        const Color(0xFF6FB8F1),
+        reason: '文件名那一类不受选中态影响，仍是 #6FB8F1',
+      );
     });
 
     testWidgets('read 点了直接在「文件」页打开，并定位到 start_line',
@@ -460,6 +557,8 @@ void main() {
       expect(FileOpenRequest.instance.revision, before + 1);
       expect(FileOpenRequest.instance.path, 'lib/harness.js');
       expect(FileOpenRequest.instance.line, 12);
+      expect(FileOpenRequest.instance.selectLine, isTrue,
+          reason: '用户 2026-12-06：「read 工具导航后对应行也要框选」');
       expect(DetailSelection.instance.message, isNull,
           reason: 'read 不再绕详情页（用户 2026-12-06 定稿）');
     });
@@ -485,6 +584,8 @@ void main() {
 
       expect(FileOpenRequest.instance.path, 'notes/todo.md');
       expect(FileOpenRequest.instance.line, 1);
+      expect(FileOpenRequest.instance.selectLine, isFalse,
+          reason: 'write 是整篇新写，框第 1 行没有意义');
     });
 
     testWidgets('edit 点了仍然进详情页（diff 才是它的价值）',

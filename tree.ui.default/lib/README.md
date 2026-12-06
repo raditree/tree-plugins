@@ -100,15 +100,21 @@
     其中**文件类工具（`read` / `write` / `edit`）的行正文只给文件名**（用户 2026-12-06：
     「文件只留文件名，不带完整路径」「前面加一个文件标识」）：`[类型图标] harness.js  +44 -0`
     ——类型图标复用右栏文件树的纯函数 [fileTreeVisualFor](ui/widgets/file_tree_icon.dart)
-    （单色、跟主题走、靠形状区分），完整路径只挂在悬停 `Tooltip` 与详情页上；
+    （单色、跟主题走、靠形状区分），完整路径只留在详情页（**行内不挂 `Tooltip`**：几十行工具
+    每行一个 overlay 级提示会把语义树撑爆，`visual_row_test` 抛 `traversalParentIdentifier
+    must be unique` 那次就是这么炸的）；
     增量**紧跟在文件名后面**（不许被 `Expanded` 顶到行尾，用户：「+x -x 不要隔太远」），
-    并且**按消息 id 缓存**（`ToolDiffStatCache`，见 [tool_row_facts.dart](ui/services/tool_row_facts.dart)）：
-    切一次会话之后列表端点回的是不带参数的显示行，没有这层账就再也算不出增量
-    （用户：「加缓存（不要切一次会话就丢）」）；
+    而且**落库**：`tree.agent` 的 `ConversationDb.buildDisplayRecord` 给每条显示行算好 `diff`
+    （与 [tool_row_facts.dart](ui/services/tool_row_facts.dart) 的 `toolDiffStat` 逐字同口径），
+    `displayRowToJson` 透出，`ChatMessage.diff` 接住，老库由 `backfillPreviews` 回填——
+    用户 2026-12-06：「发现现在 「+x -x」要点开看一次详情才会被缓存」，根因就是增量只在全量
+    消息里算得出来、切会话即丢；进程内 `ToolDiffStatCache` 只作最后的兜底；
     文件类工具的点击路由（用户 2026-12-06）：`read` / `write` **整行点了直接在右栏「文件」页
-    打开那个文件**（`read` 定位到 `start_line`，走 [FileOpenRequest](ui/services/file_open_request.dart)
-    的 `line`），`edit` 仍进「详情」（diff 才是它的价值），详情页顶上另有一个
-    「打开 <文件名>」按钮去文件页定位（行号 = 带上下文 diff 的 `startLine`）；
+    打开那个文件**（`read` 定位到 `start_line` 并**框选那一行**）；`edit` **点文件名**才打开文件
+    ——它把 `new_text` 当锚点交给右栏（[FileOpenRequest.needle](ui/services/file_open_request.dart)），
+    查看器加载完内容后自己 indexOf 出那一行并框选；点 `edit` 行内其它地方仍进「详情」（diff 才是
+    它的价值），详情页顶上另有一个「打开 <文件名>」按钮去文件页定位（行号 = 带上下文 diff 的
+    `startLine`，同样框选）；
     打开失败（认不出路径 / 右栏没有工作区作用域）就退回详情页或如实提示，不装作点了就好；
     **行与行之间的留白由竖向连接线穿过**——
     ```
@@ -133,9 +139,12 @@
     常态无底色、无描边、无圆角、**无横向内边距**；悬停与选中**只换文字颜色、不铺任何底色**
     （`builder` 纯文本模式 + [RowInk](ui/widgets/timeline_row.dart)：常态次级灰 → 悬停正文墨色 →
     选中换成**文本高亮色**——用户 2026-12-06：「点击工具查看详情后文本变绿不是很好看」，
-    所以高亮态不再借 `colorScheme.primary`，而是取「设置 → 编辑器 → 文本高亮颜色」
-    （[EditorSettings.textHighlightColor](ui/services/editor_settings.dart)，出厂 `#6FB8F1`，
-    可自定义、与主题色解耦）；工具行里的文件名与详情页「打开 <文件名>」按钮同用这个颜色；
+    所以高亮态不再借 `colorScheme.primary`，而是「设置 → 编辑器」里的**两项**独立设置
+    （[EditorSettings](ui/services/editor_settings.dart)，都与主题色解耦、都可自定义）：
+    「文本高亮」`textHighlightColor`（出厂**白**）画行内文字，悬停时行尾的 `>` 也用它；
+    「文件名高亮」`fileNameColor`（出厂 `#6FB8F1`）画工具行里的文件名、详情页「打开 <文件名>」按钮，
+    以及 **markdown 渲染里的链接 / 工作区路径**（对话页的 `MdStyles.link` 与右栏「文件」预览的
+    `a` 样式都取它——用户：「markdown 渲染的路径发现还是走的绿色那条路」）；
     行首那颗彩色工具图标是「这一步在干什么」的唯一标识，三种档位下都保留、只是常态压到 75% 透明度），
     行高恒定——`Material + InkWell` 的卡片壳与整行薄涂都已撤除（用户 2026-12-05：「工具由卡片改成纯文本，
     但要保留各工具前的标识」）；行节拍由 `RowStyle.rowPadV`（上下各 4）+ `gapTool` / `gapThinking`（各 10）
@@ -494,7 +503,9 @@
     ——反向列表里它就是整组屏上最上面一行），组员摊在它**下面**；点击那一刻记下"控制条更旧侧那一行"
     （下标 `tail + 1`）的 `childScrollOffset` 作基准，布局期按实测增量把 `pixels` 挪同样多 ⇒ 控制条
     顶边纹丝不动、上方内容零位移、组员向下长。**全局只有这一处补偿**——向上补页、跟随、流式增长在
-    反向列表里天然不位移；
+    反向列表里天然不位移。**2026-12-06 起**"组员"在 unit 模式里是**一扇固定高度的窗口**（一整行，
+    高度 = 内容高夹到设置值，见不变量 37），所以展开只改**一行的有无**，组里多少条组员都不再影响
+    外层的高度账；收起后窗口整扇消失，锚点事务一个字没改；
     ⑧ **「回到底部」**：有缓冲 ⇒ 合并缓冲 + 跳最新端；窗口不在尾部（被裁过 / 被 `at=` 重锚过）⇒
     重载末尾一段（`resetTail`，落点确定）；`total` 只随新消息与服务端 `total` 增长，裁剪与补页都不改
     滑块分母（滑块不乱跳的根基）；
@@ -868,8 +879,23 @@
       + `│ │ 输入：`（未作答默认展开，提交后自动收起成一行；选项是纯文本行不再是按钮卡片）；
       展开态放在 `RowExpandStore`（[ui/metrics/row_metrics.dart](ui/metrics/row_metrics.dart)）
       这份进程内单例里——**标尺也要读它**才能算准行高，组件各自再包一层 `ListenableBuilder`；
-    - **工作期间底部 5 张豁免折叠**（`kWorkingTailExempt = 5`）：不再只有"正在运行的那一张"可见；
-      豁免从尾部往前数工具/思考卡片（临时员工消息不占名额，未加载槽即停），收工后恢复「有就折叠」；
+    - **展开 = 一块固定高度的滑动窗口，没有「展开更多」**（**用户 2026-12-06**：「现在这个是用展开
+      更多，用起来不舒服，改成展开折叠的固定窗口大小 + 窗口内滚动，不用这个展开更多的按钮了」
+      「固定高度，高度可在设置页外观中配置」「不用套一层边界/壳」，
+      `test/run_window_test.dart` / `test/settings_run_window_test.dart` 钉住）：
+      展开一组后控制条下面多**一扇窗口**（`_RunMemberWindow`），组员在窗口里自己滚（内层
+      `reverse: true` ⇒ 打开就停在最新那一端），不再逐条摊进外层列表、不再有骨架 / 分段线 /
+      「展开更多（20/22）」；**不套壳**——没有卡片、描边、底色，只有一层 `ClipRect` 把滚出去的行
+      切掉；**高度 = 内容高夹到设置值**（`RunWindowService`，出厂 **400px**、区间 200–800 步进 20，
+      「外观 → 工具组展开窗口」一根滑杆即时生效），几行的小组缩到内容高、长组停在设置值。组员仍按
+      **200 条/页**异步到货：滚到最旧端那行「上滑加载更早的组员」才要下一页（构建到才要），
+      失败那行可点重试。窗口的滚动通知**到窗口边界为止**，不算"用户上滚了正文"；
+    - **最底下那组在工作期默认展开**（`_isRunExpanded`，替代已删除的 `kWorkingTailExempt` 豁免：
+      用户 2026-12-06「最底下的默认展开，移除底部工具调用的折叠豁免」）：底部几张工具卡不再单独
+      摊在流里（照常折进组），改由"最新一组默认展开"把它们显示出来；**只在工作期间**（与原豁免
+      同一个口径，收工后按「有就折叠」收回去），用户亲手收掉这组后**不再自己弹回来**
+      （`_tailCollapsedRunIds` 压住推导）；实时组的单元 id 取**组尾**消息 id，组在头部生长时 id
+      不变，展开态 / 窗口滚动位置 / "用户收掉了这组"都跟着这一组走；
     - **滚动阻尼可调**：设置页「外观 → 滚动阻尼」写 `ui_scroll_damping`（默认 0.8），只对消息列表的
       滚轮/触控板生效（`_BottomAnchorScrollPosition.pointerScroll` 乘系数）；文件树 / 终端 / 滑条拖拽不受影响。
     - **read / write 的路径键是 `path`**（edit 是 `file_path`）：UI 的 `toolLineValue` 与 tree.agent 的
@@ -943,7 +969,12 @@ flutter test                 # 仓库根的 test/：组件 + 假核心 HTTP/WS �
 `test/settings_rail_width_test.dart`（设置页「时间线连接线」：一节里两个滑杆、拖连接轨只改连接轨、
 拖分级线只改分级线，两行读数各跟各的值）、
 `test/scroll_damping_service_test.dart`（滚动阻尼：默认 0.8、越界夹紧、写盘键名稳定）、
-`test/message_collapse_test.dart`（折叠：至多两个同时展开、工作期底部 5 张豁免、展开区间上报与组首换人）、
+`test/run_window_test.dart`（展开组的滑动窗口：长组停在设置高度、小组缩到内容高、没有「展开更多」与分段线、
+改设置值窗口高度当场跟着变、组员未到货时按条数先估一块、工作期只有最底下那组默认展开、用户收掉后不自动弹回）、
+`test/settings_run_window_test.dart`（设置页「工具组展开窗口」：出厂 400px、拖滑杆改高度并落盘到
+`ui_run_window_height`、区间外的存量值读回来夹到 200~800）、
+`test/message_collapse_test.dart`（折叠：至多两个同时展开、工作期最底下那组默认展开（原「底部 5 张豁免」
+已删除）、用户收掉后不自动弹回、收工收起、展开区间上报与组首换人）、
 `test/main_page_window_width_test.dart`（右栏按窗口内容自适应：开设置放宽到 720、窄窗口只到预算允许的最大值、
 用户拖窄后不再被放宽且设置页降级 chip 导航、中栏折叠时不改宽度）、
 `test/settings_nav_test.dart`（设置页左目录：默认「外观」、点目录切分类、三档响应式（176 / 44 / chip）、

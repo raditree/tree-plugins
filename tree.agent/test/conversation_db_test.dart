@@ -240,6 +240,112 @@ void main() {
     });
   });
 
+  group('行尾增量（toolDiffStatFromParts）落显示行', () {
+    test('edit / write 按行数给 +N -M，其余工具与参数不全时为空', () {
+      expect(
+        ConversationDb.toolDiffStatFromParts('edit', <String, dynamic>{
+          'file_path': 'a.dart',
+          'old_text': 'old1\nold2',
+          'new_text': 'new1\nnew2\nnew3',
+        }),
+        '+3 -2',
+      );
+      expect(
+        ConversationDb.toolDiffStatFromParts('edit', <String, dynamic>{
+          'file_path': 'a.dart',
+          'old_text': '同一行',
+          'new_text': '',
+        }),
+        '+0 -1',
+        reason: '整段删除时新增侧是 0（键在、值是空串），与主仓 toolDiffStat 逐字一致',
+      );
+      expect(
+        ConversationDb.toolDiffStatFromParts('edit', <String, dynamic>{
+          'file_path': 'a.dart',
+          'old_text': 'l1\nl2\nl3',
+        }),
+        '-3',
+        reason: '**缺** new_text 这个键 ⇒ 只报删的那一侧',
+      );
+      expect(
+        ConversationDb.toolDiffStatFromParts('write', <String, dynamic>{
+          'path': 'notes/todo.md',
+          'content': '第一行\n第二行\n',
+        }),
+        '+2',
+        reason: '末尾换行不多算一行（与核心 LineSplitter 同口径）',
+      );
+      expect(
+        ConversationDb.toolDiffStatFromParts('read', <String, dynamic>{
+          'path': 'a.dart',
+        }),
+        '',
+      );
+      expect(
+        ConversationDb.toolDiffStatFromParts('write', <String, dynamic>{'path': 'a'}),
+        '',
+        reason: '参数不全就不给数字（+0 -0 是假信息）',
+      );
+    });
+
+    test('写入显示行时就带上 diff，且随显示行 JSON 回给前端', () async {
+      final ConversationDb db = await openDb();
+      await db.appendMessage(
+        msg(
+          'e1',
+          kind: 'tool',
+          toolName: 'edit',
+          toolArguments: <String, dynamic>{
+            'file_path': 'proj/app/lib/harness.js',
+            'old_text': 'a\nb',
+            'new_text': 'c',
+          },
+        ),
+      );
+      final List<Map<String, dynamic>> rows = await db.displayRows();
+      expect(rows.single['diff'], '+1 -2',
+          reason: '用户 2026-12-06：「「+x -x」要点开看一次详情才会被缓存」——'
+              '增量要落库，切会话 / 重启后不用再点开详情');
+      expect(rows.single['preview'], 'proj/app/lib/harness.js');
+
+      final Map<String, dynamic> json =
+          displayRowToJson(Map<String, dynamic>.from(rows.single), 'agt');
+      expect(json['diff'], '+1 -2');
+      expect(json['tool_arguments'], isNull, reason: '显示行仍不带重负载');
+      await db.close();
+    });
+
+    test('老库只有 preview 没有 diff：回填时一并补上并写回', () async {
+      final ConversationDb db = await openDb();
+      await db.appendMessage(
+        msg(
+          'w1',
+          kind: 'tool',
+          toolName: 'write',
+          toolArguments: <String, dynamic>{
+            'path': 'a.md',
+            'content': '第一行\n第二行',
+          },
+        ),
+      );
+      // 模拟旧版本写下的行：有 preview、没有 diff（老库根本没有这个键）
+      final List<Map<String, dynamic>> rows = await db.displayRows();
+      final Map<String, dynamic> legacy =
+          Map<String, dynamic>.from(rows.single)..remove('diff');
+      await StoreRef<int, Map<String, Object?>>(
+        ConversationDb.storeDisplay,
+      ).record(legacy['seq'] as int).put(db.database, legacy);
+      expect((await db.displayRows()).single['diff'], isNull);
+
+      final List<Map<String, dynamic>> page = await db.displayRows();
+      await db.backfillPreviews(page);
+      expect(page.single['diff'], '+2');
+      expect((await db.displayRows()).single['diff'], '+2',
+          reason: '回填要写回库，不能只改这一页');
+      await db.close();
+    });
+  });
+
   group('思考摘要与旧行回填', () {
     test('thinkingLinePreview：首行去 markdown、截断 40 字', () {
       expect(

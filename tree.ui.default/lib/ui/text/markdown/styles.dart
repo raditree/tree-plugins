@@ -11,6 +11,7 @@ library;
 import 'package:flutter/material.dart';
 
 import '../../app_radius.dart';
+import '../../services/editor_settings.dart';
 
 /// 等宽字体回退栈：Consolas 覆盖英文/数字，汉字依次回退到系统中文（与右栏详情同口径）。
 const List<String> _monoFallback = <String>[
@@ -152,6 +153,12 @@ final class MdStyles {
   late final MdStyles onQuote = _tone(quote.color ?? const Color(0xFF000000));
 
   /// 取（并缓存）这份主题下的样式。
+  ///
+  /// **链接（含可点的工作区路径）取「文件名高亮」色**（`EditorSettings.fileNameColor`，
+  /// 出厂 `#6FB8F1`）而不是 `colorScheme.primary`：用户 2026-12-06「markdown 渲染的路径
+  /// 发现还是走的绿色那条路（包括对话页与右侧的「文件」的 markdown 渲染）」——
+  /// 路径 / 文件名这一类的强调色已经单列成一项设置，markdown 里也得跟它一致。
+  /// 颜色进缓存键：设置一改就是另一份样式，不会拿旧缓存画。
   static MdStyles of(
     BuildContext context, {
     required double fontSize,
@@ -161,12 +168,14 @@ final class MdStyles {
     bool compact = false,
   }) {
     final ThemeData theme = Theme.of(context);
+    final Color linkColor = EditorSettings.instance.fileNameColor;
     final String key = <String>[
       fontSize.toString(),
       height.toString(),
       weight?.value.toString() ?? 'inherit',
       color?.toARGB32().toString() ?? 'default',
       compact ? 'compact' : 'normal',
+      linkColor.toARGB32().toString(),
     ].join('|');
     final Map<String, MdStyles> byKey =
         _cache[theme] ??= <String, MdStyles>{};
@@ -180,6 +189,7 @@ final class MdStyles {
         weight: weight,
         color: color,
         compact: compact,
+        linkColor: linkColor,
       ),
     );
   }
@@ -231,6 +241,7 @@ final class MdStyles {
     required FontWeight? weight,
     required Color? color,
     required bool compact,
+    required Color linkColor,
   }) {
     final ColorScheme cs = theme.colorScheme;
     final Color bodyColor = color ?? cs.onSurface;
@@ -277,7 +288,7 @@ final class MdStyles {
         color: bodyColor,
         backgroundColor: cs.surfaceContainerHighest.withValues(alpha: 0.55),
       ),
-      link: text(fontSize, textColor: cs.primary),
+      link: text(fontSize, textColor: linkColor),
       quote: text(fontSize, textColor: cs.onSurfaceVariant),
       bullet: text(fontSize, textColor: cs.onSurfaceVariant),
       headings: <TextStyle>[

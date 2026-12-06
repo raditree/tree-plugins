@@ -227,6 +227,15 @@ class FileViewerState extends State<FileViewer> {
   /// 文件还在加载时只能先记着：内容没下来就没有滚动范围，跳了也是白跳。
   int _pendingRevealLine = 0;
 
+  /// 待定位的**锚点文本**（`edit` 的行内点击：行号要读完文件才知道，见 [revealLine]）
+  String _pendingRevealNeedle = '';
+
+  /// 到位后是否框选整行
+  bool _pendingRevealSelect = false;
+
+  /// 只读正文里被**框住的那一行**（1 基；null = 没有）。见 [_buildReadOnlyText]。
+  int? _selectedLine;
+
   /// 最近一次布局里**正文**的可用宽度（像素，已扣掉行号槽与左右 padding）。
   ///
   /// 只在只读正文跳行时用：软换行的行高要按同一套度量重量一遍（见 [_scrollToLine]），
@@ -989,14 +998,30 @@ class FileViewerState extends State<FileViewer> {
   /// 行号必须与正文**同一套度量**（同一 TextStyle / textScaler / 内容宽度），见
   /// [CodeGutterLayout]：正文是软换行的，一条逻辑行可能占多个视觉行，量宽差几像素就会
   /// 挪动折行点、整块数字跟着错位（lib/README.md 不变量 12）。
-  /// 把视图**定位到第 [line] 行**（1 基）并把光标落到行首（可编辑时）。
+  /// 把视图**定位到第 [line] 行**（1 基），可选把它们**框选住**。
   ///
   /// 为什么要有它（用户 2026-12-06）：工具行 / 详情页的「打开 <文件名>」是"去看**这次
-  /// 改动的那一行**"，只把文件打开等于把人丢在两千行的开头。文件还在加载就把行号记下来
-  /// （[_pendingRevealLine]），加载完成后由 [_loadContent] 补一次。
-  Future<void> revealLine(int line) async {
-    if (line <= 0) return;
-    _pendingRevealLine = line;
+  /// 改动的那一行**"，只把文件打开等于把人丢在两千行的开头。
+  ///
+  /// [select] = 到位后**框选整行**（用户：「edit 改成点文件名打开文件并定位到对应行
+  /// （对应行要框选）」「read 工具导航后对应行也要框选」）：可编辑正文给出真实选区
+  /// （整行文本被选中），只读正文用整行底色近似（[SelectableText] 没法程序化选中）。
+  ///
+  /// [needle] = 行号事先不知道时的锚点（`edit` 的 `new_text`）：内容加载完后在文件里
+  /// 现找一次，找到哪行就定位哪行——比在点击处同步读文件更省事，读的还是用户马上要看的
+  /// 那份内容。
+  ///
+  /// 文件还在加载就把这些记下来（[_pendingRevealLine] 等），加载完成后由
+  /// [_loadContent] 补一次。
+  Future<void> revealLine(
+    int line, {
+    bool select = false,
+    String needle = '',
+  }) async {
+    if (line <= 0 && needle.isEmpty) return;
+    _pendingRevealLine = line > 0 ? line : 0;
+    _pendingRevealNeedle = needle;
+    _pendingRevealSelect = select;
     // Markdown / SVG 默认停在预览（预览里没有行号可言）：要看某一行就得切回源码视图
     if (_showPreview && canTogglePreview) {
       setState(() {
@@ -1008,23 +1033,61 @@ class FileViewerState extends State<FileViewer> {
 
   /// 落地待定位行；加载没完 / 出错就留到下一次（内容到了会再调一次）。
   Future<void> _applyPendingReveal() async {
-    final int line = _pendingRevealLine;
-    if (!mounted || line <= 0 || _isLoading || _error != null) return;
-    _pendingRevealLine = 0;
+    if (!mounted || _isLoading || _error != null) return;
+    if (_pendingRevealLine <= 0 && _pendingRevealNeedle.isEmpty) return;
     // 内容刚 setState 出来：等这一帧把文本域 / 只读正文建出来，才有滚动范围与可用宽度
     await WidgetsBinding.instance.endOfFrame;
     if (!mounted) return;
     final CodeEditingController? editor = _editor;
-    if (_editableFile && editor != null) {
-      editor.selection = TextSelection.collapsed(
-        offset: _lineStartOffsetIn(editor.text, line),
-      );
-      // 文本域拿到焦点后会自己把光标滚进视野：软换行的行高由它自己算，比这里猜更准
+    final bool editable = _editableFile && editor != null;
+    final String text = editable ? editor.text : _content;
+    // 锚点 → 行号（`edit` 的行内点击走这条：它事先不知道改动落在第几行）
+    int line = _pendingRevealLine;
+    if (line <= 0 && _pendingRevealNeedle.isNotEmpty) {
+      line = _lineOfNeedle(text, _pendingRevealNeedle);
+    }
+    final bool select = _pendingRevealSelect;
+    _pendingRevealLine = 0;
+    _pendingRevealNeedle = '';
+    _pendingRevealSelect = false;
+    if (line <= 0) return;
+    if (editable) {
+      final int start = _lineStartOffsetIn(text, line);
+      final int end = _lineEndOffsetIn(text, start);
+      editor.selection = select
+          ? TextSelection(baseOffset: start, extentOffset: end)
+          : TextSelection.collapsed(offset: start);
+      // 文本域拿到焦点后会自己把光标（或选区）滚进视野：软换行的行高由它自己算更准
       _editorFocus.requestFocus();
       return;
     }
+    if (select) {
+      setState(() {
+        _selectedLine = line;
+      });
+    }
     _scrollToLine(line);
   }
+
+  /// [needle] 在第几行（1 基；找不到 = 0）。
+  ///
+  /// 与核心 `edit` 同一套换行兼容口径：文件可能是 CRLF、模型给的是 LF，所以两边都
+  /// 归一到 LF 再比；行号按归一后的文本数（逻辑行号不受换行符风格影响）。
+  static int _lineOfNeedle(String text, String needle) {
+    final String hay = _toLf(text);
+    final String target = _toLf(needle);
+    if (target.isEmpty) return 0;
+    final int index = hay.indexOf(target);
+    if (index < 0) return 0;
+    int line = 1;
+    for (int i = 0; i < index; i++) {
+      if (hay.codeUnitAt(i) == 0x0A) line++;
+    }
+    return line;
+  }
+
+  static String _toLf(String text) =>
+      text.contains('\r') ? text.replaceAll('\r\n', '\n').replaceAll('\r', '\n') : text;
 
   /// 只读正文：按**与正文同一套度量**算出目标行的位置再跳。
   ///
@@ -1059,6 +1122,13 @@ class FileViewerState extends State<FileViewer> {
       if (seen == line) return i + 1;
     }
     return text.length;
+  }
+
+  /// 从 [start]（行首）到行尾的偏移（**不含换行符**）——框选整行用这个区间。
+  static int _lineEndOffsetIn(String text, int start) {
+    if (start >= text.length) return text.length;
+    final int nl = text.indexOf('\n', start);
+    return nl < 0 ? text.length : nl;
   }
 
   /// 代码正文的文本样式（行号槽、正文、只读正文、跳行度量**四处共用这一份**）。
@@ -1232,14 +1302,7 @@ class FileViewerState extends State<FileViewer> {
   /// 滚动控制器与行号槽共用：只读也一样要跟着滚。
   Widget _buildReadOnlyText(TextStyle baseStyle) {
     final bool highlight = EditorSettings.instance.highlight;
-    final TextSpan span = highlight
-        ? buildCodeTextSpan(
-            text: _content,
-            language: _language,
-            theme: CodeTheme.of(context),
-            baseStyle: baseStyle,
-          )
-        : TextSpan(style: baseStyle, text: _content);
+    final TextSpan span = _readOnlySpan(baseStyle, highlight: highlight);
     return Scrollbar(
       controller: _codeScroll,
       thumbVisibility: true,
@@ -1248,6 +1311,47 @@ class FileViewerState extends State<FileViewer> {
         padding: const EdgeInsets.all(kCodeViewPadding),
         child: SelectableText.rich(span),
       ),
+    );
+  }
+
+  /// 只读正文的 span：按语言着色；有**框住的行**时把那一行垫上底色。
+  ///
+  /// 为什么用底色而不是"选中它"：[SelectableText] 没有可编程选区，只读正文里的
+  /// "框选整行"只能画出来。带选中行时按「前段 / 目标行 / 后段」切三段拼，目标行因此
+  /// 退回单色（只读 + 截断的大文件本来就不保证着色，见 kHighlightMaxChars）——
+  /// 换来的是"一眼看到改动在哪一行"。
+  TextSpan _readOnlySpan(TextStyle baseStyle, {required bool highlight}) {
+    final int? marked = _selectedLine;
+    final int markStart =
+        marked == null ? -1 : _lineStartOffsetIn(_content, marked);
+    if (markStart < 0 || markStart >= _content.length) {
+      return highlight
+          ? buildCodeTextSpan(
+              text: _content,
+              language: _language,
+              theme: CodeTheme.of(context),
+              baseStyle: baseStyle,
+            )
+          : TextSpan(style: baseStyle, text: _content);
+    }
+    final int markEnd = _lineEndOffsetIn(_content, markStart);
+    final Color cs = Theme.of(context).colorScheme.onSurface;
+    final TextStyle hitStyle = baseStyle.copyWith(
+      color: cs,
+      backgroundColor: EditorSettings.instance.textHighlightColor.withValues(
+        alpha: 0.22,
+      ),
+    );
+    return TextSpan(
+      style: baseStyle,
+      children: <TextSpan>[
+        TextSpan(text: _content.substring(0, markStart)),
+        TextSpan(
+          text: _content.substring(markStart, markEnd),
+          style: hitStyle,
+        ),
+        TextSpan(text: _content.substring(markEnd)),
+      ],
     );
   }
 
