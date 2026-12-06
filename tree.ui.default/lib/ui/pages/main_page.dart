@@ -791,8 +791,16 @@ class _MainPageState extends State<MainPage> with WidgetsBindingObserver {
           : AppTheme.lightShellBg,
       body: Column(
         children: <Widget>[
-          // 贯穿窗口的通栏顶栏（红黄绿 + 当前会话名），分隔线从它下沿才开始。
-          WindowChromeBar(title: _selectedAgent?.name ?? 'Tree'),
+          // 贯穿窗口的极薄顶栏（红黄绿 + 绿 logo + 三栏独立下拉菜单），
+          // 每个菜单项都接到 TREE 已有的真实入口（见 WindowChromeBar）。
+          WindowChromeBar(
+            title: _selectedAgent?.name ?? 'Tree',
+            onSessionList: () => _selectBuiltinPanel(0),
+            onAgentList: _openAgentList,
+            onPlugins: () => _selectBuiltinPanel(1),
+            onTerminal: () => TerminalToggleRequest.instance.request(),
+            onSettings: _openSettings,
+          ),
           // U4：站点 closed / 连接断开时，界面必须显式说"服务下线"，不能静默卡住。
           ValueListenableBuilder<String?>(
             valueListenable: StationClient.instance.offlineReason,
@@ -1685,7 +1693,10 @@ class _MainPageState extends State<MainPage> with WidgetsBindingObserver {
       // 表面底色；几何仍由外层 SizedBox 决定、key 留在它上面，不影响折叠/宽度测试。
       child: Container(
         decoration: BoxDecoration(
-          color: Theme.of(context).colorScheme.surface,
+          // 内部容器偏深（#1E1E1E），比边界灰外壳 #2B2B2B 明显沉一档。
+          color: Theme.of(context).brightness == Brightness.dark
+              ? AppTheme.neutralBg
+              : Theme.of(context).colorScheme.surface,
           borderRadius: BorderRadius.circular(AppRadius.md),
         ),
         clipBehavior: Clip.hardEdge,
@@ -1748,7 +1759,9 @@ class _MainPageState extends State<MainPage> with WidgetsBindingObserver {
     return Container(
       width: _activityBarWidth,
       decoration: BoxDecoration(
-        color: Theme.of(context).colorScheme.surface,
+        color: Theme.of(context).brightness == Brightness.dark
+            ? AppTheme.neutralBg
+            : Theme.of(context).colorScheme.surface,
         borderRadius: BorderRadius.circular(AppRadius.md),
       ),
       child: Column(

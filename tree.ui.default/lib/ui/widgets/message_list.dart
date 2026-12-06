@@ -2232,7 +2232,16 @@ class _MessageListViewState extends State<_MessageListView>
     final int count = _itemCount;
     if (_feed.isEmpty && widget.trailingCards.isEmpty) {
       if (widget.loading) return _buildLoadingSkeleton(context);
-      return const Center(child: WelcomeMark());
+      // 用户 2026-12-06：欢迎标识放大 1.5× 并落在中线偏下（上下 Spacer 3:1）。
+      return LayoutBuilder(
+        builder: (BuildContext context, BoxConstraints constraints) => Column(
+          children: <Widget>[
+            const Spacer(flex: 3),
+            Transform.scale(scale: 1.5, child: const WelcomeMark()),
+            const Spacer(flex: 1),
+          ],
+        ),
+      );
     }
     // 首帧也要安排一次：否则空表 / 全零高度时坐标一直是 unknown（拇指不画）。
     _scheduleCoordinateFlush();

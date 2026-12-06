@@ -24,8 +24,9 @@ class AppTheme {
   );
 
   // ==================== 深色（VS Code 风格中性灰阶） ====================
-  /// 窗口外壳底（圆角面板之外露出的最深一档，撑出"卡片浮在壳上"的层次）
-  static const Color shellBg = Color(0xFF141414);
+  /// 窗口外壳底 / 边界灰（圆角面板之外露出的一档中性灰，比内部面板浅，
+  /// 撑出"卡片沉在灰壳上"的层次；用户 2026-12-06 定稿 #2B2B2B）
+  static const Color shellBg = Color(0xFF2B2B2B);
   /// 窗口底色
   static const Color neutralBg = Color(0xFF1E1E1E);
   /// 表面（AppBar / 卡片 / 对话框）

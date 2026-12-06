@@ -1,6 +1,9 @@
 import 'package:flutter/material.dart';
 import 'package:window_manager/window_manager.dart';
 
+import '../app_radius.dart';
+import '../app_theme.dart';
+
 /// 窗口外壳（自绘标题栏，用户 2026-12-05）。
 ///
 /// 用户的原始诉求两件事：
@@ -263,35 +266,71 @@ class _DotSymbolPainter extends CustomPainter {
       oldDelegate.symbol != symbol;
 }
 
-/// 贯穿窗口的通栏顶栏（用户 2026-12-06）。
+/// 贯穿窗口的极薄顶栏（用户 2026-12-06 定稿 C 形态）。
 ///
-/// 一条横跨全宽的带子，底色与分隔线一致：最左端是红黄绿窗口键（从活动栏
-/// 顶部移上来），中间是当前会话 / 项目名。中间的文字区兼作窗口拖动区
-/// （拖 = 移动窗口，双击 = 最大化）。它的存在让三栏上沿有一个统一、明确的
-/// "顶"——分隔线因此从顶栏下沿才开始，不再从窗口最顶端一路切到底。
+/// 34px 高、底色 = 边界灰（与外壳一致）：最左端红黄绿窗口键 + 绿 logo，
+/// 紧跟「会话 / 视图 / 帮助」三个**各自独立**的下拉菜单（每项都是 TREE 已有
+/// 入口，见 [TopMenu]），右侧是当前 agent 名。空白处兼作窗口拖动区。
+/// 不造 TRAE 那种"文件/编辑"菜单——TREE 没有那套语义。
 class WindowChromeBar extends StatelessWidget {
-  const WindowChromeBar({super.key, required this.title});
+  const WindowChromeBar({
+    super.key,
+    required this.title,
+    required this.onSessionList,
+    required this.onAgentList,
+    required this.onPlugins,
+    required this.onTerminal,
+    required this.onSettings,
+  });
 
-  /// 中间显示的标题（当前会话 / 项目名）。
+  /// 右侧显示的标题（当前 agent 名）。
   final String title;
+  final VoidCallback onSessionList;
+  final VoidCallback onAgentList;
+  final VoidCallback onPlugins;
+  final VoidCallback onTerminal;
+  final VoidCallback onSettings;
 
-  /// 顶栏高度（与各栏标题行 44 对齐）。
-  static const double height = 44;
-
-  /// 左侧红黄绿那块占据的总宽（给右侧对称补偿，让标题真正居中）。
-  static const double _leadingWidth = 12 + WindowTrafficLights.width + 8;
+  static const double height = 34;
 
   @override
   Widget build(BuildContext context) {
-    final ThemeData theme = Theme.of(context);
+    final Color shell = Theme.of(context).brightness == Brightness.dark
+        ? AppTheme.shellBg
+        : AppTheme.lightShellBg;
     return Container(
       height: height,
-      color: theme.dividerColor,
+      color: shell,
       child: Row(
         children: <Widget>[
           const Padding(
-            padding: EdgeInsets.only(left: 12, right: 8),
+            padding: EdgeInsets.only(left: 12, right: 2),
             child: WindowTrafficLights(),
+          ),
+          const SizedBox(width: 14),
+          const Icon(Icons.account_tree, size: 16, color: Color(0xFF00FF8C)),
+          const SizedBox(width: 14),
+          TopMenu(
+            label: '会话',
+            items: <TopMenuItem>[
+              TopMenuItem(icon: Icons.forum_outlined, label: '会话列表', onTap: onSessionList),
+            ],
+          ),
+          const SizedBox(width: 6),
+          TopMenu(
+            label: '视图',
+            items: <TopMenuItem>[
+              TopMenuItem(icon: Icons.groups_outlined, label: 'Agent 列表', onTap: onAgentList),
+              TopMenuItem(icon: Icons.extension_outlined, label: '插件管理', onTap: onPlugins),
+              TopMenuItem(icon: Icons.terminal, label: '集成终端', onTap: onTerminal),
+            ],
+          ),
+          const SizedBox(width: 6),
+          TopMenu(
+            label: '帮助',
+            items: <TopMenuItem>[
+              TopMenuItem(icon: Icons.settings_outlined, label: '设置', onTap: onSettings),
+            ],
           ),
           Expanded(
             child: WindowDragArea(
@@ -300,17 +339,81 @@ class WindowChromeBar extends StatelessWidget {
                   title,
                   maxLines: 1,
                   overflow: TextOverflow.ellipsis,
+                  textAlign: TextAlign.center,
                   style: TextStyle(
-                    fontSize: 13,
-                    fontWeight: FontWeight.w500,
-                    color: theme.colorScheme.onSurface,
+                    fontSize: 12,
+                    color: Theme.of(context).colorScheme.onSurfaceVariant,
                   ),
                 ),
               ),
             ),
           ),
-          const SizedBox(width: _leadingWidth),
         ],
+      ),
+    );
+  }
+}
+
+/// 一个下拉菜单项。
+class TopMenuItem {
+  const TopMenuItem({required this.icon, required this.label, required this.onTap});
+  final IconData icon;
+  final String label;
+  final VoidCallback onTap;
+}
+
+/// 顶栏上「会话 / 视图 / 帮助」这样的一个独立下拉菜单。
+/// 用 [PopupMenuButton] 自带弹出、点外部关闭与键盘导航，不自己管状态。
+class TopMenu extends StatelessWidget {
+  const TopMenu({super.key, required this.label, required this.items});
+  final String label;
+  final List<TopMenuItem> items;
+
+  @override
+  Widget build(BuildContext context) {
+    final Color menuBg = Theme.of(context).brightness == Brightness.dark
+        ? const Color(0xFF252526)
+        : Colors.white;
+    return PopupMenuButton<TopMenuItem>(
+      key: ValueKey<String>('top-menu-$label'),
+      tooltip: label,
+      padding: EdgeInsets.zero,
+      color: menuBg,
+      shape: RoundedRectangleBorder(
+        borderRadius: BorderRadius.circular(AppRadius.sm),
+        side: BorderSide(color: Theme.of(context).dividerColor),
+      ),
+      onSelected: (TopMenuItem item) => item.onTap(),
+      itemBuilder: (BuildContext context) => <PopupMenuEntry<TopMenuItem>>[
+        for (final TopMenuItem item in items)
+          PopupMenuItem<TopMenuItem>(
+            value: item,
+            child: Row(
+              children: <Widget>[
+                Icon(item.icon,
+                    size: 16, color: Theme.of(context).colorScheme.onSurfaceVariant),
+                const SizedBox(width: 10),
+                Text(item.label,
+                    style: TextStyle(
+                        fontSize: 13, color: Theme.of(context).colorScheme.onSurface)),
+              ],
+            ),
+          ),
+      ],
+      child: Padding(
+        padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
+        child: Row(
+          mainAxisSize: MainAxisSize.min,
+          children: <Widget>[
+            Text(label,
+                style: TextStyle(
+                    fontSize: 12.5,
+                    color: Theme.of(context).colorScheme.onSurfaceVariant)),
+            const SizedBox(width: 2),
+            Icon(Icons.arrow_drop_down,
+                size: 14, color: Theme.of(context).colorScheme.onSurfaceVariant),
+          ],
+        ),
       ),
     );
   }

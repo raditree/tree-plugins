@@ -3382,7 +3382,30 @@ class _MessagePanelState extends State<MessagePanel> {
                   ),
                 ),
               ] else if (agent != null)
-                MessageInput(
+                // 空会话时输入框抬高 + 下方显示快捷 chip；发出首条后归位（见底部列）。
+                _buildComposerWithQuickPrompts(agent),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+
+  /// 底部输入区：空会话时输入框上移、下面挂一排「点击即发出」的快捷指令；
+  /// 会话有消息后 chip 消失、输入框回到贴底位置（用户 2026-12-06）。
+  Widget _buildComposerWithQuickPrompts(Agent agent) {
+    final bool empty = _feed.isEmpty &&
+        !_historyLoading &&
+        _effectiveViewId.isEmpty &&
+        _historyError.isEmpty;
+    // 空态时整组（输入框 + chip）上移：212px 底部留白（样版定稿值）；
+    // 发出首条消息后 empty 翻假，整组回到底部。
+    return Padding(
+      padding: EdgeInsets.only(bottom: empty ? 212 : 0),
+      child: Column(
+      mainAxisSize: MainAxisSize.min,
+      children: <Widget>[
+        MessageInput(
                   // 草稿按 team + session 隔离（M9 Q6）：切 agent/会话各自恢复
                   // 自己没发完的文本与附件，互不串味（终端模式期间它被移出树，
                   // 草稿靠缓存活着，切回来原样还在）
@@ -3434,8 +3457,50 @@ class _MessagePanelState extends State<MessagePanel> {
                     });
                   },
                 ),
-            ],
+        // 快捷指令 chip：只在空会话出现，点击即作为用户消息发出
+        if (empty)
+          Padding(
+            padding: const EdgeInsets.only(top: 48),
+            child: Wrap(
+              alignment: WrapAlignment.center,
+              spacing: 14,
+              children: <Widget>[
+                _quickPrompt('项目理解',
+                    '请阅读并分析当前工作区的代码，向我解释这个项目的整体架构、核心功能以及主要使用的技术栈。'),
+                _quickPrompt('代码审查',
+                    '请审查当前工作区的代码，找出潜在的 bug、性能问题与代码风格问题，并给出具体的改进建议。'),
+                _quickPrompt('文档生成',
+                    '请为当前工作区的代码生成一份清晰的文档，包括项目概述、模块划分、关键类与函数说明以及使用方式。'),
+                _quickPrompt('工具脚本',
+                    '请根据当前项目的需要，帮我编写一个实用的工具脚本，并说明它的用途、参数和运行方式。'),
+              ],
+            ),
           ),
+      ],
+      ),
+    );
+  }
+
+  /// 一颗「点击即发出」的快捷指令 chip。
+  Widget _quickPrompt(String label, String prompt) {
+    final ColorScheme cs = Theme.of(context).colorScheme;
+    return InkWell(
+      onTap: () => unawaited(_handleSend(prompt, const <String>[])),
+      borderRadius: BorderRadius.circular(999),
+      child: Container(
+        padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 9),
+        decoration: BoxDecoration(
+          borderRadius: BorderRadius.circular(999),
+          border: Border.all(color: cs.outlineVariant),
+        ),
+        child: Row(
+          mainAxisSize: MainAxisSize.min,
+          children: <Widget>[
+            Icon(Icons.bolt, size: 14, color: cs.primary),
+            const SizedBox(width: 7),
+            Text(label,
+                style: TextStyle(fontSize: 13, color: cs.onSurfaceVariant)),
+          ],
         ),
       ),
     );
