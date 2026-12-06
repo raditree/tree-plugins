@@ -203,7 +203,7 @@ class TerminalPanelState extends State<TerminalPanel> {
         _followHistory();
         // 顺手看一眼有没有"不受信任的装入点"这类用户看不懂的失败（命中就弹一次指引）
         final String? notice = _notice.accept(chunk);
-        if (notice != null) _notify(notice, isError: true);
+        if (notice != null) _showCapsule(notice, isError: true);
         setState(() {}); // 一帧一次重绘：同一帧里的多次 setState 会被合并
         break;
       case TerminalOutboundType.exit:
@@ -338,13 +338,13 @@ class TerminalPanelState extends State<TerminalPanel> {
   Future<void> _copySelection() async {
     final String text = _selectedText();
     if (text.isEmpty) {
-      _notify('没有选中内容：按住左键拖一下要复制的文字', isError: true);
+      _showCapsule('没有选中内容：按住左键拖一下要复制的文字', isError: true);
       return;
     }
     await Clipboard.setData(ClipboardData(text: text));
     if (!mounted) return;
     // 选区**留着**（真终端也是选完还能再复制一次），下一次点击 / 新拖拽才清。
-    _notify('已复制 ${text.split('\n').length} 行');
+    _showCapsule('已复制 ${text.split('\n').length} 行');
   }
 
   /// 粘贴（Ctrl+V / Shift+Insert / 右键菜单）。
@@ -357,14 +357,14 @@ class TerminalPanelState extends State<TerminalPanel> {
     final ClipboardData? data = await Clipboard.getData(Clipboard.kTextPlain);
     final String? raw = data?.text;
     if (raw == null || raw.isEmpty) {
-      _notify('剪贴板里没有文字', isError: true);
+      _showCapsule('剪贴板里没有文字', isError: true);
       return;
     }
     final String text = raw.replaceAll('\r\n', '\n').replaceAll('\n', '\r');
     final bool bracketed = _screen.bracketedPaste;
     final String payload = bracketed ? '\u001b[200~$text\u001b[201~' : text;
     _sendInput(utf8.encode(payload));
-    _notify(bracketed ? '已粘贴（括号粘贴）' : '已粘贴');
+    _showCapsule(bracketed ? '已粘贴（括号粘贴）' : '已粘贴');
   }
 
   /// 右键菜单：复制 / 粘贴（没有选中内容时"复制"置灰并说明原因）。
@@ -655,24 +655,24 @@ class TerminalPanelState extends State<TerminalPanel> {
 
   /// `#TSend` 落到会话上：与 composer 的发送口同一个（上传附件、上屏、WS 帧）。
   ///
-  /// 反馈只走**屏右上角的就地胶囊**（`_notify`）：那一行**没进过 shell**，
+  /// 反馈只走**屏右上角的就地胶囊**（`_showCapsule`）：那一行**没进过 shell**，
   /// 屏幕里的文本位置不属于它；真要写进终端屏幕就得跟 shell 抢光标，得不偿失。
   /// 也不弹窗口底部的 SnackBar——那正好盖住终端最后一行。
   Future<void> _dispatchSend(TerminalSendCommand command) async {
     final Future<bool> Function(String text, List<String> filePaths)? send =
         widget.onSend;
     if (send == null) {
-      _notify('这条终端没有接到会话发送口，#TSend 不可用', isError: true);
+      _showCapsule('这条终端没有接到会话发送口，#TSend 不可用', isError: true);
       return;
     }
     if (command.isEmpty) {
-      _notify('#TSend 后面要跟一段话（可加引号）或 @文件路径', isError: true);
+      _showCapsule('#TSend 后面要跟一段话（可加引号）或 @文件路径', isError: true);
       return;
     }
     final bool ok = await send(command.text, command.filePaths);
     if (!mounted) return;
     if (!ok) {
-      _notify('终端发送失败：消息没有发出去（附件路径或核心状态有问题）', isError: true);
+      _showCapsule('终端发送失败：消息没有发出去（附件路径或核心状态有问题）', isError: true);
       return;
     }
     final String what = command.text.trim().isEmpty
@@ -680,10 +680,10 @@ class TerminalPanelState extends State<TerminalPanel> {
         : (command.text.length > 40
               ? '${command.text.substring(0, 40)}…'
               : command.text);
-    _notify('已从终端发给会话：$what');
+    _showCapsule('已从终端发给会话：$what');
   }
 
-  void _notify(String message, {bool isError = false}) {
+  void _showCapsule(String message, {bool isError = false}) {
     _noteTimer?.cancel();
     if (!mounted) return;
     // 同一条重复出现也重置计时（用户又按了一次，提示该重新亮一下）
@@ -1009,7 +1009,7 @@ class TerminalPanelState extends State<TerminalPanel> {
     );
   }
 
-  /// 屏右上角那枚会自己淡出的胶囊（见 `_notify` 的注释）。
+  /// 屏右上角那枚会自己淡出的胶囊（见 `_showCapsule` 的注释）。
   Widget _buildNote(ColorScheme cs) {
     final String? note = _note;
     return AnimatedSwitcher(

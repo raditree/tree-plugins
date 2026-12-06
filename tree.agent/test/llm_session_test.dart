@@ -636,8 +636,8 @@ void main() {
       final FakeTransport second = FakeTransport(<List<LlmStreamEvent>>[
         <LlmStreamEvent>[
           const LlmFailureEvent(
-            '模型端点返回 HTTP 404：{"error":{"code":"previous_response_not_found",'
-            '"param":"previous_response_id"}}',
+            '模型端点返回 HTTP 404：previous_response_not_found'
+            '（param=previous_response_id）',
             statusCode: 404,
           ),
         ],
@@ -669,8 +669,8 @@ void main() {
       final FakeTransport second = FakeTransport(<List<LlmStreamEvent>>[
         <LlmStreamEvent>[
           const LlmFailureEvent(
-            '模型端点返回 HTTP 400：{"error":{"code":"unsupported_parameter",'
-            '"param":"previous_response_id"}}',
+            '模型端点返回 HTTP 400：unsupported parameter'
+            '（param=previous_response_id）',
             statusCode: 400,
           ),
         ],
