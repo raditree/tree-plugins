@@ -281,7 +281,7 @@ void main() {
     await tester.pump(const Duration(seconds: 6));
   });
 
-  testWidgets('展开 500 条：只拉第一页组员，不一次拉全；展开更多不再请求', (
+  testWidgets('展开 500 条：只拉第一页组员，窗口里滚到最旧端才要下一页', (
     WidgetTester tester,
   ) async {
     tester.view.physicalSize = const Size(1200, 2600);
@@ -310,15 +310,23 @@ void main() {
     expect(run.members.length, 200, reason: '只拉第一页（默认 200）');
     expect(run.membersHasMore, isTrue);
     expect(core.runQueries.length, 1, reason: '展开不许一次拉全 500 条');
-    expect(find.byType(ToolCallCard), findsNWidgets(20),
-        reason: '展开后只摊第一窗，组员异步到货不整组跳变');
+    // 窗口只按高度铺满（懒构建），不把 200 条一次塞进树
+    final int shown = find.byType(ToolCallCard).evaluate().length;
+    expect(shown, greaterThan(0));
+    expect(shown, lessThan(200), reason: '窗口内自己滚，不是一次摊完');
 
-    // 展开更多：已加载的组员够用 ⇒ 同步多摊 20 条，不再打请求。
-    await tester.tap(find.text('展开更多（20/500）'));
-    await tester.pump();
-    expect(find.text('展开更多（40/500）'), findsOneWidget);
-    expect(find.byType(ToolCallCard), findsNWidgets(40));
-    expect(core.runQueries.length, 1, reason: '窗口内还有组员时不该重复请求');
+    // 窗口里滚到最旧端（reverse 列表往上翻）⇒ 要下一页
+    final Finder window = find.byKey(
+      ValueKey<String>('run-window-${run.runId}'),
+    );
+    expect(window, findsOneWidget);
+    for (int i = 0; i < 12 && core.runQueries.length < 2; i++) {
+      await tester.drag(window, const Offset(0, 800));
+      await tester.pump();
+    }
+    await until(tester, () => core.runQueries.length >= 2, maxRounds: 120);
+    expect(core.runQueries.length, 2, reason: '滚到最旧端才要第二页');
+    await until(tester, () => run.members.length >= 400, maxRounds: 120);
 
     await tester.pump(const Duration(seconds: 6));
     await tester.pumpWidget(const SizedBox());

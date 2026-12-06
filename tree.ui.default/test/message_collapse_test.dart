@@ -481,9 +481,14 @@ void main() {
     expect(find.text('读取×1'), findsOneWidget);
   });
 
-  testWidgets('agent 工作期间底部 2 张工具/思考卡片豁免折叠（Task 5.3）', (
+  testWidgets('工作期底部那组默认展开（替代原「底部 2 张豁免折叠」）', (
     WidgetTester tester,
   ) async {
+    // 组展开后组员摊在控制条下方，视口要够高才看得全（这里只验形态，不验滚动）
+    tester.view.physicalSize = const Size(1000, 1600);
+    tester.view.devicePixelRatio = 1.0;
+    addTearDown(tester.view.reset);
+
     final List<ChatMessage?> slots = <ChatMessage?>[
       _text(0),
       for (int i = 1; i <= 8; i++) _tool(i, 'read'),
@@ -491,14 +496,32 @@ void main() {
     ];
     await tester.pumpWidget(_app(slots));
     await tester.pumpAndSettle();
-    // 不工作时：8 张全部进折叠组
+    // 不工作时：8 张全部进折叠组，组是收起的（「有就折叠」）
     expect(find.byType(CollapsedRunRow), findsOneWidget);
     expect(find.text('读取×8'), findsOneWidget);
+    expect(find.byType(ToolCallCard), findsNothing);
 
-    // 工作中：底部 2 张摊开，剩 6 张折叠
+    // 工作中：**不再豁免**（8 张全进同一组），但这组是最底下那组 ⇒ 默认展开，
+    // 组员在固定高度的窗口里（用户 2026-12-06）
     await tester.pumpWidget(_app(slots, working: true, revision: 2));
     await tester.pumpAndSettle();
-    expect(find.text('读取×6'), findsOneWidget);
-    expect(find.byType(ToolCallCard), findsNWidgets(2));
+    expect(find.text('读取×8'), findsOneWidget);
+    expect(find.byType(ToolCallCard), findsNWidgets(8),
+        reason: '工作期底部那组默认展开，组员在窗口里摊开');
+
+    // 用户亲手收掉 ⇒ 记住，下一帧不许自己弹回来
+    await tester.tap(find.byType(CollapsedRunRow));
+    await tester.pumpAndSettle();
+    expect(find.byType(ToolCallCard), findsNothing);
+    await tester.pumpWidget(_app(slots, working: true, revision: 3));
+    await tester.pumpAndSettle();
+    expect(find.byType(ToolCallCard), findsNothing,
+        reason: '收过一次就不再自动展开（推导态被用户意图压住）');
+
+    // 收工：按「有就折叠」收回去
+    await tester.pumpWidget(_app(slots, working: false, revision: 4));
+    await tester.pumpAndSettle();
+    expect(find.text('读取×8'), findsOneWidget);
+    expect(find.byType(ToolCallCard), findsNothing);
   });
 }

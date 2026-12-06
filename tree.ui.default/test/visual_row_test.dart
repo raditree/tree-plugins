@@ -3,6 +3,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 
 import 'package:tree_ui_default/ui/models/message.dart';
+import 'package:tree_ui_default/ui/run_window_service.dart';
 import 'package:tree_ui_default/ui/services/message_feed.dart';
 import 'package:tree_ui_default/ui/widgets/collapsed_run_row.dart';
 import 'package:tree_ui_default/ui/widgets/message_list.dart';
@@ -290,7 +291,7 @@ void main() {
     );
   });
 
-  testWidgets('展开 50 条工具：一次只摊 20 条，每 20 条一条分段线', (
+  testWidgets('展开 50 条工具：落在一块固定高度窗口里，不再有「展开更多」', (
     WidgetTester tester,
   ) async {
     tester.view.physicalSize = const Size(1000, 2400);
@@ -330,21 +331,25 @@ void main() {
     await tester.tap(find.byType(CollapsedRunRow));
     await tester.pumpAndSettle();
 
-    expect(find.byType(ToolCallCard), findsNWidgets(20));
+    // 展开 = 控制条下面多一扇**窗口**（key 带 runId），全程没有「展开更多」按钮
     expect(
-      find.byType(Divider),
-      findsNWidgets(1),
-      reason: '20 条 = 1 条分段线，避免一堵 25px 行距的墙',
+      find.byKey(ValueKey<String>('run-window-${run.runId}')),
+      findsOneWidget,
+      reason: '展开组员落在一块固定高度的窗口里',
     );
-    expect(find.text('展开更多（20/50）'), findsOneWidget);
+    expect(find.textContaining('展开更多'), findsNothing);
+    expect(find.byType(Divider), findsNothing, reason: '窗口里不再画分段线');
 
-    // 展开更多：同步再摊 20 条（内容不足一屏时列表贴底，不做位移断言）。
-    await tester.tap(find.text('展开更多（20/50）'));
-    await tester.pumpAndSettle();
+    // 窗口内是懒构建的：50 条不会一次全进树，但最新端那几条看得见
+    final int shown = find.byType(ToolCallCard).evaluate().length;
+    expect(shown, greaterThan(0));
+    expect(shown, lessThan(50), reason: '窗口只按高度铺满，剩下的在窗口里滚');
 
-    expect(find.byType(ToolCallCard), findsNWidgets(40));
-    expect(find.byType(Divider), findsNWidgets(2));
-    expect(find.text('展开更多（40/50）'), findsOneWidget);
+    // 窗口高度 = 内容高夹到设置值（这里 50×~29 > 400 ⇒ 顶到设置值）
+    final Size window = tester.getSize(
+      find.byKey(ValueKey<String>('run-window-${run.runId}')),
+    );
+    expect(window.height, closeTo(RunWindowService.instance.height, 1.0));
   });
 
   testWidgets('unit 最旧端补页：maxScrollExtent 增长且还能继续向上滚', (
