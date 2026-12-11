@@ -3479,14 +3479,14 @@ class _MessagePanelState extends State<MessagePanel> {
           ),
       ],
     );
-    // 空态限宽居中（配合加高改善长宽比），宽度跟随中栏：取其 85%、上限 900px
+    // 空态限宽居中（配合加高改善长宽比），宽度跟随中栏：取其 92%、上限 900px
     // ——不会像固定值那样在宽屏里显得局促；有消息时不限宽（全宽）。
     return Padding(
       padding: EdgeInsets.only(bottom: empty ? 212 : 0),
       child: empty
           ? LayoutBuilder(
               builder: (BuildContext context, BoxConstraints constraints) {
-                final double maxWidth = (constraints.maxWidth * 0.85).clamp(
+                final double maxWidth = (constraints.maxWidth * 0.92).clamp(
                   320,
                   900,
                 );
