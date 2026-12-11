@@ -6,6 +6,7 @@ import 'package:flutter/services.dart';
 import 'package:tree_ui_default/io/protocol_contract.dart';
 
 import '../app_radius.dart';
+import '../metrics/empty_state_metrics.dart';
 import '../models/agent.dart';
 import '../models/message.dart';
 import '../models/session.dart';
@@ -3286,127 +3287,135 @@ class _MessagePanelState extends State<MessagePanel> {
       },
       child: Focus(
         autofocus: true,
-        child: Container(
-          color: Theme.of(context).scaffoldBackgroundColor,
-          child: Column(
-            children: <Widget>[
-              _buildTitleBar(agent),
-              if (agent == null)
-                Expanded(
-                  child: Center(
-                    child: Text(
-                      '请选择一个 Agent 开始对话',
-                      style: TextStyle(
-                        color: Theme.of(context).colorScheme.onSurfaceVariant,
-                        fontSize: 14,
+        child: LayoutBuilder(
+          // 面板视口：空态版式的比例全从这里算（见 [EmptyStateMetrics]）。
+          // 必须在这里量：输入区拿到的约束只有"剩余高度"，量不出视口。
+          builder: (BuildContext context, BoxConstraints viewport) => Container(
+            color: Theme.of(context).scaffoldBackgroundColor,
+            child: Column(
+              children: <Widget>[
+                _buildTitleBar(agent),
+                if (agent == null)
+                  Expanded(
+                    child: Center(
+                      child: Text(
+                        '请选择一个 Agent 开始对话',
+                        style: TextStyle(
+                          color: Theme.of(context).colorScheme.onSurfaceVariant,
+                          fontSize: 14,
+                        ),
                       ),
                     ),
+                  )
+                else
+                  Expanded(
+                    // 片 E：旧 UI 面板协议删除后，消息流不再追加插件卡片区。
+                    child: Builder(
+                      builder: (BuildContext context) {
+                        // 临时员工视角：**同一个窗口**换成它自己的过程（不新开页面）
+                        final String viewId = _effectiveViewId;
+                        if (viewId.isNotEmpty) {
+                          return _buildSubagentView(viewId);
+                        }
+                        // 临时员工的消息**不进主消息流**（用户 2026-10-04：「subagent 的输出跟主 agent
+                        // 的输出混杂，根本没法分辨，subagent 的工具调用就在 subagent 的调用工具详情里看」）：
+                        // 它们按 subagent_id 收进 [SubagentTranscript]，在"那次 subagent 工具调用的详情页"里看。
+                        // 历史页失败：显示原因 + 重试（不许退回欢迎空态——那是"真的没消息"的语义）。
+                        if (_historyError.isNotEmpty) return _buildHistoryError();
+                        return MessageList(
+                          // **反向窗口**（最新在前、连续一段）：列表按全局下标画滑块、
+                          // 向上补页由末尾哨兵触发（`before=` 单链）。
+                          feed: _feed,
+                          // 现代卡片顶部身份条：当前 agent 的显示名（空则退回 TREE）
+                          assistantName: agent.name,
+                          // **加载中**（切 agent / 首载 / 切会话）：窗口本来就是空的，
+                          // 但这不是"没有消息"——列表据此渲染静态骨架而不是欢迎空态
+                          // （用户 2026-10-03 症状 1）。
+                          loading: _historyLoading,
+                          // 临时员工的消息**不进主消息流**（用户 2026-10-04）：这一条
+                          // 现在由**数据面**保证——本面板所有取页都带 `view=main`
+                          // （见 [_fetchPage]），窗口里根本没有带 `subagent_id` 的行，
+                          // 它们按 subagent_id 收在 [SubagentTranscript] 里，在那次
+                          // subagent 工具调用的详情页/它的视角里看。
+                          // 于是列表不再需要 `visible` 谓词（2026-11-29 起退役）：
+                          // 零高度行既看不见、又会把折叠组切碎（见
+                          // docs/subagent-out-of-main-feed-plan.md）。
+                          revision: _scrollRevision,
+                          // 滑到哪加载哪（哨兵进视口 ⇒ 下一发 before= 页）
+                          onNeedOlder: _loadOlder,
+                          loadingOlder: _loadingOlder,
+                          // 滑块拖到窗口外 ⇒ `from=` 重锚一页再按 id 定位
+                          onSeekOutsideWindow: _seekOutside,
+                          // 视口坐标（全局下标）→ 旧侧裁剪；不补缺口
+                          onWindowChanged: _onWindowChanged,
+                          // 展开中的折叠组整段钉住（见 [_expandedRunsKeep]）：
+                          // 只记字段、不 setState（回调在列表的布局之前发出）
+                          onExpandedRunsChanged: (List<MessageRange> ranges) =>
+                              _expandedRunsKeep = ranges,
+                          // unit 模式：展开 run 单元时按需拉组员（缓存挂在摘要上）
+                          onLoadRun: _loadRunMembers,
+                          // agent 工作中：底部 5 张工具/思考卡片豁免折叠（按**当前会话**判）
+                          working: _sessionWorking(agent.id, _currentSessionId),
+                          // 「回到底部」= 重载末尾一段（用户 2026-10-04）
+                          onReloadTail: _reloadTail,
+                          onAskAnswer: _handleAskAnswer,
+                          scrollToMessageId: _scrollToMessageId,
+                          scrollToRevision: _scrollToRevision,
+                          // 目标落在折叠组内部时先展开该组再定位（组员已在摘要里）
+                          revealRunId: _revealRunId,
+                        );
+                      },
+                    ),
                   ),
-                )
-              else
-                Expanded(
-                  // 片 E：旧 UI 面板协议删除后，消息流不再追加插件卡片区。
-                  child: Builder(
-                    builder: (BuildContext context) {
-                      // 临时员工视角：**同一个窗口**换成它自己的过程（不新开页面）
-                      final String viewId = _effectiveViewId;
-                      if (viewId.isNotEmpty) {
-                        return _buildSubagentView(viewId);
-                      }
-                      // 临时员工的消息**不进主消息流**（用户 2026-10-04：「subagent 的输出跟主 agent
-                      // 的输出混杂，根本没法分辨，subagent 的工具调用就在 subagent 的调用工具详情里看」）：
-                      // 它们按 subagent_id 收进 [SubagentTranscript]，在"那次 subagent 工具调用的详情页"里看。
-                      // 历史页失败：显示原因 + 重试（不许退回欢迎空态——那是"真的没消息"的语义）。
-                      if (_historyError.isNotEmpty) return _buildHistoryError();
-                      return MessageList(
-                        // **反向窗口**（最新在前、连续一段）：列表按全局下标画滑块、
-                        // 向上补页由末尾哨兵触发（`before=` 单链）。
-                        feed: _feed,
-                        // 现代卡片顶部身份条：当前 agent 的显示名（空则退回 TREE）
-                        assistantName: agent.name,
-                        // **加载中**（切 agent / 首载 / 切会话）：窗口本来就是空的，
-                        // 但这不是"没有消息"——列表据此渲染静态骨架而不是欢迎空态
-                        // （用户 2026-10-03 症状 1）。
-                        loading: _historyLoading,
-                        // 临时员工的消息**不进主消息流**（用户 2026-10-04）：这一条
-                        // 现在由**数据面**保证——本面板所有取页都带 `view=main`
-                        // （见 [_fetchPage]），窗口里根本没有带 `subagent_id` 的行，
-                        // 它们按 subagent_id 收在 [SubagentTranscript] 里，在那次
-                        // subagent 工具调用的详情页/它的视角里看。
-                        // 于是列表不再需要 `visible` 谓词（2026-11-29 起退役）：
-                        // 零高度行既看不见、又会把折叠组切碎（见
-                        // docs/subagent-out-of-main-feed-plan.md）。
-                        revision: _scrollRevision,
-                        // 滑到哪加载哪（哨兵进视口 ⇒ 下一发 before= 页）
-                        onNeedOlder: _loadOlder,
-                        loadingOlder: _loadingOlder,
-                        // 滑块拖到窗口外 ⇒ `from=` 重锚一页再按 id 定位
-                        onSeekOutsideWindow: _seekOutside,
-                        // 视口坐标（全局下标）→ 旧侧裁剪；不补缺口
-                        onWindowChanged: _onWindowChanged,
-                        // 展开中的折叠组整段钉住（见 [_expandedRunsKeep]）：
-                        // 只记字段、不 setState（回调在列表的布局之前发出）
-                        onExpandedRunsChanged: (List<MessageRange> ranges) =>
-                            _expandedRunsKeep = ranges,
-                        // unit 模式：展开 run 单元时按需拉组员（缓存挂在摘要上）
-                        onLoadRun: _loadRunMembers,
-                        // agent 工作中：底部 5 张工具/思考卡片豁免折叠（按**当前会话**判）
-                        working: _sessionWorking(agent.id, _currentSessionId),
-                        // 「回到底部」= 重载末尾一段（用户 2026-10-04）
-                        onReloadTail: _reloadTail,
-                        onAskAnswer: _handleAskAnswer,
-                        scrollToMessageId: _scrollToMessageId,
-                        scrollToRevision: _scrollToRevision,
-                        // 目标落在折叠组内部时先展开该组再定位（组员已在摘要里）
-                        revealRunId: _revealRunId,
-                      );
-                    },
+                if (agent != null && _terminalMode) ...<Widget>[
+                  _buildTerminalDivider(),
+                  SizedBox(
+                    height: _terminalHeight,
+                    child: TerminalPanel(
+                      agentId: agent.id,
+                      // 团队归属（成员回指团队 TOP）随建会话一起交给执行器插件：
+                      // 终端输出经核心广播站投递，核心要求消息信封能自证归属，
+                      // 缺了它终端能开但一个字都收不到（2026-12-03 现场）。
+                      teamId: agent.teamScopeId,
+                      ssh: _sshEnabled,
+                      onToggle: _toggleTerminal,
+                      onClose: _toggleTerminal,
+                      // 终端里的 `#TSend` 与手打一条消息走**同一个发送口**（上传附件、
+                      // 上屏、WS 帧全一样），不另立一条容易跑偏的旁路
+                      onSend: _handleSend,
+                    ),
                   ),
-                ),
-              if (agent != null && _terminalMode) ...<Widget>[
-                _buildTerminalDivider(),
-                SizedBox(
-                  height: _terminalHeight,
-                  child: TerminalPanel(
-                    agentId: agent.id,
-                    // 团队归属（成员回指团队 TOP）随建会话一起交给执行器插件：
-                    // 终端输出经核心广播站投递，核心要求消息信封能自证归属，
-                    // 缺了它终端能开但一个字都收不到（2026-12-03 现场）。
-                    teamId: agent.teamScopeId,
-                    ssh: _sshEnabled,
-                    onToggle: _toggleTerminal,
-                    onClose: _toggleTerminal,
-                    // 终端里的 `#TSend` 与手打一条消息走**同一个发送口**（上传附件、
-                    // 上屏、WS 帧全一样），不另立一条容易跑偏的旁路
-                    onSend: _handleSend,
-                  ),
-                ),
-              ] else if (agent != null)
-                // 空会话时输入框抬高 + 下方显示快捷 chip；发出首条后归位（见底部列）。
-                _buildComposerWithQuickPrompts(agent),
-            ],
+                ] else if (agent != null)
+                  // 空会话时输入框抬高 + 下方显示快捷 chip；发出首条后归位（见底部列）。
+                  _buildComposerWithQuickPrompts(agent, viewport),
+              ],
+            ),
           ),
         ),
       ),
     );
   }
 
-  /// 底部输入区：空会话时输入框上移、下面挂一排「点击即发出」的快捷指令；
+  /// 底部输入区：空会话时输入组（输入框 + 快捷指令）整体上抬、限宽居中；
   /// 会话有消息后 chip 消失、输入框回到贴底位置（用户 2026-12-06）。
-  Widget _buildComposerWithQuickPrompts(Agent agent) {
+  ///
+  /// 用户 2026-12-11：**几何一律按视口比例算**（[EmptyStateMetrics]）——不再写死
+  /// 212px 底部留白 / 900px 限宽 / 64px 最小高：那几处固定值让窗口一矮图标就压到
+  /// 输入框上、宽屏上又把输入框卡成窄条（"调节时均通过比例调整确保伸缩不变形"）。
+  ///
+  /// [viewport] 由面板根部量好后传进来：这里拿到的约束只有"剩余高度"。
+  Widget _buildComposerWithQuickPrompts(Agent agent, BoxConstraints viewport) {
     final bool empty = _feed.isEmpty &&
         !_historyLoading &&
         _effectiveViewId.isEmpty &&
         _historyError.isEmpty;
-    // 空态时整组（输入框 + chip）上移：212px 底部留白（样版定稿值）；
-    // 并限宽居中、把输入框加高（改善"又宽又矮"的长宽比）。
-    // 发出首条消息后 empty 翻假：恢复全宽、常规高度、回到底部。
     final Widget composer = Column(
       mainAxisSize: MainAxisSize.min,
       children: <Widget>[
         MessageInput(
-          // 空会话输入框加高（64），有消息后回落到常规 34
-          fieldMinHeight: empty ? 64 : 34,
+          // 空会话输入框加高（按视口比例），有消息后回落到常规 34
+          fieldMinHeight:
+              empty ? EmptyStateMetrics.fieldHeight(viewport.maxHeight) : 34,
                   // 草稿按 team + session 隔离（M9 Q6）：切 agent/会话各自恢复
                   // 自己没发完的文本与附件，互不串味（终端模式期间它被移出树，
                   // 草稿靠缓存活着，切回来原样还在）
@@ -3461,7 +3470,10 @@ class _MessagePanelState extends State<MessagePanel> {
         // 快捷指令 chip：只在空会话出现，点击即作为用户消息发出
         if (empty)
           Padding(
-            padding: const EdgeInsets.only(top: 48),
+            // 与输入框的间距同样按视口比例（旧值是写死的 48px）
+            padding: EdgeInsets.only(
+              top: EmptyStateMetrics.chipGap(viewport.maxHeight),
+            ),
             child: Wrap(
               alignment: WrapAlignment.center,
               spacing: 14,
@@ -3479,26 +3491,20 @@ class _MessagePanelState extends State<MessagePanel> {
           ),
       ],
     );
-    // 空态限宽居中（配合加高改善长宽比），宽度跟随中栏：取其 92%、上限 900px
-    // ——不会像固定值那样在宽屏里显得局促；有消息时不限宽（全宽）。
+    // 有消息时：不限宽、贴底（与改动前一致，只是不再为空态留白）。
+    if (!empty) return composer;
+    // 空态：整组从贴底位置抬起（视口比例），宽度按中栏宽度的比例跟随并居中
+    // ——不再有 900px 的上限，宽屏上也保持同一个占比（"横向拉长一点"）。
     return Padding(
-      padding: EdgeInsets.only(bottom: empty ? 212 : 0),
-      child: empty
-          ? LayoutBuilder(
-              builder: (BuildContext context, BoxConstraints constraints) {
-                final double maxWidth = (constraints.maxWidth * 0.92).clamp(
-                  320,
-                  900,
-                );
-                return Center(
-                  child: ConstrainedBox(
-                    constraints: BoxConstraints(maxWidth: maxWidth),
-                    child: composer,
-                  ),
-                );
-              },
-            )
-          : composer,
+      padding: EdgeInsets.only(
+        bottom: EmptyStateMetrics.composerRise(viewport.maxHeight),
+      ),
+      child: Center(
+        child: SizedBox(
+          width: EmptyStateMetrics.composerWidth(viewport.maxWidth),
+          child: composer,
+        ),
+      ),
     );
   }
 

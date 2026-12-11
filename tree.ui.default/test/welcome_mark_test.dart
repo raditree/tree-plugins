@@ -10,11 +10,14 @@ import 'support/message_feed_test_utils.dart';
 
 /// 中栏空态标识（**用户 2026-10-04 定稿「C7」**）的回归测试。
 ///
-/// 口径：主题色的**纯样式**字标——TREE 大写宽字距 w800 + 主色渐变 + HUD 三段线 +
-/// 一行「你好，欢迎使用」；不引资源、不动 pubspec，颜色全部随 [ColorScheme]。
+/// 口径：主题色的**纯样式**字标——TREE 大写宽字距 w800 + 主色渐变 + HUD 三段线；
+/// 不引资源、不动 pubspec，颜色全部随 [ColorScheme]。
+/// 用户 2026-12-11：「去掉『你好，欢迎使用』字样」——字标下那行问候已撤，这里钉住
+/// "它不会再出现"。
 /// "什么时候显示它"（只在确实加载完且真的没有消息时）由
-/// test/message_panel_agent_switch_test.dart 钉住；这里只钉**长什么样**，
-/// 以及与 MessageList 的接线（空表 + 加载完 ⇒ 就是它；加载中 ⇒ 不许出现）。
+/// test/message_panel_agent_switch_test.dart 钉住；空态整体版式的比例口径见
+/// test/empty_state_layout_test.dart；这里只钉**长什么样**，以及与 MessageList 的
+/// 接线（空表 + 加载完 ⇒ 就是它；加载中 ⇒ 不许出现）。
 void main() {
   Future<void> pumpMark(WidgetTester tester, ThemeData theme) async {
     await tester.pumpWidget(
@@ -36,7 +39,8 @@ void main() {
     expect(t.style!.fontWeight, FontWeight.w800, reason: '单薄感靠字重 + 字距压掉');
     expect(t.style!.fontSize, WelcomeMark.wordmarkFontSize);
     expect(t.style!.letterSpacing, WelcomeMark.wordmarkLetterSpacing);
-    expect(find.text(WelcomeMark.caption), findsOneWidget);
+    expect(find.text('你好，欢迎使用'), findsNothing,
+        reason: '用户 2026-12-11：那行问候撤掉了');
     expect(tester.takeException(), isNull);
   });
 
@@ -90,8 +94,8 @@ void main() {
     await pumpMark(tester, ThemeData.dark());
 
     expect(find.text('👋'), findsNothing);
-    expect(find.textContaining('欢迎使用 Tree'), findsNothing,
-        reason: '文案定稿是「你好，欢迎使用」');
+    expect(find.textContaining('欢迎使用'), findsNothing,
+        reason: '用户 2026-12-11：问候行整条撤掉，任何形态都不该回来');
   });
 
   testWidgets('⑥ 接进真实中栏空态：空表 + 加载完 ⇒ 显示的就是它',
@@ -102,7 +106,7 @@ void main() {
     await tester.pump();
 
     expect(find.byType(WelcomeMark), findsOneWidget);
-    expect(find.text(WelcomeMark.caption), findsOneWidget);
+    expect(find.text('你好，欢迎使用'), findsNothing);
     expect(tester.takeException(), isNull);
   });
 

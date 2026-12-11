@@ -12,17 +12,26 @@ import '../theme_service.dart';
 /// - **字**：`TREE` 大写、宽字距、w800、主色渐变（深色 亮绿→渐变深绿；浅色 深绿→中绿）；
 /// - **线**：**HUD 三段线**——中间一段更粗更亮、两侧短段带缺口，呼应应用图标那圈断口弧。
 ///
+/// 用户 2026-12-11：「去掉『你好，欢迎使用』字样」——字标下那行问候撤掉，整块只剩
+/// 字 + 线（版式更紧，也让图标能在空态里往下沉；见 `EmptyStateMetrics`）。
+///
 /// 全是纯样式（[TextStyle] / [ShaderMask] / [Container]）：**不加资源、不动 pubspec**，
 /// 颜色一律取自 [ColorScheme] 的主色，深浅主题各自成套。
 /// **什么时候**显示它（只在"确实加载完且真的没有消息"时）的口径在 `MessageList` 那边。
 class WelcomeMark extends StatelessWidget {
-  const WelcomeMark({super.key});
+  const WelcomeMark({super.key, this.scale = 1});
+
+  /// 整体缩放（默认原尺寸）。
+  ///
+  /// 用户 2026-12-11：「调节时均通过比例调整确保伸缩不变形」。以前空态用
+  /// `Transform.scale(scale: 1.5)` 放大它——**只改绘制、不改布局**：图标占了 1×
+  /// 的位置却画出 1.5× 的大小，窗口一矮就压到输入框上（640 高时实测重叠）。
+  /// 现在缩放**进尺寸本身**（字号 / 字距 / 线段几何一起乘），布局尺寸 = 视觉尺寸，
+  /// 于是"图标离输入框多远"才是真的多远，其它几何也能按比例推。
+  final double scale;
 
   /// 字标文案（大写是版式的一部分）
   static const String wordmark = 'TREE';
-
-  /// 字标下那一行问候
-  static const String caption = '你好，欢迎使用';
 
   /// 字标字号与字距（宽字距是这版式的主体，别单独调）
   static const double wordmarkFontSize = 25;
@@ -71,24 +80,19 @@ class WelcomeMark extends StatelessWidget {
             begin: Alignment.topLeft,
             end: Alignment.bottomRight,
           ).createShader(bounds),
-          child: const Text(
+          child: Text(
             wordmark,
             key: wordmarkKey,
             style: TextStyle(
-              fontSize: wordmarkFontSize,
+              fontSize: wordmarkFontSize * scale,
               fontWeight: FontWeight.w800,
-              letterSpacing: wordmarkLetterSpacing,
+              letterSpacing: wordmarkLetterSpacing * scale,
               color: Colors.white,
             ),
           ),
         ),
-        const SizedBox(height: 10),
+        SizedBox(height: 10 * scale),
         _buildHudRule(cs),
-        const SizedBox(height: 16),
-        Text(
-          caption,
-          style: TextStyle(color: cs.onSurfaceVariant, fontSize: 14),
-        ),
       ],
     );
   }
@@ -96,11 +100,11 @@ class WelcomeMark extends StatelessWidget {
   /// HUD 三段线：中间段更亮更粗，两侧段半透明（缺口 = 段间那段空白）
   Widget _buildHudRule(ColorScheme cs) {
     Widget segment(double width, double height, Color color) => Container(
-          width: width,
-          height: height,
+          width: width * scale,
+          height: height * scale,
           decoration: BoxDecoration(
             color: color,
-            borderRadius: BorderRadius.circular(height / 2),
+            borderRadius: BorderRadius.circular(height * scale / 2),
           ),
         );
     return Row(
@@ -112,9 +116,9 @@ class WelcomeMark extends StatelessWidget {
           sideSegmentHeight,
           cs.primary.withValues(alpha: 0.5),
         ),
-        const SizedBox(width: segmentGap),
+        SizedBox(width: segmentGap * scale),
         segment(midSegmentWidth, midSegmentHeight, cs.primary),
-        const SizedBox(width: segmentGap),
+        SizedBox(width: segmentGap * scale),
         segment(
           sideSegmentWidth,
           sideSegmentHeight,

@@ -8,6 +8,7 @@ import 'package:flutter/scheduler.dart';
 
 import '../app_radius.dart';
 import '../app_theme.dart';
+import '../metrics/empty_state_metrics.dart';
 import '../metrics/row_metrics.dart';
 import '../models/message.dart';
 import '../run_window_service.dart';
@@ -2232,14 +2233,24 @@ class _MessageListViewState extends State<_MessageListView>
     final int count = _itemCount;
     if (_feed.isEmpty && widget.trailingCards.isEmpty) {
       if (widget.loading) return _buildLoadingSkeleton(context);
-      // 用户 2026-12-06：欢迎标识放大 1.5× 并落在中线偏下（上下 Spacer 3:1）。
-      return LayoutBuilder(
-        builder: (BuildContext context, BoxConstraints constraints) => Column(
-          children: <Widget>[
-            const Spacer(flex: 3),
-            Transform.scale(scale: 1.5, child: const WelcomeMark()),
-            const Spacer(flex: 1),
-          ],
+      // 用户 2026-12-06：欢迎标识放大 1.5×；用户 2026-12-11：「考虑空态图标往下贴」
+      // ——图标改为**贴着消息区底边**放，与输入区之间只留 [EmptyStateMetrics.markGap]
+      // 那一条按视口比例算的缝，而不是浮在中间（旧的 3:1 Spacer 是"消息区高度的
+      // 比例"：窗口一矮这条缝就跟着缩，640 高时图标已经压到输入框上）。
+      // 放大走 [WelcomeMark.scale]（进尺寸本身），不用 `Transform.scale`（只改绘制、
+      // 不改布局，那样量出来的间距全是假的）；消息区实在放不下时由 [FittedBox]
+      // **等比**缩小（不是裁掉、也不改变宽高比），极矮窗口也不会溢到输入框上。
+      final double gap =
+          EmptyStateMetrics.markGap(MediaQuery.sizeOf(context).height);
+      return Align(
+        alignment: Alignment.bottomCenter,
+        child: Padding(
+          padding: EdgeInsets.only(bottom: gap),
+          child: const FittedBox(
+            fit: BoxFit.scaleDown,
+            alignment: Alignment.bottomCenter,
+            child: WelcomeMark(scale: EmptyStateMetrics.markScale),
+          ),
         ),
       );
     }
