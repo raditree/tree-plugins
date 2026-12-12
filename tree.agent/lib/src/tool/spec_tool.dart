@@ -43,25 +43,26 @@ abstract final class SpecTool {
   ];
 
   /// 模型面向的工具声明。
+  ///
+  /// 描述只写**改变调用决策**的三件事：何时必须挂（开工第一步）、每个动作的语义、
+  /// 两条边界（reset 是破坏性的、内置规范只读）。原先的"先探索再说也不行"式反复
+  /// 强调与逐字段说明都压掉了——它们不改变任何一次调用，却每轮都重发一遍。
   static ToolSpec spec() => ToolSpec(
     name: name,
     description:
-        '[规范-Spec 域] 把任务经验沉淀为可复用规范，并在开工前挂上。\n'
-        '**何时用：几乎没有例外**——开工第一步就按系统提示词里的 Spec 索引判型并 select；'
-        '会改动文件或需要多步执行的任务不允许跳过（“先探索再说”也不行，探索前就该挂好），'
-        '只有纯问答/查资料（不改任何文件）才可以不挂。\n'
-        '动作：list=核对工作空间规范清单与本会话已选；read=按 id 读原文（不挂 hook）；'
-        'select=挂 hook 并**直接返回全文**（不需要先 read；空数组 = 取消全部）；'
-        'create/update=沉淀、维护自定义规范（内置规范只读）；'
-        'reset=先备份再重建 .tree/<agent_id>/.self/spec/（**破坏性**，只在用户明确要求时调用）。\n'
-        '边界：list/read/reset 是工作空间级；select 的 selected_spec_ids 是**会话级**；'
-        'create/update 只改自定义规范，内置 id 不可 update。',
+        '[规范] 开工前挂上任务规范，收尾把经验沉淀成新规范。\n'
+        '会改动文件或需要多步执行的任务，第一步就必须 select（"先探索再说"也不行）；'
+        '只有纯问答/查资料（不改任何文件）可以不挂。\n'
+        'list=清单与本会话已选 / read=按 id 读原文（不挂）/ '
+        'select=挂 hook 并**直接返回全文**（不必先 read；空数组=取消全部，会话级）/ '
+        'create=新建自定义 / update=改自定义（内置规范只读）/ '
+        'reset=先备份再重建规范目录（**破坏性**，只在用户明确要求时调用）。',
     parameters: <String, dynamic>{
       'type': 'object',
       'properties': <String, dynamic>{
         'action': <String, dynamic>{
           'type': 'string',
-          'description': '[规范-Spec 域] list=清单 / read=读全文 / select=挂载 / '
+          'description': '[规范] list=清单 / read=读全文 / select=挂载 / '
               'create=新建 / update=改自定义 / reset=备份重建',
           'enum': actions,
         },
@@ -74,43 +75,23 @@ abstract final class SpecTool {
           'items': <String, dynamic>{'type': 'string'},
           'description': 'select 的目标 id 列表；空数组 = 取消全部选择',
         },
+        // create / update 的正文类字段：字段名已自解释，逐条描述删掉
+        // （8 个字段的 description 合计 ~300 字符，却不改变任何一次填法）。
         'title': <String, dynamic>{
           'type': 'string',
-          'description': 'create 必填 / update 可改的规范标题',
+          'description': 'create 必填',
         },
-        'task_type': <String, dynamic>{
-          'type': 'string',
-          'description': '任务类型（create 默认 custom）',
-        },
-        'description': <String, dynamic>{
-          'type': 'string',
-          'description': '一句话说明这份规范解决什么问题',
-        },
-        'classification': <String, dynamic>{
-          'type': 'string',
-          'description': '分类（默认“内部规范”）',
-        },
-        'risk': <String, dynamic>{
-          'type': 'string',
-          'description': '风险等级（默认 low）',
-        },
+        'task_type': <String, dynamic>{'type': 'string'},
+        'description': <String, dynamic>{'type': 'string'},
+        'classification': <String, dynamic>{'type': 'string'},
+        'risk': <String, dynamic>{'type': 'string'},
         'when': <String, dynamic>{
           'type': 'array',
           'items': <String, dynamic>{'type': 'string'},
-          'description': '适用条件（逐条）',
         },
-        'workflow': <String, dynamic>{
-          'type': 'string',
-          'description': 'create/update 的工作流正文',
-        },
-        'rules': <String, dynamic>{
-          'type': 'string',
-          'description': 'create/update 的该类任务规范正文',
-        },
-        'notes': <String, dynamic>{
-          'type': 'string',
-          'description': 'create/update 的注意事项正文',
-        },
+        'workflow': <String, dynamic>{'type': 'string'},
+        'rules': <String, dynamic>{'type': 'string'},
+        'notes': <String, dynamic>{'type': 'string'},
       },
       'required': <String>['action'],
     },

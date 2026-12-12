@@ -42,16 +42,18 @@ typedef MemoryTextEmbedder = Future<({String modelId, List<double>? vector})>
 /// 词表集中在这里，避免 runner 与执行逻辑两处漂移。
 ToolSpec memoryToolSpec() => ToolSpec(
       name: kMemoryToolName,
+      // 描述只写"每个动作做什么 + 两条最容易用错的规矩（merge 必须给统一表述、
+      // id 取自结果行首）"。字段级说明只留会填错的那些，其余靠字段名。
       description:
           '跨会话长期记忆：`in` 写入（一点一条，直接落库并回附相似条目）/ '
-          '`update` 修正（按 id，可改层级，version 自增）/ '
-          '`merge` 合并多条（**必须给出合并后的 title/content**，生成新条目，源条目归档；'
+          '`update` 修正（按 id，可改层级）/ '
+          '`merge` 合并多条（**必须给出合并后的 title/content**，生成新条目、源条目归档；'
           '两条叙述矛盾时加 `conflict:true` 保留双方原始表述）/ '
           '`merge_show` 全量相似扫描（只读）/ '
-          '`recall` 检索（缺省 lexical，可含归档；合并过的条目会带 `来源：` 父级 id）/ '
+          '`recall` 检索（缺省 lexical，可含归档）/ '
           '`forget` 移入归档 / `archive` `restore` 切换状态 / `overview` 读会话摘要。'
-          '`recall` / `merge_show` / `in` 的每条结果以 `id:<记忆id>` 开头——'
-          '`update` / `merge` / `forget` / `archive` / `restore` 要的 id 就取这一串，不要自己编。',
+          '结果行以 `id:<记忆id>` 开头——update / merge / forget / archive / restore '
+          '要的 id 就取这一串，不要自己编。',
       parameters: <String, dynamic>{
         'type': 'object',
         'properties': <String, dynamic>{
@@ -72,12 +74,12 @@ ToolSpec memoryToolSpec() => ToolSpec(
           'level': <String, dynamic>{
             'type': 'string',
             'enum': <String>['L0', 'L1', 'L2'],
-            'description': 'in / update 的层级（L0=用户明确要求长期记住）；recall 时作为层级过滤',
+            'description': 'L0=用户明确要求长期记住；recall 时作为层级过滤',
           },
           'title': <String, dynamic>{'type': 'string'},
           'content': <String, dynamic>{
             'type': 'string',
-            'description': 'in/update 的正文；**merge 时必填**——必须是合并后的统一表述，不能拼接原文',
+            'description': 'merge 时必填：合并后的统一表述（不许拼接原文）',
           },
           'tag': <String, dynamic>{
             'type': 'array',
@@ -87,8 +89,12 @@ ToolSpec memoryToolSpec() => ToolSpec(
             'type': 'string',
             'enum': <String>['fact', 'preference', 'decision', 'procedure', 'entity', 'summary'],
           },
-          'importance': <String, dynamic>{'type': 'number', 'description': '0~1'},
-          'confidence': <String, dynamic>{'type': 'number', 'description': '0~1'},
+          // 以下调参类字段（importance / confidence / keywords / recall_conditions /
+          // top_k / include_archive / min_similarity / reason）保留在 schema 里
+          // （执行器会读），但不再逐条写描述：字段名 + 动作描述已够填对，
+          // 9 条描述合计 ~330 字符，每轮重发却不改变任何一次调用。
+          'importance': <String, dynamic>{'type': 'number'},
+          'confidence': <String, dynamic>{'type': 'number'},
           'keywords': <String, dynamic>{
             'type': 'array',
             'items': <String, dynamic>{'type': 'string'},
@@ -96,7 +102,6 @@ ToolSpec memoryToolSpec() => ToolSpec(
           'recall_conditions': <String, dynamic>{
             'type': 'array',
             'items': <String, dynamic>{'type': 'string'},
-            'description': '什么情况下该召回这条记忆',
           },
           'query': <String, dynamic>{'type': 'string', 'description': 'recall 的检索词'},
           'top_k': <String, dynamic>{'type': 'integer'},
@@ -115,19 +120,12 @@ ToolSpec memoryToolSpec() => ToolSpec(
             'items': <String, dynamic>{'type': 'string'},
             'description': 'merge 的目标（≥2 条，取自结果行首的 `id:`）',
           },
-          'min_similarity': <String, dynamic>{
-            'type': 'number',
-            'description': 'merge_show 的相似度阈值（0~1；缺省按向量/词法两档配置）',
-          },
+          'min_similarity': <String, dynamic>{'type': 'number'},
           'conflict': <String, dynamic>{
             'type': 'boolean',
-            'description': 'merge 时置 true：各来源的原始表述按日期一并保留'
-                '（用于两条叙述互相矛盾、不能只留一种的情形）',
+            'description': 'merge 时置 true：各来源原文按日期一并保留（矛盾叙述用）',
           },
-          'reason': <String, dynamic>{
-            'type': 'string',
-            'description': 'forget 的原因（写入归档留痕，便于回溯）',
-          },
+          'reason': <String, dynamic>{'type': 'string'},
         },
         'required': <String>['action'],
       },

@@ -228,28 +228,32 @@ class StationToolRunner implements ToolRunner {
         ),
         ToolSpec(
           name: 'terminal',
+          // 描述按"模型要知道的三件事"写：本机 shell 是哪个、purpose 为什么必填、
+          // 什么时候必须转后台。平台细节（pwsh → Windows PowerShell → cmd 的回退链）
+          // 与事故叙事都删了——它们不改变模型的任何一次调用决策，只白烧每轮 token。
           description:
-              '在目标工作空间执行一条 shell 命令并返回输出（命令失败时也返回输出与退出码）。'
-              'Windows 本机由 PowerShell 执行（优先 pwsh，其次 Windows PowerShell，'
-              '都没有才回退 cmd）：`ls` / `dir` 是 Get-ChildItem 的别名，'
-              '没有 GNU 的 `-la` 这类参数；POSIX 与 SSH 走 sh -c。'
-              '每次调用都要给 purpose：一句话说明这条命令在做什么（给用户看，不写命令本身）。'
-              '**预计超过 ~30 秒的命令（构建 / 全量测试 / 装包 / 全量 grep）用 `hook: true` '
-              '或 `timeout_seconds` 转后台**：前台跑一条长命令期间，这一轮**没有插入点**——'
-              '别人发给你的消息、后台任务完成通知都要等它返回才能进来'
-              '（2026-11-29 现场：一条 9 分钟的前台命令把 8 条消息压了半小时）。',
+              '在工作空间执行一条 shell 命令，返回输出与退出码（失败也返回）。'
+              '本机 Windows 走 PowerShell（`ls`/`dir` 即 Get-ChildItem，无 GNU `-la`），'
+              'POSIX 与 SSH 走 sh -c。'
+              'purpose 必填：一句话说明这条命令在做什么（给用户看，不要复述命令本身）。'
+              '预计超 30 秒的命令（构建 / 全量测试 / 装包 / 全量 grep）用 hook:true 转后台——'
+              '前台长命令期间这一轮没有插入点，别人的消息与后台完成通知都要等它返回。',
           parameters: <String, dynamic>{
             'type': 'object',
             'properties': <String, dynamic>{
               'purpose': <String, dynamic>{
                 'type': 'string',
-                'description': '用一句简短文字概括这条命令要做什么（面向用户显示；不要复述命令）',
+                'description': '一句话说明这条命令在做什么（面向用户显示；不要复述命令）',
               },
               'command': <String, dynamic>{'type': 'string'},
-              'timeout': <String, dynamic>{'type': 'number'},
+              // `timeout`（硬超时：到点杀进程）**已删**：`_terminal` 只下发
+              // `timeout_seconds` / `hook` / `hook_action` / `task_id` / `output_file`，
+              // 模型填 `timeout` 永远到不了执行器（执行器那边虽有读它的分支）——
+              // 一个填了没用的字段只会让模型白填、白烧 token。要按调用硬超时请走
+              // `timeout_seconds`（软超时：到点转后台，不杀进程）。
               'timeout_seconds': <String, dynamic>{
                 'type': 'number',
-                'description': '软超时（秒，缺省 300；0=永不）：到点不杀进程，转后台并返回 task_id',
+                'description': '软超时（秒，缺省 300；0=永不）：到点不杀进程，转后台并回 task_id',
               },
               'hook': <String, dynamic>{'type': 'boolean', 'description': 'true = 后台执行并回 task_id'},
               'hook_action': <String, dynamic>{'type': 'string', 'enum': <String>['status', 'cancel']},
