@@ -58,6 +58,13 @@ class FakeTreeCore {
   String reconnectDetail = '';
   bool reconnectStale = false;
 
+  /// `GET /api/agents/{id}` 的脚本化响应（执行器配置：`has_ssh` / `workspace_dir`）。
+  ///
+  /// 为什么要这条：`WorkspacePathService` 的三段判定全靠它——
+  /// `has_ssh=true` ⇒ 远端（不能在本机定位）、`workspace_dir` 空 ⇒ 算不出绝对路径。
+  /// 没登记过的 agentId 回 404（与真核心一致），调用方据此保持"未启用"。
+  final Map<String, Map<String, dynamic>> agents = <String, Map<String, dynamic>>{};
+
   /// PUT content（新建文件 / 保存）收到的写入
   final List<({String path, String content})> writes =
       <({String path, String content})>[];
@@ -136,7 +143,20 @@ class FakeTreeCore {
     int status = 200;
     final String path = request.uri.path;
     if (request.method == 'GET') {
-      if (path.endsWith('/git-status')) {
+      // `GET /api/agents/{id}`：执行器配置。**必须排在目录列举之前**——
+      // 否则 `/api/agents/x` 会被当成目录路径而回一个空目录（静默错答案）。
+      if (path.startsWith('/api/agents/') && !path.endsWith('/git-status')) {
+        final String agentId = Uri.decodeComponent(
+          path.substring('/api/agents/'.length),
+        );
+        final Map<String, dynamic>? agent = agents[agentId];
+        if (agent == null) {
+          status = 404;
+          payload = <String, dynamic>{'detail': 'agent 不存在：$agentId'};
+        } else {
+          payload = <String, dynamic>{'agent': agent};
+        }
+      } else if (path.endsWith('/git-status')) {
         // 文件树的状态着色：不是仓库 / 端点脚本化失败都回可读原因（树静默不着色）
         gitStatusCalls++;
         if (gitStatusStatus != 200) {

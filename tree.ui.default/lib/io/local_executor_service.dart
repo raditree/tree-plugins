@@ -28,6 +28,14 @@ class LocalExecutorService extends ChangeNotifier {
   Map<String, dynamic>? _agent(String teamId) =>
       _configs[teamId]?['agent'] as Map<String, dynamic>?;
 
+  /// 清空已缓存的配置（**只给测试用**）。
+  ///
+  /// 为什么需要它：`_configs` 是进程级缓存，用例 A 登记了 `has_ssh=true`，
+  /// 用例 B 没重新登记就会读到 A 的配置——判定类用例（如 `WorkspacePathService`
+  /// 的三段判定）会因此互相污染，且失败信息会指向完全无关的那一行。
+  @visibleForTesting
+  void resetForTest() => _configs.clear();
+
   /// 该 agent 是否处于「本地」模式（= 未配置 SSH）。
   bool isTeamEnabled(String teamId) => !(_agent(teamId)?['has_ssh'] == true);
 
