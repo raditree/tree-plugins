@@ -17,6 +17,7 @@ void main() {
     ToolMediaResolver? mediaFor,
     ResponseChain? chain,
     bool inlineToolMedia = false,
+    void Function(String message)? log,
   }) => LlmSession(
     transport: transport,
     model: 'demo',
@@ -31,6 +32,7 @@ void main() {
     mediaFor: mediaFor,
     chain: chain,
     inlineToolMedia: inlineToolMedia,
+    log: log,
   );
 
   Future<List<AgentEvent>> collect(Stream<AgentEvent> stream) =>
@@ -561,15 +563,18 @@ void main() {
       content: '好',
     );
 
-    Future<void> firstTurn(FakeTransport transport, ResponseChain chain) =>
-        collect(
-          session(transport, chain: chain).run(
-            messages: const <LlmMessage>[sys, u1],
-            agentId: 'agt',
-            sessionId: 'ses',
-            isCancelled: () => false,
-          ),
-        );
+    Future<void> firstTurn(
+      FakeTransport transport,
+      ResponseChain chain, {
+      void Function(String message)? log,
+    }) => collect(
+      session(transport, chain: chain, log: log).run(
+        messages: const <LlmMessage>[sys, u1],
+        agentId: 'agt',
+        sessionId: 'ses',
+        isCancelled: () => false,
+      ),
+    );
 
     FakeTransport okTransport(String id, String text) =>
         FakeTransport(<List<LlmStreamEvent>>[
@@ -689,6 +694,53 @@ void main() {
       );
       expect(second.requests, hasLength(2));
       expect(chain.available, isFalse);
+    });
+
+    // 2026-12-12 现场：会话 ses_1797068966743_7ac043_c 的相邻两跳输入在 44 万 / 80 万
+    // 间严格交替（usage.jsonl 逐条可查），而当时**一条日志都没有**——`LlmAgentEngine`
+    // 构造时漏了 `log:`，引擎与会话里所有 `log?.call(...)` 全静默，只能从 usage 反推
+    // "哪一跳是全量、哪一跳是增量"。这两条用例钉住"每一跳都必须留下可定性的日志"。
+    test('每跳都留日志：全量跳标 full，增量跳标条数与 previous_response_id', () async {
+      final List<String> logs = <String>[];
+      final ResponseChain chain = ResponseChain(modelKey: 'demo|x');
+      await firstTurn(okTransport('resp_1', '好'), chain, log: logs.add);
+      expect(
+        logs.where((String l) => l.startsWith('请求已发出：')).single,
+        allOf(
+          contains('agent=agt'),
+          contains('session=ses'),
+          contains('turn=0'),
+          contains('上下文消息=2'),
+          contains('字符='),
+          contains('链=full'),
+        ),
+        reason: '首跳没有链可用 ⇒ 必须是全量，且要能归到 agent/session',
+      );
+
+      final FakeTransport second = okTransport('resp_2', '嗯');
+      await collect(
+        session(second, chain: chain, log: logs.add).run(
+          messages: const <LlmMessage>[sys, u1, assistant1, u2],
+          agentId: 'agt',
+          sessionId: 'ses',
+          isCancelled: () => false,
+        ),
+      );
+      expect(
+        logs.where((String l) => l.startsWith('请求已发出：')).last,
+        allOf(
+          contains('上下文消息=4'),
+          contains('链=增量 1/4 条'),
+          contains('previous_response_id=resp_1'),
+        ),
+        reason: '前缀未变的那一跳只发增量，日志必须说清"只发了 1/4 条"',
+      );
+    });
+
+    test('未接 log 时不产出任何日志（接线是可选项，不接线不能崩）', () async {
+      final ResponseChain chain = ResponseChain(modelKey: 'demo|x');
+      await firstTurn(okTransport('resp_1', '好'), chain);
+      expect(chain.responseId, 'resp_1', reason: '不接日志也要照常跑完并推进链');
     });
   });
 

@@ -223,6 +223,12 @@ class AgentRuntime {
           usageLog: usageLog,
           toolRunner: stationToolRunner,
           llmRelay: _triggerLlmRelay,
+          // 引擎 / 会话的**诊断日志**（`请求已发出：… 增量=…`、"previous_response_id
+          // 已失效，退回全量"、"上下文超出预算，已裁掉…"、"token_scale 已刷新…"）。
+          // 这一行 2026-12-12 丢过：当时构造没传 log，于是 `log?.call(...)` 全静默——
+          // 现象是"输入 token 在 44 万 / 80 万两档交替"，而唯一能区分"全量重发还是
+          // 增量链"的那条日志一条都没落盘，只能靠 usage 反推。接线见下方门禁。
+          log: mediaLog,
           // `if_vision` 的像素送达链路（Files API 首选，端点不支持时自动回退内联
           // base64）。不接线时模型只拿到附件路径——迁移到插件后曾漏掉这一行。
           visionResolver: WorkspaceVisionFileResolver(

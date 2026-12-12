@@ -638,13 +638,29 @@ class LlmSession {
       final Stopwatch hopClock = Stopwatch()..start();
       // 生命周期留痕（C′）：请求**已发出**这件事必须有日志——今天查一次"会话失声"
       // 花了两轮，就是因为"请求发出去了、然后什么都没有"在日志里完全不可见。
-      log?.call(
-        '请求已发出：turn=$turn model=$model 上下文消息=${request.messages.length}'
-        ' 工具=${toolSpecs.length}'
-        '${chaining ? ' 增量=${request.chainInput.length}'
-                  '（previous_response_id=${request.previousResponseId}）' : ''}'
-        '${pluginStream != null ? '（插件接管）' : ''}',
-      );
+      //
+      // 2026-12-12 补：一条 `usage.jsonl` 里的 `prompt_tokens` 只能看出"这次花了多少"，
+      // 看不出"为什么这么多"。实测现场（会话 ses_1797068966743_7ac043_c）同一轮里相邻
+      // 两跳的输入在 44 万 / 80 万间严格交替，而当时**没有任何日志**能区分这两种跳，
+      // 只能从 usage 反推。因此这里补三样足以定性的量：
+      // - `agent`/`session`：多会话并发时日志必须能归到会话（否则锯齿对不上号）；
+      // - `字符`：`contextChars()` 是 token_scale 学习的分子口径，除以 token_scale
+      //   ≈ 本跳 prompt 的预期值——与端点回的真实值一比就知道差在哪；
+      // - `链`：增量链这一跳究竟发了全量还是增量（`full` / `+N条`），这是"两档交替"
+      //   的直接判据（`inputStart == 0` ⇒ 这一跳是**全量重发**）。
+      if (log != null) {
+        final int chars = request.contextChars();
+        final String chainLabel = request.previousResponseId.trim().isEmpty
+            ? 'full'
+            : '增量 ${request.chainInput.length}/${request.messages.length} 条'
+                  '（previous_response_id=${request.previousResponseId}）';
+        log?.call(
+          '请求已发出：agent=$agentId session=$sessionId turn=$turn model=$model'
+          ' 上下文消息=${request.messages.length} 字符=$chars 工具=${toolSpecs.length}'
+          ' 链=$chainLabel'
+          '${pluginStream != null ? '（插件接管）' : ''}',
+        );
+      }
       final Stream<LlmStreamEvent> events = _watchRequest(
         pluginStream ?? invoker.invoke(request, isCancelled: isCancelled),
         turn: turn,
