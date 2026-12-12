@@ -538,7 +538,7 @@ void main() {
       );
     });
 
-    testWidgets('菜单项齐备：打开 / 新建 / 重命名 / 删除 / 在文件夹中显示 / 复制路径 / 下载 / 刷新', (
+    testWidgets('菜单项齐备：打开 / 新建 / 重命名 / 删除 / 定位 / 两条复制 / 下载 / 刷新', (
       WidgetTester tester,
     ) async {
       await pumpTree(tester);
@@ -549,8 +549,11 @@ void main() {
         '新建文件夹',
         '重命名',
         '删除',
-        '在文件夹中显示',
+        // 用户 2026-12-07 拍板：语义写明"在资源管理器中显示"，避免与"用默认程序打开"混淆
+        '在文件资源管理器中显示',
+        // 拍板：VS Code 同款 —— 两条分开（绝对 / 相对），不再只有一条含糊的"复制路径"
         '复制路径',
+        '复制相对路径',
         '下载',
         '刷新',
         '全部折叠',
@@ -570,9 +573,13 @@ void main() {
       expect(find.text('重命名'), findsNothing);
       expect(find.text('删除'), findsNothing);
       expect(find.text('复制路径'), findsNothing);
+      expect(find.text('复制相对路径'), findsNothing);
+      expect(find.text('在文件资源管理器中显示'), findsNothing);
     });
 
-    testWidgets('复制路径：写剪贴板（相对路径）+ 可见提示', (WidgetTester tester) async {
+    testWidgets('两条复制口径分开：复制相对路径 与 复制路径（绝对）写的不是同一个值', (
+      WidgetTester tester,
+    ) async {
       final List<MethodCall> calls = <MethodCall>[];
       tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(
         SystemChannels.platform,
@@ -589,15 +596,37 @@ void main() {
       );
 
       await pumpTree(tester);
+
+      // ① 复制相对路径：与树里显示的同一个字符串
+      await openRowMenu(tester, 'a.txt');
+      await tester.tap(find.text('复制相对路径'));
+      await settleIo(tester);
+      MethodCall setData = calls.firstWhere(
+        (MethodCall call) => call.method == 'Clipboard.setData',
+      );
+      expect(
+        (setData.arguments as Map<dynamic, dynamic>)['text'],
+        'a.txt',
+        reason: 'Copy Relative Path = 工作区相对路径',
+      );
+      expect(find.textContaining('已复制相对路径：a.txt'), findsOneWidget);
+
+      // ② 复制路径：本用例的 agent 没有显式工作目录 ⇒ 算不出绝对路径，
+      //    必须如实说原因，**不能拿相对路径冒充绝对路径**（拍板口径）
+      calls.clear();
       await openRowMenu(tester, 'a.txt');
       await tester.tap(find.text('复制路径'));
       await settleIo(tester);
-
-      final MethodCall setData = calls.firstWhere(
-        (MethodCall call) => call.method == 'Clipboard.setData',
+      expect(
+        calls.where((MethodCall c) => c.method == 'Clipboard.setData'),
+        isEmpty,
+        reason: '算不出绝对路径时不该往剪贴板写一个假路径',
       );
-      expect((setData.arguments as Map<dynamic, dynamic>)['text'], 'a.txt');
-      expect(find.textContaining('已复制相对路径：a.txt'), findsOneWidget);
+      expect(
+        find.textContaining('没有显式配置本地工作目录'),
+        findsOneWidget,
+        reason: '要给可读原因，而不是静默失败',
+      );
     });
 
     testWidgets('下载：沿用既有回调（文件 / 目录都带上"是不是目录"）', (
@@ -610,15 +639,36 @@ void main() {
       expect(downloads, <(String, bool)>[('src', true)]);
     });
 
-    testWidgets('在文件夹中显示：算不出本地绝对路径时给可读原因，不假装成功', (
+    testWidgets('在文件资源管理器中显示：算不出绝对路径时置灰并给可读原因，不假装成功', (
       WidgetTester tester,
     ) async {
       await pumpTree(tester);
       await openRowMenu(tester, 'a.txt');
-      await tester.tap(find.text('在文件夹中显示'));
-      await settleIo(tester);
-      // 假核心没有 agent 配置 ⇒ 前端算不出绝对路径，只能如实说
-      expect(find.textContaining('没有显式配置本地工作目录'), findsOneWidget);
+
+      // 拍板口径：算不出绝对路径时**置灰 + tooltip 说原因**，而不是整条消失
+      final PopupMenuItem<String> revealItem =
+          tester.widget<PopupMenuItem<String>>(
+            find.ancestor(
+              of: find.text('在文件资源管理器中显示'),
+              matching: find.byType(PopupMenuItem<String>),
+            ),
+          );
+      expect(
+        revealItem.enabled,
+        isFalse,
+        reason: '假核心没有执行器配置 ⇒ 算不出绝对路径 ⇒ 该项必须置灰',
+      );
+
+      // 置灰项点不动：点它不产生任何动作（不弹 Toast、不发请求），
+      // 菜单本身由 Material 的遮罩逻辑决定去留（既有行为，我们不改）
+      await tester.tap(find.text('在文件资源管理器中显示'));
+      await tester.pump(const Duration(milliseconds: 200));
+      expect(
+        find.textContaining('没有显式配置本地工作目录'),
+        findsNothing,
+        reason: '置灰项不该给出任何"已执行"的反馈',
+      );
+      expect(find.text('在文件资源管理器中显示'), findsOneWidget, reason: '菜单还在（点的是禁用项）');
     });
   });
 

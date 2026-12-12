@@ -9,6 +9,7 @@ import '../services/session_pin_store.dart';
 import '../services/session_tree.dart';
 import 'agent_list_format.dart';
 import 'app_toast.dart';
+import 'context_menu.dart';
 import 'window_chrome.dart';
 
 /// 左栏「会话列表」面板（用户 2026-11-22：「现在 agent 列表的位置放会话，
@@ -119,49 +120,27 @@ class _SessionListPanelState extends State<SessionListPanel> {
       overlay.size.width - tap.dx,
       overlay.size.height - tap.dy,
     );
-    final ColorScheme cs = Theme.of(context).colorScheme;
-    final String? action = await showMenu<String>(
+    final String? action = await showContextMenu<String>(
       context: context,
       position: position,
-      items: <PopupMenuEntry<String>>[
-        PopupMenuItem<String>(
-          value: 'pin',
-          child: Row(
-            mainAxisSize: MainAxisSize.min,
-            children: <Widget>[
-              Icon(
-                pinned ? Icons.push_pin : Icons.push_pin_outlined,
-                size: 18,
-                color: cs.onSurfaceVariant,
-              ),
-              const SizedBox(width: 8),
-              Text(pinned ? '取消置顶' : '置顶会话'),
-            ],
-          ),
+      entries: <TreeMenuEntry<String>>[
+        TreeMenuEntry<String>.item(
+          'pin',
+          label: pinned ? '取消置顶' : '置顶会话',
+          icon: pinned ? Icons.push_pin : Icons.push_pin_outlined,
         ),
-        PopupMenuItem<String>(
-          value: 'rename',
-          child: Row(
-            mainAxisSize: MainAxisSize.min,
-            children: <Widget>[
-              Icon(Icons.edit_outlined,
-                  size: 18, color: cs.onSurfaceVariant),
-              const SizedBox(width: 8),
-              const Text('重命名会话'),
-            ],
-          ),
+        TreeMenuEntry<String>.item(
+          'rename',
+          label: '重命名会话',
+          icon: Icons.edit_outlined,
         ),
+        // 默认会话可以改名，但不能删（自动命名会改标题，用户必须能改回来）
         if (!isDefault)
-          PopupMenuItem<String>(
-            value: 'delete',
-            child: Row(
-              mainAxisSize: MainAxisSize.min,
-              children: <Widget>[
-                Icon(Icons.delete_outline, size: 18, color: cs.error),
-                const SizedBox(width: 8),
-                Text('删除会话', style: TextStyle(color: cs.error)),
-              ],
-            ),
+          TreeMenuEntry<String>.item(
+            'delete',
+            label: '删除会话',
+            icon: Icons.delete_outline,
+            destructive: true,
           ),
       ],
     );

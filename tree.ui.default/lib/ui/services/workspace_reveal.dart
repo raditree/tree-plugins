@@ -126,6 +126,39 @@ class WorkspacePathService {
     return resolved.ok ? null : resolved.reason;
   }
 
+  /// [unavailableReason] 的**同步版**：只读已缓存的执行器配置，不发请求。
+  ///
+  /// 为什么必须有这一版：菜单弹出的那一刻**不能等网络**。右键菜单的第一诉求是
+  /// "立刻出现"（用户 2026-12-12 反馈的"平滑出现，太慢了"），为此在开菜单前
+  /// `await` 一次 `GET /api/agents/{id}` 只会更慢——而且这个请求在 90% 的情况下
+  /// 与"配置没变过"重复。
+  ///
+  /// 代价（写清楚，because 这是取舍不是疏忽）：
+  /// - 配置**还没拉过**时返回"算不出绝对路径"（菜单项置灰）；
+  /// - 用户点下去会走 [revealInExplorer] 的异步路径：那里会 `ensureTeam` 补齐配置，
+  ///   真能算出来就正常定位 —— 即"置灰可能是保守的，但绝不会假装成功"。
+  ///
+  /// 这么做的净效果：菜单永远是瞬开的；置灰的判据最多保守一档（少亮一次），
+  /// 不会把可用的功能藏起来（点下去仍能生效）。
+  static String? unavailableReasonSync({
+    required String teamId,
+    required String relativePath,
+  }) {
+    if (relativePath.trim().isEmpty) return '没有可定位的路径';
+    if (kIsWeb || isMobile) return '移动端不支持在本地文件管理器中定位';
+    if (!LocalExecutorService.instance.isTeamConfigured(teamId)) {
+      // 没拉过配置：保守判"算不出"，但点下去仍会尝试补齐（见下）
+      return '还没读到该 agent 的执行器配置（点一下会再试一次）';
+    }
+    if (!LocalExecutorService.instance.isTeamEnabled(teamId)) {
+      return '该 agent 走 SSH 远端工作区，文件不在本机，无法在文件管理器中定位';
+    }
+    if (LocalExecutorService.instance.teamWorkingDirectory(teamId).isEmpty) {
+      return '该 agent 没有显式配置本地工作目录（核心默认工作空间在核心数据根下），前端算不出它的绝对路径';
+    }
+    return null;
+  }
+
   /// 在系统文件管理器里**打开所在文件夹并选中该文件**（不是"用默认程序打开文件"）。
   ///
   /// 返回 null = 成功；否则是可展示原因。语义与用户 2026-12-07 的拍板一致：

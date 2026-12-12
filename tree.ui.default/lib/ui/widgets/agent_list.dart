@@ -2,6 +2,7 @@ import 'package:flutter/material.dart';
 
 import '../models/agent.dart';
 import 'agent_list_item.dart';
+import 'context_menu.dart';
 
 /// Agent 列表组件
 ///
@@ -89,37 +90,21 @@ class _AgentListState extends State<AgentList> {
       overlay.size.height - tapPos.dy,
     );
 
-    final String? choice = await showMenu<String>(
+    final String? choice = await showContextMenu<String>(
       context: context,
       position: position,
-      items: <PopupMenuEntry<String>>[
-        PopupMenuItem<String>(
-          value: 'clear',
-          child: Row(
-            mainAxisSize: MainAxisSize.min,
-            children: const <Widget>[
-              Icon(Icons.delete_sweep_outlined, size: 18, color: Colors.orange),
-              SizedBox(width: 8),
-              Text(
-                '清空对话',
-                style: TextStyle(color: Colors.orange),
-              ),
-            ],
-          ),
+      entries: const <TreeMenuEntry<String>>[
+        TreeMenuEntry<String>.item(
+          'clear',
+          label: '清空对话',
+          icon: Icons.delete_sweep_outlined,
+          destructive: true,
         ),
-        PopupMenuItem<String>(
-          value: 'delete',
-          child: Row(
-            mainAxisSize: MainAxisSize.min,
-            children: const <Widget>[
-              Icon(Icons.delete_outline, size: 18, color: Colors.red),
-              SizedBox(width: 8),
-              Text(
-                '删除 Agent',
-                style: TextStyle(color: Colors.red),
-              ),
-            ],
-          ),
+        TreeMenuEntry<String>.item(
+          'delete',
+          label: '删除 Agent',
+          icon: Icons.delete_outline,
+          destructive: true,
         ),
       ],
     );

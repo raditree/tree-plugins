@@ -13,6 +13,7 @@ import '../services/terminal_selection.dart';
 import '../services/terminal_send_command.dart';
 import '../services/terminal_transport.dart';
 import '../services/vt_screen.dart';
+import 'context_menu.dart';
 
 /// 集成终端（Ctrl+J）：真伪终端会话的渲染 + 键盘转发。
 ///
@@ -370,21 +371,16 @@ class TerminalPanelState extends State<TerminalPanel> {
   /// 右键菜单：复制 / 粘贴（没有选中内容时"复制"置灰并说明原因）。
   Future<void> _showContextMenu(Offset globalPosition) async {
     final bool hasSelection = _selectedText().isNotEmpty;
-    final RenderBox overlay =
-        Overlay.of(context).context.findRenderObject()! as RenderBox;
-    final String? choice = await showMenu<String>(
+    final String? choice = await showContextMenu<String>(
       context: context,
-      position: RelativeRect.fromRect(
-        globalPosition & const Size(1, 1),
-        Offset.zero & overlay.size,
-      ),
-      items: <PopupMenuEntry<String>>[
-        PopupMenuItem<String>(
-          value: 'copy',
+      globalPosition: globalPosition,
+      entries: <TreeMenuEntry<String>>[
+        TreeMenuEntry<String>.item(
+          'copy',
+          label: hasSelection ? '复制' : '复制（先按住左键拖选一段）',
           enabled: hasSelection,
-          child: Text(hasSelection ? '复制' : '复制（先按住左键拖选一段）'),
         ),
-        const PopupMenuItem<String>(value: 'paste', child: Text('粘贴')),
+        const TreeMenuEntry<String>.item('paste', label: '粘贴'),
       ],
     );
     if (!mounted || choice == null) return;

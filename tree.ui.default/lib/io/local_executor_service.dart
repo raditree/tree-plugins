@@ -39,6 +39,12 @@ class LocalExecutorService extends ChangeNotifier {
   /// 该 agent 是否处于「本地」模式（= 未配置 SSH）。
   bool isTeamEnabled(String teamId) => !(_agent(teamId)?['has_ssh'] == true);
 
+  /// 该 agent 的配置**有没有被拉过**（区分"没拉过"与"拉过且没配"）。
+  ///
+  /// 菜单的置灰判据要用它：没拉过时不能说"没配工作目录"（那是错的原因），
+  /// 只能说"还没读到配置"。见 `WorkspacePathService.unavailableReasonSync`。
+  bool isTeamConfigured(String teamId) => _agent(teamId) != null;
+
   /// 工作目录（空 = 核心默认工作空间）。
   String teamWorkingDirectory(String teamId) =>
       (_agent(teamId)?['workspace_dir'] ?? '').toString();

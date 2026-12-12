@@ -1,19 +1,19 @@
 import 'dart:async';
-import 'dart:io';
 
 import 'package:flutter/material.dart';
+// 键盘处理用 KeyDownEvent / LogicalKeyboardKey，不要 `show` 白名单：
+// 漏一个就是"类型未定义 + 死代码"这种很难一眼看出的错
 import 'package:flutter/services.dart';
 
 import '../../io/api_service.dart';
 import '../app_radius.dart';
-import '../../io/local_executor_service.dart';
-import '../../io/platform_support.dart';
 import '../models/file_listing.dart';
 import '../models/file_node.dart';
 import '../models/git_status.dart';
-import '../services/file_reveal.dart';
 import '../services/workspace_paths.dart';
+import '../services/workspace_reveal.dart';
 import 'app_toast.dart';
+import 'context_menu.dart';
 import 'file_tree_icon.dart';
 import 'input_style.dart';
 
@@ -1122,76 +1122,115 @@ class _FileTreeState extends State<FileTree> {
 
   // ==================== 右键菜单 ====================
 
-  /// 右键菜单：条目动作（打开 / 新建 / 重命名 / 删除 / 在文件夹中显示 / 复制路径）
+  /// 右键菜单：条目动作（打开 / 新建 / 重命名 / 删除 / 定位 / 复制两条 / 下载）
   /// + 通用动作（刷新 / 全部折叠）。空白处右键 = 对**根目录**的菜单。
+  ///
+  /// 分组与 tab 右键菜单**同源**（用户 2026-12-07 拍板：Copy Path = 绝对路径、
+  /// Copy Relative Path = 相对路径，VS Code 同款）。顺序即分组顺序：
+  /// 打开 / 新建 →（分隔）重命名 / 删除 →（分隔）定位 / 复制两条 / 下载 →（分隔）刷新 / 全部折叠。
+  ///
+  /// 「在文件资源管理器中显示」在本机算不出绝对路径时**置灰并说明原因**（而不是整条消失）：
+  /// 整条消失会被读成"这个功能对某些文件不生效"，而置灰说的是"为什么不行"。
   Future<void> _showContextMenu(Offset globalPosition, _TreeRow? row) async {
     final bool hasNode = row != null && row.isNode;
     final bool isDir = hasNode && row.node!.isDirectory;
     final bool expanded = hasNode && _expanded.contains(row.path);
-    final String? value = await showMenu<String>(
+    // 本地视角（算不出绝对路径的原因：移动端 / SSH 远端 / 没配工作目录）。
+    //
+    // **只用已缓存的配置，不在开菜单时发请求**：菜单必须"立刻出现"，
+    // 等一次网络往返会把右键变成"点了半天才弹"——那正是本批要治的毛病。
+    // 配置还没拉过时 `unavailableReasonSync` 会判"算不出"（置灰），
+    // 点下去由 `revealInExplorer` 的异步路径补齐配置并给可读原因。
+    final String? revealReason = hasNode
+        ? (isDir
+              ? '目录请先在资源管理器中定位它所在的上一级'
+              : WorkspacePathService.unavailableReasonSync(
+                  teamId: widget.teamId ?? '',
+                  relativePath: row.path,
+                ))
+        : null;
+
+    // 上面等了一次"能不能算出绝对路径"，期间面板可能已被关掉
+    if (!mounted) return;
+    final String? value = await showContextMenu<String>(
       context: context,
-      position: RelativeRect.fromLTRB(
-        globalPosition.dx,
-        globalPosition.dy,
-        globalPosition.dx + 1,
-        globalPosition.dy + 1,
-      ),
-      items: <PopupMenuEntry<String>>[
+      globalPosition: globalPosition,
+      entries: <TreeMenuEntry<String>>[
+        // ① 打开 / 新建
         if (hasNode)
-          PopupMenuItem<String>(
-            value: 'open',
-            child: _menuRow(
-              isDir
-                  ? (expanded ? Icons.unfold_less : Icons.expand_more)
-                  : Icons.article_outlined,
-              isDir ? (expanded ? '折叠' : '展开') : '打开',
-            ),
+          TreeMenuEntry<String>.item(
+            'open',
+            label: isDir ? (expanded ? '折叠' : '展开') : '打开',
+            icon: isDir
+                ? (expanded ? Icons.unfold_less : Icons.expand_more)
+                : Icons.article_outlined,
           ),
-        PopupMenuItem<String>(
-          value: 'new_file',
-          child: _menuRow(Icons.note_add_outlined, '新建文件'),
+        const TreeMenuEntry<String>.item(
+          'new_file',
+          label: '新建文件',
+          icon: Icons.note_add_outlined,
         ),
-        PopupMenuItem<String>(
-          value: 'new_folder',
-          child: _menuRow(Icons.create_new_folder_outlined, '新建文件夹'),
+        const TreeMenuEntry<String>.item(
+          'new_folder',
+          label: '新建文件夹',
+          icon: Icons.create_new_folder_outlined,
         ),
+        // ② 改名 / 删除（危险动作）
+        if (hasNode) const TreeMenuEntry<String>.divider(),
         if (hasNode)
-          PopupMenuItem<String>(
-            value: 'rename',
-            child: _menuRow(Icons.drive_file_rename_outline, '重命名'),
+          const TreeMenuEntry<String>.item(
+            'rename',
+            label: '重命名',
+            icon: Icons.drive_file_rename_outline,
           ),
         if (hasNode)
-          PopupMenuItem<String>(
-            value: 'delete',
-            child: _menuRow(Icons.delete_outline, '删除'),
+          const TreeMenuEntry<String>.item(
+            'delete',
+            label: '删除',
+            icon: Icons.delete_outline,
+            destructive: true,
           ),
-        if (hasNode) const PopupMenuDivider(),
+        // ③ 磁盘：定位 / 两条复制 / 下载
+        if (hasNode) const TreeMenuEntry<String>.divider(),
         if (hasNode)
-          PopupMenuItem<String>(
-            value: 'reveal',
-            child: _menuRow(Icons.folder_open_outlined, '在文件夹中显示'),
+          TreeMenuEntry<String>.item(
+            'reveal',
+            label: '在文件资源管理器中显示',
+            icon: Icons.folder_open_outlined,
+            enabled: revealReason == null,
           ),
         if (hasNode)
-          PopupMenuItem<String>(
-            value: 'copy_path',
-            child: _menuRow(Icons.content_copy, '复制路径'),
+          const TreeMenuEntry<String>.item(
+            'copy_path',
+            label: '复制路径',
+            icon: Icons.content_copy,
+          ),
+        if (hasNode)
+          const TreeMenuEntry<String>.item(
+            'copy_relative',
+            label: '复制相对路径',
+            icon: Icons.insert_drive_file_outlined,
           ),
         // 下载是旧菜单就有的能力（M8c/M8d：文件流式落盘 / 目录打 tar.gz），不许丢
         if (hasNode)
-          PopupMenuItem<String>(
-            value: 'download',
-            child: _menuRow(Icons.download, '下载'),
+          const TreeMenuEntry<String>.item(
+            'download',
+            label: '下载',
+            icon: Icons.download,
           ),
-        const PopupMenuDivider(),
-        PopupMenuItem<String>(
-          value: 'refresh',
-          child: _menuRow(Icons.refresh, '刷新'),
+        // ④ 通用
+        const TreeMenuEntry<String>.divider(),
+        const TreeMenuEntry<String>.item(
+          'refresh',
+          label: '刷新',
+          icon: Icons.refresh,
         ),
-        PopupMenuItem<String>(
-          value: 'collapse_all',
+        TreeMenuEntry<String>.item(
+          'collapse_all',
+          label: '全部折叠',
+          icon: Icons.unfold_less,
           // 没有展开项就置灰：与头部那颗键同一个口径（点了没反应最容易被当成 bug）
           enabled: _expanded.isNotEmpty,
-          child: _menuRow(Icons.unfold_less, '全部折叠'),
         ),
       ],
     );
@@ -1208,8 +1247,12 @@ class _FileTreeState extends State<FileTree> {
       case 'delete':
         if (row != null) await _confirmDelete(row.node!, row.path);
       case 'reveal':
+        // 置灰时这里进不来；但算不出原因的那一瞬（配置刚变）也要如实说
         if (row != null) await _reveal(row.path);
+        if (revealReason != null) _toast(revealReason);
       case 'copy_path':
+        if (row != null) await _copyAbsolutePath(row.path);
+      case 'copy_relative':
         if (row != null) await _copyPath(row.path);
       case 'download':
         if (row != null) {
@@ -1220,16 +1263,6 @@ class _FileTreeState extends State<FileTree> {
       case 'collapse_all':
         _collapseAll();
     }
-  }
-
-  Widget _menuRow(IconData icon, String label) {
-    return Row(
-      children: <Widget>[
-        Icon(icon, size: 18, color: Theme.of(context).colorScheme.primary),
-        const SizedBox(width: 8),
-        Text(label),
-      ],
-    );
   }
 
   /// 菜单动作的落点目录：条目是目录 → 它；是文件 → 它所在目录；没条目 → 作用域/根
@@ -1511,44 +1544,50 @@ class _FileTreeState extends State<FileTree> {
     _toast('已删除：$name');
   }
 
-  /// 在系统文件管理器里定位条目。
+  /// 在系统文件管理器里定位条目（**打开所在文件夹并选中该文件**）。
   ///
-  /// 只有**本地模式 + 显式配置过工作目录**才能算出绝对路径（核心默认工作空间在
-  /// 核心数据根下，前端不知道那个路径）；做不到时给可读原因，不假装成功。
+  /// 三段判定（移动端 / SSH 远端 / 没配工作目录）已收进插座
+  /// [WorkspacePathService]：树与 tab 右键共用同一份，不在这里再写一遍。
   Future<void> _reveal(String path) async {
-    if (isMobile) {
-      _toast('移动端不支持在本地文件管理器中定位');
-      return;
-    }
-    final String teamId = widget.teamId ?? '';
-    // 配置可能还没拉过（面板只读缓存）：这里补齐一次，否则会把"没拉过"误报成"没配置"
-    await LocalExecutorService.instance.ensureTeam(teamId);
-    if (!mounted) return;
-    if (!LocalExecutorService.instance.isTeamEnabled(teamId)) {
-      _toast('该 agent 走 SSH 远端工作区，文件不在本机，无法在文件管理器中定位');
-      return;
-    }
-    final String root = LocalExecutorService.instance.teamWorkingDirectory(
-      teamId,
+    final String? error = await WorkspacePathService.revealInExplorer(
+      teamId: widget.teamId ?? '',
+      relativePath: path,
     );
-    if (root.isEmpty) {
-      _toast(
-        '该 agent 没有显式配置本地工作目录（核心默认工作空间在核心数据根下），前端算不出它的绝对路径',
-      );
-      return;
-    }
-    final String relative = path.replaceAll('/', Platform.pathSeparator);
-    final String absolute = root + Platform.pathSeparator + relative;
-    final String? error = await FileReveal.reveal(absolute);
     if (!mounted || error == null) return;
     _toast(error);
   }
 
-  /// 复制工作空间相对路径（VS Code 的 Copy Relative Path 口径）
-  Future<void> _copyPath(String path) async {
-    await Clipboard.setData(ClipboardData(text: path));
+  /// 复制**绝对路径**（VS Code 的 Copy Path 口径）。
+  ///
+  /// 算不出绝对路径时如实说原因，**不拿相对路径冒充**（用户 2026-12-07 拍板）。
+  Future<void> _copyAbsolutePath(String path) async {
+    final String? error = await WorkspacePathService.copyPath(
+      teamId: widget.teamId ?? '',
+      relativePath: path,
+    );
     if (!mounted) return;
-    _toast('已复制相对路径：$path');
+    if (error != null) {
+      _toast(error);
+      return;
+    }
+    final ({String? path, String? reason}) absolute =
+        await WorkspacePathService.absolutePath(
+          teamId: widget.teamId ?? '',
+          relativePath: path,
+        );
+    if (!mounted) return;
+    _toast('已复制路径：${absolute.path ?? path}');
+  }
+
+  /// 复制工作空间**相对路径**（VS Code 的 Copy Relative Path 口径）
+  Future<void> _copyPath(String path) async {
+    final String? error = await WorkspacePathService.copyRelativePath(path);
+    if (!mounted) return;
+    if (error != null) {
+      _toast(error);
+      return;
+    }
+    _toast('已复制相对路径：${workspacePathNormalize(path)}');
   }
 
   /// 统一的轻量提示（右下角 Toast，见 [AppToast]）。
