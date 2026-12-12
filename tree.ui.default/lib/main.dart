@@ -26,6 +26,7 @@ import 'ui/run_window_service.dart';
 import 'ui/scroll_damping_service.dart';
 import 'ui/services/editor_settings.dart';
 import 'ui/services/session_pin_store.dart';
+import 'ui/text/render_syntax.dart';
 import 'ui/theme_service.dart';
 import 'ui/text_scale_service.dart';
 import 'ui/widgets/close_to_tray_dialog.dart';
@@ -130,6 +131,22 @@ Future<void> main() async {
       windowId: attachment.windowId,
     );
   }
+
+  // **渲染能力申报**（用户 2026-12-12：UI 留接口，别把语法硬编码进 tree.agent）：
+  // 把"这台机器上的界面认哪些 Markdown / LaTeX 写法"写成一份 JSON 放到数据根，
+  // `tree.agent` 拼系统提示词时读它（`plugins/tree.agent/.../ui_syntax_prompt.dart`）。
+  // 只有内容变了才写（启动就写会让提示词快照天天重建，白废一次前缀缓存）；
+  // 数据根为空（未接线 / 开发期）时静默跳过——不猜路径。
+  unawaited(
+    writeRenderSyntaxFile(
+      dataRoot: attachment.dataRoot,
+      syntax: currentRenderSyntax(
+        pluginId: identity.pluginId,
+        pluginVersion: identity.version,
+        now: DateTime.now(),
+      ),
+    ),
+  );
 
   // **托盘归属**：同一核心的多个窗口里只有一个装托盘（否则会出现多个图标与多个
   // “退出”入口）。抢不到的窗口按普通窗口处理：关窗即退出。

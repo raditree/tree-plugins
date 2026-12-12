@@ -501,6 +501,31 @@ CodeLanguage? codeLanguageForInfo(String? info) {
   }
 }
 
+/// 代码块围栏上**能被认出来**的语言标识（给模型的渲染能力清单用）。
+///
+/// 为什么单独维护一份"可抄的标识"而不是遍历上面那个 `switch`：`switch` 的 case 是
+/// 别名（`py` / `python` / `python3` 都指 Python），逐个列出来会让模型挑花眼；
+/// 模型需要的是"写哪个词一定有着色"。所以这里给每个语言一个**首选标识**，与
+/// `switch` 的 case 保持一致（`test/render_syntax_test.dart` 逐个喂给
+/// [codeLanguageForInfo] 断言都认得出——两边漂了就红）。
+const List<String> kHighlightLanguageIds = <String>[
+  'dart',
+  'python',
+  'javascript',
+  'java',
+  'go',
+  'rust',
+  'c',
+  'bash',
+  'powershell',
+  'sql',
+  'json',
+  'yaml',
+  'html',
+  'css',
+  'batch',
+];
+
 /// 单遍词法扫描：返回按位置升序、互不重叠的记号；空隙（空白 / 标点 / 普通标识符）
 /// 不产生记号，由渲染方按基础样式补上。
 ///

@@ -46,6 +46,16 @@ String Function(CoreAgent agent, String sessionId)? selectedSpecsProvider;
 /// 返回空串（本轮不注入），由预热补齐。
 String Function(CoreAgent agent, String sessionId)? memorySectionProvider;
 
+/// **UI 渲染能力段提供者**（用户 2026-12-12：UI 留接口，别把语法硬编码进 agent）。
+///
+/// 返回**已经拼好**的 `## UI 渲染支持的语法` 段（空串 = 不注入）。数据来自 UI 插件
+/// 写的数据根文件（见 `ui_syntax_prompt.dart`），本仓不维护任何语法清单。
+///
+/// 与 [memorySectionProvider] 同一接线理由与同一时机：同步拼装只读缓存，
+/// 读盘在 `promptStatePrewarm` 里 await——否则"冷启动读到空、之后读到内容"
+/// 会让 `[0] system` 的字节在会话中途变一次，整条前缀缓存作废（known-issues #8）。
+String Function(CoreAgent agent)? uiSyntaxProvider;
+
 /// 工作空间系统提示词提供者（`<工作空间>/.self/system_prompt.md`）。
 ///
 /// 与 [specIndexProvider] 同一接线理由：提示词在**两处**被拼装（会话生成与压缩
@@ -184,7 +194,8 @@ const String kSystemArchitectureSection = '''
 /// Spec 索引（Q9）+ 已选 Spec 全文（Q9 ⑧）。
 ///
 /// **顺序**：身份段（[roleSectionFor]）→ 系统架构段（[kSystemArchitectureSection]）
-/// → 全局基础段 → agent 个人段 → 工作空间软约束 → Spec 索引 → 已选 Spec 全文 → 记忆段。
+/// → UI 渲染能力段（[uiSyntaxProvider]）→ 全局基础段 → agent 个人段 → 工作空间软约束
+/// → Spec 索引 → 已选 Spec 全文 → 记忆段。
 ///
 /// 空段直接跳过、非空段原样保留并用空行分隔——原文一字不改，便于用户对照自己
 /// 写在文件 / agent 配置里的内容。索引为空（没接 Spec 服务）时输出与 M8a 一致；
@@ -208,9 +219,14 @@ String systemPromptWithWorkspace(
       : (own.isEmpty ? global : '$global\n\n$own');
   // 身份段 + 架构段在前（名字为空时不产生身份段，架构段仍保留）；
   // 下面 head 在两者都为空时退化成 base（字节与接线前一致）。
+  //
+  // UI 渲染能力段紧跟在架构段之后：模型先知道"我在什么系统里"，再知道"我这边的
+  // 界面认哪些写法"。它由 UI 插件申报（`uiSyntaxProvider`），本仓不硬编码语法名。
+  final String uiSyntax = (uiSyntaxProvider?.call(agent) ?? '').trimRight();
   final String preamble = <String>[
     if (role.isNotEmpty) role,
     kSystemArchitectureSection.trim(),
+    if (uiSyntax.isNotEmpty) uiSyntax,
   ].join('\n\n');
   final String head = base.isEmpty ? preamble : '$preamble\n\n$base';
   final String suffix = workspacePromptSuffix(agent);

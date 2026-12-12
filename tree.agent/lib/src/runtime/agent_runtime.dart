@@ -20,6 +20,7 @@ import '../memory/memory_section.dart';
 import '../memory/memory_tool.dart';
 import '../agent/question_broker.dart';
 import '../agent/question_store.dart';
+import '../agent/ui_syntax_prompt.dart';
 import '../agent/subagent_service.dart';
 import '../agent/workspace_prompt.dart';
 import '../agent_store.dart';
@@ -334,6 +335,11 @@ class AgentRuntime {
     // 语义（用户 2026-11-29）：进**全局基础段**（身份段/架构段之后、agent 个人段之前），
     // 但**不承载 Spec**——Spec 只经下面两段出现；未预热过时返回空串（与接线前逐字一致）。
     systemPromptFileProvider = (CoreAgent agent) => promptStore.cached(agent.id);
+    // ── UI 渲染能力段：由 UI 插件申报（用户 2026-12-12）─────────────────────
+    // 数据源是 `<数据根>/config/ui_render_syntax.json`（UI 插件启动时写），本仓
+    // **不维护语法清单**——渲染器在 UI 里，抄一份过来必然漂。这里只读缓存：
+    // 空串 = 还没预热 ⇒ 拼装时用一句"未声明"的兜底（见 ui_syntax_prompt.dart）。
+    uiSyntaxProvider = (CoreAgent agent) => _uiSyntaxSection;
     // ── Spec 两段（索引 / 已选全文）：只在这个 agent 真能挂规范时才注入 ──────
     // 判据是工具策略里有没有 `spec`（用户 2026-11-29：「90% 情况我都不给 agent spec」）。
     // 没这个工具时注入索引是有害的：它诱导模型去 `spec select` 一个根本调不了的工具，
@@ -352,6 +358,8 @@ class AgentRuntime {
     conversation.promptStatePrewarm = (String agentId, String sessionId) async {
       await refreshMemorySection(agentId);
       await promptStore.refresh(agentId);
+      // UI 渲染能力段同样是"异步补热 + 同步拼装读缓存"（per 数据根，与 agent 无关）
+      await refreshUiSyntaxSection();
       if (toolPolicyFor(agentId).allows('spec')) {
         await specService.ensureSnapshots(agentId, sessionId);
       }
@@ -429,6 +437,15 @@ class AgentRuntime {
 
   /// 记忆管道工厂（测试可注入打桩；生产走 [MemoryPipelineDeps]）。
   Future<MemoryPipeline> Function(String agentId)? memoryPipelineFactory;
+
+  /// **UI 渲染能力段缓存**（用户 2026-12-12：UI 留接口）。
+  ///
+  /// 与 [_memorySections] 的区别：那份是 **per agent**，这份是 **per 数据根**——
+  /// UI 插件申报的是"这台机器上的界面认哪些写法"，与哪个 agent 无关。所以存成
+  /// 实例字段（[AgentRuntime] 本身就是每个数据根一个），不需要静态表与跨实例回收。
+  ///
+  /// 空串 = 还没预热过 / UI 没申报 ⇒ 拼装时走一句兜底（见 `ui_syntax_prompt.dart`）。
+  String _uiSyntaxSection = '';
 
   /// 正在精修标题的 `agentId|sessionId`（同一会话不并发两次模型调用）。
   final Set<String> _refiningTitles = <String>{};
@@ -1068,6 +1085,21 @@ class AgentRuntime {
     _memorySections[agentId] = section;
     _writtenSections[agentId] = section;
     return section;
+  }
+
+  /// 重算并缓存 UI 渲染能力段（用户 2026-12-12：UI 留接口）。
+  ///
+  /// 只由 [ConversationService.promptStatePrewarm] 在**钉住前**调用（与
+  /// [refreshMemorySection] 同一时机与同一理由：冷→热的切换会让 `[0] system`
+  /// 的字节在会话中途变一次，整条前缀缓存作废，见 known-issues #8）。
+  ///
+  /// 读的是 UI 插件写的数据根文件；**读不到就缓存空串**（= 拼装时用兜底段），
+  /// 绝不在本仓维护第二份语法清单。
+  Future<String> refreshUiSyntaxSection() async {
+    final UiRenderSyntaxSnapshot? snapshot =
+        await readUiRenderSyntax(paths.root);
+    _uiSyntaxSection = uiSyntaxSection(snapshot);
+    return _uiSyntaxSection;
   }
 
   /// 会话自动命名——规则段（TITLE-AUTO T1，fire-and-forget）。
