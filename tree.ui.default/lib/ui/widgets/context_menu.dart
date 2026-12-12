@@ -80,6 +80,8 @@ class TreeMenuEntry<T> {
     this.destructive = false,
     this.subtitle,
     this.height,
+    this.selected = false,
+    this.trailing,
   }) : divider = false;
 
   /// 分隔线。
@@ -92,6 +94,8 @@ class TreeMenuEntry<T> {
       destructive = false,
       subtitle = null,
       height = null,
+      selected = false,
+      trailing = null,
       divider = true;
 
   /// 选中时回传的值（[divider] 项为 null）。
@@ -118,6 +122,14 @@ class TreeMenuEntry<T> {
   /// 单独指定行高（默认 [kContextMenuRowHeight]；带 [subtitle] 时调用方自行给大值）。
   final double? height;
 
+  /// 是否为"当前选中项"（临时员工切换器那种"正在看谁"的菜单用）：
+  /// 图标换成对勾、文字与图标走主色。
+  final bool selected;
+
+  /// 行尾额外内容（如"工作中"的小圆点与文字）；给了它就排在 label 之后、
+  /// 快捷键提示之前。只给需要表达的少数菜单用，不当作通用插槽。
+  final Widget? trailing;
+
   final bool divider;
 
   /// 铺成真正的 [PopupMenuItem]（保持既有测试的 `find.byType(PopupMenuItem<T>)` 可用）。
@@ -126,16 +138,22 @@ class TreeMenuEntry<T> {
     final ColorScheme cs = Theme.of(context).colorScheme;
     final Color textColor = !enabled
         ? cs.onSurfaceVariant.withValues(alpha: 0.5)
-        : (destructive ? cs.error : cs.onSurface);
+        : (destructive
+              ? cs.error
+              : (selected ? cs.primary : cs.onSurface));
     final Color iconColor = !enabled
         ? cs.onSurfaceVariant.withValues(alpha: 0.4)
-        : (destructive ? cs.error : cs.onSurfaceVariant);
+        : (destructive
+              ? cs.error
+              : (selected ? cs.primary : cs.onSurfaceVariant));
+    // 选中项用对勾替换图标（"我在看谁"一眼可见，且不额外占宽）
+    final IconData? effectiveIcon = selected ? Icons.check : icon;
 
     final Widget row = Row(
       mainAxisSize: MainAxisSize.min,
       children: <Widget>[
-        if (icon != null) ...<Widget>[
-          Icon(icon, size: kContextMenuIconSize, color: iconColor),
+        if (effectiveIcon != null) ...<Widget>[
+          Icon(effectiveIcon, size: kContextMenuIconSize, color: iconColor),
           const SizedBox(width: 8),
         ],
         Flexible(
@@ -172,6 +190,10 @@ class TreeMenuEntry<T> {
                   ],
                 ),
         ),
+        if (trailing != null) ...<Widget>[
+          const SizedBox(width: 8),
+          trailing!,
+        ],
         if (shortcut != null && shortcut!.isNotEmpty) ...<Widget>[
           const SizedBox(width: 20),
           Text(
@@ -267,6 +289,60 @@ List<PopupMenuEntry<T>> treeMenuItems<T>(
 ) => <PopupMenuEntry<T>>[
   for (final TreeMenuEntry<T> entry in entries) entry.build(context),
 ];
+
+/// 与 [showContextMenu] 同款长相的**下拉按钮**（左键点开的那类菜单）。
+///
+/// 为什么还要一个包装而不是让调用方各自传参数：`PopupMenuButton` 的样式参数有
+/// 8 个（shape / color / elevation / menuPadding / constraints / popUpAnimationStyle /
+/// position / shadowColor），8 处各传一遍就等于没有统一；包装之后调用方只说
+/// "有哪些条目、选了干什么"。
+///
+/// 它保留 `PopupMenuButton` 的两个必要能力：**贴着按钮锚点弹**与**键盘导航**。
+/// 右键那种"弹在鼠标位置"的场景请用 [showContextMenu]。
+class TreeMenuButton<T> extends StatelessWidget {
+  const TreeMenuButton({
+    super.key,
+    required this.entries,
+    required this.onSelected,
+    required this.child,
+    this.tooltip = '',
+    this.enabled = true,
+    this.constraints,
+  });
+
+  /// 条目（每次 build 时求值，调用方可以直接用条件表达式生成）。
+  final List<TreeMenuEntry<T>> Function(BuildContext context) entries;
+
+  final ValueChanged<T> onSelected;
+
+  /// 按钮外观（图标 / 文字 / 胶囊）。
+  final Widget child;
+
+  final String tooltip;
+  final bool enabled;
+
+  /// 少数菜单需要定宽（如临时员工切换器的两行排版），其余交给内容自适应。
+  final BoxConstraints? constraints;
+
+  @override
+  Widget build(BuildContext context) {
+    final ColorScheme cs = Theme.of(context).colorScheme;
+    return PopupMenuButton<T>(
+      enabled: enabled,
+      tooltip: tooltip,
+      constraints: constraints,
+      onSelected: onSelected,
+      itemBuilder: (BuildContext c) => treeMenuItems<T>(c, entries(c)),
+      // 下面这些与 showContextMenu 逐条同源（改 context_menu.dart 的常量即全站生效）
+      popUpAnimationStyle: kContextMenuAnimation,
+      shape: menuShapeOf(context),
+      menuPadding: const EdgeInsets.symmetric(vertical: kContextMenuPaddingY),
+      elevation: kContextMenuElevation,
+      color: cs.surface,
+      child: child,
+    );
+  }
+}
 
 // ─────────────────────────────── 文本选区工具栏（W-6） ───────────────────────────────
 

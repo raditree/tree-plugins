@@ -7,6 +7,7 @@ import '../../io/attachment_upload_service.dart';
 import '../../io/protocol_contract.dart';
 import '../../io/station_client.dart';
 import 'app_toast.dart';
+import 'context_menu.dart';
 import 'create_production_line_dialog.dart';
 import 'production_line_utils.dart';
 import 'production_normalize_page.dart';
@@ -1276,11 +1277,9 @@ class _ProductionLineWorkbenchState extends State<ProductionLineWorkbench> {
                 onPressed: _loading ? null : _loadDetails,
                 icon: const Icon(Icons.refresh, size: 18),
               ),
-              PopupMenuButton<String>(
+              TreeMenuButton<String>(
                 key: const Key('production-line-menu'),
                 tooltip: '产线操作',
-                padding: EdgeInsets.zero,
-                iconSize: 18,
                 onSelected: (String value) {
                   switch (value) {
                     case 'config':
@@ -1289,14 +1288,21 @@ class _ProductionLineWorkbenchState extends State<ProductionLineWorkbench> {
                       _deleteLine();
                   }
                 },
-                itemBuilder: (BuildContext context) => <PopupMenuEntry<String>>[
-                  const PopupMenuItem<String>(
-                    value: 'config',
-                    child: Text('产线配置'),
+                child: const Padding(
+                  padding: EdgeInsets.all(8),
+                  child: Icon(Icons.more_horiz, size: 18),
+                ),
+                entries: (BuildContext context) => const <TreeMenuEntry<String>>[
+                  TreeMenuEntry<String>.item(
+                    'config',
+                    label: '产线配置',
+                    icon: Icons.tune,
                   ),
-                  const PopupMenuItem<String>(
-                    value: 'delete',
-                    child: Text('删除产线'),
+                  TreeMenuEntry<String>.item(
+                    'delete',
+                    label: '删除产线',
+                    icon: Icons.delete_outline,
+                    destructive: true,
                   ),
                 ],
               ),
@@ -2133,11 +2139,9 @@ class _ProductionLineWorkbenchState extends State<ProductionLineWorkbench> {
                 ),
               )
             else
-              PopupMenuButton<String>(
+              TreeMenuButton<String>(
                 key: Key('production-task-menu-$id'),
                 tooltip: blocked ? _blockedReason : '任务操作',
-                padding: EdgeInsets.zero,
-                iconSize: 16,
                 onSelected: (String value) {
                   switch (value) {
                     case 'open':
@@ -2156,22 +2160,28 @@ class _ProductionLineWorkbenchState extends State<ProductionLineWorkbench> {
                       _cancelTask(id);
                   }
                 },
-                itemBuilder: (BuildContext context) => <PopupMenuEntry<String>>[
-                  const PopupMenuItem<String>(
-                    value: 'open',
-                    child: Text('打开详情'),
+                child: const Padding(
+                  padding: EdgeInsets.all(8),
+                  child: Icon(Icons.more_horiz, size: 16),
+                ),
+                entries: (BuildContext context) => <TreeMenuEntry<String>>[
+                  const TreeMenuEntry<String>.item(
+                    'open',
+                    label: '打开详情',
+                    icon: Icons.open_in_new,
                   ),
-                  const PopupMenuItem<String>(
-                    value: 'edit',
-                    child: Text('编辑任务'),
+                  const TreeMenuEntry<String>.item(
+                    'edit',
+                    label: '编辑任务',
+                    icon: Icons.edit_outlined,
                   ),
-                  const PopupMenuDivider(),
+                  const TreeMenuEntry<String>.divider(),
                   for (final String value in productionTaskActions(task))
-                    PopupMenuItem<String>(
-                      value: value,
+                    TreeMenuEntry<String>.item(
+                      value,
+                      label: productionActionLabel(value),
                       // 未就绪时只禁「打包 / 执行」；拍板 / 恢复 / 取消仍可用。
                       enabled: !(blocked && (value == 'pack' || value == 'run')),
-                      child: Text(productionActionLabel(value)),
                     ),
                 ],
               ),

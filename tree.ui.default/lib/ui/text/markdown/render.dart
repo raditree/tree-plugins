@@ -25,6 +25,7 @@ import '../../services/code_highlight.dart';
 import '../../services/editor_settings.dart';
 import '../../services/file_open_request.dart';
 import '../../widgets/app_toast.dart';
+import '../../widgets/context_menu.dart';
 // 依赖 latex 模块，见 lib/ui/text/latex（M3）
 import '../latex/latex_view.dart';
 import 'ast.dart';
@@ -91,7 +92,12 @@ class MarkdownText extends StatelessWidget {
     // 块树交给一个 StatefulWidget：链接的点击识别器、hover 状态都要跨帧活着
     // （见 MdInlineDeps）；MarkdownText 本身保持无状态，重建只换数据。
     final Widget body = _MdBody(blocks: doc.blocks, styles: styles);
-    return selectable ? SelectionArea(child: body) : body;
+    // 选区右键统一成 TREE 风格（与右键菜单同一套长相与中文文案）：
+    // 默认的 Material 桌面工具栏是 150ms 淡入 + 左右各 20 内边距 + 48×48 按钮，
+    // 在文件里是一种、在消息里又是另一种，用户会当成 bug。见 context_menu.dart。
+    return selectable
+        ? SelectionArea(contextMenuBuilder: buildTreeSelectionToolbar, child: body)
+        : body;
   }
 }
 

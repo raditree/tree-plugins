@@ -10,6 +10,7 @@ import '../services/code_highlight.dart';
 import '../services/editor_settings.dart';
 import '../services/file_open_request.dart';
 import 'app_toast.dart';
+import 'context_menu.dart';
 
 /// 统一 Markdown 渲染（中栏消息 / 思考详情 / Markdown 文件预览共用）。
 ///
@@ -108,7 +109,10 @@ class MarkdownView extends StatelessWidget {
       ),
     );
     if (!selectable) return body;
-    return SelectionArea(child: body);
+    return SelectionArea(
+      contextMenuBuilder: buildTreeSelectionToolbar,
+      child: body,
+    );
   }
 
   /// 打开链接：工作区文件 → 右栏；其它 http(s) 链接维持原样（本仓没有外部打开器）。

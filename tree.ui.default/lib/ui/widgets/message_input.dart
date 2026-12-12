@@ -13,6 +13,7 @@ import '../../io/ui_state.dart';
 import '../services/onboarding_requests.dart';
 import 'app_toast.dart';
 import 'attachment_preview.dart';
+import 'context_menu.dart';
 import 'stop_button.dart';
 import 'input_style.dart';
 
@@ -849,9 +850,8 @@ class _MessageInputState extends State<MessageInput> {
   /// 为什么收进菜单而不是各占一个按钮：卡片底部那行只需要一个明确的"加东西"入口，
   /// 展开是低频操作（快捷键也行），摆成第二个按钮会让发送键不突出。
   Widget _buildAddMenu(ColorScheme cs) {
-    return PopupMenuButton<String>(
+    return TreeMenuButton<String>(
       tooltip: '添加附件 / 展开输入框',
-      icon: Icon(Icons.add, color: cs.onSurfaceVariant),
       onSelected: (String value) {
         if (value == 'file') {
           unawaited(_pickFile());
@@ -859,29 +859,22 @@ class _MessageInputState extends State<MessageInput> {
           _toggleExpand();
         }
       },
-      itemBuilder: (BuildContext context) => <PopupMenuEntry<String>>[
-        _menuItem('file', Icons.attach_file, '添加文件…'),
-        _menuItem(
+      child: Padding(
+        padding: const EdgeInsets.all(8),
+        child: Icon(Icons.add, color: cs.onSurfaceVariant),
+      ),
+      entries: (BuildContext context) => <TreeMenuEntry<String>>[
+        const TreeMenuEntry<String>.item(
+          'file',
+          label: '添加文件…',
+          icon: Icons.attach_file,
+        ),
+        TreeMenuEntry<String>.item(
           'expand',
-          _expanded ? Icons.close_fullscreen : Icons.open_in_full,
-          _expanded ? '收起输入框' : '展开输入框（长文本）',
+          label: _expanded ? '收起输入框' : '展开输入框（长文本）',
+          icon: _expanded ? Icons.close_fullscreen : Icons.open_in_full,
         ),
       ],
-    );
-  }
-
-  PopupMenuItem<String> _menuItem(String value, IconData icon, String label) {
-    final ColorScheme cs = Theme.of(context).colorScheme;
-    return PopupMenuItem<String>(
-      value: value,
-      height: 36,
-      child: Row(
-        children: <Widget>[
-          Icon(icon, size: 16, color: cs.onSurfaceVariant),
-          const SizedBox(width: 8),
-          Text(label, style: const TextStyle(fontSize: 13)),
-        ],
-      ),
     );
   }
 

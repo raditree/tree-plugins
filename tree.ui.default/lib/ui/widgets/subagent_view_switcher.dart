@@ -6,6 +6,7 @@ import '../app_radius.dart';
 import '../models/message.dart';
 import '../services/conversation_view.dart';
 import '../services/subagent_transcript.dart';
+import 'context_menu.dart';
 
 /// 中栏的**视角切换器**（输入框右下、发送键左侧）——"主会话 ⇄ 某个临时员工"。
 ///
@@ -67,43 +68,39 @@ class SubagentViewSwitcher extends StatelessWidget {
           460,
           math.max(240, available),
         );
-        return PopupMenuButton<String>(
+        return TreeMenuButton<String>(
           // 定宽而不是"最小宽度"：两行排版的行长才是可预期的（实测窄屏也不溢出）
           constraints: BoxConstraints.tightFor(width: menuWidth),
           tooltip: inSubagent
               ? '现在在看临时员工的过程 · 点这里切回主会话或换一个'
               : '进入某个临时员工的视角（不新开窗口：借这个窗口看它的过程）',
-          itemBuilder: (BuildContext context) => <PopupMenuEntry<String>>[
-            PopupMenuItem<String>(
-              value: '',
+          onSelected: onSelect,
+          entries: (BuildContext context) => <TreeMenuEntry<String>>[
+            TreeMenuEntry<String>.item(
+              '',
+              label: '主会话 · ${ownerName.isEmpty ? '当前 agent' : ownerName}',
+              subtitle: '你自己的会话（临时员工的活不在这里）',
+              icon: Icons.chat_bubble_outline,
+              selected: !inSubagent,
+              // 两行排版要比单行高一档（56 是这份菜单既有口径，别缩）
               height: 56,
-              child: _item(
-                context,
-                icon: Icons.chat_bubble_outline,
-                title: '主会话 · ${ownerName.isEmpty ? '当前 agent' : ownerName}',
-                subtitle: '你自己的会话（临时员工的活不在这里）',
-                selected: !inSubagent,
-                // 主会话不是临时员工：永远不显示"工作中"
-                working: false,
-              ),
             ),
-            if (ids.isNotEmpty) const PopupMenuDivider(),
+            if (ids.isNotEmpty) const TreeMenuEntry<String>.divider(),
             for (final String id in ids)
-              PopupMenuItem<String>(
-                value: id,
+              TreeMenuEntry<String>.item(
+                id,
+                label: '临时员工「${_nameOf(id)}」',
+                subtitle: _subtitleOf(id),
+                icon: Icons.badge_outlined,
+                selected: id == currentSubagentId,
                 height: 56,
-                child: _item(
-                  context,
-                  icon: Icons.badge_outlined,
-                  title: '临时员工「${_nameOf(id)}」',
-                  subtitle: _subtitleOf(id),
-                  selected: id == currentSubagentId,
-                  working: workingIds.contains(id),
-                ),
+                // 状态指示只在跑的时候出现（空闲态不加噪音）；主会话那条永远没有
+                trailing: workingIds.contains(id)
+                    ? _workingBadge(context)
+                    : null,
               ),
           ],
-          onSelected: onSelect,
-          // 用 child（不用 icon）：颜色由我们自己给，不受 PopupMenuButton 内部
+          // 用 child（不用 icon）：颜色由我们自己给，不受按钮内部
           // IconButton 取色的影响（发布版的图标字形曾因字体子集缺失整片画不出来）
           child: Container(
             margin: const EdgeInsets.only(right: 4),
@@ -153,75 +150,20 @@ class SubagentViewSwitcher extends StatelessWidget {
     );
   }
 
-  /// 一条下拉项：**两行排版**（用户 2026-10-03：「不许中间省略」）。
-  ///
-  /// 第一行 = 名字（+ 在跑时右侧一个**克制**的小圆点与「工作中」，跟随主题色）；
-  /// 第二行小字 = 「由 X 召来 · 第 N 层 · M 条过程」。以前三者挤一行 + `maxWidth: 200`
-  /// 的省略号，用户看到的只剩第一个词。
-  Widget _item(
-    BuildContext context, {
-    required IconData icon,
-    required String title,
-    required String subtitle,
-    required bool selected,
-    required bool working,
-  }) {
+
+  /// "工作中"状态徽标：一颗主色小圆点 + 灰字（克制，不抢条目本身的注意力）。
+  Widget _workingBadge(BuildContext context) {
     final ColorScheme cs = Theme.of(context).colorScheme;
     return Row(
+      mainAxisSize: MainAxisSize.min,
       children: <Widget>[
-        Icon(
-          selected ? Icons.check : icon,
-          size: 15,
-          color: selected ? cs.primary : cs.onSurfaceVariant,
+        Container(
+          width: 6,
+          height: 6,
+          decoration: BoxDecoration(color: cs.primary, shape: BoxShape.circle),
         ),
-        const SizedBox(width: 8),
-        Expanded(
-          child: Column(
-            mainAxisSize: MainAxisSize.min,
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: <Widget>[
-              Row(
-                children: <Widget>[
-                  Flexible(
-                    child: Text(
-                      title,
-                      maxLines: 1,
-                      overflow: TextOverflow.ellipsis,
-                      style: TextStyle(
-                        fontSize: 12.5,
-                        color: selected ? cs.primary : cs.onSurface,
-                      ),
-                    ),
-                  ),
-                  // 状态指示（只在跑的时候出现；空闲态不加噪音）
-                  if (working) ...<Widget>[
-                    const SizedBox(width: 6),
-                    Container(
-                      width: 6,
-                      height: 6,
-                      decoration: BoxDecoration(
-                        color: cs.primary,
-                        shape: BoxShape.circle,
-                      ),
-                    ),
-                    const SizedBox(width: 4),
-                    Text(
-                      '工作中',
-                      style: TextStyle(fontSize: 11, color: cs.primary),
-                    ),
-                  ],
-                ],
-              ),
-              const SizedBox(height: 2),
-              Text(
-                subtitle,
-                maxLines: 1,
-                overflow: TextOverflow.ellipsis,
-                style: TextStyle(fontSize: 11, color: cs.onSurfaceVariant),
-              ),
-            ],
-          ),
-        ),
+        const SizedBox(width: 4),
+        Text('工作中', style: TextStyle(fontSize: 11, color: cs.primary)),
       ],
     );
   }

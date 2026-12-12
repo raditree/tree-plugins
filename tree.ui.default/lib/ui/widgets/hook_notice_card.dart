@@ -3,6 +3,7 @@ import 'package:flutter/material.dart';
 import '../app_radius.dart';
 import '../metrics/row_metrics.dart';
 import '../models/message.dart';
+import 'context_menu.dart';
 import 'timeline_row.dart';
 
 /// 「系统提示」（`kind == 'notice'`）的渲染：**一行头 + 可展开的子块**（RENDER M2）。
@@ -253,6 +254,7 @@ class _HookNoticeCardState extends State<HookNoticeCard> {
       borderRadius: BorderRadius.circular(AppRadius.sm),
     ),
     child: SelectionArea(
+      contextMenuBuilder: buildTreeSelectionToolbar,
       child: Text(text, style: _mono.copyWith(color: cs.onSurface)),
     ),
   );

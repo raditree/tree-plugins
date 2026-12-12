@@ -6,6 +6,7 @@ import 'package:flutter/material.dart';
 import '../../io/api_service.dart';
 import '../../io/platform_support.dart';
 import 'app_toast.dart';
+import 'context_menu.dart';
 
 /// 文件同步按钮组件
 ///
@@ -270,8 +271,7 @@ class FileSyncButton extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    return PopupMenuButton<String>(
-      icon: const Icon(Icons.sync, size: 18),
+    return TreeMenuButton<String>(
       tooltip: '文件同步',
       onSelected: (String value) {
         switch (value) {
@@ -286,36 +286,28 @@ class FileSyncButton extends StatelessWidget {
             break;
         }
       },
-      itemBuilder: (BuildContext context) => <PopupMenuEntry<String>>[
+      child: const Padding(
+        padding: EdgeInsets.all(8),
+        child: Icon(Icons.sync, size: 18),
+      ),
+      entries: (BuildContext context) => <TreeMenuEntry<String>>[
         // 目录选择（getDirectoryPath）仅桌面支持，移动端隐藏
         if (!isMobile)
-          const PopupMenuItem<String>(
-            value: 'download',
-            child: ListTile(
-              dense: true,
-              leading: Icon(Icons.download_outlined, size: 18),
-              title: Text('同步到本地'),
-              contentPadding: EdgeInsets.zero,
-            ),
+          const TreeMenuEntry<String>.item(
+            'download',
+            label: '同步到本地',
+            icon: Icons.download_outlined,
           ),
-        const PopupMenuItem<String>(
-          value: 'upload',
-          child: ListTile(
-            dense: true,
-            leading: Icon(Icons.upload_file_outlined, size: 18),
-            title: Text('上传文件'),
-            contentPadding: EdgeInsets.zero,
-          ),
+        const TreeMenuEntry<String>.item(
+          'upload',
+          label: '上传文件',
+          icon: Icons.upload_file_outlined,
         ),
         if (!isMobile)
-          const PopupMenuItem<String>(
-            value: 'upload_folder',
-            child: ListTile(
-              dense: true,
-              leading: Icon(Icons.create_new_folder_outlined, size: 18),
-              title: Text('上传文件夹'),
-              contentPadding: EdgeInsets.zero,
-            ),
+          const TreeMenuEntry<String>.item(
+            'upload_folder',
+            label: '上传文件夹',
+            icon: Icons.create_new_folder_outlined,
           ),
       ],
     );

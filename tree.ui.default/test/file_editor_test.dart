@@ -1003,12 +1003,33 @@ testWidgets('换文件（可编辑 → 只读）后行号槽仍在，滚动控�
       }
 
       await openMenu();
-      expect(find.text('切到源码'), findsOneWidget);
-      expect(find.text('复制内容'), findsOneWidget);
-      expect(find.textContaining('重新加载'), findsOneWidget);
-      expect(find.text('下载'), findsOneWidget);
-      expect(find.text('关闭'), findsOneWidget);
-      expect(find.text('保存（Ctrl+S）'), findsNothing, reason: '没改动时不给保存项');
+      // 分册 C §1.1 的四组清单（干净文件：没有「保存」）
+      for (final String label in <String>[
+        '切到源码', // ① 编辑
+        '复制内容', // ② 内容
+        '复制路径',
+        '复制相对路径',
+        '在文件资源管理器中显示', // ③ 磁盘
+        '下载', // ④ 其它
+        '关闭',
+      ]) {
+        expect(find.text(label), findsOneWidget, reason: 'tab 菜单缺：$label');
+      }
+      expect(
+        find.textContaining('重新加载'),
+        findsOneWidget,
+        reason: '干净文件也有「重新加载」（它只是放弃改动，不需要有改动）',
+      );
+      expect(
+        find.text('保存'),
+        findsNothing,
+        reason: '没改动时不给保存项（不是缺项，见分册 C §1.1）',
+      );
+      expect(
+        find.text('Ctrl+S'),
+        findsNothing,
+        reason: '保存项不出现时它的快捷键提示位也不该出现',
+      );
 
       await tester.tap(find.text('切到源码'));
       await tester.pumpAndSettle();
@@ -1018,8 +1039,8 @@ testWidgets('换文件（可编辑 → 只读）后行号槽仍在，滚动控�
       await tester.enterText(find.byType(TextField), '# 改过\n');
       await tester.pump();
       await openMenu();
-      expect(find.text('保存（Ctrl+S）'), findsOneWidget);
-      await tester.tap(find.text('保存（Ctrl+S）'));
+      expect(find.text('保存'), findsOneWidget);
+      await tester.tap(find.text('保存'));
       await settleIo(tester);
       expect(putsWith(core, '# 改过\n'), hasLength(1));
 

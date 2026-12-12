@@ -1,8 +1,8 @@
 import 'package:flutter/material.dart';
 import 'package:window_manager/window_manager.dart';
 
-import '../app_radius.dart';
 import '../app_theme.dart';
+import 'context_menu.dart';
 
 /// 窗口外壳（自绘标题栏，用户 2026-12-05）。
 ///
@@ -376,33 +376,17 @@ class TopMenu extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    final Color menuBg = Theme.of(context).brightness == Brightness.dark
-        ? const Color(0xFF252526)
-        : Colors.white;
-    return PopupMenuButton<TopMenuItem>(
+    final ColorScheme cs = Theme.of(context).colorScheme;
+    return TreeMenuButton<TopMenuItem>(
       key: ValueKey<String>('top-menu-$label'),
       tooltip: label,
-      padding: EdgeInsets.zero,
-      color: menuBg,
-      shape: RoundedRectangleBorder(
-        borderRadius: BorderRadius.circular(AppRadius.sm),
-        side: BorderSide(color: Theme.of(context).dividerColor),
-      ),
       onSelected: (TopMenuItem item) => item.onTap(),
-      itemBuilder: (BuildContext context) => <PopupMenuEntry<TopMenuItem>>[
+      entries: (BuildContext context) => <TreeMenuEntry<TopMenuItem>>[
         for (final TopMenuItem item in items)
-          PopupMenuItem<TopMenuItem>(
-            value: item,
-            child: Row(
-              children: <Widget>[
-                Icon(item.icon,
-                    size: 16, color: Theme.of(context).colorScheme.onSurfaceVariant),
-                const SizedBox(width: 10),
-                Text(item.label,
-                    style: TextStyle(
-                        fontSize: 13, color: Theme.of(context).colorScheme.onSurface)),
-              ],
-            ),
+          TreeMenuEntry<TopMenuItem>.item(
+            item,
+            label: item.label,
+            icon: item.icon,
           ),
       ],
       child: Padding(
@@ -410,13 +394,12 @@ class TopMenu extends StatelessWidget {
         child: Row(
           mainAxisSize: MainAxisSize.min,
           children: <Widget>[
-            Text(label,
-                style: TextStyle(
-                    fontSize: 12.5,
-                    color: Theme.of(context).colorScheme.onSurfaceVariant)),
+            Text(
+              label,
+              style: TextStyle(fontSize: 12.5, color: cs.onSurfaceVariant),
+            ),
             const SizedBox(width: 2),
-            Icon(Icons.arrow_drop_down,
-                size: 14, color: Theme.of(context).colorScheme.onSurfaceVariant),
+            Icon(Icons.arrow_drop_down, size: 14, color: cs.onSurfaceVariant),
           ],
         ),
       ),

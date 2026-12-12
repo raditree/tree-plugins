@@ -5,6 +5,7 @@ import 'package:flutter/material.dart';
 import '../../io/api_service.dart';
 import '../app_radius.dart';
 import 'app_toast.dart';
+import 'context_menu.dart';
 import 'create_production_line_dialog.dart';
 import 'production_line_utils.dart';
 
@@ -262,24 +263,28 @@ class _ProductionLinePanelState extends State<ProductionLinePanel> {
                 onPressed: _createLine,
                 icon: const Icon(Icons.add, size: 18),
               ),
-              PopupMenuButton<String>(
+              TreeMenuButton<String>(
                 key: const Key('production-line-list-menu'),
                 tooltip: '更多',
-                padding: EdgeInsets.zero,
-                iconSize: 18,
                 onSelected: (String value) {
                   if (value == 'migrate') _migrate();
                   if (value == 'refresh') _load();
                 },
-                itemBuilder: (BuildContext context) =>
-                    <PopupMenuEntry<String>>[
-                      const PopupMenuItem<String>(
-                        value: 'migrate',
-                        child: Text('迁移旧产线'),
+                child: const Padding(
+                  padding: EdgeInsets.all(8),
+                  child: Icon(Icons.more_horiz, size: 18),
+                ),
+                entries: (BuildContext context) =>
+                    const <TreeMenuEntry<String>>[
+                      TreeMenuEntry<String>.item(
+                        'migrate',
+                        label: '迁移旧产线',
+                        icon: Icons.move_down,
                       ),
-                      const PopupMenuItem<String>(
-                        value: 'refresh',
-                        child: Text('刷新列表'),
+                      TreeMenuEntry<String>.item(
+                        'refresh',
+                        label: '刷新列表',
+                        icon: Icons.refresh,
                       ),
                     ],
               ),

@@ -14,7 +14,9 @@ import '../services/download_center.dart';
 import '../services/editor_buffer.dart';
 import '../services/file_open_request.dart';
 import '../services/workspace_paths.dart';
+import '../services/workspace_reveal.dart';
 import 'app_toast.dart';
+import 'context_menu.dart';
 import 'file_sync_button.dart';
 import 'file_tree.dart';
 import 'file_viewer.dart';
@@ -885,45 +887,93 @@ class _FilePanelState extends State<FilePanel> {
   ///
   /// 预览/源码、复制、重新加载、保存要落在**挂载着的查看器 state** 上，只对活动
   /// 文件给（非活动文件没挂载查看器）；下载与关闭对任何 tab 都可用。
+  ///
+  /// **四组排布**（用户 2026-12-07 拍板，口径见分册 C §1.1）：
+  /// ① 编辑（保存 / 切预览源码）② 内容（复制内容 / 复制路径 / 复制相对路径）
+  /// ③ 磁盘（在资源管理器中显示 / 重新加载）④ 其它（下载 / 关闭）。
+  ///
+  /// 「保存」只在**有未保存改动**时出现（不是缺项，见分册 C §1.1 的说明）；
+  /// 「在文件资源管理器中显示」在算不出绝对路径时**置灰 + 说明原因**，不整条隐藏。
+  ///
+  /// 分组顺序与树右键菜单同源（都由 [TreeMenuEntry] 表达），
+  /// 两处的条目顺序不会各写一遍。
   Future<void> _showTabMenu(String path, Offset position) async {
     final FileViewerState? state =
         path == _activeFile ? _activePaneState : null;
-    final String? action = await showMenu<String>(
+    // 只有文件（不是目录）才有"定位 / 复制"的意义；tab 里只会有文件
+    final String? revealReason = WorkspacePathService.unavailableReasonSync(
+      teamId: widget.teamId ?? '',
+      relativePath: path,
+    );
+    if (!mounted) return;
+
+    final String? action = await showContextMenu<String>(
       context: context,
-      position: RelativeRect.fromLTRB(
-        position.dx,
-        position.dy,
-        position.dx,
-        position.dy,
-      ),
-      items: <PopupMenuEntry<String>>[
+      globalPosition: position,
+      entries: <TreeMenuEntry<String>>[
+        // ① 编辑
         if (state != null && state.isDirty)
-          const PopupMenuItem<String>(
-            value: 'save',
-            child: Text('保存（Ctrl+S）'),
+          const TreeMenuEntry<String>.item(
+            'save',
+            label: '保存',
+            icon: Icons.save_outlined,
+            shortcut: 'Ctrl+S',
           ),
         if (state != null && state.canTogglePreview)
-          PopupMenuItem<String>(
-            value: 'toggle',
-            child: Text(state.showingPreview ? '切到源码' : '切到预览'),
+          TreeMenuEntry<String>.item(
+            'toggle',
+            label: state.showingPreview ? '切到源码' : '切到预览',
+            icon: Icons.code,
           ),
+        // ② 内容
+        if (state != null && state.canTogglePreview ||
+            state != null && state.canCopyContent)
+          const TreeMenuEntry<String>.divider(),
         if (state != null && state.canCopyContent)
-          const PopupMenuItem<String>(
-            value: 'copy',
-            child: Text('复制内容'),
+          const TreeMenuEntry<String>.item(
+            'copy',
+            label: '复制内容',
+            icon: Icons.content_copy,
           ),
-        if (state != null && state.canReload)
-          const PopupMenuItem<String>(
-            value: 'reload',
-            child: Text('重新加载（放弃未保存的改动）'),
-          ),
-        const PopupMenuItem<String>(
-          value: 'download',
-          child: Text('下载'),
+        // 拍板：Copy Path = 绝对路径（算不出时置灰并说明原因）
+        TreeMenuEntry<String>.item(
+          'copy_path',
+          label: '复制路径',
+          icon: Icons.link,
+          enabled: revealReason == null,
         ),
-        const PopupMenuItem<String>(
-          value: 'close',
-          child: Text('关闭'),
+        const TreeMenuEntry<String>.item(
+          'copy_relative',
+          label: '复制相对路径',
+          icon: Icons.insert_drive_file_outlined,
+        ),
+        // ③ 磁盘
+        const TreeMenuEntry<String>.divider(),
+        TreeMenuEntry<String>.item(
+          'reveal',
+          label: '在文件资源管理器中显示',
+          icon: Icons.folder_open_outlined,
+          shortcut: 'Ctrl+O',
+          enabled: revealReason == null,
+        ),
+        if (state != null && state.canReload)
+          const TreeMenuEntry<String>.item(
+            'reload',
+            label: '重新加载（放弃未保存的改动）',
+            icon: Icons.refresh,
+          ),
+        // ④ 其它
+        const TreeMenuEntry<String>.divider(),
+        const TreeMenuEntry<String>.item(
+          'download',
+          label: '下载',
+          icon: Icons.download,
+        ),
+        const TreeMenuEntry<String>.item(
+          'close',
+          label: '关闭',
+          icon: Icons.close,
+          shortcut: 'Ctrl+W',
         ),
       ],
     );
@@ -935,6 +985,12 @@ class _FilePanelState extends State<FilePanel> {
         state!.togglePreview();
       case 'copy':
         unawaited(state!.copyContent());
+      case 'copy_path':
+        unawaited(_copyAbsolutePath(path));
+      case 'copy_relative':
+        unawaited(_copyRelativePath(path));
+      case 'reveal':
+        unawaited(_revealInExplorer(path));
       case 'reload':
         unawaited(state!.reloadFromDisk());
       case 'download':
@@ -942,6 +998,46 @@ class _FilePanelState extends State<FilePanel> {
       case 'close':
         unawaited(_closeFile(path));
     }
+  }
+
+  /// 复制**绝对路径**（VS Code 的 Copy Path 口径）。算不出时如实说原因。
+  Future<void> _copyAbsolutePath(String path) async {
+    final ({String? path, String? reason}) absolute =
+        await WorkspacePathService.absolutePath(
+          teamId: widget.teamId ?? '',
+          relativePath: path,
+        );
+    if (!mounted) return;
+    final String? resolved = absolute.path;
+    if (resolved == null) {
+      _toast(absolute.reason ?? '算不出绝对路径');
+      return;
+    }
+    final String? error = await WorkspacePathService.copyPath(
+      teamId: widget.teamId ?? '',
+      relativePath: path,
+    );
+    if (!mounted) return;
+    _toast(error ?? '已复制路径：$resolved');
+  }
+
+  /// 复制**工作区相对路径**（VS Code 的 Copy Relative Path 口径）
+  Future<void> _copyRelativePath(String path) async {
+    final String? error = await WorkspacePathService.copyRelativePath(path);
+    if (!mounted) return;
+    _toast(
+      error ?? '已复制相对路径：${workspacePathNormalize(path)}',
+    );
+  }
+
+  /// 在系统文件管理器里**打开所在文件夹并选中该文件**（用户 2026-12-07 拍板）
+  Future<void> _revealInExplorer(String path) async {
+    final String? error = await WorkspacePathService.revealInExplorer(
+      teamId: widget.teamId ?? '',
+      relativePath: path,
+    );
+    if (!mounted || error == null) return;
+    _toast(error);
   }
 
   /// 窗格区：单视图铺满；分屏（同一个文件两个视图）交给 [SplitPanes]
