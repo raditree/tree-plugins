@@ -94,6 +94,10 @@ void main() {
 }
 
 class _FakePart extends UiStatePart {
+  // `onRestore` 只为断言语义留的钩子：目前没有一个用例给它传值（restore 的调用
+  // 由 `restore` 自己的副作用观测），保留参数是为了将来钉"恢复时回填了什么"，
+  // 所以显式声明成可选且允许未使用。
+  // ignore: unused_element_parameter
   _FakePart(this.key, this.data, {this.onRestore});
 
   @override

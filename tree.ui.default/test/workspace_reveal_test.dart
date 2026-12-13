@@ -242,9 +242,7 @@ void main() {
 
   test('openWithSystem：文件不存在时给可展示原因（不抛）', () async {
     if (!Platform.isWindows && !Platform.isMacOS && !Platform.isLinux) return;
-    final String root = Platform.isWindows
-        ? '${Directory.systemTemp.path}'
-        : Directory.systemTemp.path;
+    final String root = Directory.systemTemp.path;
     givenAgent('agt_open', hasSsh: false, workspaceDir: root);
     final String? error = await WorkspacePathService.openWithSystem(
       teamId: 'agt_open',

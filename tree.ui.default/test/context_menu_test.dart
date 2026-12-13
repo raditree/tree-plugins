@@ -18,32 +18,6 @@ void main() {
     home: Scaffold(body: child),
   );
 
-  Future<void> openMenu(
-    WidgetTester tester,
-    List<TreeMenuEntry<String>> entries, {
-    Offset at = const Offset(40, 60),
-  }) async {
-    final GlobalKey anchorKey = GlobalKey();
-    await tester.pumpWidget(
-      host(
-        Align(
-          alignment: Alignment.topLeft,
-          child: SizedBox(key: anchorKey, width: 10, height: 10),
-        ),
-      ),
-    );
-    // 直接调入口（真实调用点也是这么调的：拿到 globalPosition 就弹）
-    unawaited(
-      showContextMenu<String>(
-        context: anchorKey.currentContext!,
-        globalPosition: at,
-        entries: entries,
-      ),
-    );
-    await tester.pump();
-    await tester.pump();
-  }
-
   /// 打开菜单并**推进到淡入结束**再返回。
   ///
   /// 为什么必须推进：`showMenu` 的进场是**逐项** `CurvedAnimation`（每项有自己的 `Interval`），
@@ -96,7 +70,7 @@ void main() {
     final Text label = tester.widget<Text>(find.text('复制路径'));
     expect(label.style?.fontSize, kContextMenuFontSize);
     // M2 的默认行高是 kMinInteractiveDimension = 48：这里必须明显小于它
-    expect(item.height! < kMinInteractiveDimension, isTrue);
+    expect(item.height < kMinInteractiveDimension, isTrue);
   });
 
   testWidgets('进场 90ms：泵 6 帧（≈100ms）菜单就完全就位', (WidgetTester tester) async {
