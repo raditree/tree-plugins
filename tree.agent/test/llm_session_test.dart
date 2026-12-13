@@ -696,6 +696,54 @@ void main() {
       expect(chain.available, isFalse);
     });
 
+    // 2026-12-13 现场原文。端点没说 "unsupported"，而是说"这需要原生 Responses
+    // 目标 / 翻译路由要全量对话"——旧判定认不出这种措辞，于是 available 永远为
+    // true：每两跳带一次 previous_response_id 撞一次 400，且被拒那跳回退 chat
+    // （带明文 reasoning_content，输入近翻倍）。实测增量 14 次 / 回退 14 次、零成功。
+    test('路由级拒绝（requires a native Responses target）⇒ 同样停用增量', () async {
+      const String rejected =
+          '模型端点返回 HTTP 400：{"type":"error","error":{"type":'
+          '"invalid_request_error","message":"previous_response_id: requires a '
+          'native Responses target; portable routing requires the full '
+          'conversation in input"}}';
+      final List<String> logs = <String>[];
+      final ResponseChain chain = ResponseChain(modelKey: 'demo|x');
+      await firstTurn(okTransport('resp_1', '好'), chain);
+
+      final FakeTransport second = FakeTransport(<List<LlmStreamEvent>>[
+        <LlmStreamEvent>[const LlmFailureEvent(rejected, statusCode: 400)],
+        <LlmStreamEvent>[
+          const LlmTextDelta('补'),
+          const LlmFinishEvent('stop', responseId: 'resp_2'),
+        ],
+      ]);
+      final List<AgentEvent> events = await collect(
+        session(second, chain: chain, log: logs.add).run(
+          messages: const <LlmMessage>[sys, u1, assistant1, u2],
+          agentId: 'agt',
+          sessionId: 'ses',
+          isCancelled: () => false,
+        ),
+      );
+      expect(
+        chain.available,
+        isFalse,
+        reason: '结构性拒绝必须永久停用；只清链会让它每两跳重犯一次',
+      );
+      expect(second.requests, hasLength(2), reason: '同轮退回全量重试一次');
+      expect(second.requests[1].previousResponseId, isEmpty);
+      expect(
+        logs.any((String l) => l.contains('已停用增量上下文')),
+        isTrue,
+        reason: '停用这件事必须留痕，否则下次又只能靠 usage 反推',
+      );
+      expect(
+        events.whereType<AgentError>(),
+        isEmpty,
+        reason: '重试成功 ⇒ 用户不该看到错误',
+      );
+    });
+
     // 2026-12-12 现场：会话 ses_1797068966743_7ac043_c 的相邻两跳输入在 44 万 / 80 万
     // 间严格交替（usage.jsonl 逐条可查），而当时**一条日志都没有**——`LlmAgentEngine`
     // 构造时漏了 `log:`，引擎与会话里所有 `log?.call(...)` 全静默，只能从 usage 反推

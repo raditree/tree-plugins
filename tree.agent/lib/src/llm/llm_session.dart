@@ -8,6 +8,7 @@ import '../tool/tool_runner.dart';
 import '../util/ids.dart';
 import '../util/tokens.dart';
 import 'llm_invoker.dart';
+import 'llm_chain_support.dart';
 import 'llm_relay.dart';
 import 'llm_result_gate.dart';
 import 'llm_transport.dart';
@@ -648,6 +649,10 @@ class LlmSession {
       //   ≈ 本跳 prompt 的预期值——与端点回的真实值一比就知道差在哪；
       // - `链`：增量链这一跳究竟发了全量还是增量（`full` / `+N条`），这是"两档交替"
       //   的直接判据（`inputStart == 0` ⇒ 这一跳是**全量重发**）。
+      // - `协议`：响应链是否可用（可用 = responses 直接发；不可用 = 每次都要先撞一次
+      //   400 再回退 chat）。2026-12-13 补：该端点对**非原生 Responses 模型**一律拒绝
+      //   `previous_response_id`，于是"增量跳"实际由回退层改成 chat 重放，而 chat 会
+      //   带明文 `reasoning_content`（responses 不带）⇒ 同样本地上下文，输入差近一倍。
       if (log != null) {
         final int chars = request.contextChars();
         final String chainLabel = request.previousResponseId.trim().isEmpty
@@ -658,6 +663,7 @@ class LlmSession {
           '请求已发出：agent=$agentId session=$sessionId turn=$turn model=$model'
           ' 上下文消息=${request.messages.length} 字符=$chars 工具=${toolSpecs.length}'
           ' 链=$chainLabel'
+          '${responseChain != null && !responseChain.available ? ' 响应链=已停用' : ''}'
           '${pluginStream != null ? '（插件接管）' : ''}',
         );
       }
@@ -1588,82 +1594,6 @@ int chainFingerprint(List<LlmMessage> messages, int count) {
   return Object.hash(serialized, serialized.length);
 }
 
-/// 端点报错文案是否在说 `previous_response_id` 已失效。
-///
-/// 官方 / Azure / Kindo 的形状：
-/// - `previous_response_not_found`（400/404，`param: previous_response_id`）；
-/// - "Previous response with id 'resp_…' not found."；
-/// - 部分中转站把"不认识这个参数"也报在同一字段上。
-///
-/// 命中后的正确反应是**退回全量**重发一次（不能原样重试）。
-bool looksLikePreviousResponseNotFound(String message) {
-  final String text = message.toLowerCase();
-  return text.contains('previous_response_not_found') ||
-      text.contains('previous response') ||
-      text.contains('previous_response_id') ||
-      text.contains('response not found') ||
-      text.contains('响应不存在') ||
-      text.contains('响应未找到');
-}
-
-/// 端点是否在说"我不认识 `previous_response_id` 这个参数"（→ 永久停用增量）。
-bool looksLikeUnsupportedResponseChain(String message) {
-  final String text = message.toLowerCase();
-  if (!text.contains('previous_response_id')) return false;
-  return text.contains('unsupported') ||
-      text.contains('unknown') ||
-      text.contains('unrecognized') ||
-      text.contains('unexpected') ||
-      text.contains('not support') ||
-      text.contains('不支持');
-}
-
-/// 端点报错文案是否在说"上下文超限"（Q1-③）。
-///
-/// 各家措辞差异极大（OpenAI 的 "maximum context length"、vLLM 的 max_model_len、
-/// llama.cpp 的 "exceeds the available context size"、中文网关的"上下文超长"…），
-/// 这里只认**明确的超限信号**：宁可漏判（后果是按原样如实报错），也不要把普通
-/// 400（例如参数非法）当成超限去压缩重试——那会白压一次还多打一次请求。
-bool looksLikeContextOverflow(String message) {
-  final String text = message.toLowerCase();
-  const List<String> markers = <String>[
-    'context length',
-    'context_length',
-    'context window',
-    'context_window',
-    'maximum context',
-    'max context',
-    'max_seq_len',
-    'max_seqlen',
-    'max_model_len',
-    'sequence length',
-    'too many tokens',
-    'reduce the length',
-    'input is too long',
-    'prompt is too long',
-    '上下文超',
-    '上下文过长',
-    '上下文长度',
-    '超过最大长度',
-  ];
-  for (final String marker in markers) {
-    if (text.contains(marker)) return true;
-  }
-  final bool overflowWord =
-      text.contains('exceed') ||
-      text.contains('too long') ||
-      text.contains('超过') ||
-      text.contains('超出');
-  if (!overflowWord) return false;
-  final bool contextWord = text.contains('context') || text.contains('上下文');
-  if (contextWord) return true;
-  final bool inputWord =
-      text.contains('input') ||
-      text.contains('prompt') ||
-      text.contains('messages') ||
-      text.contains('请求');
-  return inputWord && text.contains('token');
-}
 
 /// 把上下文裁到预算内（**预算硬裁**）。
 ///
