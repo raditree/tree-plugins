@@ -305,6 +305,31 @@ void main() {
       expect(paneWidth(tester, 'left'), greaterThan(100));
     });
 
+    testWidgets('用户手动把右侧拖宽 ⇒ 也折左栏（用户口径：含手动拖分隔条）',
+        (WidgetTester tester) async {
+      await resetPersonalization(collapseRightOnStart: false);
+      await pumpMainPage(tester);
+      await tester.pumpAndSettle();
+      expect(paneWidth(tester, 'left'), 260);
+      expect(paneWidth(tester, 'right'), 340);
+
+      // 拖右栏分隔条向左（右栏变宽 = 右侧变宽）
+      final TestGesture g = await tester.startGesture(
+        tester.getCenter(find.byType(DraggableDivider).at(1)),
+      );
+      await tester.pump(const Duration(milliseconds: 16));
+      for (int i = 0; i < 12; i++) {
+        await g.moveBy(const Offset(-20, 0));
+        await tester.pump(const Duration(milliseconds: 16));
+      }
+      await g.up();
+      await tester.pumpAndSettle();
+
+      expect(tester.takeException(), isNull);
+      expect(paneWidth(tester, 'right'), greaterThan(340), reason: '右栏被拖宽');
+      expect(paneWidth(tester, 'left'), 40, reason: '右侧变宽 ⇒ 折左栏');
+    });
+
     testWidgets('中栏或右栏已折叠时不折左栏（左栏是唯一展开的侧栏）',
         (WidgetTester tester) async {
       await resetPersonalization(collapseRightOnStart: false);

@@ -622,16 +622,19 @@ class _MainPageState extends State<MainPage> with WidgetsBindingObserver {
   /// 拿它去触发自动拉大 ⇒ 首次启动就把左栏收走，那不是用户要的首屏。
   bool _startupFocusSettled = false;
 
-  /// 上一帧的「右侧宽度」（可用宽度扣掉固定占用与左栏占位）与当时的窗口宽度。
+  /// 上一帧的「中栏宽度 / 右栏宽度」与当时的窗口宽度（「闲时折左栏」的基线）。
   ///
-  /// 「闲时自动折叠左栏」的触发判据就是**这个数变宽了**（用户 2026-12-13：
-  /// 「只要右侧（中栏或右栏）变宽就折叠左栏，含用户手动拖分隔条」），于是三个来源
-  /// （自动拉大 / 手动拖 / 折叠展开）走同一条观测，不用在每个改宽度的地方各记一笔。
-  double? _lastRightSideWidth;
-  double? _lastRightSideAvailable;
+  /// 判据是**中栏或右栏任一变宽**（用户 2026-12-13：「只要右侧（中栏或右栏）变宽就
+  /// 折叠左栏，含用户手动拖分隔条」），所以观测两栏各自的宽度；放在**每帧布局**，
+  /// 自动拉大 / 手动拖 / 折叠展开三个来源因此一视同仁，不用在各处各记一笔。
+  (double, double)? _lastPaneWidths;
+  double? _lastPaneAvailable;
 
   /// "折左栏"是否已排到帧后（每帧最多排一次，见 [_scheduleCollapseLeftWhenIdle]）。
   bool _collapseLeftScheduled = false;
+
+  /// 拖拽开始那一刻的「中栏 / 右栏宽度」（松手时与当前值比较，判断用户是否拖宽了右侧）。
+  (double, double)? _dragStartPanes;
 
   /// 右栏此刻聚焦的窗口 id（`files` / `settings` / `detail` …）。
   ///
@@ -854,36 +857,45 @@ class _MainPageState extends State<MainPage> with WidgetsBindingObserver {
     });
   }
 
-  /// 「闲时自动折叠左栏」的观测点：**右侧（中栏 + 右栏）变宽**就把左栏收成窄条。
+  /// 「闲时自动折叠左栏」的观测点：**中栏或右栏任一变宽**就把左栏收成窄条。
   ///
   /// 用户 2026-12-13 定的判据（三条硬口径）：
   /// 1. 触发面是"右侧变宽"，**三个来源一视同仁**——自动拉大、用户手动拖分隔条、
   ///    折叠后重新展开；所以放在**每帧布局**这一处观测，而不是在各个改宽度的地方
   ///    各记一笔（那样必然漏一条）；
-  /// 2. **启动那一刻不算闲时**：首帧没有基线（[_lastRightSideWidth] 为 null），
+  /// 2. **启动那一刻不算闲时**：首帧没有基线（[_lastPaneWidths] 为 null），
   ///    不触发；首屏仍是三栏；
   /// 3. **中栏与右栏任一已折叠时不折**：那时左栏是唯一展开的侧栏，收掉它整页只剩
   ///    一根窄条，那不是"闲时"该有的形态（见 [_maybeCollapseLeftWhenIdle]）。
   ///
-  /// 只在**窗口宽度没变**时比较（窗口变宽时右侧自然变宽，那不是用户行为）。
+  /// **判据是"中栏宽 或 右栏宽 之一变大"，不是"两者之和"**：拖右栏分隔条向左时
+  /// 右栏变宽而中栏同时变窄，合计几乎不变——按合计判就永远等不到触发（实测踩到）。
+  ///
+  /// 只在**窗口宽度没变**时比较（窗口变宽时中栏自然变宽，那不是用户行为）。
   void _observeRightSide(
     double availableWidth,
     double renderLeft,
     double renderRight,
   ) {
-    final double chrome = _chromeWidthFor(availableWidth);
-    final double leftSlot = _leftCollapsed ? _collapsedWidth : renderLeft;
-    final double rightSlot = _rightCollapsed ? _collapsedWidth : renderRight;
-    final double rightSide =
-        availableWidth - chrome - leftSlot - rightSlot;
-    final double? lastAvailable = _lastRightSideAvailable;
-    final double? lastRightSide = _lastRightSideWidth;
-    _lastRightSideAvailable = availableWidth;
-    _lastRightSideWidth = rightSide;
-    if (lastAvailable == null || lastRightSide == null) return; // 首帧：建立基线
-    if ((lastAvailable - availableWidth).abs() > 1) return; // 窗口尺寸变了，不算
+    final double center = _centerRenderWidth(
+      availableWidth,
+      renderLeft,
+      renderRight,
+    );
+    final double rightSlot = _rightCollapsed ? 0 : renderRight;
+    final (double, double)? last = _lastPaneWidths;
+    final double? lastAvailable = _lastPaneAvailable;
+    _lastPaneWidths = (center, rightSlot);
+    _lastPaneAvailable = availableWidth;
+    if (last == null) return; // 首帧：建立基线
+    // 窗口尺寸变了：中栏自然变宽，那不算用户行为
+    if (lastAvailable == null || (lastAvailable - availableWidth).abs() > 1) {
+      return;
+    }
     // 阈值 4px：拖拽的每一帧都会小幅变化，太灵敏会让左栏在拖动过程中就被收掉
-    if (rightSide <= lastRightSide + 4) return;
+    final bool centerGrew = center > last.$1 + 4;
+    final bool rightGrew = rightSlot > last.$2 + 4;
+    if (!centerGrew && !rightGrew) return;
     _scheduleCollapseLeftWhenIdle();
   }
 
@@ -1928,16 +1940,46 @@ class _MainPageState extends State<MainPage> with WidgetsBindingObserver {
   void _beginSideDrag(bool draggedLeft) {
     _sideDragging = true;
     _sideDragLeft = draggedLeft;
+    // 记下拖拽前的「中栏 / 右栏宽度」：拖拽期间不做任何自动决策（宽度由用户说了算），
+    // 松手时用这一对前后值判断"用户是不是把右侧拖宽了"——那是「闲时折左栏」
+    // 的合法触发面之一（用户口径：含手动拖分隔条）。
+    _dragStartPanes = _currentPaneWidths();
   }
 
   /// 结束拖拽：恢复收敛（拖拽期间若窗口被改变，这里补一次校正）。
   void _endSideDrag() {
     _sideDragging = false;
+    final (double, double)? before = _dragStartPanes;
+    _dragStartPanes = null;
     if (!_sideDragLeft) _rightWidthUserOverride = true;
     // 用户亲手调过宽度 ⇒ 本会话内不再自动拉大（见 [_personalizationWidenSuppressed]）。
     // 两侧都算：拖左分隔条同样改了右侧的实际宽度。
     if (!_personalizationWidenSuppressed) _personalizationWidenSuppressed = true;
     _normalizeSideWidths();
+    // 用户把中栏或右栏拖宽了 ⇒ 按「闲时自动折叠左栏」处理（阈值与逐帧观测同一口径）。
+    final (double, double)? after = _currentPaneWidths();
+    if (before != null && after != null) {
+      if (after.$1 > before.$1 + 4 || after.$2 > before.$2 + 4) {
+        _maybeCollapseLeftWhenIdle();
+      }
+    }
+  }
+
+  /// 当前「中栏宽度 / 右栏宽度」（右栏收着时按 0 计）；尚未完成首帧时为 null。
+  ///
+  /// 与 [_observeRightSide] 里的算法**必须同源**，否则拖拽判据与逐帧观测会给出
+  /// 不同答案（同一件事只许有一个判据）。
+  (double, double)? _currentPaneWidths() {
+    final double? available = _layoutAvailableWidth;
+    if (available == null) return null;
+    final double renderLeft = _leftCollapsed ? 0 : _leftWidth;
+    final double renderRight = _rightCollapsed ? 0 : _rightWidth;
+    final double center = _centerRenderWidth(
+      available,
+      renderLeft,
+      renderRight,
+    );
+    return (center, renderRight);
   }
 
   /// 把左/右栏宽度收敛进当前窗口的预算内（已符合预算时什么都不做）。
