@@ -15,6 +15,7 @@ import 'model_catalog.dart';
 import 'model_meta.dart';
 import 'runtime/agent_runtime.dart';
 import 'workspace/workspace_io.dart';
+import 'settings/global_prompt_file.dart';
 import 'settings/prompt_store.dart';
 import 'spec/spec_service.dart';
 import 'session_store.dart';
@@ -76,6 +77,16 @@ const String providerModelsPattern = '/api/providers/{providerId}/models';
 const String tokenRatePattern = '/api/settings/token-rate'; // token 节奏 #1/#2
 const String autoTitleSettingsPattern =
     '/api/settings/auto-title'; // 会话自动命名设置（TITLE-AUTO T3）
+
+/// 全局系统提示词（GET 读 / POST 保存 / DELETE 重置回出厂）。
+///
+/// 用户 2026-12-12 拍板（P5/P6/Q1）：内置系统提示词是**用户数据**，落在
+/// `<数据根>/config/system_prompt.md`，所有 agent 共用一份；每 agent 的追加仍在
+/// `agents/<id>.yaml` 的 `system_prompt`（那个入口不动）。
+///
+/// 归在 `/api/settings/` 下而不是 `/api/agents/{agentId}/…`：它是全局设置，
+/// 挂在 agent 下面会让人以为"每个 agent 各存一份"。
+const String systemPromptPattern = '/api/settings/system-prompt';
 const String teammatePattern =
     '/api/agents/{leaderId}/teammate/{memberId}'; // 团队写 #1
 const String teammateMessagePattern =
@@ -870,6 +881,69 @@ Future<Map<String, dynamic>> _dispatchDelegate(
     }
   }
 
+  // ── 全局系统提示词（GET/POST/DELETE /api/settings/system-prompt）────────
+  //
+  // GET 回「前槽 / 后槽 / 路径 / 是否出厂默认」；POST 保存（自动备份 .bak.<n>）；
+  // DELETE 重置回出厂内容。**前后槽分开回**：设置页就是两个编辑区，环境段由代码
+  // 插在中间（见 `settings/global_prompt_file.dart` 的前后槽说明）。
+  if (method == 'GET' && _matches(systemPromptPattern, path)) {
+    final String root = paths.root;
+    final String? raw = await readGlobalPrompt(root);
+    final ({String front, String rear, bool split}) slots =
+        splitGlobalPrompt(raw ?? '');
+    final String seedNormalized =
+        SystemPromptStore.stripHtmlComments(defaultSystemPromptSeed).trim();
+    return _jsonReply(200, <String, dynamic>{
+      'path': globalPromptPath(root),
+      'exists': raw != null,
+      'front': slots.front,
+      'rear': slots.rear,
+      // 用户删掉标记时 split=false：设置页据此提示"环境段会退到最前"
+      'split': slots.split,
+      // 有没有被改过（null 文件也当未改：它等价于出厂）
+      'is_default': raw == null ||
+          SystemPromptStore.stripHtmlComments(raw).trim() == seedNormalized,
+      // 出厂内容也给出去：设置页的"重置"需要预览要变成什么
+      'factory': defaultSystemPromptSeed,
+    });
+  }
+  if (method == 'POST' && _matches(systemPromptPattern, path)) {
+    final Map<String, dynamic> body = _bodyOf(envelope);
+    final Object? front = body['front'];
+    final Object? rear = body['rear'];
+    if (front is! String && rear is! String && body['text'] is! String) {
+      return _jsonReply(400, <String, dynamic>{
+        'success': false,
+        'error': '要么给 front/rear（前后槽分别保存），要么给 text（整份保存）',
+      });
+    }
+    final String text = body['text'] is String
+        ? body['text'] as String
+        : joinGlobalPrompt(
+            front is String ? front : '',
+            rear is String ? rear : '',
+          );
+    final AgentRuntime runtime = AgentRuntime.forDataDir(paths.root);
+    runtime.promptStore.dataRoot = paths.root;
+    final PromptResetResult saved = await runtime.promptStore.save(text);
+    return _jsonReply(200, <String, dynamic>{
+      'success': true,
+      'path': saved.path,
+      'backup': saved.backup,
+    });
+  }
+  if (method == 'DELETE' && _matches(systemPromptPattern, path)) {
+    final AgentRuntime runtime = AgentRuntime.forDataDir(paths.root);
+    runtime.promptStore.dataRoot = paths.root;
+    final PromptResetResult reset =
+        await runtime.promptStore.save(defaultSystemPromptSeed);
+    return _jsonReply(200, <String, dynamic>{
+      'success': true,
+      'path': reset.path,
+      'backup': reset.backup,
+      'restored': reset.restored,
+    });
+  }
   // ── 会话自动命名设置（GET/POST /api/settings/auto-title）────────────
   if (method == 'GET' && _matches(autoTitleSettingsPattern, path)) {
     final AgentRuntime runtime = AgentRuntime.forDataDir(paths.root);

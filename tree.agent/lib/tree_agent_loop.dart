@@ -20,6 +20,7 @@ import 'src/delegate.dart'
         agentsPattern,
         agentsStatePattern,
         autoTitleSettingsPattern,
+        systemPromptPattern,
         cancelPattern,
         conversationsPattern,
         conversationRunPattern,
@@ -205,6 +206,10 @@ const List<Map<String, String>> kDeclaredRoutes = <Map<String, String>>[
   // 会话自动命名设置（TITLE-AUTO T3）。
   <String, String>{'method': 'GET', 'pattern': autoTitleSettingsPattern},
   <String, String>{'method': 'POST', 'pattern': autoTitleSettingsPattern},
+  // 全局系统提示词（用户数据 · 数据根 config/system_prompt.md，2026-12-12 P5）
+  <String, String>{'method': 'GET', 'pattern': systemPromptPattern},
+  <String, String>{'method': 'POST', 'pattern': systemPromptPattern},
+  <String, String>{'method': 'DELETE', 'pattern': systemPromptPattern},
   // Provider 池（D7）：配置 CRUD + 目录刷新 + 缓存读取。
   <String, String>{'method': 'GET', 'pattern': providersPattern},
   <String, String>{'method': 'POST', 'pattern': providersPattern},

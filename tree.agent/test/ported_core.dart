@@ -9,6 +9,7 @@ export 'package:tree_agent_loop/src/agent/handover_service.dart';
 export 'package:tree_agent_loop/src/agent/private_paths.dart';
 export 'package:tree_agent_loop/src/agent/question_broker.dart';
 export 'package:tree_agent_loop/src/agent/workspace_prompt.dart';
+export 'package:tree_agent_loop/src/agent/prompt_sections.dart';
 export 'package:tree_agent_loop/src/plugin/agent_events.dart';
 export 'package:tree_agent_loop/src/agent/question_store.dart';
 export 'package:tree_agent_loop/src/agent/scripted_agent.dart';

@@ -1,7 +1,14 @@
+import 'dart:io';
+
 import '../agent/private_paths.dart';
 import '../workspace/workspace_io.dart';
+import 'global_prompt_file.dart';
 
-/// 工作空间内系统提示词文件（`.self/system_prompt.md`）：读取、播种、重置。
+/// 全局系统提示词（`<数据根>/config/system_prompt.md`）：读取、播种、保存、迁移。
+///
+/// 用户 2026-12-12 拍板（P5/P6/Q2）之后，它**不再是"每个 agent 一份"**：
+/// 全局一份给所有 agent 共用，agent 自己的 `system_prompt` 追加在后槽里。
+/// 旧位置（`.tree/<agent>/.self/system_prompt.md`）只作为迁移源存在。
 ///
 /// 从核心 `system_prompt_file.dart` 平移的**最小集**（reset / refresh / seed），
 /// 不改写用户文件；重置前先备份 `.bak.<n>`。
@@ -26,15 +33,34 @@ class SystemPromptStore {
 
   final Future<WorkspaceIO?> Function(String agentId)? ioFor;
   final void Function(String message)? log;
-
-  /// 提示词文件在**该 agent 私有目录**下的相对路径（`.tree/<agent_id>/.self/system_prompt.md`）。
+  /// 全局提示词文件路径。
   ///
-  /// 显式拼完整路径（用户 2026-11-29：不做 .self/… 自动路由）。
-  static String promptPathFor(String agentId) =>
+  /// 用户 2026-12-12 拍板（P5）：内置系统提示词是**用户数据**，不再放
+  /// `.tree/<agent>/.self/`——那是 agent 私有状态，卸载 agent 就跟着没了，
+  /// 也不该被当成"每个 agent 一份"（它是所有 agent 共用的约定）。
+  ///
+  /// [dataRoot] 为空 => 退回旧的按 agent 布局（单测与"还没接线"的早期启动路径）；
+  /// 接线后核心一定给得出数据根，所以线上不会走到退路。
+  static String promptPathFor(String agentId, {String dataRoot = ''}) =>
+      dataRoot.trim().isEmpty
+          ? '${privateSelfDir(agentId)}/system_prompt.md'
+          : globalPromptPath(dataRoot);
+
+  /// 旧位置（迁移源）：`.tree/<agent_id>/.self/system_prompt.md`。
+  static String legacyPromptPathFor(String agentId) =>
       '${privateSelfDir(agentId)}/system_prompt.md';
+
   final Map<String, String> _cache = <String, String>{};
+  final Map<String, String> _cachedGlobal = <String, String>{};
+
+  /// 数据根（接线时给；空 = 走旧的按 agent 布局）。
+  String dataRoot = '';
+
+  /// 旧文件迁移是否已尝试过（每进程一次）。
+  bool _migrated = false;
 
   Future<String?> read(String agentId, WorkspaceIO io) async {
+    if (dataRoot.trim().isNotEmpty) return readGlobalPrompt(dataRoot);
     try {
       final FileContent content = await io.readFile(promptPathFor(agentId));
       return content.text;
@@ -45,6 +71,10 @@ class SystemPromptStore {
 
   Future<bool> seedIfMissing(String agentId, WorkspaceIO io) async {
     if (await read(agentId, io) != null) return false;
+    if (dataRoot.trim().isNotEmpty) {
+      await writeGlobalPrompt(dataRoot, defaultSystemPromptSeed);
+      return true;
+    }
     await io.writeFile(promptPathFor(agentId), defaultSystemPromptSeed);
     return true;
   }
@@ -53,7 +83,137 @@ class SystemPromptStore {
   ///
   /// 空串 = 还没预热过（本会话第一次快照重建之前）——此时不注入基础段，行为与
   /// 接线前逐字一致；预热在 `ConversationService.promptStatePrewarm` 里 await。
-  String cached(String agentId) => _cache[agentId] ?? '';
+  ///
+  /// **接线数据根后所有 agent 共用同一份**：`_cache` 按 agent 存只是为了不改旧
+  /// 调用方，值其实来自同一个文件（`_cachedGlobal`）。
+  String cached(String agentId) => dataRoot.trim().isEmpty
+      ? (_cache[agentId] ?? '')
+      : (_cachedGlobal[''] ?? '');
+
+  /// 写一份全局提示词并刷新缓存（设置页保存走这里）。
+  ///
+  /// 先备份旧内容成 `.bak.<n>` 再原子写——这份文件是**唯一**真源，
+  /// 用户手滑一次就全丢，备份比"省一次 IO"值钱。
+  Future<PromptResetResult> save(String text) async {
+    final String root = dataRoot.trim();
+    if (root.isEmpty) return const PromptResetResult(path: '', restored: false);
+    final String? existing = await readGlobalPrompt(root);
+    String backup = '';
+    if (existing != null) {
+      final int index = await nextBackupIndex(root);
+      backup = globalPromptBackupPath(root, index);
+      try {
+        await File(backup).parent.create(recursive: true);
+        await File(backup).writeAsString(existing, flush: true);
+      } catch (error) {
+        log?.call('备份全局提示词失败（$backup）：$error');
+        backup = '';
+      }
+    }
+    await writeGlobalPrompt(root, text);
+    _cachedGlobal[''] = stripHtmlComments(text).trim();
+    return PromptResetResult(
+      path: globalPromptPath(root),
+      backup: backup,
+      restored: true,
+    );
+  }
+
+  /// 把旧位置（`.tree/<agent>/.self/system_prompt.md`）里**非出厂模板**的内容
+  /// 迁到数据根那份全局文件。
+  ///
+  /// 用户 2026-12-12 拍板 Q2：**只迁非出厂**、其余留 `.bak` 不删。
+  ///
+  /// 为什么"出厂模板不迁"：那些文件里躺的基本都是播种时写进去的
+  /// [defaultSystemPromptSeed]（接线之前它写了没人读）。把它当用户内容迁过去，
+  /// 等于把一份**旧的**出厂文本升级成"用户亲手写的"——从此它再也跟不上代码里的
+  /// 改动（`known-issues` #5 说的正是这个坑）。
+  ///
+  /// 每个旧文件都留一份 `.bak.<n>`（**不删原文件**：用户可能还想自己看一眼）。
+  /// 只在新全局文件**不存在**时执行（已经在用的文件绝不被覆盖）。
+  Future<List<PromptMigration>> migrateLegacyIfNeeded(
+    List<String> agentIds,
+    Future<WorkspaceIO?> Function(String agentId) ioFor,
+  ) async {
+    final String root = dataRoot.trim();
+    if (root.isEmpty) return const <PromptMigration>[];
+    final List<PromptMigration> done = <PromptMigration>[];
+    if (_migrated) return done;
+    _migrated = true;
+    try {
+      if (await readGlobalPrompt(root) != null) return done; // 已在用，绝不覆盖
+      final String seeded = stripHtmlComments(defaultSystemPromptSeed).trim();
+      for (final String agentId in agentIds) {
+        try {
+          final WorkspaceIO? io = await ioFor(agentId);
+          if (io == null) continue;
+          final String path = legacyPromptPathFor(agentId);
+          FileContent content;
+          try {
+            content = await io.readFile(path);
+          } catch (_) {
+            continue; // 这个 agent 没有旧文件
+          }
+          final String text = content.text;
+          final String normalized = stripHtmlComments(text).trim();
+          final bool isFactory = normalized.isEmpty ||
+              normalized == seeded ||
+              _isLegacyDefaultSeed(text);
+          // 无论迁不迁，旧文件都留一份备份（用户可能还想自己看）
+          String backup = '';
+          try {
+            final int index = await _nextBackupIndex(io, path);
+            backup = '$path.bak.$index';
+            await io.writeFile(backup, text);
+          } catch (error) {
+            log?.call('备份旧提示词失败（$path）：$error');
+          }
+          if (isFactory) {
+            done.add(
+              PromptMigration(
+                agentId: agentId,
+                source: path,
+                migrated: false,
+                backup: backup,
+                reason: '仍是出厂模板（迁过去等于把旧出厂文本冒充成用户内容）',
+              ),
+            );
+            continue;
+          }
+          // 第一份非出厂内容成为全局提示词；后续的**追加**在后面（一段都不丢）
+          final String? current = await readGlobalPrompt(root);
+          final String next = current == null
+              ? text
+              : '${current.trimRight()}\n\n${text.trim()}';
+          await writeGlobalPrompt(root, next);
+          done.add(
+            PromptMigration(
+              agentId: agentId,
+              source: path,
+              migrated: true,
+              backup: backup,
+            ),
+          );
+        } catch (error) {
+          log?.call('迁移旧提示词失败（$agentId）：$error');
+        }
+      }
+      final String? written = await readGlobalPrompt(root);
+      if (written != null) {
+        _cachedGlobal[''] = stripHtmlComments(written).trim();
+      }
+      if (done.isNotEmpty) {
+        log?.call(
+          '系统提示词迁移：'
+          '${done.map((PromptMigration m) => m.toString()).join('；')}',
+        );
+      }
+    } catch (error) {
+      _migrated = false; // 失败允许下次再试
+      log?.call('系统提示词迁移整体失败：$error');
+    }
+    return done;
+  }
 
   /// 旧版出厂模板的特征：带 Spec 强制口径（`## Spec 维护` + `spec select`）。
   ///
@@ -65,6 +225,39 @@ class SystemPromptStore {
       text.contains('## Spec 维护') && text.contains('spec select');
 
   Future<String> refresh(String agentId) async {
+    // 数据根模式下**不需要工作空间 IO**：文件在数据根里，直接读。
+    // 老布局（dataRoot 空）仍走 ioFor，行为与接线前逐字一致。
+    if (dataRoot.trim().isNotEmpty) {
+      try {
+        final String? text = await readGlobalPrompt(dataRoot);
+        if (text == null) {
+          // 缺失 = 还没播种。这里**不写**：写出厂内容是 seedIfMissing 的职责，
+          // 而 refresh 会在预热路径里被反复调用，不该顺手产生副作用。
+          _cachedGlobal[''] = '';
+          return '';
+        }
+        if (_isLegacyDefaultSeed(text)) {
+          // 迁移过来的旧出厂模板：备份后换成新的出厂内容
+          final int index = await nextBackupIndex(dataRoot);
+          final String backup = globalPromptBackupPath(dataRoot, index);
+          try {
+            await File(backup).writeAsString(text, flush: true);
+          } catch (error) {
+            log?.call('备份旧模板失败（$backup）：$error');
+          }
+          await writeGlobalPrompt(dataRoot, defaultSystemPromptSeed);
+          _cachedGlobal[''] = stripHtmlComments(defaultSystemPromptSeed).trim();
+          log?.call('全局提示词仍是出厂旧模板（含 Spec 强制口径）⇒ 已换新模板并备份 $backup');
+          return _cachedGlobal['']!;
+        }
+        final String value = stripHtmlComments(text).trim();
+        _cachedGlobal[''] = value;
+        return value;
+      } catch (error) {
+        log?.call('读取全局系统提示词失败：$error');
+        return _cachedGlobal[''] ?? '';
+      }
+    }
     final Future<WorkspaceIO?> Function(String)? lookup = ioFor;
     if (lookup == null) return _cache[agentId] ?? '';
     try {
@@ -90,6 +283,10 @@ class SystemPromptStore {
   }
 
   Future<PromptResetResult> reset(String agentId, WorkspaceIO io) async {
+    // 数据根模式下"重置"就是写出厂内容（save() 负责备份 + 原子写）。
+    if (dataRoot.trim().isNotEmpty) {
+      return save(defaultSystemPromptSeed);
+    }
     final String? existing = await read(agentId, io);
     String backup = '';
     if (existing != null) {

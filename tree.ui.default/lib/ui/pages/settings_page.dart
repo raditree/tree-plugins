@@ -19,6 +19,7 @@ import '../rail_style_service.dart';
 import '../run_window_service.dart';
 import '../theme_service.dart';
 import '../widgets/core_log_card.dart';
+import '../widgets/global_prompt_card.dart';
 import '../widgets/plugin_settings_card.dart';
 import '../widgets/timeline_row.dart';
 import '../metrics/row_metrics.dart';
@@ -785,6 +786,23 @@ class _SettingsPageState extends State<SettingsPage> {
         () => _section('版本信息', _buildVersionCard()),
         () => _section('核心日志', const CoreLogCard()),
         () => _section('新手引导', _buildOnboardingCard()),
+      ],
+    ),
+    _SettingsCategory(
+      id: 'agent',
+      label: 'Agent',
+      icon: Icons.smart_toy_outlined,
+      // 用户 2026-12-12 拍板 Q1：全局系统提示词的编辑入口就放在这里。
+      //
+      // 为什么单开一个「Agent」分类而不是塞进「模型」：提示词是**行为约定**
+      // （你是谁、怎么干活、怎么说话），模型是**谁来算**——两件事，混在一页
+      // 会让人以为提示词跟某个模型绑定。实际上它对所有 agent、所有模型都一样。
+      //
+      // **放在末尾**（「关于」之后）而不是中间：分类表的位置是既有导航测试与用户
+      // 肌肉记忆的一部分（外观在 0、运行在 3、关于在 6），插在中间会把后面全部
+      // 挤一位。新分类一律往后加。
+      sections: <Widget Function()>[
+        () => _section('全局系统提示词', const GlobalPromptCard()),
       ],
     ),
   ];

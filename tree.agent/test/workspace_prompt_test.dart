@@ -1,6 +1,8 @@
 import 'package:test/test.dart';
 import 'ported_core.dart';
 
+import 'package:tree_agent_loop/src/settings/global_prompt_file.dart';
+
 /// M8a：工作空间**软约束**。
 ///
 /// 锁两件事：
@@ -65,6 +67,25 @@ void main() {
       expect(local, contains('代查'));
       expect(local, isNot(contains('你这条线在远端')), reason: '本机那条线不谈"远端看不到本机"');
 
+      // 路径口径（2026-12-13 用户追问后改）：活动日志在**工作空间**里，不在数据根。
+      // 旧写法用废弃的 `.self/activity.log` 当主语、括号里补"真实路径"，读起来像
+      // `.self/` 还活着；现在直接给真实路径 + 明说"工作空间里，不是数据根"。
+      expect(local, contains('工作空间里'), reason: '要明说日志在工作空间，不在数据根');
+      expect(local, contains('不是数据根'));
+      expect(local, contains('.tree/'), reason: '真实路径形态要给出（.tree/<agent>/.self/）');
+      expect(
+        local,
+        contains('只在'),
+        reason: '要说清"只在被派活时才产生"——不被派活的 agent 根本没有这个文件',
+      );
+      expect(
+        local,
+        isNot(contains('每个 agent 的 `.self/activity.log`')),
+        reason: '不许再把废弃的 .self/ 当主语（那是旧位置，已由 migrateLegacySelfDir 搬走）',
+      );
+    });
+
+    test('远端那段：工作空间与数据根必须分开说（不许让"本机=数据根"的读法成立）', () {
       final CoreAgent remote = makeAgent();
       remote.sshConfig = const SshConfig(
         host: '192.168.0.208',
@@ -72,16 +93,13 @@ void main() {
         keyPath: '/home/me/.ssh/id_ed25519',
       );
       final String text = workspacePromptSuffix(remote);
-      expect(text, contains('你这条线在远端'));
-      expect(text, contains('完整记录在本机'));
-      expect(text, contains('message send_message'));
-      expect(text, contains('本地团队'));
+      expect(text, contains('远端那台机器'));
       expect(
         text,
-        contains('本机与远端之间都能投递'),
-        reason: '跨机附件经本机中转可用（2026-10-03 口径），别让模型还按"远端带不了附件"绕路',
+        contains('工作空间与数据根是两个不同的地方'),
+        reason: '数据根在本机、工作空间在远端：连成一气说会让模型找错地方',
       );
-      expect(text, contains('scp'));
+      expect(text, contains('messages.jsonl'));
     });
 
     test('追加不覆盖用户自己的提示词；空/空白提示词只留约束段', () {
@@ -101,8 +119,7 @@ void main() {
       expect(onlyConstraint, isNot(contains('   \n')));
     });
 
-    test('身份段：名字/role/duty 进系统提示词，且是第一段（收据里也带）', () {
-      final CoreAgent agent = makeAgent()
+    test('身份段：名字/role/duty 进系统提示词，且是第一段（收据里也带）', () {      final CoreAgent agent = makeAgent()
         ..role = '实现者'
         ..duty = '负责代码落地与验证';
       final String text = systemPromptWithWorkspace(agent);
@@ -254,6 +271,136 @@ void main() {
       // 空白 provider = 不注入（字节回到接线前）
       memorySectionProvider = (CoreAgent _, String _) => '   ';
       expect(systemPromptWithWorkspace(agent, sessionId: 's1'), before);
+    });
+  });
+
+  // ── 七段结构（用户 2026-12-12 拍板 P5/P6）────────────────────────────────
+  //
+  // 顺序：① 身份 → ② 脚手架(+UI 渲染语法) → ③ 安全(前槽) → ④ 环境(代码)
+  //       → ⑤指南/⑥回复格式/⑦术语(后槽) → ⑧工作空间软约束 → ⑨Spec 索引
+  //       → ⑩已选全文 → ⑪记忆段
+  group('七段结构（P5/P6）', () {
+    /// 造一份带前后槽的用户数据文件。
+    String userData({String front = '', String rear = ''}) =>
+        joinGlobalPrompt(front, rear);
+
+    tearDown(() {
+      systemPromptFileProvider = null;
+      uiSyntaxProvider = null;
+      teamWorkspaceProvider = null;
+    });
+
+    test('七段都在，且顺序正确', () {
+      uiSyntaxProvider = (CoreAgent _) => '## UI 渲染支持的语法\n\n- `**粗**`';
+      systemPromptFileProvider = (CoreAgent _) => userData(
+            front: '## 安全与边界护栏\n\n- 不输出密钥。',
+            rear: '## 回复格式\n\n- 用 `[文件](路径)`。\n\n## 术语约定\n\n- 会话 = session',
+          );
+
+      final String text = systemPromptWithWorkspace(makeAgent());
+
+      // 每段的定位点（按期望顺序）
+      final List<(String, String)> ordered = <(String, String)>[
+        ('②架构', '## 系统架构（TREE）'),
+        ('②脚手架', '## 怎么干活'),
+        ('UI 渲染语法', '## UI 渲染支持的语法'),
+        ('③安全（前槽）', '## 安全与边界护栏'),
+        ('④环境', '## 环境信息'),
+        ('⑤⑥⑦后槽', '## 回复格式'),
+        ('⑧工作空间', '## 工作空间'),
+      ];
+      int last = -1;
+      for (final (String name, String needle) in ordered) {
+        final int at = text.indexOf(needle);
+        expect(at, greaterThan(-1), reason: '$name 段缺失（找不到 `$needle`）');
+        expect(at, greaterThan(last), reason: '$name 段位置不对：它必须在上一段之后');
+        last = at;
+      }
+      // 后槽里两段也保持它们自己的顺序
+      expect(
+        text.indexOf('## 术语约定'),
+        greaterThan(text.indexOf('## 回复格式')),
+        reason: '后槽内部按用户写的顺序保留',
+      );
+    });
+
+    test('环境段由代码生成，插在前槽与后槽之间', () {
+      systemPromptFileProvider = (CoreAgent _) => userData(
+            front: '前槽标记行 FRONT',
+            rear: '后槽标记行 REAR',
+          );
+      final String text = systemPromptWithWorkspace(makeAgent());
+      expect(text.indexOf('前槽标记行'), lessThan(text.indexOf('## 环境信息')));
+      expect(text.indexOf('## 环境信息'), lessThan(text.indexOf('后槽标记行')),
+          reason: '环境段必须夹在两槽之间（这就是拆两槽的全部理由）');
+    });
+
+    test('没有标记的文件：整份当前槽，环境段仍出现（可读降级，不报错）', () {
+      systemPromptFileProvider = (CoreAgent _) => '一整份没切分的内容';
+      final String text = systemPromptWithWorkspace(makeAgent());
+      expect(text, contains('一整份没切分的内容'));
+      expect(text, contains('## 环境信息'),
+          reason: '环境段不能因为没标记就消失，它退到前槽里那份内容之前');
+      expect(text, isNot(contains('tree:env')), reason: '标记本身不许漏给模型看');
+    });
+
+    test('确定性：同一输入两次调用，字节逐字相同', () {
+      uiSyntaxProvider = (CoreAgent _) => '## UI 渲染支持的语法\n\n- `x`';
+      systemPromptFileProvider = (CoreAgent _) => userData(
+            front: '前槽',
+            rear: '后槽',
+          );
+      final CoreAgent agent = makeAgent()..systemPrompt = '个人段';
+      final String a = systemPromptWithWorkspace(agent, sessionId: 's1');
+      final String b = systemPromptWithWorkspace(agent, sessionId: 's1');
+      expect(a, b, reason: '系统提示词一变就断前缀缓存（known-issues #8）');
+    });
+
+    test('环境事实表的键序固定（同输入同表）', () {
+      final CoreAgent agent = makeAgent();
+      final Map<String, String> first = environmentFacts(agent);
+      final Map<String, String> second = environmentFacts(agent);
+      expect(first.keys.toList(), second.keys.toList(),
+          reason: '键序不稳 ⇒ 每轮字节不同 ⇒ 缓存每轮失效');
+      expect(first.keys, contains('平台'));
+      expect(first.keys, contains('模式'));
+      expect(first.keys, contains('工作空间根'));
+      expect(
+        first.keys.toList().indexOf('平台'),
+        lessThan(first.keys.toList().indexOf('模式')),
+        reason: '平台/模式/根/数据根 的固定顺序',
+      );
+    });
+
+    test('环境段：SSH 与本机必须能区分开（这是最容易搞错的一项）', () {
+      final CoreAgent local = makeAgent();
+      expect(environmentFacts(local)['模式'], contains('本机'));
+
+      final CoreAgent remote = makeAgent()
+        ..sshConfig = const SshConfig(
+          host: '192.168.0.208',
+          username: 'open',
+          keyPath: '/home/me/.ssh/id_ed25519',
+          root: '/srv/work',
+        );
+      final Map<String, String> facts = environmentFacts(remote);
+      expect(facts['模式'], contains('SSH'));
+      expect(facts['模式'], contains('open'));
+      expect(facts['模式'], contains('/srv/work'));
+    });
+
+    test('脚手架段不含路径语义（.self/ 归环境与软约束，不归"怎么干活"）', () {
+      expect(kScaffoldSection, isNot(contains('activity.log')),
+          reason: '活动日志属于环境事实，放在流程里会被当操作规范读');
+      expect(kScaffoldSection, isNot(contains('`.self/`')));
+    });
+
+    test('全空输入时不留悬空空段（字节干净）', () {
+      systemPromptFileProvider = null;
+      uiSyntaxProvider = null;
+      final String text = systemPromptWithWorkspace(makeAgent());
+      expect(text, isNot(contains('\n\n\n')), reason: '段间只留一个空行，不许堆空行');
+      expect(text.trim(), text, reason: '首尾不留空白');
     });
   });
 }

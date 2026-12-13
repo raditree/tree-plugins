@@ -1266,6 +1266,34 @@ class ApiService {
     );
   }
 
+  // ==================== 全局系统提示词（用户数据 · 数据根） ====================
+
+  /// 读取全局系统提示词：`GET /api/settings/system-prompt`
+  /// → `{path, exists, front, rear, split, is_default, factory}`。
+  ///
+  /// **为什么分前后槽**：中间那段是动态环境信息（本机/远端、工作空间根、数据根），
+  /// 由 agent 现算，不能塞进用户编辑的静态文本；文件里的 `<!-- tree:env -->`
+  /// 就是它被插入的位置。`split=false` 表示用户把标记删了（环境段会退到最前）。
+  static Future<Map<String, dynamic>> getSystemPrompt() async {
+    return _getJson('/api/settings/system-prompt');
+  }
+
+  /// 保存全局系统提示词（后端先备份成 `.bak.<n>` 再原子写）。
+  static Future<Map<String, dynamic>> saveSystemPrompt({
+    required String front,
+    required String rear,
+  }) async {
+    return _postJson(
+      '/api/settings/system-prompt',
+      body: <String, dynamic>{'front': front, 'rear': rear},
+    );
+  }
+
+  /// 重置回出厂内容（同样先备份）。
+  static Future<Map<String, dynamic>> resetSystemPrompt() async {
+    return _deleteJson('/api/settings/system-prompt');
+  }
+
   // ==================== 心跳判活参数（M9 1.1：I × N） ====================
 
   /// 查询心跳判活参数（心跳间隔 I 秒 + 丢失阈值 N 次）

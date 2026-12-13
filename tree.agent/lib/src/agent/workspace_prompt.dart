@@ -1,5 +1,7 @@
+import '../settings/global_prompt_file.dart';
 import '../settings/ssh_config.dart';
 import 'private_paths.dart';
+import 'prompt_sections.dart';
 import '../store/records.dart';
 import '../team/team_workspace.dart';
 
@@ -97,9 +99,12 @@ String workspacePromptSuffix(CoreAgent agent) {
   // 本机 agent 的 terminal 跑在本机，能读本机数据根（完整记录）与绝对路径 ⇒ 它是 SSH
   // 那条线的代查/转发入口；反过来 SSH agent 看不到本机，只能发消息请它代查。
   final String remoteNote = ssh != null
-      ? '- **你这条线在远端，看不到本机**：`.self/activity.log` 也写在远端那台机器上；'
-            '**完整记录在本机**（本机数据根默认 `%APPDATA%\\Tree`，可由 `TREE_HOME` / `--data-dir` 改；'
-            '会话消息日志是 `data/<agent>/<session>/messages.jsonl`）——你够不着。\n'
+      ? '- **你这条线在远端，看不到本机**：活动日志 `.tree/<agent_id>/.self/activity.log` '
+            '也写在**远端那台机器**上（跟着远端工作空间走）。\n'
+            '- **完整记录在本机，你够不着**：会话消息日志是**本机数据根的** '
+            '`data/<agent>/<session>/messages.jsonl`（本机数据根默认 `%APPDATA%\\Tree`，'
+            '可由 `TREE_HOME` / `--data-dir` 改）。注意**工作空间与数据根是两个不同的地方**：'
+            '活动日志在工作空间里（你这台远端），消息日志在本机数据根里。\n'
             '- **要完整查询就借本机那条线**：用 `message send_message` 把要查的东西'
             '（agent id / 会话 / 时间范围 / 关键词）发给**工作空间在本机的 team**（"本地团队"，'
             '它的 terminal 跑在本机），请它代查，并在消息里明确要它把结论回给你。\n'
@@ -121,7 +126,10 @@ String workspacePromptSuffix(CoreAgent agent) {
 - 根之下通常是**混合布局**：数据文件与项目文件可能分处不同子目录（例如 `data/` 与 `proj/`），也可能混着缓存与临时文件。请按用户当前的指示在正确的子目录里操作，不要假定目标文件一定在根目录下。
 - 不要自行收窄工作范围：用户没有明确限制时，你可以在根下任意位置读写；只有用户明确说"只动某个目录"时才限制。反过来，也不要把根当成只读展示区。
 - 布局不确定时先用 list/grep 看一眼，不要凭猜测拼路径。
-- **`activity.log` 不是完整记录**：每个 agent 的 `.self/activity.log`（真实路径 `.tree/<agent_id>/.self/activity.log`）只有生命周期摘要（`[start]/[done]/[error]/[blocked]/[stale]`），写回时**还会截断**（更早的条目并成一行提示）——它够判断"谁在动、卡在哪"，不够复盘"到底做了什么"；要复盘得查完整记录。
+- **`activity.log` 不是完整记录**：真实路径是 `${privateSelfDir(agent.id)}/activity.log`（**工作空间里**，不是数据根）——
+  只有生命周期摘要（`[start]/[done]/[error]/[blocked]/[stale]`），写回时**还会截断**（更早的条目并成一行提示），
+  而且**只在"作为成员收到消息"时才产生**（没被派过活就没有这个文件）。
+  它够判断"谁在动、卡在哪"，**不够复盘"到底做了什么"**；要复盘得查会话消息日志。
 $remoteNote''';
 }
 
@@ -193,13 +201,31 @@ const String kSystemArchitectureSection = '''
 /// 全局基础提示词（用户数据文件）+ agent 自己的系统提示词 + 工作空间软约束 +
 /// Spec 索引（Q9）+ 已选 Spec 全文（Q9 ⑧）。
 ///
-/// **顺序**：身份段（[roleSectionFor]）→ 系统架构段（[kSystemArchitectureSection]）
-/// → UI 渲染能力段（[uiSyntaxProvider]）→ 全局基础段 → agent 个人段 → 工作空间软约束
-/// → Spec 索引 → 已选 Spec 全文 → 记忆段。
+/// **七段顺序**（用户 2026-12-12 拍板 P5/P6，见 `docs/architecture.md` §8.1）：
+///
+/// ```
+/// ① 身份（代码 roleSectionFor）
+/// ② 脚手架介绍（代码 kSystemArchitectureSection + kScaffoldSection）
+///    → UI 渲染能力段（UI 插件申报，跟在脚手架之后）
+/// ③ 安全规则 ┐ 用户数据前槽（config/system_prompt.md 里 <!-- tree:env --> 之前）
+/// ④ 环境信息（代码 environmentSectionFor，动态）
+/// ⑤ 指南    ┐
+/// ⑥ 回复格式├ 用户数据后槽（标记之后）
+/// ⑦ 术语约定┘
+/// ⑧ 工作空间软约束（代码）
+/// ⑨ Spec 索引 ⑩ 已选 Spec 全文 ⑪ 记忆段（代码）
+/// ```
+///
+/// **为什么 ③⑤⑥⑦ 在用户数据里而 ②④ 在代码里**：②（脚手架是什么）与④（我这台
+/// 机器什么环境）是**事实**，必须随代码/配置走；③⑤⑥⑦是**约定**，用户最该自己定。
+/// 前槽/后槽拆开是因为④是动态的，得插在③与⑤之间（见 `global_prompt_file.dart`）。
 ///
 /// 空段直接跳过、非空段原样保留并用空行分隔——原文一字不改，便于用户对照自己
 /// 写在文件 / agent 配置里的内容。索引为空（没接 Spec 服务）时输出与 M8a 一致；
 /// 全局基础段为空（没接文件）时输出与接线前一致。
+///
+/// **确定性**（`known-issues` #8）：本函数是纯函数，产出字节只取决于入参与
+/// 各 provider 的当前值；不含时间戳、不含随机顺序。同一输入必须逐字相同。
 String systemPromptWithWorkspace(
   CoreAgent agent, {
   String sessionId = '',
@@ -208,27 +234,40 @@ String systemPromptWithWorkspace(
 }) {
   // 身份段：模型的自我认知，永远是第一段。
   final String role = roleSectionFor(agent);
-  // 基础段（用户数据文件 config/system_prompt.md）+ 该 agent 自己的提示词。
-  // 基础段在前、个人段在后：用户文件是"所有 agent 的通用约定"，agent 自己的
-  // system_prompt 是可以覆盖/补充它的更具体指令。两者都为空时不产生空段。
-  final String global = (systemPromptFileProvider?.call(agent) ?? '')
-      .trimRight();
-  final String own = agent.systemPrompt.trimRight();
-  final String base = global.isEmpty
-      ? own
-      : (own.isEmpty ? global : '$global\n\n$own');
-  // 身份段 + 架构段在前（名字为空时不产生身份段，架构段仍保留）；
-  // 下面 head 在两者都为空时退化成 base（字节与接线前一致）。
+  // ③⑤⑥⑦ 用户数据（前槽 / 后槽）+ agent 自己的提示词。
   //
-  // UI 渲染能力段紧跟在架构段之后：模型先知道"我在什么系统里"，再知道"我这边的
-  // 界面认哪些写法"。它由 UI 插件申报（`uiSyntaxProvider`），本仓不硬编码语法名。
+  // 后槽从**全局基础段**里切出来，插在 ④ 环境信息之后（切分见
+  // `settings/global_prompt_file.dart` 的 `splitGlobalPrompt`）；**没带标记**时
+  // 整份当前槽、环境段退到最前——可读降级，不报错。
+  final String globalRaw = (systemPromptFileProvider?.call(agent) ?? '')
+      .trimRight();
+  final ({String front, String rear, bool split}) slots =
+      splitGlobalPrompt(globalRaw);
+  // agent 自己的提示词（`agents/<id>.yaml` 的 system_prompt）接在后槽里：
+  // 它比全局约定更具体，应当更靠近"现在该干什么"的那一段。
+  final String own = agent.systemPrompt.trimRight();
+  final String rearData = <String>[
+    if (slots.rear.isNotEmpty) slots.rear,
+    if (own.isNotEmpty) own,
+  ].join('\n\n');
+  // 身份段 + 架构段 + 脚手架段在前（名字为空时不产生身份段，其余仍保留）；
+  // 下面 head 在各段都为空时退化成 base（字节与接线前一致）。
+  //
+  // UI 渲染能力段紧跟在脚手架段之后：模型先知道"我在什么系统里、怎么干活"，
+  // 再知道"我这边的界面认哪些写法"。它由 UI 插件申报（`uiSyntaxProvider`），
+  // 本仓不硬编码语法名。
   final String uiSyntax = (uiSyntaxProvider?.call(agent) ?? '').trimRight();
+  final String environment = environmentSectionFor(agent).trim();
   final String preamble = <String>[
     if (role.isNotEmpty) role,
     kSystemArchitectureSection.trim(),
+    kScaffoldSection.trim(),
     if (uiSyntax.isNotEmpty) uiSyntax,
+    if (slots.front.isNotEmpty) slots.front,
+    if (environment.isNotEmpty) environment,
+    if (rearData.isNotEmpty) rearData,
   ].join('\n\n');
-  final String head = base.isEmpty ? preamble : '$preamble\n\n$base';
+  final String head = preamble;
   final String suffix = workspacePromptSuffix(agent);
   final String index = specIndexSection(
     specIndex.trim().isEmpty

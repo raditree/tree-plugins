@@ -318,11 +318,14 @@ class AgentRuntime {
       ioFor: (String agentId, String sessionId) =>
           workspaceIoFor(agentId, sessionId),
     );
-    // 全局基础段的来源文件：与 spec / 记忆同一条工作空间解析路径。
+    // 全局提示词：**用户数据**，落在数据根（用户 2026-12-12 P5：不再放 .tree/）。
+    //
+    // 所有 agent 共用这一份；agent 自己的 `system_prompt` 追加在后槽里
+    // （见 `workspace_prompt.dart` 的七段拼装）。
     promptStore = SystemPromptStore(
       ioFor: (String agentId) async => workspaceIoFor(agentId, ''),
       log: (String message) => stderr.writeln('[tree.agent] $message'),
-    );
+    )..dataRoot = paths.root;
 
     subagentService.runner = conversation.runSubagent;
     subagentService.onFinished =
@@ -373,6 +376,26 @@ class AgentRuntime {
     // 冷→热的切换会让 [0] system 的字节在会话中途变化，整条前缀缓存作废（known-issues #8）。
     conversation.promptStatePrewarm = (String agentId, String sessionId) async {
       await refreshMemorySection(agentId);
+      // 旧位置（.tree/<agent>/.self/system_prompt.md）里的**非出厂**内容迁到数据根。
+      //
+      // 每进程只跑一次、且只在新全局文件不存在时生效（见
+      // `SystemPromptStore.migrateLegacyIfNeeded`）：已经在用的那份绝不被覆盖。
+      // 放在 refresh 之前——迁移的结果就是 refresh 要读的那份文件。
+      if (!_promptMigrated) {
+        _promptMigrated = true;
+        try {
+          final List<String> ids = store
+              .agents()
+              .map((CoreAgent a) => a.id)
+              .toList(growable: false);
+          await promptStore.migrateLegacyIfNeeded(
+            ids,
+            (String agentId) async => workspaceIoFor(agentId, ''),
+          );
+        } catch (error) {
+          stderr.writeln('[tree.agent] 系统提示词迁移失败：$error');
+        }
+      }
       await promptStore.refresh(agentId);
       // UI 渲染能力段同样是"异步补热 + 同步拼装读缓存"（per 数据根，与 agent 无关）
       await refreshUiSyntaxSection();
@@ -420,6 +443,9 @@ class AgentRuntime {
   /// `systemPromptFileProvider` 从未接线，于是那份文件对系统提示词毫无影响
   /// （用户 2026-11-29：「放全局基础段」）。这里接上后，它成为**全局基础段**。
   late final SystemPromptStore promptStore;
+
+  /// 旧位置提示词迁移是否已尝试（每进程一次，见 `promptStatePrewarm`）。
+  bool _promptMigrated = false;
   late final SubagentService subagentService;
   late final CompactionService compaction;
   late final ConversationService conversation;
