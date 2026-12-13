@@ -216,32 +216,94 @@ class RemoteFiles {
     };
   }
 
-  Future<Map<String, dynamic>> content(String path) async {
-    final ({Uint8List bytes, bool truncated}) read = await _read(path);
-    final Uint8List bytes = read.bytes;
+  /// 读文件内容（`content` 端点）。三个参数全部可选，语义与
+  /// [LocalFiles.content] 一一对齐（见 docs/tmarkdown/C-file-explorer.md §3）。
+  ///
+  /// 远端走的是**已有的** `ssh.file.read`（执行站已经支持 `start_line` /
+  /// `line_count` 与 `raw` 分块两套读法），所以这里不新增协议、只是把参数透下去：
+  /// - 行模式：一次 `ssh.file.read{start_line, line_count}` 就够（执行站在远端按行切）；
+  /// - 整份：`raw: true` 分段收，按 `max_bytes` 夹。
+  ///
+  /// 行模式的 `total_lines` 取自执行站回的 `total`（远端已按行处理过），
+  /// `binary` 由本次读回的那段字节探 NUL 得出——与老口径一致（开头没有 NUL
+  /// 就当文本；远端执行站的文本模式本来也会把非 UTF-8 的内容退化成空串）。
+  Future<Map<String, dynamic>> content(
+    String path, {
+    int? startLine,
+    int? lineCount,
+    int? maxBytes,
+  }) async {
     final String ext = p.posix
         .extension(path)
         .replaceFirst('.', '')
         .toLowerCase();
-    final bool truncated = read.truncated;
+    if (startLine != null || lineCount != null) {
+      final Map<String, dynamic> result;
+      try {
+        result = await command('ssh.file.read', <String, dynamic>{
+          'path': path,
+          'start_line': ?startLine,
+          'line_count': ?lineCount,
+        });
+      } catch (error) {
+        throw _opError(error, action: '读取');
+      }
+      final String content = (result['content'] ?? '').toString();
+      final Uint8List bytes = Uint8List.fromList(utf8.encode(content));
+      final int size = (result['size'] as num?)?.toInt() ?? bytes.length;
+      // 执行站回的 `total` 是整份文件的总行数；缺了就退化成"本段行数"
+      final int totalLines =
+          (result['total'] as num?)?.toInt() ??
+          (result['total_lines'] as num?)?.toInt() ??
+          (content.isEmpty ? 0 : '\n'.allMatches(content).length + 1);
+      final bool truncated = result['truncated'] == true;
+      return <String, dynamic>{
+        'content': content,
+        'path': path,
+        'size': size,
+        'encoding': 'utf-8',
+        'start_line': (result['start_line'] as num?)?.toInt() ?? startLine ?? 1,
+        'total_lines': totalLines,
+        'truncated': truncated,
+        if (truncated) 'preview_bytes': bytes.length,
+        'binary': _hasNul(bytes),
+      };
+    }
+
+    // 不给行参数 ⇒ 老路（整份 / 截前 N 字节），**逐字节不变**
+    final ({Uint8List bytes, bool truncated}) read = await _read(path);
+    final Uint8List bytes = read.bytes;
+    final int? cap = (maxBytes != null && maxBytes > 0 && maxBytes < bytes.length)
+        ? maxBytes
+        : null;
+    final Uint8List head = cap == null ? bytes : bytes.sublist(0, cap);
+    final bool truncated = read.truncated || cap != null;
     if (LocalFiles.imageExtensions.contains(ext)) {
       return <String, dynamic>{
-        'content': base64Encode(bytes),
+        'content': base64Encode(head),
         'path': path,
         'size': bytes.length,
         'encoding': 'base64',
         'truncated': truncated,
-        if (truncated) 'preview_bytes': bytes.length,
+        if (truncated) 'preview_bytes': head.length,
       };
     }
     return <String, dynamic>{
-      'content': _decodeText(bytes),
+      'content': _decodeText(head),
       'path': path,
       'size': bytes.length,
       'encoding': 'utf-8',
       'truncated': truncated,
-      if (truncated) 'preview_bytes': bytes.length,
+      if (truncated) 'preview_bytes': head.length,
     };
+  }
+
+  /// 前几个字节里有没有 NUL（与 [LocalFiles] 的 `_looksBinary` 同口径）
+  static bool _hasNul(Uint8List bytes) {
+    for (final int byte in bytes) {
+      if (byte == 0) return true;
+    }
+    return false;
   }
 
   /// 远端工作区的 git 状态（文件面板着色）。

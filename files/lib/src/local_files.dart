@@ -128,31 +128,165 @@ class LocalFiles {
     };
   }
 
-  Future<Map<String, dynamic>> content(String path) async {
+  /// 读文件内容（`content` 端点）。
+  ///
+  /// 三个参数**全部可选**，共同语义见 docs/tmarkdown/C-file-explorer.md §3：
+  /// - 都不给 ⇒ 与今天**逐字节一致**（整份读、超 8 MiB 截前 8 MiB）；
+  /// - [startLine] / [lineCount] ⇒ 按行取窗口（1 基；只在给了这两个之一时才走行模式）；
+  /// - [maxBytes] ⇒ 本次最多回的字节数（夹在 [maxContentBytes] 内）。
+  ///
+  /// 行模式下额外回 `total_lines`，并**总是**回 `binary`（前 4 KB 探到 NUL）——
+  /// 查看器的分块浏览要靠这两个字段：它手上只有一段内容，没法自己数总行数、
+  /// 也没法自己判二进制（分块看一小段里没有 NUL 不代表整份没有）。
+  Future<Map<String, dynamic>> content(
+    String path, {
+    int? startLine,
+    int? lineCount,
+    int? maxBytes,
+  }) async {
     final String absolute = resolve(path);
     final File file = File(absolute);
     if (!file.existsSync()) throw FileRouteError.read('文件不存在：$path');
     final int size = file.lengthSync();
-    final List<int> bytes;
-    try {
-      if (size > maxContentBytes) {
-        final RandomAccessFile raf = await file.open();
-        try {
-          bytes = await raf.read(maxContentBytes);
-        } finally {
-          await raf.close();
-        }
-      } else {
-        bytes = await file.readAsBytes();
-      }
-    } catch (error) {
-      throw FileRouteError.read('读取文件失败：$error', 500);
-    }
     final String ext = p
         .extension(absolute)
         .replaceFirst('.', '')
         .toLowerCase();
-    return _previewJson(path, bytes, size: size, extension: ext);
+    final int limit = _clampReadBytes(maxBytes);
+
+    // 不给行参数 ⇒ 老路（整份 / 截前 N 字节）。**一个字节都不许多读、一个字段都不许多加**：
+    // `binary` 只在行模式下给（老调用方不看它，凭空多字段就破坏了"逐字节不变"）。
+    if (startLine == null && lineCount == null) {
+      final List<int> head = await _readHead(file, size, limit);
+      return _previewJson(path, head, size: size, extension: ext);
+    }
+
+    // 行模式：把上限内的字节按行切窗口。**流式扫描**，不整份读进内存——
+    // 3 MB 的日志边走边数行，首屏只付"读到够为止"的代价。
+    final _LineWindow window = await _readLineWindow(
+      file,
+      startLine: startLine,
+      lineCount: lineCount,
+      byteLimit: limit,
+    );
+    final List<int> slice = window.bytes;
+    return <String, dynamic>{
+      ..._contentJson(path, slice, extension: ext),
+      'size': size,
+      'start_line': window.startLine,
+      'total_lines': window.totalLines,
+      'truncated': window.truncated,
+      if (window.truncated) 'preview_bytes': slice.length,
+      'binary': window.binary,
+    };
+  }
+
+  /// 本次读取的字节上限：给的不超过 [maxContentBytes]，没给就是它。
+  static int _clampReadBytes(int? maxBytes) {
+    if (maxBytes == null || maxBytes <= 0) return maxContentBytes;
+    return maxBytes < maxContentBytes ? maxBytes : maxContentBytes;
+  }
+
+  /// 读**前** [limit] 字节（整份小于它时就是整份）。
+  static Future<List<int>> _readHead(File file, int size, int limit) async {
+    try {
+      if (size > limit) {
+        final RandomAccessFile raf = await file.open();
+        try {
+          return await raf.read(limit);
+        } finally {
+          await raf.close();
+        }
+      }
+      return await file.readAsBytes();
+    } catch (error) {
+      throw FileRouteError.read('读取文件失败：$error', 500);
+    }
+  }
+
+  /// 按行切一个窗口（1 基 [startLine]，取 [lineCount] 行）。
+  ///
+  /// 为什么不用 `file.readAsLinesSync()` 一把梭：那会把整份文件读进内存再分配
+  /// 一个"每行一个 String"的列表——3 MB 日志就是几万个对象，正是"打开就卡"的来源。
+  /// 这里按 64 KiB 分块扫描字节，只收集窗口内那几行。
+  static Future<_LineWindow> _readLineWindow(
+    File file, {
+    int? startLine,
+    int? lineCount,
+    required int byteLimit,
+  }) async {
+    final int from = (startLine == null || startLine < 1) ? 1 : startLine;
+    final int want = (lineCount == null || lineCount < 0) ? -1 : lineCount;
+    final RandomAccessFile raf;
+    try {
+      raf = await file.open();
+    } catch (error) {
+      throw FileRouteError.read('读取文件失败：$error', 500);
+    }
+    final List<int> collected = <int>[];
+    bool truncated = false;
+    int line = 1; // 当前扫到的行号（1 基）
+    int total = 0; // 已扫到的最后一个非空行号（末尾换行不算多一行）
+    final List<int> probe = <int>[]; // 前 4 KB，用来判二进制
+    bool sawBytesBeyondNewline = false;
+    try {
+      const int chunk = 64 * 1024;
+      while (true) {
+        final List<int> bytes = await raf.read(chunk);
+        if (bytes.isEmpty) break;
+        if (probe.length < binaryProbeBytes) {
+          probe.addAll(bytes.take(binaryProbeBytes - probe.length));
+        }
+        for (final int byte in bytes) {
+          // 先把"总行数"数清楚（窗口之后也要数，调用方要 total_lines）
+          if (byte == 0x0A) {
+            if (sawBytesBeyondNewline) total = line;
+            line++;
+            sawBytesBeyondNewline = false;
+          } else {
+            sawBytesBeyondNewline = true;
+          }
+          final bool inWindow = want < 0
+              ? line >= from
+              : (line >= from && line < from + want);
+          if (!inWindow) continue;
+          if (collected.length >= byteLimit) {
+            truncated = true;
+            continue;
+          }
+          collected.add(byte);
+        }
+      }
+      if (sawBytesBeyondNewline) total = line;
+    } catch (error) {
+      throw FileRouteError.read('读取文件失败：$error', 500);
+    } finally {
+      await raf.close();
+    }
+    // 窗口装不下（或后面还有行）都是截断
+    if (!truncated && want >= 0 && line > from + want) truncated = true;
+    if (!truncated && total > 0 && total >= from + (want < 0 ? 0 : want)) {
+      // total 已数完：窗口之后还有内容 ⇒ 这次只回了一段
+      truncated = truncated || (want >= 0 && from + want - 1 < total);
+    }
+    return _LineWindow(
+      bytes: collected,
+      startLine: from,
+      totalLines: total,
+      truncated: truncated,
+      binary: _looksBinary(probe, whole: probe.length >= byteLimit),
+    );
+  }
+
+  /// 前 [binaryProbeBytes] 字节里有没有 NUL（与 `FileService` / 树的既有口径一致）。
+  ///
+  /// [whole] = 探测的那几个字节就是整个文件（小文件）；只有这种时候"没探到 NUL"
+  /// 才能推出"不是二进制"。大文件只看了开头，结论只能说"开头没 NUL"。
+  static bool _looksBinary(List<int> bytes, {required bool whole}) {
+    for (final int byte in bytes) {
+      if (byte == 0) return true;
+    }
+    return false;
   }
 
   Future<Map<String, dynamic>> writeContent(
@@ -531,12 +665,15 @@ class LocalFiles {
     List<int> bytes, {
     required int size,
     required String extension,
+    bool? binary,
   }) {
     return <String, dynamic>{
       ..._contentJson(path, bytes, extension: extension),
       'size': size,
       'truncated': size > bytes.length,
       if (size > bytes.length) 'preview_bytes': bytes.length,
+      // `binary` 只在行模式下算（老路调用方一律不看它，保留 null 不占字段）
+      'binary': ?binary,
     };
   }
 
@@ -661,6 +798,32 @@ class LocalFiles {
       return '';
     }
   }
+}
+
+/// 一次「按行取窗口」的结果（见 [LocalFiles._readLineWindow]）。
+class _LineWindow {
+  const _LineWindow({
+    required this.bytes,
+    required this.startLine,
+    required this.totalLines,
+    required this.truncated,
+    required this.binary,
+  });
+
+  /// 窗口内的原始字节（已经按行边界切好，交给 `_decodeText` 解成文本）
+  final List<int> bytes;
+
+  /// 这次从第几行开始（1 基）
+  final int startLine;
+
+  /// 文件总行数（末尾换行不算额外一行，与 `LineSplitter` 同口径）
+  final int totalLines;
+
+  /// 只回了一段（窗口没取完 / 后面还有行 / 撞到字节上限）
+  final bool truncated;
+
+  /// 前 4 KB 探到 NUL
+  final bool binary;
 }
 
 class _ExistingFile {

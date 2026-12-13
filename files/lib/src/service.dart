@@ -141,9 +141,26 @@ class FilesService {
 
     // ── 内容读 / 写 ────────────────────────────────────────────────
     if (method == 'GET' && _matches(fileContentPattern, path)) {
+      // 大文件分段读（T2-2，全部**可选**：不带参数 = 与今天逐字节一致）。
+      //
+      // 三个参数为什么放在查询串而不是 body：GET 没有 body，而这条端点的既有调用方
+      // （查看器 / 详情页 / 工具预览）都只拼查询串——加参数不能改它们的形状。
+      final int? startLine = _optionalQueryInt(query, 'start_line');
+      final int? lineCount = _optionalQueryInt(query, 'line_count');
+      final int? maxBytes = _optionalQueryInt(query, 'max_bytes');
       final Map<String, dynamic> result = remote
-          ? await remoteFiles!.content(_queryString(query, 'path'))
-          : await local.content(_queryString(query, 'path'));
+          ? await remoteFiles!.content(
+              _queryString(query, 'path'),
+              startLine: startLine,
+              lineCount: lineCount,
+              maxBytes: maxBytes,
+            )
+          : await local.content(
+              _queryString(query, 'path'),
+              startLine: startLine,
+              lineCount: lineCount,
+              maxBytes: maxBytes,
+            );
       return _jsonReply(200, result);
     }
     if (method == 'PUT' && _matches(fileContentPattern, path)) {
@@ -627,6 +644,17 @@ class FilesService {
     final Object? raw = query[key];
     if (raw is List) return raw.isEmpty ? '' : _str(raw.first);
     return _str(raw);
+  }
+
+  /// 查询串里的可选整数（缺省 / 空串 / 非数字 ⇒ null = "这个参数没给"）。
+  ///
+  /// 与 [_optionalInt]（读 body）分开是为了口径清楚：查询串的值可能被
+  /// `Uri.queryParameters` 解成 String，也可能是 `List`（同名参数重复），
+  /// 两种都要吃得下，且**空串不算 0**——`start_line=` 是"没给"，不是"从第 0 行"。
+  static int? _optionalQueryInt(Map<String, dynamic> query, String key) {
+    final String raw = _queryString(query, key).trim();
+    if (raw.isEmpty) return null;
+    return int.tryParse(raw);
   }
 
   static String? _safeSegment(String raw) {

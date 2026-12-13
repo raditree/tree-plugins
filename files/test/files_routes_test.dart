@@ -266,6 +266,95 @@ void main() {
       expect(byPath['fresh.txt'], 'U');
     });
 
+    test('大文件分段读（T2-2）：不带参数行为逐字节不变 / 取中间 100 行 / binary 判定', () async {
+      // 造一个 300 行、带明确行号的文本文件
+      final File lines = File(p.join(workspace.path, 'big.log'));
+      final StringBuffer buffer = StringBuffer();
+      for (int i = 1; i <= 300; i++) {
+        buffer.writeln('line-$i');
+      }
+      lines.writeAsStringSync(buffer.toString());
+
+      // ① 不带任何参数 ⇒ 与今天完全一致（整份内容 + size + encoding，不含新字段）
+      final Map<String, dynamic> whole = bodyOf(
+        await call(
+          'GET',
+          fileContentPattern,
+          query: <String, Object?>{'path': 'big.log'},
+        ),
+      );
+      expect(whole['content'], buffer.toString());
+      expect(whole['size'], buffer.length);
+      expect(whole['truncated'], isFalse);
+      expect(
+        whole.containsKey('total_lines'),
+        isFalse,
+        reason: '不带行参数时不该凭空多出字段（逐字节不变的判据）',
+      );
+      expect(whole.containsKey('binary'), isFalse);
+
+      // ② 取中间 100 行：从第 101 行起、100 行
+      final Map<String, dynamic> window = bodyOf(
+        await call(
+          'GET',
+          fileContentPattern,
+          query: <String, Object?>{
+            'path': 'big.log',
+            'start_line': 101,
+            'line_count': 100,
+          },
+        ),
+      );
+      final String text = window['content'] as String;
+      final List<String> got = text.split('\n')
+        ..removeWhere((String line) => line.isEmpty);
+      expect(got.first, 'line-101');
+      expect(got.last, 'line-200');
+      expect(got, hasLength(100));
+      expect(window['start_line'], 101);
+      expect(window['total_lines'], 300, reason: '总行数要覆盖整份文件，不只是这一段');
+      expect(window['truncated'], isTrue, reason: '后面还有 100 行，这次只回了一段');
+      expect(window['binary'], isFalse);
+
+      // ③ 取到结尾 ⇒ 不再标 truncated
+      final Map<String, dynamic> tail = bodyOf(
+        await call(
+          'GET',
+          fileContentPattern,
+          query: <String, Object?>{
+            'path': 'big.log',
+            'start_line': 201,
+            'line_count': 100,
+          },
+        ),
+      );
+      expect(tail['truncated'], isFalse);
+      expect(tail['total_lines'], 300);
+
+      // ④ max_bytes 夹取
+      final Map<String, dynamic> capped = bodyOf(
+        await call(
+          'GET',
+          fileContentPattern,
+          query: <String, Object?>{'path': 'big.log', 'max_bytes': 20},
+        ),
+      );
+      expect((capped['content'] as String).length, lessThan(40));
+      expect(capped['truncated'], isTrue);
+
+      // ⑤ binary：含 NUL 的文件在行模式下为 true
+      File(p.join(workspace.path, 'bin.dat'))
+          .writeAsBytesSync(<int>[0x61, 0x00, 0x62, 0x0A]);
+      final Map<String, dynamic> bin = bodyOf(
+        await call(
+          'GET',
+          fileContentPattern,
+          query: <String, Object?>{'path': 'bin.dat', 'start_line': 1},
+        ),
+      );
+      expect(bin['binary'], isTrue);
+    });
+
     test('列表 / 内容 / PDF / 写文本 / 结构改动 / 错误体', () async {
       final Map<String, dynamic> listed = bodyOf(
         await call('GET', filesPattern),
