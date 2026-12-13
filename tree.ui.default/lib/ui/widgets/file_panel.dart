@@ -13,6 +13,7 @@ import '../app_radius.dart';
 import '../services/download_center.dart';
 import '../services/editor_buffer.dart';
 import '../services/file_open_request.dart';
+import '../services/file_tree_reveal.dart';
 import '../services/workspace_paths.dart';
 import '../services/workspace_reveal.dart';
 import 'app_toast.dart';
@@ -358,6 +359,20 @@ class _FilePanelState extends State<FilePanel> {
       _activePane = 0;
     });
     _ensureTabVisible(path);
+    _revealInTree(path);
+  }
+
+  /// 让左栏树展开到 [path] 并选中它（插座⑥，见 lib/README.md 不变量 16⑫）。
+  ///
+  /// 从**树里**点开文件时这一发是幂等的：树本来就已经展开到那一行、也已经是选中态
+  /// （`_handleRowTap` 先选中再回调），所以多一次广播只产生"已经是这样"的结果。
+  /// 一致性优先于省一次广播——不然这里就要长出一个"这次是谁打开的"的入参，
+  /// 而调用方有四五处（树、中栏路径、tab 菜单、FileOpenRequest）。
+  ///
+  /// **不在这里判断"树可不可见"**：面板太窄时树本来就没显示（`_treeSplitDegradeBelow`），
+  /// 悄悄把它拉出来会挤掉查看器（主索引 D5 的拍板）。树没挂载 ⇒ 没有监听者 ⇒ 广播自然落空。
+  void _revealInTree(String path) {
+    FileTreeReveal.instance.request(workspaceId: widget.workspaceId, path: path);
   }
 
   /// 某个文件此刻**挂载着**的查看器 state（分屏时取第一格；非活动文件没挂载）。
@@ -962,6 +977,13 @@ class _FilePanelState extends State<FilePanel> {
             label: '重新加载（放弃未保存的改动）',
             icon: Icons.refresh,
           ),
+        // 「在树中定位」：树是本窗左侧那一格，同属这一个面板（不跨面板，所以不做置灰判定——
+        // 面板太窄时树会被收起，这条点下去只是"没显示出来"，不是"这文件不能定位"）。
+        const TreeMenuEntry<String>.item(
+          'reveal_in_tree',
+          label: '在树中定位',
+          icon: Icons.account_tree_outlined,
+        ),
         // ④ 其它
         const TreeMenuEntry<String>.divider(),
         const TreeMenuEntry<String>.item(
@@ -993,6 +1015,8 @@ class _FilePanelState extends State<FilePanel> {
         unawaited(_revealInExplorer(path));
       case 'reload':
         unawaited(state!.reloadFromDisk());
+      case 'reveal_in_tree':
+        _revealInTree(path);
       case 'download':
         unawaited(_handleDownload(path, false));
       case 'close':

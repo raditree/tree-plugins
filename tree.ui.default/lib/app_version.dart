@@ -44,7 +44,9 @@ import 'io/core_attachment.dart';
 /// 2026-12-13：P1 右键菜单换代（行高 48→28、进场 300ms→90ms、13 处收口）+ tab 菜单
 /// 四组重排（新增「在文件资源管理器中显示」/「复制路径」/「复制相对路径」）+ 选区右键
 /// 统一 ⇒ 升 `1.0.39`。
-const String kAppVersion = '1.0.39';
+/// 2026-12-13：P2 文件树跟随 + 分类收口——打开文件时树自动展开并选中（插座⑥
+/// `FileTreeReveal`）、三张扩展名表合一（插座① `FileKind`）⇒ 升 `1.0.40`。
+const String kAppVersion = '1.0.40';
 
 /// 应用构建号（pubspec `version:` 的 `+` 后半段，同一处测试钉住）。
 ///

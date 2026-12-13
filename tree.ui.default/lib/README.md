@@ -20,7 +20,7 @@
 | [ui/scroll_damping_service.dart](ui/scroll_damping_service.dart) | 消息列表滚轮阻尼（设置页「滚动阻尼」；只缩放 `pointerScroll`，不动拖拽/滑条/程序跳转） |
 | [ui/rail_style_service.dart](ui/rail_style_service.dart) | 时间线结构线的两个线宽（设置页「外观 → 时间线连接线」的**连接轨 / 分级线两个滑杆**；见不变量 39） |
 | [ui/widgets/](ui/widgets/) | **右栏窗口宿主（[right_panel_host.dart](ui/widgets/right_panel_host.dart)，见不变量 28）** / 文件面板（**VS Code 型资源管理器** [file_tree.dart](ui/widgets/file_tree.dart) + 类型图标纯函数 [file_tree_icon.dart](ui/widgets/file_tree_icon.dart)）/ 查看器（源码高亮 + 编辑保存 + 分屏，见 [split_panes.dart](ui/widgets/split_panes.dart)）/ **集成终端（[terminal_panel.dart](ui/widgets/terminal_panel.dart)，Ctrl+J）**/ 消息输入框（[message_input.dart](ui/widgets/message_input.dart) + [attachment_preview.dart](ui/widgets/attachment_preview.dart) + 无边框输入样式 [input_style.dart](ui/widgets/input_style.dart)）/ 右栏详情（[detail_panel.dart](ui/widgets/detail_panel.dart)）、PDF 预览、Spec、待办、提问、插件（面板 + **插件/站点详情页** [plugin_detail_page.dart](ui/widgets/plugin_detail_page.dart)，见不变量 27）、MCP、**agent 配置（四 tab：模型 / 工具 / 记忆 / 提示词，[agent_config_panel.dart](ui/widgets/agent_config_panel.dart)）**、设置页 |
-| [ui/services/](ui/services/) | 重播守卫、下载中心、会话重命名、插件 UI 槽位注册、主题、**会话列表数据桥（[session_list_bridge.dart](ui/services/session_list_bridge.dart)：中栏发布、左栏只读）**、**会话树分组纯函数（[session_tree.dart](ui/services/session_tree.dart)：置顶/未置顶 × 今天/一周内/一月内/更早）**、**上下文读数桥（[context_reading_store.dart](ui/services/context_reading_store.dart)：中栏发布、右栏「LLM 调用」窗只读）**、**共享编辑缓冲（[editor_buffer.dart](ui/services/editor_buffer.dart)）**、**代码高亮（[code_highlight.dart](ui/services/code_highlight.dart)）**、**行号槽布局（[code_gutter_layout.dart](ui/services/code_gutter_layout.dart)：逐视觉行给号，软换行的续行留空）**、**编辑器偏好（[editor_settings.dart](ui/services/editor_settings.dart)）**、详情选中（[detail_selection.dart](ui/services/detail_selection.dart)）、**团队级模式与目录合成（[team_scope_view.dart](ui/services/team_scope_view.dart)）**、**工作空间相对路径纯函数与条目名校验（[workspace_paths.dart](ui/services/workspace_paths.dart)）** |
+| [ui/services/](ui/services/) | 重播守卫、下载中心、会话重命名、插件 UI 槽位注册、主题、**会话列表数据桥（[session_list_bridge.dart](ui/services/session_list_bridge.dart)：中栏发布、左栏只读）**、**会话树分组纯函数（[session_tree.dart](ui/services/session_tree.dart)：置顶/未置顶 × 今天/一周内/一月内/更早）**、**上下文读数桥（[context_reading_store.dart](ui/services/context_reading_store.dart)：中栏发布、右栏「LLM 调用」窗只读）**、**共享编辑缓冲（[editor_buffer.dart](ui/services/editor_buffer.dart)）**、**代码高亮（[code_highlight.dart](ui/services/code_highlight.dart)）**、**行号槽布局（[code_gutter_layout.dart](ui/services/code_gutter_layout.dart)：逐视觉行给号，软换行的续行留空）**、**编辑器偏好（[editor_settings.dart](ui/services/editor_settings.dart)）**、详情选中（[detail_selection.dart](ui/services/detail_selection.dart)）、**团队级模式与目录合成（[team_scope_view.dart](ui/services/team_scope_view.dart)）**、**工作空间相对路径纯函数与条目名校验（[workspace_paths.dart](ui/services/workspace_paths.dart)）**、**文件种类唯一判定（[file_kind.dart](ui/services/file_kind.dart)：插座①，见不变量 40）**、**树定位通道（[file_tree_reveal.dart](ui/services/file_tree_reveal.dart)：插座⑥，见不变量 16⑫）**、**本机路径与系统动作（[workspace_reveal.dart](ui/services/workspace_reveal.dart)：插座②）** |
 
 ## 不变量（assertions）
 
@@ -328,7 +328,8 @@
     「文件为什么是这种橙色，改成图二的样式」）：写死的高饱和色板在深色主题下就是那一坨橙黄，而资源管理器真正要用
     颜色表达的是「这条文件改没改」（git 状态，见⑥）——所以**颜色只留给 git 状态**。**各家族的图标形状必须两两不同**
     （颜色已统一，认类型只能靠形状）。源码家族取自 [code_highlight](ui/services/code_highlight.dart) 的 `languageForPath`
-    （高亮认得的语言，图标也认得，不再抄第二张扩展名表）；
+    （高亮认得的语言，图标也认得，不再抄第二张扩展名表）。**扩展名表本身不在本文件**：2026-12-13 起收口到
+    [FileKind](ui/services/file_kind.dart)（不变量 40），树图标只把种类投影成"画哪个形状 + 叫什么名字"；
     ④ **箭头只在目录上**（`AnimatedRotation` 0 → 0.25 圈 = 顺时针 90°），文件行留**等宽空槽**（同级文件与目录名字必须对齐）；
     每层画 1px 缩进引导线（低透明度 `outlineVariant`，落在父级箭头槽中心）；
     ⑤ **整行悬停浅底 / 选中更重的底 + 左侧 2px 主色条**；↑/↓ 在树里移动选中（→/← 展开折叠或跳父级、Enter 打开、F2 改名、
@@ -405,6 +406,17 @@
     用正文底色与下方内容连成一片、非活动 tab 融进表面、相邻 tab 之间一条竖直分隔线（`file-tab-<path>` /
     `file-tab-close-<path>` 两个 key 不变）。**tab 多到装不下时底部常显滑块**（`file-tab-scrollbar`），
     滚轮落在 tab 条上横向翻；打开 / 切到远处的 tab 会自动滚入视野（用户 2026-11-10：「文件一多 tab 就进去了，还没有滑块」）。
+    ⑫ **打开文件时树自动展开并选中它（插座⑥ [FileTreeReveal](ui/services/file_tree_reveal.dart)）**：
+    树的展开状态 / 已加载目录 / 选中项 / 滚动位置全是私有态，而"打开一个文件"发生在离它很远的几处
+    （中栏 Markdown 里点的路径经 [FileOpenRequest](ui/services/file_open_request.dart)、tab 右键的「在树中定位」），
+    所以这些调用方只**广播"要看哪个文件的树"**（`request(workspaceId, path)`），由树自己落地三件事：
+    逐级展开父目录（每级 `await _loadDir`，**失败就停在那一级**并 toast 可读原因）、选中它、按 `itemExtent`
+    精算着滚进视口。三条硬口径：① `workspaceId` 不匹配**静默忽略**（别把别人的树搞乱）；
+    ② **不重复 `_loadDir`**（已展开已加载的层不再拉一遍，`test/file_tree_reveal_test.dart` 用假核心的请求计数钉住）；
+    ③ 树**比请求后挂载**时首帧后补认一次（右栏从没开过文件窗就是这个顺序），否则第一次会哑火。
+    与 [FileOpenRequest](ui/services/file_open_request.dart) 的一点差别：**同一文件再次请求也自增 revision**
+    （树可能已经滚走了），不做"同路径去重"。**不自动把树叫回来**——面板太窄时树本来就显示不出来
+    （`_treeSplitDegradeBelow`），悄悄把树拉出来会挤掉查看器。
 
 17. **首次使用有八步新手引导，处处可跳过**（[ui/services/onboarding_steps.dart](ui/services/onboarding_steps.dart)、
     [ui/services/onboarding_state.dart](ui/services/onboarding_state.dart)、
@@ -958,6 +970,26 @@
       由 padding 反扣（`contentOffset` 恒 21），所以线加粗 / 变细时内容左缘一动不动、正文折行点不变；
       连接轨按行首图标中线画、`drawLine` 以线中心向两侧展开，加粗后不会整体偏右半格。
 
+40. **文件种类只有一个家：`FileKind`（插座①），扩展名表全站一份**
+    （[ui/services/file_kind.dart](ui/services/file_kind.dart)、
+    [ui/widgets/file_viewer.dart](ui/widgets/file_viewer.dart)、[ui/widgets/file_tree_icon.dart](ui/widgets/file_tree_icon.dart)，
+    `test/file_kind_test.dart` 钉住）：
+    ① **收口前后的账**：查看器曾有私有 `enum _FileType` + 5 张 `const List` 扩展名表 + 一个 `_fileType` getter，
+    树图标有 3 张 `Set`，files 插件还有自己一份——**三份表已经漂了**（`.mdx` 树里算 Markdown、查看器里算未知文本；
+    `.svg` 树里是图片图标、查看器里是可预览可编辑的 SVG）。现在 `FileKind` / `fileKindOf(path)` 是唯一判定，
+    查看器与树图标都只做**投影**（种类 → 渲染分支 / 图标 + 名字）。插件侧保留自己的表（跨仓不共享代码），
+    靠契约测试钉住同口径；
+    ② **判定顺序**：目录 → 位图 → SVG → 其它图片 → PDF → Office → 压缩包 → Markdown → 纯文本 → 音视频 →
+    源码（`languageForPath` 认得的语言，**不抄第二张源码表**）→ `unknown`。扩展名小写、只看最后一段、
+    Windows 反斜杠也认；无扩展名与 `.` 开头的隐藏文件一律 `unknown`（**不猜**）；
+    ③ **降级契约**：解析不出就是 `unknown`，调用方走"当文本看"的既有分支——**不返回 null 让调用方崩**，
+    也不画"看着能点却没反应"的东西；
+    ④ **能力谓词的口径是"今天的行为"**：`canEdit` 为假的恰好是 image / pdf / office 三类（与不变量 12 的四道闸门里的
+    类型那两道逐条对齐）；`imageOther` / `archive` / `audio` / `video` 今天仍走未知类型的文本兜底，所以 `canEdit` 为真
+    ——P3 给它们接上「二进制文件不支持查看」卡时，这些取值才翻成 false（**那时是行为变更**，要同步改测试与本条）；
+    ⑤ **`.mdx` 的统一是一次行为变更**（旧：树认 Markdown / 查看器认未知文本；新：两处都认 Markdown，
+    查看器里因此多出"预览 / 源码"切换），已记进 CHANGELOG。
+
 ## 测试
 
 ```bash
@@ -1067,6 +1099,14 @@ dispose 发 `terminal_close`、布局变化发 `terminal_resize`、**输入法�
 `test/file_tree_icon_test.dart`（文件树视觉映射纯函数：目录收起 / 展开是两个 kind 但都是描边文件夹、一张"扩展名 → 类型 + 图标"
 表、各家族（图片 / 压缩包 / 纯文本 / 其它源码）、大小写与完整路径与反斜杠、无扩展名与点开头 → 未知类型不猜、
 **类型图标一律是主题中性色**（不再有类型色板）、以及 git 状态配色与"被忽略更淡"）、
+`test/file_kind_test.dart`（插座① **文件种类唯一判定**：每个 kind ≥3 个扩展名样本、无扩展名 / 大写 / `.` 开头 /
+Windows 反斜杠 / 完整路径 / 空路径这些边角、`fileExtensionOf` 的口径、**能力谓词与查看器今天的只读闸门逐条对齐**
+（`canEdit=false` 恰好是 image / pdf / office）、`isBinaryKind` 不含 svg 与 unknown、每种 kind 的中文名两两不同、
+与 `code_highlight` 的语言表同口径（高亮认得的扩展名种类也认成源码））、
+`test/file_tree_reveal_test.dart`（插座⑥ **树定位通道**：request 自增 / 空 workspaceId 与空路径忽略 / 反斜杠归一 /
+claim 幂等；真起假核心 HttpServer 的树消费：`a/b/c.txt` 后两级展开 + 选中 + **父目录各只拉一次**、同一路径再请求
+不重复发请求、workspaceId 不匹配静默忽略、树比请求后挂载时首帧补认、某一级打不开就停在那一级且不假装选中、
+根下文件不需要展开、长列表里目标行整行落在视口内）、
 `test/workspace_paths_test.dart`（工作空间相对路径纯函数：归一化 / 拼接 / 父目录 / 祖孙判据的前缀陷阱 / 改名整段重映射；
 名字校验的空·点·分隔符·保留字符·控制字符·结尾点空格·过长·Windows 保留名·同名（不分大小写、重命名跳过自己、没变化）、
 行内改名默认选中名字本体）、
