@@ -118,9 +118,12 @@ void main() {
   });
 
   group('阈值：该不该分段只在一处判', () {
-    test('512 KiB 是分界线（超过才分段）', () {
-      expect(ChunkedTextSource.shouldChunk(512 * 1024), isFalse);
-      expect(ChunkedTextSource.shouldChunk(512 * 1024 + 1), isTrue);
+    test('64 KiB 是分界线（超过才分段）', () {
+      // 2026-12-13 从 512 KiB 降到 64 KiB：115 KB / 2721 行的 .dart 打开要 10s+
+      // （根因是全文本一次性布局，见 lib/README.md 不变量 43 与 perf 用例的实测）
+      expect(ChunkedTextSource.shouldChunk(64 * 1024), isFalse);
+      expect(ChunkedTextSource.shouldChunk(64 * 1024 + 1), isTrue);
+      expect(ChunkedTextSource.shouldChunk(115 * 1024), isTrue, reason: '用户那份 112 KB 的文件');
       expect(ChunkedTextSource.shouldChunk(3 * 1024 * 1024), isTrue);
     });
 
@@ -147,7 +150,7 @@ void main() {
   });
 
   group('分块源：按行窗口拉', () {
-    test('首屏只拉 1 块（400 行），带准确的行号偏移与总行数', () async {
+    test('首屏只拉 1 块（120 行），带准确的行号偏移与总行数', () async {
       final ChunkedTextSource source = ChunkedTextSource(
         workspaceId: 'ws',
         path: 'big.log',
@@ -159,16 +162,16 @@ void main() {
           .where((String l) => l.isNotEmpty)
           .toList();
       expect(lines.first, 'line-1');
-      expect(lines.last, 'line-400');
+      expect(lines.last, 'line-120', reason: '首屏 120 行（2026-12-13 从 400 收紧）');
       expect(first.startLine, 1);
       expect(first.totalLines, 900);
-      expect(first.atEnd, isFalse, reason: '后面还有 500 行');
+      expect(first.atEnd, isFalse, reason: '后面还有 780 行');
       expect(source.isComplete, isFalse, reason: '分块源永远不算"完整"');
 
       // 真的只请求了一块（不是整份）
       expect(core.queries, hasLength(1));
       expect(core.queries.single['start_line'], '1');
-      expect(core.queries.single['line_count'], '400');
+      expect(core.queries.single['line_count'], '120');
     });
 
     test('往下滚继续拉：行号接得上，拉到底 atEnd', () async {
@@ -178,14 +181,27 @@ void main() {
       );
       await source.loadFirst();
       final TextWindow second = (await source.loadNext())!;
-      expect(second.startLine, 401, reason: '接着上一块的行号，不重叠');
-      expect(second.text.split('\n').first, 'line-401');
+      expect(second.startLine, 121, reason: '接着上一块的行号，不重叠');
+      expect(second.text.split('\n').first, 'line-121');
 
-      final TextWindow third = (await source.loadNext())!;
-      expect(third.startLine, 801);
-      expect(third.atEnd, isTrue, reason: '900 行，第三块拉到底');
-      expect(await source.loadNext(), isNull, reason: '到底就不再发请求');
-      expect(core.queries, hasLength(3), reason: '每块一次请求，总共三次');
+      // 900 行 / 每块 120 ⇒ 再拉 7 块到底
+      TextWindow window = second;
+      int requests = 2;
+      while (!window.atEnd) {
+        final TextWindow? next = await source.loadNext();
+        expect(next, isNotNull);
+        window = next!;
+        requests++;
+        expect(requests, lessThan(20), reason: '别死循环');
+      }
+      expect(window.atEnd, isTrue);
+      expect(window.totalLines, 900);
+      expect(
+        await source.loadNext(),
+        isNull,
+        reason: '到底就不再发请求',
+      );
+      expect(core.queries, hasLength(requests));
     });
 
     test('小文件走整份源：一次请求、atEnd 立即为真', () async {

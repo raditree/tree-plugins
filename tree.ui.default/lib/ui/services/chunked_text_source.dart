@@ -175,10 +175,22 @@ class ChunkedTextSource implements TextSource {
   final int nextWindowLines;
 
   /// 分块阈值：超过它才走分段读（小文件走 [WholeTextSource]，零风险）
-  static const int kChunkThresholdBytes = 512 * 1024;
+  ///
+  /// **2026-12-13 从 512 KiB 降到 64 KiB**（用户实测：115 KB / 2721 行的 .dart
+  /// 打开要 10s+ 且整个 UI 卡住）。根因不是 IO 也不是词法（基准实测词法只 25ms），
+  /// 而是**全文布局**：`TextField` / `SelectableText` 要对 2700+ 行做一次同步布局，
+  /// 叠加 2948 个子 span（高亮）与行号槽首量，一帧里干完整篇。
+  ///
+  /// 64 KiB ≈ 1300–2700 行，正好卡在"一帧能顺畅布局"与"要好几秒"之间；
+  /// 它也低于着色上限 [kHighlightMaxChars]（128 KiB），于是"超大文件"与
+  /// "超大可编辑文件"两条线不再有一大段重叠的灰区。
+  static const int kChunkThresholdBytes = 64 * 1024;
 
-  /// 首屏行数：一屏 ≈ 40 行，400 行足够滚几屏，又不至于首帧就等大 JSON
-  static const int kFirstWindowLines = 400;
+  /// 首屏行数：一屏 ≈ 40 行，**120 行**足够填满三屏视线，又不至于首帧就等大 JSON
+  ///
+  /// 2026-12-13 从 400 降到 120：基准实测 400 行 + 高亮在测试环境就吃掉 1.3s
+  /// （真机放大更久），而用户打开文件头 1~2 秒内实际只看得到第一屏。
+  static const int kFirstWindowLines = 120;
 
   /// 后续每块行数
   static const int kNextWindowLines = 400;

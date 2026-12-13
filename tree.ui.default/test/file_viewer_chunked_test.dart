@@ -150,7 +150,7 @@ void main() {
       expect(find.byType(TextField), findsNothing);
       // 提示条如实说进度与总大小
       expect(find.textContaining('大文件按需加载'), findsOneWidget);
-      expect(find.textContaining('已加载 400 / 5000 行'), findsOneWidget);
+      expect(find.textContaining('已加载 120 / 5000 行'), findsOneWidget);
       expect(find.textContaining('3.0 MB'), findsOneWidget);
       // 有「加载全文并编辑」这颗入口
       expect(find.byKey(const ValueKey<String>('chunked-load-all')), findsOneWidget);
@@ -159,7 +159,7 @@ void main() {
           .where((Map<String, String> q) => q.containsKey('start_line'))
           .toList();
       expect(windowed, hasLength(1));
-      expect(windowed.single['line_count'], '400');
+      expect(windowed.single['line_count'], '120');
     });
 
     testWidgets('小文件不受影响：照常出文本域、没有浏览提示条', (WidgetTester tester) async {
@@ -174,25 +174,36 @@ void main() {
       core.totalLines = 5000;
       core.byteSize = 3 * 1024 * 1024;
       await pumpViewer(tester, path: 'huge.log');
-      expect(find.textContaining('已加载 400 / 5000 行'), findsOneWidget);
+      expect(find.textContaining('已加载 120 / 5000 行'), findsOneWidget);
 
-      // 滚到底（触发 NotificationListener 的补拉）
+      // 滚到底（触发 NotificationListener 的补拉）。补拉一次多一块，
+      // 每次滚动后内容变长、maxScrollExtent 也跟着变大，所以反复滚。
+      //
+      // 断言用"进度**单调递增且确实补到了**"，不钉死具体行数：每块多少行是
+      // `nextWindowLines` 的事（首屏 120 / 后续 400），改常量不该让这条用例红。
       final Finder scrollable = find
           .descendant(
             of: find.byType(FileViewer),
             matching: find.byType(Scrollable),
           )
           .first;
-      final ScrollableState state = tester.state<ScrollableState>(scrollable);
-      state.position.jumpTo(state.position.maxScrollExtent);
-      await tester.pump();
-      await settleIo(tester);
-
-      expect(
-        find.textContaining('已加载 800 / 5000 行'),
-        findsOneWidget,
-        reason: '补拉了一块（400 行 → 800 行）',
-      );
+      int previous = 120;
+      for (int i = 0; i < 3; i++) {
+        final ScrollableState state = tester.state<ScrollableState>(scrollable);
+        state.position.jumpTo(state.position.maxScrollExtent);
+        await tester.pump();
+        await settleIo(tester);
+        final String banner = tester
+            .widgetList<Text>(find.byType(Text))
+            .map((Text t) => t.data ?? '')
+            .firstWhere((String s) => s.contains('已加载'));
+        final int loaded = int.parse(
+          RegExp(r'已加载 (\d+) /').firstMatch(banner)!.group(1)!,
+        );
+        expect(loaded, greaterThan(previous), reason: '第 $i 次滚动后应当补拉了');
+        previous = loaded;
+      }
+      expect(previous, greaterThan(120), reason: '确实补过块');
     });
   });
 
@@ -248,7 +259,8 @@ void main() {
   group('阈值常量与查看器同源', () {
     test('kChunkedLoadThreshold 就是插座里的那个阈值', () {
       expect(kChunkedLoadThreshold, ChunkedTextSource.kChunkThresholdBytes);
-      expect(kChunkedLoadThreshold, 512 * 1024);
+      // 2026-12-13 从 512 KiB 降到 64 KiB：115 KB 的文件打开要 10s+（全文本一次性布局）
+      expect(kChunkedLoadThreshold, 64 * 1024);
     });
   });
 }
