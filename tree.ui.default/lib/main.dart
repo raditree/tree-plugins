@@ -8,6 +8,7 @@ import 'package:window_manager/window_manager.dart';
 
 import 'io/api_service.dart';
 import 'io/app_user_model.dart';
+import 'io/autostart_service.dart';
 import 'io/core_attachment.dart';
 import 'io/frame_router.dart';
 import 'io/single_instance.dart';
@@ -21,6 +22,7 @@ import 'ui/app_radius.dart';
 import 'ui/app_theme.dart';
 import 'ui/font_service.dart';
 import 'ui/pages/main_page.dart';
+import 'ui/personalization_service.dart';
 import 'ui/rail_style_service.dart';
 import 'ui/run_window_service.dart';
 import 'ui/scroll_damping_service.dart';
@@ -105,6 +107,13 @@ Future<void> main() async {
   await RailStyleService.instance.load();
   // 展开组窗口高度（外观设置）：同上，第一帧就要对
   await RunWindowService.instance.load();
+  // 个性化（设置页「个性化」分类）：右栏启动折叠 / 两侧自动拉大的比值。
+  // 读了才画界面——首帧的折叠态与比值都要立即成立，否则会先三栏再跳一次。
+  await PersonalizationSettings.instance.load();
+  // 开机自启动：**注册表才是真源**，偏好里只是用户表达过的意愿。
+  // 冷启动时按意愿对齐一次注册表（用户上次开着，重装 / 手删注册表后能自愈；
+  // 失败不致命，只留一行诊断，不挡启动）。
+  unawaited(_syncAutostart());
   // 会话置顶记录：左栏画列表前就要拿到，免得置顶项先画在下面再跳上去
   await SessionPinStore.instance.load();
 
@@ -182,6 +191,35 @@ Future<void> main() async {
   // 发生，现象是"界面有新功能、核心按旧行为跑"或"关窗行为与预期不符"，不主动提示
   // 几乎无法自证。
   runApp(AgentTeamApp(startupWarning: _startupWarning()));
+}
+
+/// 按用户意愿对齐开机自启动的注册表状态（冷启动跑一次）。
+///
+/// **为什么不无条件写**：
+/// 1. 用户从没表过态（新装 / 升级上来）⇒ 按出厂意愿 [PersonalizationSettings.autostart]
+///    写一次，让"默认开"真的兑现；
+/// 2. 表过态 ⇒ 只在**注册表与意愿不一致**时补写（用户手删过注册表能自愈）；
+/// 3. 一致 ⇒ 什么都不做（每次启动都重写注册表既无必要，也会不断刷新时间戳）。
+///
+/// 失败不致命：注册表写不进去（受限环境 / 非发行版布局）只留一行诊断，
+/// 设置页会如实显示"当前不可用"，绝不假装已开启。
+Future<void> _syncAutostart() async {
+  final AutostartService autostart = AutostartService.instance;
+  if (!Platform.isWindows) return;
+  final PersonalizationSettings prefs = PersonalizationSettings.instance;
+  try {
+    final bool actual = await autostart.isEnabled();
+    final bool stored = await prefs.hasStoredAutostart();
+    final bool wanted = prefs.autostart;
+    if (stored && actual == wanted) return;
+    if (!stored && !wanted) return; // 没表过态且出厂关闭：什么都不做
+    final bool ok = await autostart.setEnabled(wanted);
+    if (!ok) {
+      debugPrint('开机自启动对齐失败（设置页会如实显示）：${autostart.lastError}');
+    }
+  } catch (error) {
+    debugPrint('开机自启动对齐失败（设置页会如实显示）：$error');
+  }
 }
 
 /// 恢复窗口几何（一次；`windowManager` 已 ready 之后）。

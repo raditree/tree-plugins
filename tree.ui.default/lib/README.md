@@ -1108,6 +1108,52 @@
     `test/attachment_thumbnail_test.dart` 钉住（8 条：图片出 `Image` / 视频出封面 +
     角标 / 非媒体不出图 / MIME 兜底 / 取图失败退化成大图标 / 无 path 不挂点击）。
 
+45. **「右侧」= 左栏的右侧（中栏 + 右栏）；个性化只放宽不缩窄，且启动那一刻不算闲时**
+    （用户 2026-12-13：「设置页增加「个性化」tab，首批包含五个开关」；
+    [ui/personalization_service.dart](ui/personalization_service.dart)、
+    [io/autostart_service.dart](io/autostart_service.dart)、
+    [ui/pages/settings_page.dart](ui/pages/settings_page.dart) 的 `_buildAutoLayoutCard` /
+    `_buildStartupCard`、[ui/pages/main_page.dart](ui/pages/main_page.dart) 的
+    `_applyFocusDrivenWidening` / `_observeRightSide`、
+    `test/personalization_service_test.dart` / `test/settings_personalize_test.dart` /
+    `test/main_page_personalize_test.dart` 钉住）：
+
+    ① **术语只有一个口径**：「右侧」= 左栏的右侧，也就是**中栏 + 右栏**（用户原话
+    「右侧是指左栏右侧（即包含中栏）」）。所以「文件查看自动拉大」作用在**右栏**
+    （0.60 倍窗宽）、「中栏自动拉大」作用在**中栏**（0.66 倍窗宽），而「闲时折叠左栏」
+    的触发面是这两者**任一被撑宽**。
+
+    ② **只放宽、不缩窄，用户一拖就彻底让位**：拉大后保持，直到用户亲手拖分隔条
+    （`_endSideDrag` 置 `_personalizationWidenSuppressed`）；已比目标宽时一个字都不动。
+    理由：来回缩会把界面抖成动画，而用户刚拉好的宽度被自动改回原样等于这条设置跟他抢控制权。
+
+    ③ **触发面必须是"用户动作"，不能只看焦点**：中栏的消息面板**启动就 autofocus**，
+    于是 `FocusNode.hasFocus` 从第一帧起恒为真——用户之后点中栏不会产生焦点变化事件，
+    自动拉大就永远不生效（首版实测踩到）。所以判据是**焦点在栏内 ∨ 栏内指针按下**，
+    并**吞掉启动期的第一次焦点落位**（「刚开始不算闲时」，用户 2026-12-13）。
+
+    ④ **中栏拉大只从左栏借**：借到左栏下限（200）就停手，不压右栏、不压中栏保底。
+    达不到 0.66 就停在预算允许的最大值——**如实达不到**，不做"先压破再回弹"。
+
+    ⑤ **闲时折叠左栏有三条否决条件**：`_centerCollapsed || _rightCollapsed` 时不折
+    （那时左栏是唯一展开的侧栏，收掉整页只剩窄条）；启动首帧不折（无基线）；开关关掉不折。
+    触发观测放在**每帧布局**（`_observeRightSide`，右侧宽度变宽 > 4px 且窗口宽度未变），
+    所以三个来源——自动拉大 / 手动拖 / 折叠后展开——一视同仁，不会漏。
+
+    ⑥ **开机自启动的真源是注册表，不是偏好**：`AutostartService` 读写
+    `HKCU\Software\Microsoft\Windows\CurrentVersion\Run` 的 `Tree` 值，目标是同目录的
+    **引导壳 `Tree.exe`**（不是 `tree_ui.exe`——UI 是被核心拉起的插件，单跑起不来）。
+    设置页开关每次进来都 `reg query` 一次；写失败**不改偏好**、并把可读原因显示在副标题里
+    （禁止"显示成功但其实没写成"）。非发行版布局（找不到引导壳）如实说不可用。
+    冷启动按意愿对齐一次（`main.dart` 的 `_syncAutostart`），一致时不做任何写入。
+
+    ⑦ **两个比值夹在 0.30~0.90 并归两位小数**，输入框认 `0.6` / `.6` / `60%`，
+    非法输入**回填当前值、不落盘**；只在**提交**（回车 / 失焦）时解析——实时提交会把
+    `0.` 这种中间态夹成 0.30 并打断光标。
+
+    ⑧ **「启动默认折叠右栏」只管冷启动**：`UiStateRegistry.hasPending` 为真（热重启有快照）
+    时不覆盖用户当时的折叠态；折起来记在 `_rightAutoCollapsed` 上，窗口变宽时它自己会回来。
+
 
 ## 测试
 
@@ -1143,6 +1189,15 @@ flutter test                 # 仓库根的 test/：组件 + 假核心 HTTP/WS �
 （pixels 越过边界）再弹回、期间外层不动、复原后再滚才放行外层**，顶 / 底两端各验一次）、
 `test/settings_run_window_test.dart`（设置页「工具组展开窗口」：出厂 400px、拖滑杆改高度并落盘到
 `ui_run_window_height`、区间外的存量值读回来夹到 200~800）、
+`test/personalization_service_test.dart`（个性化偏好：五个开关出厂全开、两个比值 0.60 / 0.66 夹在
+0.30~0.90 并归两位小数、五个开关各自落盘、输入解析认 `0.6` / `.6` / `60%` 且非法返回 null、
+「表过态没有」的判据）、
+`test/settings_personalize_test.dart`（设置页「个性化」：分类在末尾且不动既有索引、五个开关都在且默认全开、
+开机自启动的开关反映**注册表真实状态**、点开就落 `reg add` 且值带引号、缺引导壳时如实说不可用、
+比值输入框回车落盘 / 越界夹回 0.90 / 非法输入回填不落盘、切分类往返不丢）、
+`test/main_page_personalize_test.dart`（布局自动化：启动默认折右栏（热重启有快照不覆盖）、
+焦点进中栏拉大到 0.66 倍窗宽且只从左栏借、只放宽不缩窄、文件开着 + 点在右栏才拉大到 0.60、
+闲时折左栏（启动那一刻不算闲时 / 中栏或右栏已折叠时不折 / 开关关掉不折））、
 `test/message_collapse_test.dart`（折叠：至多两个同时展开、工作期最底下那组默认展开（原「底部 5 张豁免」
 已删除）、用户收掉后不自动弹回、收工收起、展开区间上报与组首换人）、
 `test/main_page_window_width_test.dart`（右栏按窗口内容自适应：开设置放宽到 720、窄窗口只到预算允许的最大值、

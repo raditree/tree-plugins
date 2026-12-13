@@ -7,6 +7,7 @@ import 'package:tree_ui_default/ui/widgets/message_list.dart';
 import 'package:tree_ui_default/ui/widgets/message_panel.dart';
 
 import 'support/message_feed_test_utils.dart';
+import 'support/personalization_test_utils.dart';
 
 /// 三栏布局的侧栏宽度回归测试。
 ///
@@ -70,8 +71,11 @@ void main() {
     await tester.pumpAndSettle();
   }
 
-  setUp(() {
+  setUp(() async {
     ApiService.baseUrl = 'http://127.0.0.1:0';
+    // 本文件钉的是"展开态下的宽度规则"：个性化里会改初始形态的两个开关要关掉
+    // （它们出厂全开，见 test/support/personalization_test_utils.dart）
+    await resetPersonalizationForLayoutTests();
   });
 
   Future<void> pumpMainPage(WidgetTester tester, Size size) async {

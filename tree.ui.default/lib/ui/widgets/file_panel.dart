@@ -10,6 +10,7 @@ import '../../io/api_service.dart';
 import '../../io/local_executor_service.dart';
 import '../../io/platform_support.dart';
 import '../app_radius.dart';
+import '../services/active_file_store.dart';
 import '../services/download_center.dart';
 import '../services/editor_buffer.dart';
 import '../services/editor_commands.dart';
@@ -270,6 +271,12 @@ class _FilePanelState extends State<FilePanel> {
     );
     FileOpenRequest.instance.removeListener(_onFileOpenRequested);
     LocalExecutorService.instance.removeListener(_onLocalModeChanged);
+    // 面板没了 ⇒ 收回它发布的那份"当前文件"（判身份：新面板可能已经先发布了
+    // 新文件，这时不能抹掉别人的）。
+    ActiveFileStore.instance.clear(
+      workspaceId: widget.workspaceId,
+      path: _activeFile,
+    );
     // 面板没了，手里那些共享缓冲（及其控制器）一起收掉；
     // 同文件双开时两格是同一个实例，去重后再 dispose。
     for (final EditorBuffer buffer in <EditorBuffer>{..._buffers.values}) {
@@ -278,6 +285,18 @@ class _FilePanelState extends State<FilePanel> {
     _buffers.clear();
     _tabScroll.dispose();
     super.dispose();
+  }
+
+  /// 把"此刻打开着哪个文件"发布出去（设置 → 个性化「文件查看自动拉大右栏」要用）。
+  ///
+  /// 方向是单向的：文件 tab 的真源仍在 [_activeFile]，这里只是广播一份只读副本
+  /// （见 [ActiveFileStore]）。**必须在改完状态之后调**：在 build 期间发布会让
+  /// 监听方（主页面）在同帧里 setState，那是非法路径。
+  void _publishActiveFile() {
+    ActiveFileStore.instance.publish(
+      workspaceId: widget.workspaceId,
+      path: _activeFile,
+    );
   }
 
   /// 本地执行模式状态变化（切换开关/选择工作目录）时刷新文件树。
@@ -338,6 +357,7 @@ class _FilePanelState extends State<FilePanel> {
       if (_openFiles.length < 2) _split = false;
       _activePane = 0;
     });
+    _publishActiveFile();
     if (_activeFile != null) _ensureTabVisible(_activeFile!);
     for (final EditorBuffer buffer in released) {
       _releaseBuffer(buffer);
@@ -427,6 +447,7 @@ class _FilePanelState extends State<FilePanel> {
       _activeFile = path;
       _activePane = 0;
     });
+    _publishActiveFile();
     _ensureTabVisible(path);
     _revealInTree(path);
   }
@@ -488,6 +509,7 @@ class _FilePanelState extends State<FilePanel> {
       if (_openFiles.length < 2) _split = false;
       _activePane = 0;
     });
+    _publishActiveFile();
     if (_activeFile != null) _ensureTabVisible(_activeFile!);
     if (buffer != null) _releaseBuffer(buffer);
     return true;

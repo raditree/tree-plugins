@@ -4,6 +4,8 @@ import 'package:tree_ui_default/io/api_service.dart';
 import 'package:tree_ui_default/ui/pages/main_page.dart';
 import 'package:tree_ui_default/ui/widgets/message_panel.dart';
 
+import 'support/personalization_test_utils.dart';
+
 /// 右栏窗口**按内容自适应宽度**（用户 2026-11-08：「右栏窗口允许打开时根据具体
 /// 的内容调整窗口的大小（如拉大右栏）。但保证用户主动缩小后仍可用」）。
 ///
@@ -19,8 +21,10 @@ void main() {
   const Size desktop = Size(2000, 1000);
   const double centerMin = 360;
 
-  setUp(() {
+  setUp(() async {
     ApiService.baseUrl = 'http://127.0.0.1:0';
+    // 关掉个性化里会改初始形态的开关（出厂全开），见 support/personalization_test_utils.dart
+    await resetPersonalizationForLayoutTests();
   });
 
   double sidebarWidth(WidgetTester tester, String which) =>

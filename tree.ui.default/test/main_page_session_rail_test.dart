@@ -10,6 +10,8 @@ import 'package:tree_ui_default/ui/services/session_list_bridge.dart';
 import 'package:tree_ui_default/ui/widgets/message_panel.dart';
 import 'package:tree_ui_default/ui/widgets/session_list_panel.dart';
 
+import 'support/personalization_test_utils.dart';
+
 /// 左栏改造的回归测试（用户 2026-11-22）：
 ///
 /// > 「大多数情况下，用户根本不用这个列表（用户更倾向于创建会话），希望改成点击
@@ -42,6 +44,8 @@ void main() {
   });
 
   setUp(() async {
+    // 个性化里会改初始形态的开关（出厂全开）要关掉：本文件钉的是左栏/Agent 列形态
+    await resetPersonalizationForLayoutTests();
     core = await _FakeCore.start();
     ApiService.baseUrl = core.baseUrl;
     ApiService.setToken('test-token');

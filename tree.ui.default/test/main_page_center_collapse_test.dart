@@ -4,6 +4,8 @@ import 'package:tree_ui_default/io/api_service.dart';
 import 'package:tree_ui_default/ui/pages/main_page.dart';
 import 'package:tree_ui_default/ui/widgets/message_panel.dart';
 
+import 'support/personalization_test_utils.dart';
+
 /// 中栏折叠的回归测试。
 ///
 /// 用户 2026-10-04：「中间页支持折叠（右侧面板文件浏览时还是不够用）」。口径：
@@ -30,6 +32,11 @@ void main() {
   const double sideBudget = 1580;
 
   Widget host() => const MaterialApp(home: MainPage());
+
+  setUp(() async {
+    // 个性化里会改初始形态的开关（出厂全开）要关掉：本文件钉的是折叠语义
+    await resetPersonalizationForLayoutTests();
+  });
 
   Future<void> pumpMainPage(WidgetTester tester) async {
     tester.view.physicalSize = desktop;

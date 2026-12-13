@@ -10,10 +10,12 @@ import '../widgets/app_toast.dart';
 import '../font_service.dart';
 import '../text_scale_service.dart';
 import '../../io/api_service.dart';
+import '../../io/autostart_service.dart';
 import '../../io/tray_service.dart';
 import '../services/code_highlight.dart';
 import '../services/editor_settings.dart';
 import '../services/model_pool.dart';
+import '../personalization_service.dart';
 import '../scroll_damping_service.dart';
 import '../rail_style_service.dart';
 import '../run_window_service.dart';
@@ -198,6 +200,20 @@ class _SettingsPageState extends State<SettingsPage> {
   /// 当前选中的设置分类（`_SettingsCategory.id`，默认「外观」）。
   String _category = 'appearance';
 
+  // ── 个性化 → 开机自启动的**运行时状态**（真源是注册表，不是偏好） ──
+
+  /// 注册表里当前是否真的登记了开机启动（null = 还没读到）。
+  bool? _autostartEnabled;
+
+  /// 当前形态能不能登记（发行版布局下同目录才有引导壳 `Tree.exe`）。
+  bool _autostartAvailable = false;
+
+  /// 正在写入 / 删除注册表项（期间开关禁用，避免连点打擂台）。
+  bool _autostartBusy = false;
+
+  /// 最近一次失败的可读原因（成功时清空）。
+  String? _autostartError;
+
   @override
   void initState() {
     super.initState();
@@ -211,6 +227,9 @@ class _SettingsPageState extends State<SettingsPage> {
     // 引导带过来的（focusModels）：直接落到「模型」分类（用户 2026-11-08 左目录改造后
     // 不再用滚动锚点，分类即导航）。
     if (widget.focusModels) _category = 'model';
+    // 开机自启动状态在**进「个性化」分类时**才读注册表（见 `_selectCategory`）；
+    // 如果一进来就在那个分类（`focusModels` 之外暂无这种入口），这里补一次。
+    if (_category == 'personalize') unawaited(_refreshAutostart());
   }
 
   @override
@@ -225,6 +244,11 @@ class _SettingsPageState extends State<SettingsPage> {
   void _selectCategory(String id) {
     if (_category == id) return;
     setState(() => _category = id);
+    // 开机自启动的真源是注册表（一次 `reg query`）：**进这个分类时才读**。
+    // 为什么不放 initState：设置页每次打开都跑一遍进程，绝大多数用户从没进过
+    // 「个性化」，那次进程就是白花的（而且会给定格在"打开设置"的路径留下挂起
+    // 的异步任务）。
+    if (id == 'personalize') unawaited(_refreshAutostart());
   }
 
   /// 读插件快照，只为拿 `config.path`（插件清单的真实路径）。
@@ -803,6 +827,23 @@ class _SettingsPageState extends State<SettingsPage> {
       // 挤一位。新分类一律往后加。
       sections: <Widget Function()>[
         () => _section('全局系统提示词', const GlobalPromptCard()),
+      ],
+    ),
+    _SettingsCategory(
+      id: 'personalize',
+      label: '个性化',
+      icon: Icons.tune_outlined,
+      // 用户 2026-12-13：「设置页增加「个性化」tab，首批包含五个开关」。
+      //
+      // 为什么单开一个分类而不再塞「外观」：这里五个开关改的是**布局与启动行为**
+      // （自动拉大哪一栏、折哪一栏、开机启动），不是配色 / 字号那种"看着舒服"的
+      // 偏好；混进「外观」会让人以为它们只管长相。
+      //
+      // 与「Agent」分类同样的纪律：**新分类一律往后加**（现有分类的位置是既有
+      // 导航测试与用户肌肉记忆的一部分）。
+      sections: <Widget Function()>[
+        () => _section('布局自动化', _buildAutoLayoutCard()),
+        () => _section('启动', _buildStartupCard()),
       ],
     ),
   ];
@@ -2446,6 +2487,280 @@ class _SettingsPageState extends State<SettingsPage> {
         color: Theme.of(context).colorScheme.onSurfaceVariant,
       ),
     );
+  }
+
+  /// 「布局自动化」卡片（设置 → 个性化，用户 2026-12-13）。
+  ///
+  /// 三个开关 + 两个比值。**口径统一写成"右侧 = 左栏的右侧（中栏 + 右栏）"**，
+  /// 因为用户就是这么定义的（原话：「右侧是指左栏右侧（即包含中栏）」）：
+  /// - 文件查看自动拉大**右栏**：右侧停在文件窗、真有文件开着、焦点在文件窗内部；
+  /// - 自动拉大**中栏**：焦点落在中栏内任意位置；
+  /// - 闲时折叠**左栏**：右侧（中栏 / 右栏）任一变宽就折（含用户手动拖分隔条）。
+  ///
+  /// 比值用**数字输入框**（用户在 2026-12-13 选定的形态）：键入 `0.6` / `.6` /
+  /// `60%` 都认，越界（<0.30 或 >0.90）夹回并当场回填，非法输入不落盘、只提示。
+  Widget _buildAutoLayoutCard() {
+    final ColorScheme cs = Theme.of(context).colorScheme;
+    return Card(
+      margin: EdgeInsets.zero,
+      child: ListenableBuilder(
+        listenable: PersonalizationSettings.instance,
+        builder: (BuildContext context, Widget? child) {
+          final PersonalizationSettings prefs =
+              PersonalizationSettings.instance;
+          return Padding(
+            padding: const EdgeInsets.fromLTRB(12, 12, 12, 8),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: <Widget>[
+                Text(
+                  '右侧 = 左栏的右侧（中栏 + 右栏）。下面两条「自动拉大」只会把那一侧'
+                  '放宽、不会缩窄；你亲手拖过分隔条之后，本窗口内不再自动改动宽度。',
+                  style: TextStyle(
+                    fontSize: 11,
+                    height: 1.4,
+                    color: cs.onSurfaceVariant,
+                  ),
+                ),
+                const SizedBox(height: 4),
+                SwitchListTile(
+                  key: const Key('personalize-file-widen-switch'),
+                  contentPadding: EdgeInsets.zero,
+                  dense: true,
+                  value: prefs.fileWiden,
+                  onChanged: prefs.setFileWiden,
+                  activeThumbColor: cs.primary,
+                  title: const Text(
+                    '文件查看自动拉大右栏',
+                    style: TextStyle(fontSize: 13),
+                  ),
+                  subtitle: const Text(
+                    '在右栏「文件」窗里打开文件、焦点落在文件窗内部时，把右栏拉大到窗口宽度的这个比例。',
+                    style: TextStyle(fontSize: 11),
+                  ),
+                ),
+                _ratioField(
+                  key: const Key('personalize-file-widen-ratio-input'),
+                  cs: cs,
+                  label: '右栏拉大比例',
+                  enabled: prefs.fileWiden,
+                  value: prefs.fileWidenRatio,
+                  onSubmitted: prefs.setFileWidenRatio,
+                ),
+                const Divider(height: 12),
+                SwitchListTile(
+                  key: const Key('personalize-center-widen-switch'),
+                  contentPadding: EdgeInsets.zero,
+                  dense: true,
+                  value: prefs.centerWiden,
+                  onChanged: prefs.setCenterWiden,
+                  activeThumbColor: cs.primary,
+                  title: const Text(
+                    '中栏自动拉大',
+                    style: TextStyle(fontSize: 13),
+                  ),
+                  subtitle: const Text(
+                    '焦点进入中栏（消息流 / 输入框 / 工具条都算）时，把中栏拉大到窗口宽度的这个比例，宽度从左栏借。',
+                    style: TextStyle(fontSize: 11),
+                  ),
+                ),
+                _ratioField(
+                  key: const Key('personalize-center-widen-ratio-input'),
+                  cs: cs,
+                  label: '中栏拉大比例',
+                  enabled: prefs.centerWiden,
+                  value: prefs.centerWidenRatio,
+                  onSubmitted: prefs.setCenterWidenRatio,
+                ),
+                const Divider(height: 12),
+                SwitchListTile(
+                  key: const Key('personalize-collapse-left-switch'),
+                  contentPadding: EdgeInsets.zero,
+                  dense: true,
+                  value: prefs.collapseLeftWhenIdle,
+                  onChanged: prefs.setCollapseLeftWhenIdle,
+                  activeThumbColor: cs.primary,
+                  title: const Text(
+                    '闲时自动折叠左栏',
+                    style: TextStyle(fontSize: 13),
+                  ),
+                  subtitle: const Text(
+                    '右侧（中栏 / 右栏）变宽时把左栏收成窄条，把地方让出来。'
+                    '启动那一刻不算闲时；中栏或右栏已经收着时也不会折左栏。',
+                    style: TextStyle(fontSize: 11),
+                  ),
+                ),
+              ],
+            ),
+          );
+        },
+      ),
+    );
+  }
+
+  /// 一个比值输入框（数字，两位小数，越界夹回）。
+  ///
+  /// 为什么是受控 TextField + `onSubmitted`（而不是 `onChanged` 实时提交）：
+  /// 用户敲 `0.` 的中间态不是一个合法数值，实时提交会把它夹成 0.30 并回填，
+  /// 光标位置与正在敲的内容都被打断。所以只在**提交**（回车 / 失焦）时解析。
+  Widget _ratioField({
+    required Key key,
+    required ColorScheme cs,
+    required String label,
+    required bool enabled,
+    required double value,
+    required Future<void> Function(double) onSubmitted,
+  }) {
+    return Padding(
+      padding: const EdgeInsets.only(left: 16, bottom: 4),
+      child: Row(
+        children: <Widget>[
+          SizedBox(
+            width: 108,
+            child: _RatioInputField(
+              key: key,
+              label: label,
+              enabled: enabled,
+              value: value,
+              onSubmitted: onSubmitted,
+            ),
+          ),
+          const SizedBox(width: 10),
+          Text(
+            '= 窗口宽度的 ${(value * 100).round()}%',
+            style: TextStyle(fontSize: 11, color: cs.onSurfaceVariant),
+          ),
+        ],
+      ),
+    );
+  }
+
+  /// 「启动」卡片：开机自启动 + 启动默认折叠右栏。
+  ///
+  /// **开机自启动的真源是注册表**（[AutostartService]）：开关的当前值每次进来都
+  /// 从注册表读一次（`_autostartEnabled`），而不是信偏好里的那份意愿——否则用户
+  /// 在别处删掉注册表值之后，这里会显示"已开启"却根本不生效。
+  Widget _buildStartupCard() {
+    final ColorScheme cs = Theme.of(context).colorScheme;
+    return Card(
+      margin: EdgeInsets.zero,
+      child: ListenableBuilder(
+        listenable: PersonalizationSettings.instance,
+        builder: (BuildContext context, Widget? child) {
+          final PersonalizationSettings prefs =
+              PersonalizationSettings.instance;
+          return Padding(
+            padding: const EdgeInsets.fromLTRB(12, 12, 12, 8),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: <Widget>[
+                SwitchListTile(
+                  key: const Key('personalize-autostart-switch'),
+                  contentPadding: EdgeInsets.zero,
+                  dense: true,
+                  value: _autostartEnabled ?? prefs.autostart,
+                  onChanged: _autostartBusy ? null : _setAutostart,
+                  activeThumbColor: cs.primary,
+                  title: const Text('开机自启动', style: TextStyle(fontSize: 13)),
+                  subtitle: Text(
+                    _autostartStatusText(prefs),
+                    style: const TextStyle(fontSize: 11),
+                  ),
+                ),
+                const Divider(height: 12),
+                SwitchListTile(
+                  key: const Key('personalize-collapse-right-start-switch'),
+                  contentPadding: EdgeInsets.zero,
+                  dense: true,
+                  value: prefs.collapseRightOnStart,
+                  onChanged: prefs.setCollapseRightOnStart,
+                  activeThumbColor: cs.primary,
+                  title: const Text(
+                    '启动默认折叠右栏',
+                    style: TextStyle(fontSize: 13),
+                  ),
+                  subtitle: const Text(
+                    '冷启动时右栏先收成窄条，把宽度给对话区（点窄条上的箭头随时展开）。'
+                    '热重启续跑时以你当时的折叠状态为准，不覆盖。',
+                    style: TextStyle(fontSize: 11),
+                  ),
+                ),
+              ],
+            ),
+          );
+        },
+      ),
+    );
+  }
+
+  /// 开机自启动当前状态的说明文字（可用 / 不可用 / 正在处理）。
+  String _autostartStatusText(PersonalizationSettings prefs) {
+    if (_autostartBusy) return '正在写入系统开机启动项…';
+    if (_autostartError != null && _autostartError!.isNotEmpty) {
+      return _autostartError!;
+    }
+    if (_autostartEnabled == null) {
+      return Platform.isWindows
+          ? '读取中…（开机启动 Tree：引导壳 + 核心 + 界面）'
+          : '当前系统不支持开机自启动（本项只对 Windows 生效）。';
+    }
+    if (!_autostartAvailable) {
+      return '当前形态不可用：未找到同目录的引导壳 '
+          '${AutostartService.launcherName}（源码运行 / 非发行版布局），'
+          '装成发行版后即可开启。';
+    }
+    return _autostartEnabled!
+        ? '开机会自动启动 Tree（登记在注册表 Run 键里：${AutostartService.runKey}）。'
+        : '开机不会自动启动 Tree。';
+  }
+
+  /// 切换开机自启动：**先写注册表，成功后才改偏好**（不做"显示成功但其实没写成"）。
+  Future<void> _setAutostart(bool value) async {
+    if (_autostartBusy) return;
+    setState(() {
+      _autostartBusy = true;
+      _autostartError = null;
+    });
+    final AutostartService autostart = AutostartService.instance;
+    final bool ok = await autostart.setEnabled(value);
+    if (!mounted) return;
+    if (!ok) {
+      setState(() {
+        _autostartBusy = false;
+        _autostartEnabled = false;
+        _autostartError = autostart.lastError ?? '写入失败（原因未知）';
+      });
+      AppToast.auto(context, '开机自启动未生效：${autostart.lastError ?? '原因未知'}');
+      return;
+    }
+    await PersonalizationSettings.instance.setAutostart(value);
+    final bool actual = await autostart.isEnabled();
+    if (!mounted) return;
+    setState(() {
+      _autostartBusy = false;
+      _autostartEnabled = actual;
+      _autostartAvailable = autostart.launcherPath() != null;
+    });
+  }
+
+  /// 读一次注册表的真实状态（进分类时调；失败不致命，如实显示）。
+  Future<void> _refreshAutostart() async {
+    final AutostartService autostart = AutostartService.instance;
+    if (!Platform.isWindows) {
+      if (!mounted) return;
+      setState(() {
+        _autostartEnabled = false;
+        _autostartAvailable = false;
+      });
+      return;
+    }
+    final bool enabled = await autostart.isEnabled();
+    if (!mounted) return;
+    setState(() {
+      _autostartEnabled = enabled;
+      _autostartAvailable = autostart.launcherPath() != null;
+      _autostartError = autostart.lastError;
+    });
   }
 
   /// 窗口与托盘卡片：关闭按钮的行为 + **真正的退出入口**。
@@ -4259,6 +4574,101 @@ class _AccentColorCardState extends State<_AccentColorCard> {
       secondary: _SwatchChip(color: swatch),
       title: Text(title),
       subtitle: Text(subtitle, style: const TextStyle(fontSize: 12)),
+    );
+  }
+}
+
+/// 比值输入框（设置 → 个性化里的两个比例）。
+///
+/// 独立成 StatefulWidget 的理由与 `_HighlightColorCard` / `_AccentColorCard` 一致：
+/// 输入中的草稿（`0.` 这种中间态）是**本控件自己的状态**，不该跑到设置页的 State
+/// 里；它被销毁时草稿跟着清空，正好是"没提交就不生效"的语义。
+///
+/// 提交时机只有两个（回车 / 失焦），口径见设置页 `_ratioField` 的注释：
+/// 实时提交会把 `0.` 夹成 0.30 并在光标处回填。
+class _RatioInputField extends StatefulWidget {
+  const _RatioInputField({
+    super.key,
+    required this.label,
+    required this.enabled,
+    required this.value,
+    required this.onSubmitted,
+  });
+
+  final String label;
+  final bool enabled;
+  final double value;
+  final Future<void> Function(double) onSubmitted;
+
+  @override
+  State<_RatioInputField> createState() => _RatioInputFieldState();
+}
+
+class _RatioInputFieldState extends State<_RatioInputField> {
+  late final TextEditingController _controller = TextEditingController(
+    text: PersonalizationSettings.formatRatio(widget.value),
+  );
+  final FocusNode _focus = FocusNode();
+
+  @override
+  void initState() {
+    super.initState();
+    _focus.addListener(_onFocusChanged);
+  }
+
+  @override
+  void didUpdateWidget(covariant _RatioInputField oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    // 外部改了值（另一处拖滑杆 / 重置）而本框没有焦点时同步回填；
+    // 有焦点时不覆盖用户正在敲的内容。
+    if (oldWidget.value != widget.value && !_focus.hasFocus) {
+      _controller.text = PersonalizationSettings.formatRatio(widget.value);
+    }
+  }
+
+  @override
+  void dispose() {
+    _focus.removeListener(_onFocusChanged);
+    _focus.dispose();
+    _controller.dispose();
+    super.dispose();
+  }
+
+  void _onFocusChanged() {
+    if (!_focus.hasFocus) unawaited(_commit());
+  }
+
+  /// 解析并提交：越界夹回、非法不落盘（回填上一个合法值）。
+  Future<void> _commit() async {
+    final String raw = _controller.text.trim();
+    final double? parsed = PersonalizationSettings.parseRatioInput(raw);
+    if (parsed == null || raw.isEmpty) {
+      // 非法输入：回填当前生效值，**不写盘**。用户看得见"没生效"这件事
+      // （输入框自己跳回合法值就是最直接的反馈）。
+      _controller.text = PersonalizationSettings.formatRatio(widget.value);
+      return;
+    }
+    if (parsed != widget.value) await widget.onSubmitted(parsed);
+    // 夹取与两位小数归一之后回填，让用户看到真正生效的数（例如输入 0.9666 → 0.90）
+    _controller.text = PersonalizationSettings.formatRatio(parsed);
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return TextField(
+      controller: _controller,
+      focusNode: _focus,
+      enabled: widget.enabled,
+      keyboardType: const TextInputType.numberWithOptions(decimal: true),
+      decoration: InputDecoration(
+        labelText: widget.label,
+        helperText:
+            '${PersonalizationSettings.formatRatio(PersonalizationSettings.minRatio)}'
+            '~'
+            '${PersonalizationSettings.formatRatio(PersonalizationSettings.maxRatio)}',
+        isDense: true,
+      ),
+      onSubmitted: (_) => _commit(),
     );
   }
 }

@@ -1,6 +1,7 @@
 import 'dart:async';
 
 import 'package:flutter/material.dart';
+import 'package:flutter/scheduler.dart';
 import 'package:flutter/services.dart';
 
 import '../models/agent.dart';
@@ -14,6 +15,8 @@ import '../../io/ui_state.dart';
 import '../../io/workspace_refresh_service.dart';
 import '../app_radius.dart';
 import '../app_theme.dart';
+import '../personalization_service.dart';
+import '../services/active_file_store.dart';
 import '../services/detail_selection.dart';
 import '../services/file_open_request.dart';
 import '../services/onboarding_requests.dart';
@@ -594,6 +597,61 @@ class _MainPageState extends State<MainPage> with WidgetsBindingObserver {
   /// 运行中的 tree.agent 版本低于 UI 期望时的顶部横幅文案（空串 = 没问题）。
   String _agentVersionWarning = '';
 
+  /// 中栏 / 右栏的焦点观测节点（设置 → 个性化里的两条「自动拉大」的触发面）。
+  ///
+  /// 为什么用 FocusNode 而不是 `Focus(onFocusChange:)` 包一层：本页要塞进去观测的
+  /// 是**别处构建好的**三栏内容（`MessagePanel` / `RightPanelHost`），包一层就等于
+  /// 改变它们的父子结构；而 `FocusNode.hasFocus` 的语义本来就包含"后代持焦点"
+  /// （`focus_manager.dart` 的 `hasFocus => hasPrimaryFocus || 祖先链包含本节点`），
+  /// 直接挂在 `Focus(focusNode: …)` 上是**只加观测、不改结构**。
+  final FocusNode _centerFocus = FocusNode(debugLabel: 'main_page_center');
+  final FocusNode _rightFocus = FocusNode(debugLabel: 'main_page_right');
+
+  /// 「用户此刻在哪一栏」的两个判据（自动拉大的触发面）。
+  ///
+  /// 为什么不能只问 `FocusNode.hasFocus`：中栏的消息面板**启动就 autofocus**，
+  /// 于是"焦点在中栏"从第一帧起就恒为真——用户后来再点中栏，焦点没有变化、
+  /// 事件不会再来一次，自动拉大就永远不会生效。所以这里同时认**栏内指针按下**
+  /// （真实用户动作），并记住最后一次动作落在哪一栏。
+  bool _centerFocusInside = false;
+  bool _rightFocusInside = false;
+
+  /// 启动那一刻的焦点落位**不算用户行为**（用户 2026-12-13：「刚开始不算闲时」）。
+  ///
+  /// 首个焦点决策直接吞掉：中栏的 autofocus 不是"用户把注意力放到了中栏"，
+  /// 拿它去触发自动拉大 ⇒ 首次启动就把左栏收走，那不是用户要的首屏。
+  bool _startupFocusSettled = false;
+
+  /// 上一帧的「右侧宽度」（可用宽度扣掉固定占用与左栏占位）与当时的窗口宽度。
+  ///
+  /// 「闲时自动折叠左栏」的触发判据就是**这个数变宽了**（用户 2026-12-13：
+  /// 「只要右侧（中栏或右栏）变宽就折叠左栏，含用户手动拖分隔条」），于是三个来源
+  /// （自动拉大 / 手动拖 / 折叠展开）走同一条观测，不用在每个改宽度的地方各记一笔。
+  double? _lastRightSideWidth;
+  double? _lastRightSideAvailable;
+
+  /// "折左栏"是否已排到帧后（每帧最多排一次，见 [_scheduleCollapseLeftWhenIdle]）。
+  bool _collapseLeftScheduled = false;
+
+  /// 右栏此刻聚焦的窗口 id（`files` / `settings` / `detail` …）。
+  ///
+  /// 为什么要单独记：`RightPanelHost` 自己管 chip 切换，主页面看不见用户点了哪个
+  /// chip；「文件查看自动拉大右栏」的判据里必须有"右侧停在文件窗"这一条，否则在
+  /// 设置窗里点中焦点也会把右栏推开。宿主在用户主动打开 / 聚焦某窗时回调
+  /// [_onRightWindowActivated]，这里顺手记一笔。
+  String _rightActiveWindowId = 'files';
+
+  /// 用户亲手拖过分隔条之后，本会话内**不再自动拉大**。
+  ///
+  /// 与 [_rightWidthUserOverride] 同一条理由（用户 2026-12-13 拍板 D2「只放宽不缩窄」）：
+  /// 用户拖完再被自动改回原样，等于这条设置跟用户抢控制权。
+  bool _personalizationWidenSuppressed = false;
+
+  /// 焦点观测要防抖：焦点在栏内换行（消息列表 → 输入框）不该重复决策。
+  ///
+  /// 用帧后回调而不是定时器：焦点变化本来就是帧粒度的事件，攒到帧后算一次即可。
+  bool _focusDecisionScheduled = false;
+
   @override
   void initState() {
     super.initState();
@@ -604,6 +662,14 @@ class _MainPageState extends State<MainPage> with WidgetsBindingObserver {
     FileOpenRequest.instance.addListener(_onFileOpenRequested);
     // 工作空间数据变更（工具写文件 / git / todo / 工具启停）→ 右栏对应窗口增量刷新
     WorkspaceRefreshService.instance.addListener(_onWorkspaceChanged);
+    // 设置 → 个性化：焦点落在中栏 / 右栏内部时按用户设的比值拉大那一侧
+    _centerFocus.addListener(_onPaneFocusChanged);
+    _rightFocus.addListener(_onPaneFocusChanged);
+    // 「文件查看自动拉大右栏」的触发条件之一是"右侧选择到文件"——文件窗在哪里打开
+    // 哪份文件，只有它自己知道，所以听它发布的那份只读状态。
+    ActiveFileStore.instance.addListener(_onActiveFileChanged);
+    // 启动默认折叠右栏（出厂开）：**只作用于冷启动**，热重启续跑时由快照说了算。
+    _applyStartupPersonalization();
     // 热重启：先认下"这一窗该选谁"（有快照时），再拉列表；列表回来时按它落位，
     // 避免"先默认 agent 再跳"（计划 §4.5 恢复顺序第 2 条）。
     final Map<String, dynamic>? selection = UiStateRegistry.instance.take(
@@ -627,11 +693,224 @@ class _MainPageState extends State<MainPage> with WidgetsBindingObserver {
     DetailSelection.instance.removeListener(_onDetailSelected);
     FileOpenRequest.instance.removeListener(_onFileOpenRequested);
     WorkspaceRefreshService.instance.removeListener(_onWorkspaceChanged);
+    _centerFocus.removeListener(_onPaneFocusChanged);
+    _rightFocus.removeListener(_onPaneFocusChanged);
+    _centerFocus.dispose();
+    _rightFocus.dispose();
+    ActiveFileStore.instance.removeListener(_onActiveFileChanged);
     // 清理本地执行器：注销核心进程注册并释放 WebSocket 引用
     LocalExecutorService.instance.cleanup();
     // 清理 SSH 执行器：仅释放引用（不注销，SSH 配置后端持久化）
     SshExecutorService.instance.cleanup();
     super.dispose();
+  }
+
+  // ── 设置 → 个性化（用户 2026-12-13：「设置页增加「个性化」tab，首批五个开关」） ──
+
+  /// 冷启动时应用「启动默认折叠右栏」。
+  ///
+  /// 三条硬口径：
+  /// 1. **热重启续跑不覆盖**：有视图状态快照时（`UiStateRegistry.hasPending`）
+  ///    用户此刻的折叠态是上一世带来的，不能被这条默认值推翻；
+  /// 2. **窗口本来就窄**（已经按宽度自动折叠过）时不动手，避免与
+  ///    [_autoCollapseSidesByWidth] 的状态记账打架；
+  /// 3. 折起来要记在 [_rightAutoCollapsed] 上：这样窗口变宽时它**自己会回来**
+  ///    （与"因窗口窄自动折叠"同一回滚口径），用户手动点开也仍以用户为准。
+  void _applyStartupPersonalization() {
+    if (!PersonalizationSettings.instance.collapseRightOnStart) return;
+    if (UiStateRegistry.instance.hasPending) return;
+    _rightCollapsed = true;
+    _rightAutoCollapsed = true;
+  }
+
+  /// 焦点在某一栏里进出：攒到帧后统一决策一次（同帧多次变化只算一次）。
+  void _onPaneFocusChanged() {
+    if (!mounted) return;
+    _centerFocusInside = _centerFocus.hasFocus;
+    _rightFocusInside = _rightFocus.hasFocus;
+    if (!_startupFocusSettled) {
+      // 首个焦点落位是启动期的 autofocus，不是用户把注意力放到某一栏（见字段注释）
+      _startupFocusSettled = true;
+      return;
+    }
+    _scheduleFocusDecision();
+  }
+
+  /// 栏内指针按下（真实用户动作）：记下"用户在这一栏里"，再决策一次。
+  ///
+  /// 这条与焦点**互补**而不是重复：中栏从启动起就一直有焦点，用户之后点它不会
+  /// 产生焦点变化事件；反过来点右栏文件树会带来焦点变化，但那时也应该立即决策。
+  void _onPanePointerDown(bool right) {
+    if (right) {
+      _rightFocusInside = true;
+      _centerFocusInside = _centerFocus.hasFocus && !_rightFocus.hasFocus;
+    } else {
+      _centerFocusInside = true;
+      _rightFocusInside = false;
+    }
+    if (!mounted) return;
+    _scheduleFocusDecision();
+  }
+
+  void _scheduleFocusDecision() {
+    if (_focusDecisionScheduled) return;
+    _focusDecisionScheduled = true;
+    // `addPostFrameCallback` **本身不安排帧**：焦点/指针事件之后常常没有新帧，
+    // 排进去的回调就一直不执行（首版就栽在这里——点中栏毫无反应）。所以按当前
+    // 阶段分流：不在 build / layout 里时直接算（setState 合法），否则排帧后并
+    // 主动确保有下一帧。
+    final SchedulerPhase phase = SchedulerBinding.instance.schedulerPhase;
+    if (phase == SchedulerPhase.idle) {
+      _focusDecisionScheduled = false;
+      _applyFocusDrivenWidening();
+      return;
+    }
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      _focusDecisionScheduled = false;
+      if (!mounted) return;
+      _applyFocusDrivenWidening();
+    });
+    WidgetsBinding.instance.ensureVisualUpdate();
+  }
+
+  /// 「右侧选择到文件」变化：同样按帧后决策（文件窗可能在 build 里发布）。
+  void _onActiveFileChanged() {
+    if (!_rightFocusInside) return;
+    _scheduleFocusDecision();
+  }
+
+  /// 按焦点决定要不要把中栏 / 右栏拉大（用户 2026-12-13 拍板的五条口径）。
+  ///
+  /// 优先级：**右栏（文件窗）在前**——焦点在文件窗里时它就是用户正在看的东西，
+  /// 中栏只是背景；两者都满足时按右栏处理，不去抢中栏的宽度。
+  ///
+  /// 「只放宽不缩窄」：拉大后保持，直到用户亲手拖分隔条
+  /// （[_endSideDrag] 见 [_personalizationWidenSuppressed]）。
+  void _applyFocusDrivenWidening() {
+    if (_sideDragging) return;
+    if (_personalizationWidenSuppressed) return;
+    final double? available = _layoutAvailableWidth;
+    if (available == null || available <= 0) return;
+    final PersonalizationSettings prefs = PersonalizationSettings.instance;
+
+    // ① 文件查看自动拉大右栏：右栏展开着 + 停在「文件」窗 + 真有文件开着 +
+    //    用户此刻在右栏内部（用户口径：「右侧选择到文件且焦点位于内部」）
+    if (prefs.fileWiden &&
+        !_rightCollapsed &&
+        _rightActiveWindowId == 'files' &&
+        ActiveFileStore.instance.hasActiveFile &&
+        (_rightFocusInside || _rightFocus.hasFocus)) {
+      _widenRightForFile(prefs.fileWidenRatio, available);
+      return;
+    }
+    // ② 中栏自动拉大：用户此刻在中栏内任意位置（消息流 / 输入框 / 工具条都算）
+    if (prefs.centerWiden &&
+        !_centerCollapsed &&
+        (_centerFocusInside || _centerFocus.hasFocus)) {
+      _widenCenter(prefs.centerWidenRatio, available);
+    }
+  }
+
+  /// 把右栏拉到 [ratio] × 窗口宽度（不越预算、不动用户已拖过的宽度）。
+  void _widenRightForFile(double ratio, double availableWidth) {
+    final double target = availableWidth * ratio;
+    if (_rightWidth >= target) return; // 只放宽，不缩窄
+    final (double left, double right) = _dragCouple(
+      availableWidth,
+      target,
+      _leftCollapsed ? 0 : _leftWidth,
+      false,
+    );
+    if (right <= _rightWidth) return; // 预算已经不给更多
+    setState(() {
+      _rightWidth = right;
+      if (!_leftCollapsed && !_leftAbsorbs) _leftWidth = left;
+    });
+  }
+
+  /// 把**中栏本身**拉到 [ratio] × 窗口宽度：差额从**左栏**借（用户口径：「右侧是
+  /// 指左栏右侧（即包含中栏）」，拉大右侧时被牺牲的就该是左栏）。
+  ///
+  /// 左栏借到下限（[_leftMinWidth]）就停手——不去压右栏（那是用户可能正在看的东西），
+  /// 也不去压中栏保底（[_centerMinWidth]）。达不到目标就如实停在预算允许的最大值。
+  void _widenCenter(double ratio, double availableWidth) {
+    final double target = availableWidth * ratio;
+    final double chrome = _chromeWidthFor(availableWidth);
+    final double leftSlot = _leftCollapsed ? _collapsedWidth : _leftWidth;
+    final double rightSlot = _rightCollapsed ? _collapsedWidth : _rightWidth;
+    final double currentCenter = availableWidth - chrome - leftSlot - rightSlot;
+    if (currentCenter >= target) return; // 只放宽，不缩窄
+    final double need = target - currentCenter;
+    // 左栏最多能让出多少（到下限为止）
+    final double giveFromLeft = _leftCollapsed
+        ? 0
+        : _giveWithin(_leftWidth, _leftMinWidth, need);
+    if (giveFromLeft <= 0) {
+      // 左栏已收着或已在下限：没得借了（再借要压破中栏保底 / 右栏），如实停手。
+      return;
+    }
+    setState(() {
+      _leftWidth -= giveFromLeft;
+    });
+  }
+
+  /// 「闲时自动折叠左栏」的观测点：**右侧（中栏 + 右栏）变宽**就把左栏收成窄条。
+  ///
+  /// 用户 2026-12-13 定的判据（三条硬口径）：
+  /// 1. 触发面是"右侧变宽"，**三个来源一视同仁**——自动拉大、用户手动拖分隔条、
+  ///    折叠后重新展开；所以放在**每帧布局**这一处观测，而不是在各个改宽度的地方
+  ///    各记一笔（那样必然漏一条）；
+  /// 2. **启动那一刻不算闲时**：首帧没有基线（[_lastRightSideWidth] 为 null），
+  ///    不触发；首屏仍是三栏；
+  /// 3. **中栏与右栏任一已折叠时不折**：那时左栏是唯一展开的侧栏，收掉它整页只剩
+  ///    一根窄条，那不是"闲时"该有的形态（见 [_maybeCollapseLeftWhenIdle]）。
+  ///
+  /// 只在**窗口宽度没变**时比较（窗口变宽时右侧自然变宽，那不是用户行为）。
+  void _observeRightSide(
+    double availableWidth,
+    double renderLeft,
+    double renderRight,
+  ) {
+    final double chrome = _chromeWidthFor(availableWidth);
+    final double leftSlot = _leftCollapsed ? _collapsedWidth : renderLeft;
+    final double rightSlot = _rightCollapsed ? _collapsedWidth : renderRight;
+    final double rightSide =
+        availableWidth - chrome - leftSlot - rightSlot;
+    final double? lastAvailable = _lastRightSideAvailable;
+    final double? lastRightSide = _lastRightSideWidth;
+    _lastRightSideAvailable = availableWidth;
+    _lastRightSideWidth = rightSide;
+    if (lastAvailable == null || lastRightSide == null) return; // 首帧：建立基线
+    if ((lastAvailable - availableWidth).abs() > 1) return; // 窗口尺寸变了，不算
+    // 阈值 4px：拖拽的每一帧都会小幅变化，太灵敏会让左栏在拖动过程中就被收掉
+    if (rightSide <= lastRightSide + 4) return;
+    _scheduleCollapseLeftWhenIdle();
+  }
+
+  /// 把"折左栏"排到帧后（布局期间不能 setState），每帧最多排一次。
+  void _scheduleCollapseLeftWhenIdle() {
+    if (_collapseLeftScheduled) return;
+    _collapseLeftScheduled = true;
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      _collapseLeftScheduled = false;
+      if (!mounted) return;
+      _maybeCollapseLeftWhenIdle();
+    });
+  }
+
+  /// 把左栏折成窄条（「闲时自动折叠左栏」的落地动作）。
+  ///
+  /// 折起来记在 [_leftAutoCollapsed] 上：窗口变宽越过阈值时它**自己会回来**
+  /// （与"因窗口窄自动折叠"同一套回滚口径），用户手动点开的仍以用户为准。
+  void _maybeCollapseLeftWhenIdle() {
+    if (!mounted || _sideDragging) return;
+    if (!PersonalizationSettings.instance.collapseLeftWhenIdle) return;
+    if (_leftCollapsed) return;
+    if (_centerCollapsed || _rightCollapsed) return;
+    setState(() {
+      _leftCollapsed = true;
+      _leftAutoCollapsed = true;
+    });
   }
 
   /// 工作空间数据变更：按区域递增右栏对应窗口的刷新触发。
@@ -1157,6 +1436,9 @@ class _MainPageState extends State<MainPage> with WidgetsBindingObserver {
     // 谁承接中栏让出的宽度（右栏优先；两侧都收着则没人接）
     final bool leftAbsorbs = _leftAbsorbs;
     final bool rightAbsorbs = _rightAbsorbs;
+    // 「闲时自动折叠左栏」的观测点：本帧"右侧"（中栏 + 右栏）占多宽。这里**只观测、
+    // 不改状态**（布局期间 setState 非法），判定与折叠在帧后回调里做。
+    _observeRightSide(availableWidth, renderLeft, renderRight);
     return Row(
       children: [
         // 左侧活动栏：切换左栏功能面板（会话 / Agent 列表 / 插件 / 下载 / 产线），常驻显示
@@ -1266,7 +1548,20 @@ class _MainPageState extends State<MainPage> with WidgetsBindingObserver {
   /// （= 折叠前的宽度）挂载、被 ClipRect 裁掉——与左右栏同一套机制，
   /// 所以折叠再展开**会话、消息滚动位置、输入框草稿都不丢**。
   Widget _buildCenterPane({required double expandedWidth}) {
-    return _buildSidebar(
+    return Listener(
+      // 用户点中栏（真实动作）：记下"注意力在中栏"，再决策一次自动拉大。
+      // 与焦点互补的理由见 [_onPanePointerDown]。
+      behavior: HitTestBehavior.translucent,
+      onPointerDown: (_) => _onPanePointerDown(false),
+      child: Focus(
+        // 「中栏自动拉大」的观测点（`hasFocus` 含后代持焦点，所以中栏里任何位置都算）。
+        // `canRequestFocus: false` + `skipTraversal`：只当观测者，绝不抢焦点、不进
+        // Tab 遍历（中栏真正的可控节点在内部，它们各自管自己的焦点）。
+        focusNode: _centerFocus,
+        canRequestFocus: false,
+        skipTraversal: true,
+        includeSemantics: false,
+        child: _buildSidebar(
       key: const ValueKey<String>('main-center-sidebar'),
       collapsed: _centerCollapsed,
       expandedWidth: expandedWidth,
@@ -1334,6 +1629,8 @@ class _MainPageState extends State<MainPage> with WidgetsBindingObserver {
             },
           ),
         ],
+      ),
+      ),
       ),
     );
   }
@@ -1637,6 +1934,9 @@ class _MainPageState extends State<MainPage> with WidgetsBindingObserver {
   void _endSideDrag() {
     _sideDragging = false;
     if (!_sideDragLeft) _rightWidthUserOverride = true;
+    // 用户亲手调过宽度 ⇒ 本会话内不再自动拉大（见 [_personalizationWidenSuppressed]）。
+    // 两侧都算：拖左分隔条同样改了右侧的实际宽度。
+    if (!_personalizationWidenSuppressed) _personalizationWidenSuppressed = true;
     _normalizeSideWidths();
   }
 
@@ -2060,16 +2360,29 @@ class _MainPageState extends State<MainPage> with WidgetsBindingObserver {
   /// 窗口。宿主**长期存在**——没选 agent 也照样在，所以「详情」窗（插件卡片点进去的
   /// 详情页也注入这里）在任何时候都有地方显示。窗口种类见 [_rightPanelEntries]。
   Widget _buildRightPanel() {
-    return RightPanelHost(
-      entries: _rightPanelEntries(),
-      openRequestId: _rightWindowId,
-      openRequestRevision: _rightWindowRevision,
-      onWindowActivated: _onRightWindowActivated,
-      onCollapse: () {
-        setState(() {
-          _rightCollapsed = true;
-        });
-      },
+    return Listener(
+      // 用户点右栏（真实动作）：文件窗里"选中了文件且注意力在内部"是拉大的判据之一。
+      behavior: HitTestBehavior.translucent,
+      onPointerDown: (_) => _onPanePointerDown(true),
+      child: Focus(
+        // 「文件查看自动拉大右栏」的观测点：焦点落在右栏内部（含文件树 / 查看器）。
+        // 只当观测者，不抢焦点、不进 Tab 遍历（见 [_buildCenterPane] 的同一条理由）。
+        focusNode: _rightFocus,
+        canRequestFocus: false,
+        skipTraversal: true,
+        includeSemantics: false,
+        child: RightPanelHost(
+          entries: _rightPanelEntries(),
+          openRequestId: _rightWindowId,
+          openRequestRevision: _rightWindowRevision,
+          onWindowActivated: _onRightWindowActivated,
+          onCollapse: () {
+            setState(() {
+              _rightCollapsed = true;
+            });
+          },
+        ),
+      ),
     );
   }
 
@@ -2085,6 +2398,11 @@ class _MainPageState extends State<MainPage> with WidgetsBindingObserver {
   /// 回调可能发生在 build 期（外部 openRequest 走宿主的 `didUpdateWidget`），
   /// 所以状态改动延后一帧（与 [_scheduleSideNormalize] 同一理由）。
   void _onRightWindowActivated(RightPanelEntry entry) {
+    // 「文件查看自动拉大右栏」判据里的"右侧停在文件窗"就靠这一笔（宿主自己管 chip
+    // 切换，主页面只有这条回调能看见用户点了哪个窗口）。
+    if (_rightActiveWindowId != entry.id) {
+      _rightActiveWindowId = entry.id;
+    }
     final double? preferred = entry.preferredWidth;
     if (preferred == null) return;
     if (_rightWidthUserOverride || _rightAbsorbs) return;
