@@ -141,7 +141,17 @@ class _FilePanelState extends State<FilePanel> {
   /// 用户是否要显示目录（工具条按钮切换）。**意愿与"这一刻能不能显示"分开**：
   /// 面板太窄时 [SplitPanes] 会降级成只看查看器，但这里不清掉用户的意愿——
   /// 拖宽之后目录自己回来，不用再点一次。
+  ///
+  /// 用户 2026-12-13：「右栏长度小于半屏时默认收起文件树（可手动打开）」——
+  /// "默认"这一层由 [_treeAutoCollapsed] 表达（见下），不写死这个意愿值：
+  /// 用户手动点过之后就按他的选择来，拖宽拖窄都不再覆盖他的意愿。
   bool _treeWanted = true;
+
+  /// 用户是否**手动**表达过意愿（点过那颗「收起 / 显示文件树」）。
+  ///
+  /// 一旦为真，[treeWanted] 的自动判定就不再改它——"默认收起"只作用于**没表态**的
+  /// 用户，不能在他点开之后因为窗口窄了又给他收回去。
+  bool _treeChoiceExplicit = false;
 
   /// 最近一次布局给树/查看器区域的可用宽度（只用来把"面板太窄"如实说给用户听）
   double _lastTreeAreaWidth = 0;
@@ -650,6 +660,8 @@ class _FilePanelState extends State<FilePanel> {
   /// 没反应的按钮猜）。
   Widget _buildViewerTabBar(ColorScheme cs) {
     final bool twoPanes = _split;
+    // 树这一刻到底显示没有（与 `_buildFileSection` 同一判据，图标/提示跟着它走）
+    final bool treeShown = _treeShouldShow(MediaQuery.sizeOf(context).width);
     return SizedBox(
       height: 28,
       child: Row(
@@ -673,14 +685,17 @@ class _FilePanelState extends State<FilePanel> {
           _toolbarAction(
             // 目录在左：收起 = 箭头朝左、显示 = 箭头朝右（`left_panel_*` 这套图标
             // 在当前的 Flutter 版本里不存在，别用）
-            icon: _treeWanted
+            icon: treeShown
                 ? Icons.keyboard_double_arrow_left
                 : Icons.keyboard_double_arrow_right,
-            tooltip: _treeWanted ? '收起文件树（查看器占满）' : '显示文件树（目录在左）',
+            tooltip: treeShown ? '收起文件树（查看器占满）' : '显示文件树（目录在左）',
             color: cs.onSurfaceVariant,
             onPressed: () {
               setState(() {
-                _treeWanted = !_treeWanted;
+                // 用户一表态就**锁定**他的选择：之后窗口再窄也不自动给他收回去
+                // （"默认收起"只作用于没表态的用户）。
+                _treeChoiceExplicit = true;
+                _treeWanted = !treeShown;
               });
             },
           ),
@@ -771,6 +786,26 @@ class _FilePanelState extends State<FilePanel> {
   bool get _treeAreaTooNarrow =>
       _lastTreeAreaWidth > 0 &&
       (_lastTreeAreaWidth - _paneDividerWidth) < _treeSplitDegradeBelow;
+
+  /// 「右栏宽度 < 窗口宽度的一半」⇒ 默认收起文件树（用户 2026-12-13）。
+  ///
+  /// 为什么用**窗口宽度的一半**而不是右栏自己的像素阈值：三栏布局里右栏可拖宽，
+  /// 同一个 900px 右栏在 1600 窗口里很宽、在 2400 窗口里只占一小条。按窗口比例判
+  /// 才符合用户的直觉（"这么窄的一块地方，别再塞两栏了"）。
+  ///
+  /// [windowWidth] <= 0（还没量到）时视为"宽"，即**不**自动收起——宁可先显示，
+  /// 也不要因为一次没量到就把树藏掉。
+  bool _treeAutoCollapsedFor(double windowWidth) {
+    if (windowWidth <= 0) return false;
+    if (_lastTreeAreaWidth <= 0) return false;
+    return _lastTreeAreaWidth < windowWidth / 2;
+  }
+
+  /// 这一刻树到底该不该显示：用户表过态就听他的，没表过态按窗口比例自动判。
+  bool _treeShouldShow(double windowWidth) {
+    if (_treeChoiceExplicit) return _treeWanted;
+    return !_treeAutoCollapsedFor(windowWidth);
+  }
 
   /// 工具条上的紧凑图标键：默认 IconButton 是 48×48，五颗键在 240px 的面板里会溢出
   /// （黄条警告）；这里与文件树头部同一种口径（22×22、内边距 2）。
@@ -1213,12 +1248,34 @@ class _FilePanelState extends State<FilePanel> {
   Widget _buildFileSection() {
     // IDE 口径（用户 2026-11-10）：tab 只贴在查看器上方，目录树保留自己的头部；
     // 不再有横跨整块面板的 tab / 工具条。
+    final double windowWidth = MediaQuery.sizeOf(context).width;
     return LayoutBuilder(
       builder: (BuildContext context, BoxConstraints constraints) {
         _lastTreeAreaWidth = constraints.maxWidth;
         if (!_viewerOpen) return _buildFileTree();
         final Widget viewer = _buildViewerArea();
-        if (!_treeWanted) return viewer;
+        // 用户 2026-12-13：右栏 < 窗口一半 ⇒ 默认收起（用户表过态就听他的）。
+        //
+        // **收起不等于销毁**：树用 [Offstage] 留在元素树上（放在 Stack 底层），
+        // 所以展开的目录、已加载清单、选中项、滚动位置**原样保留**，
+        // 再点开就是刚才那个样子（用户 2026-12-13 的第二条要求）。
+        // 早先是 `if (!_treeWanted) return viewer;`——直接不建，状态全丢。
+        final bool treeVisible = _treeShouldShow(windowWidth);
+        final Widget treePane = Offstage(
+          offstage: !treeVisible,
+          child: TickerMode(
+            enabled: treeVisible,
+            child: _buildFileTree(),
+          ),
+        );
+        final Widget viewerOnly = Stack(
+          children: <Widget>[
+            // 树留在底层（不可见、不参与布局、不跑动画，但 State 与滚动位置都在）
+            Positioned.fill(child: treePane),
+            Positioned.fill(child: viewer),
+          ],
+        );
+        if (!treeVisible) return viewerOnly;
         // 为什么左右而不是上下（2026-10-04）：上下分栏把查看器压扁（代码按行看，
         // 高度比宽度更吃紧）；目录当左侧栏也更接近 VS Code。
         // 面板太窄（< [_treeSplitDegradeBelow]）时按 [SplitPanes] 的既有口径降级成

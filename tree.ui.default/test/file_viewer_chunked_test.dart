@@ -170,10 +170,13 @@ class MemoryTextSource implements TextSource {
 
 Future<void> settleIo(WidgetTester tester, {int rounds = 12}) async {
   for (int i = 0; i < rounds; i++) {
+    // 后台懒加载用**真实定时器**让出（产品代码必须这样，见 _yieldToEventLoop 的注释）。
+    // flutter_test 的假时钟不会自己走那个定时器，所以这里两件事一起做：
+    // ① runAsync 推真实事件循环；② pump 显式推进假时钟（把 6ms 定时器放行）。
     await tester.runAsync(
       () => Future<void>.delayed(const Duration(milliseconds: 10)),
     );
-    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 16));
   }
 }
 
@@ -355,9 +358,8 @@ void main() {
       await pump(tester, viewer(source: source), height: 620);
 
       // 用户 2026-12-13：「应后台继续加载文件，用户可看到拇指长高」
-      // 后台链条在 pump / settleIo 期间就一路拉下去了（实测 starts 到 19901），
-      // 所以这里验的是**结果**：不用滚动也拿到了全文，且恰好按 100 行一块。
-      await settleIo(tester, rounds: 20);
+      // 后台链条用真实定时器让出（每块 6ms），这里给足轮次推完 200 块。
+      await settleIo(tester, rounds: 120);
       expect(
         source.requestedStarts.first,
         1,

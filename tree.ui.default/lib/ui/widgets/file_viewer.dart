@@ -58,6 +58,13 @@ const Key codeGutterKey = ValueKey<String>('code-gutter');
 /// 留一屏的余量：用户滚到底时下一块通常已经到位，不会看到"到底了等一次网络"。
 const double kChunkPrefetchViewports = 1.0;
 
+/// 后台懒加载**攒多少字符才刷新一次界面**。
+///
+/// `TextField` 每改一次文本就要全文重排（实测 2700 行 ≈ 700ms），逐块（100 行）刷
+/// 等于几十次全排、帧全卡住（用户 2026-12-13：「打开后整个 UI 一起卡」）。
+/// 攒到约 2000 行再刷，全排次数少一个数量级，而"一块块长出来"的观感几乎不变。
+const int kChunkFlushChars = 64 * 1024;
+
 /// 文件查看器 - 支持多种文件格式的查看与预览
 ///
 /// 根据文件扩展名自动选择合适的查看方式：
@@ -267,6 +274,15 @@ class FileViewerState extends State<FileViewer> {
   /// 后台连续加载是否在跑（同一时刻只允许一条链）
   bool _backgroundChunksRunning = false;
 
+  /// 攒着还没拼进正文的块（见 [_flushPendingChunks]：攒够一批才重排一次界面）
+  final StringBuffer _pendingChunkText = StringBuffer();
+
+  /// 后台链当前那次"让出"用的定时器（`dispose` 要取消，见 [_yieldToEventLoop]）
+  Timer? _chunkTicker;
+
+  /// 那次让出的 completer（取消时要主动完成，否则后台链永远停在 await 上）
+  Completer<void>? _chunkYield;
+
   /// 已拉到第几行 / 文件总共几行（懒加载进度；保存前补齐要看它）
   int _loadedThroughLine = 0;
   int _chunkTotalLines = 0;
@@ -328,19 +344,19 @@ class FileViewerState extends State<FileViewer> {
     _startBackgroundChunks();
   }
 
-  /// 后台连续加载：把剩下的块一块块拉完，**每块之间让出一帧**。
+  /// 后台连续加载：把剩下的块一块块拉完，**每块之间真正让出事件循环**。
   ///
-  /// 用户 2026-12-13：「应后台继续加载文件，用户可看到拇指长高，但钉住当前视界不移」。
+  /// 用户 2026-12-13：「应后台继续加载文件，用户可看到拇指长高，但钉住当前视界不移」，
+  /// 随后质疑「现在真的是后台加载吗？为什么打开后整个 UI 一起卡」——**当时不是**：
+  /// 让出点用的是 `await Future.microtask(...)`，微任务**不让出事件循环**（只是排进
+  /// 同一 tick 的队列），于是整条 `while` 在一个 tick 里把几百块跑完了，UI 一帧都没画。
   ///
-  /// **为什么用"一次性 while + 每块 yield"而不是排帧回调**：
-  /// 排帧回调（`addPostFrameCallback` / `endOfFrame`）在没有帧在画时会**永不推进**
-  /// （窗口最小化、测试假时钟），整条链就悬在那里；而这里每块只等一个**微任务 +
-  /// 一个真实短延时**——它由真实事件循环推进，不依赖有没有人画帧。
-  /// 同时用 [_loadingMoreChunks] 做互斥，滚动触发的补块不会和它抢。
+  /// 现在改成 `endOfFrame` + 超时兜底：
+  /// - 正常有帧在画时：等这一帧真的画完（用户看得见内容在长、拇指在变）；
+  /// - 没人画帧时（窗口最小化 / 测试假时钟）：50ms 后自己继续，**不会悬住**。
   ///
-  /// **为什么不自己喂自己导致死循环**：每次追加都会改控制器、触发重建，但本方法
-  /// 是**顺序 await** 的单一链条（不是"重建里再启动一条"），重建只重绘，不会再进这里
-  /// ——入口只有 [_startBackgroundChunks]（加载完首块）与滚动兜底。
+  /// 另外**不是每块都重建界面**（见 [_maybeFlushChunks]）：每块 setState 会让
+  /// `TextField` 全文重排一次，实测 2700 行一次就 ~700ms，200 块就是灾难。
   void _startBackgroundChunks() {
     if (!mounted || !_isChunkedBrowse) return;
     if (_backgroundChunksRunning) return;
@@ -355,18 +371,74 @@ class FileViewerState extends State<FileViewer> {
         if (source == null) break;
         final TextWindow? next = await source.loadNext();
         if (!mounted || next == null) break;
-        _appendWindowPreservingViewport(next);
-        // 让出执行权，让这次重建与重绘落地（拇指随之长高），但**不用定时器**：
-        // `Future.delayed` 在 flutter_test 的假时钟里不会自己走（挂死），
-        // 在真机上又是白等一个真实时长。`scheduleMicrotask` 级别的让步就够——
-        // 每块之间隔着一次完整的异步边界，界面能画、事件能插队。
-        await Future<void>.microtask(() {});
+        // 先攒进缓冲，够一批才刷新一次界面（见 _maybeFlushChunks）
+        _pendingChunkText.write(next.text);
+        _loadedThroughLine = _countWindowLines(next.text) + next.startLine - 1;
+        if (next.totalLines > _chunkTotalLines) {
+          _chunkTotalLines = next.totalLines;
+        }
+        final bool atEnd = next.atEnd;
+        if (_pendingChunkText.length >= kChunkFlushChars || atEnd) {
+          _flushPendingChunks();
+        }
+        if (atEnd) break;
+        // **真正让出一帧**（不是微任务）：让这次刷新画到屏幕上。
+        await _yieldToEventLoop();
       }
+      // 收尾：还有没刷出去的
+      if (mounted && _isChunkedBrowse) _flushPendingChunks();
     } on Exception {
       // 补块失败不炸界面：已拿到的内容照常可编辑；保存前会再补齐
     } finally {
       _backgroundChunksRunning = false;
     }
+  }
+
+  /// 让出事件循环一次，让这一批内容真的画到屏幕上。
+  ///
+  /// **必须是真实定时器**（`Future.delayed`），不能是：
+  /// - `Future.microtask`：微任务**不让出**事件循环（同一 tick 跑完，UI 一帧没画
+  ///   ——这正是「打开后整个 UI 一起卡」的直接原因，实测踩到）；
+  /// - `endOfFrame` / `addPostFrameCallback`：没人画帧时（窗口最小化 / 测试环境）
+  ///   永不完成，整条链悬住（实测：只拉到 101 就停）。
+  ///
+  /// 定时器由**真实事件循环**推进，两种场景都成立；6ms ≈ 一个 60fps 帧预算。
+  /// 用 [_chunkTicker] 持有它，`dispose` 时取消并**把 future 完成掉**——
+  /// 否则插件卸载后它还挂着，`flutter_test` 会判"Timer is still pending"（实测），
+  /// 而取消后不完成 future 又会让后台链永远停在那个 await 上。
+  Future<void> _yieldToEventLoop() {
+    if (!mounted || !_isChunkedBrowse) return Future<void>.value();
+    final Completer<void> done = Completer<void>();
+    _chunkYield = done;
+    _chunkTicker = Timer(const Duration(milliseconds: 6), () {
+      if (!done.isCompleted) done.complete();
+    });
+    return done.future;
+  }
+
+  /// 取消当前那次让出，并**叫醒等它的人**（dispose 时调）
+  void _cancelChunkTicker() {
+    _chunkTicker?.cancel();
+    _chunkTicker = null;
+    // future 由定时器完成；取消了就没人完成了 ⇒ 后台链会永远等下去。
+    // 这里不强留引用，直接让 `_pumpChunks` 在下一次循环判断里看到
+    // `mounted == false` / `_isChunkedBrowse == false` 自然退出 —— 但那个判断
+    // 要等 await 返回，所以取消时必须主动完成它。
+    final Completer<void>? pending = _chunkYield;
+    _chunkYield = null;
+    if (pending != null && !pending.isCompleted) pending.complete();
+  }
+
+  /// 把攒着的块一次性拼进正文并刷新界面。
+  ///
+  /// 为什么攒：`TextField` 每改一次文本就要全文重排（实测 2700 行 ≈ 700ms）。
+  /// 每块（100 行）刷一次 = 几十次全排；攒到 [kChunkFlushChars]（约 2000 行）再刷，
+  /// 全排次数少一个数量级，而用户感知到的"一块块长出来"几乎不变。
+  void _flushPendingChunks() {
+    if (_pendingChunkText.isEmpty || !mounted) return;
+    final String text = _pendingChunkText.toString();
+    _pendingChunkText.clear();
+    _appendTextPreservingViewport(text);
   }
 
   /// 追加一块，并**把视界钉住**（用户 2026-12-13：「钉住当前视界不移」）。
@@ -378,13 +450,40 @@ class FileViewerState extends State<FileViewer> {
   ///
   /// 所以这里要防的是另一件事：**用户此刻正贴在最底部**（滚动条为 1.0）。
   /// 那种情况下内容一长高，"底部"就跑到下面去了，视觉上像被顶走。规则：
-  /// - 用户在底部 ⇒ **跟着底部走**（这是人与编辑器的常识：贴底就是跟着长）；
-  /// - 用户不在底部 ⇒ `pixels` 一个像素都不动（真正的"钉住视界"）。
-  void _appendWindowPreservingViewport(TextWindow next) {
+  /// 现在是不是贴着底部（还差不到一行就算贴底）
+  bool _isScrolledToBottom() {
+    if (!_codeScroll.hasClients) return false;
+    final ScrollPosition position = _codeScroll.position;
+    return position.maxScrollExtent - position.pixels <= kCodeViewPadding * 2;
+  }
+
+  /// 把一段文本追加到正文末尾，并**保住视界/光标**（后台批量刷新与单块都走这里）。
+  ///
+  /// **同时同步控制器**：可编辑态的正文真源是控制器（`_editor.text`），只改
+  /// `_content` 的话界面上看不到新块（实测：自动补拉跑了，文本域里还是首块）。
+  void _appendTextPreservingViewport(String chunk) {
     final bool stickToBottom = _isScrolledToBottom();
-    final double before = _codeScroll.hasClients ? _codeScroll.position.pixels : 0;
+    final double before =
+        _codeScroll.hasClients ? _codeScroll.position.pixels : 0;
     setState(() {
-      _appendWindow(next);
+      _content = _content.endsWith('\n') || _content.isEmpty
+          ? '$_content$chunk'
+          : '$_content\n$chunk';
+      // 追加到控制器末尾（不动用户光标：只 append，不替换已有内容）
+      final CodeEditingController? editor = _editor;
+      if (editor != null) {
+        final String appended =
+            editor.text.endsWith('\n') || editor.text.isEmpty
+            ? '${editor.text}$chunk'
+            : '${editor.text}\n$chunk';
+        if (appended != editor.text) {
+          editor.value = editor.value.copyWith(
+            text: appended,
+            selection: editor.selection,
+            composing: TextRange.empty,
+          );
+        }
+      }
     });
     if (!mounted) return;
     // 帧后把偏移还原：追加只在末尾，越界夹取之外的任何位移都是不该发生的。
@@ -400,43 +499,6 @@ class FileViewerState extends State<FileViewer> {
         ));
       }
     });
-  }
-
-  /// 现在是不是贴着底部（还差不到一行就算贴底）
-  bool _isScrolledToBottom() {
-    if (!_codeScroll.hasClients) return false;
-    final ScrollPosition position = _codeScroll.position;
-    return position.maxScrollExtent - position.pixels <= kCodeViewPadding * 2;
-  }
-
-  /// 把一块窗口拼到正文末尾（并更新进度）
-  ///
-  /// **同时同步控制器**：可编辑态的正文真源是控制器（`_editor.text`），只改
-  /// `_content` 的话界面上看不到新块（实测：自动补拉跑了，文本域里还是首块）。
-  void _appendWindow(TextWindow next) {
-    // 上块末尾已带 `\n`，下一块从下一行起，直接加
-    _content = _content.endsWith('\n') || _content.isEmpty
-        ? '$_content${next.text}'
-        : '$_content\n${next.text}';
-    _loadedThroughLine = _countWindowLines(next.text) + next.startLine - 1;
-    if (next.totalLines > _chunkTotalLines) {
-      _chunkTotalLines = next.totalLines;
-    }
-    // 追加到控制器末尾（不动用户光标：这里只在"用户还没编辑"的间隙跑；
-    // 真在编辑时也安全 —— 只 append，不替换已有内容）
-    final CodeEditingController? editor = _editor;
-    if (editor != null) {
-      final String appended = editor.text.endsWith('\n') || editor.text.isEmpty
-          ? '${editor.text}${next.text}'
-          : '${editor.text}\n${next.text}';
-      if (appended != editor.text) {
-        editor.value = editor.value.copyWith(
-          text: appended,
-          selection: editor.selection,
-          composing: TextRange.empty,
-        );
-      }
-    }
   }
 
   static int _countWindowLines(String text) {
@@ -605,6 +667,10 @@ class FileViewerState extends State<FileViewer> {
 
   @override
   void dispose() {
+    // 先停后台懒加载链：它持有一个定时器，卸载后还挂着会被 flutter_test 判
+    // "Timer is still pending"，真机上也是白耗一个回调。
+    _isChunkedBrowse = false;
+    _cancelChunkTicker();
     _editorFocus.removeListener(_onEditorBlur);
     // 关窗格 / 切文件时还有未保存内容：开了失焦保存就补一次静默写。
     // 参数先取出来——这个 future 可能在 State unmount 之后才跑完，那时不许再碰 widget。
