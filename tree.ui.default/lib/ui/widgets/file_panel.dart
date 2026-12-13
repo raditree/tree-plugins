@@ -163,6 +163,17 @@ class _FilePanelState extends State<FilePanel> {
   /// 选中项全丢（用户每开一个文件树就塌一次）；GlobalKey 让它被"搬"过去而不是重建。
   final GlobalKey _fileTabsKey = GlobalKey(debugLabel: 'file_panel_tabs');
 
+  /// 已打开文件的**已知大小**（相对路径 → 字节数），由树在打开文件时告知。
+  ///
+  /// 用户 2026-12-13：「打开那一刻」卡 —— 查看器为了拿 size 判断"要不要分段"，
+  /// 会先发一次**整份读**；而树列举目录时本来就有 `FileNode.size`。这里把它存下来
+  /// 传给查看器，于是"打开那一刻"只需要**一次 100 行的分段请求**。
+  ///
+  /// 缓存只增不减的量级很小（每个打开过的文件一条），文件名/大小变化由树的刷新覆盖。
+  final Map<String, int> _knownSizes = <String, int>{};
+
+  int? _knownSizeOf(String path) => _knownSizes[path];
+
   /// 是否正显示查看器
   bool get _viewerOpen => _activeFile != null;
 
@@ -1209,6 +1220,9 @@ class _FilePanelState extends State<FilePanel> {
       // 同一个文件的另一个视图共用这一份缓冲：就地编辑即同步（见 EditorBuffer）
       buffer: _buffers[path],
       paneNotice: _isDuplicateView ? _sharedBufferNotice : '',
+      // **已知大小**：文件树列举时就有它，传下去让查看器省掉"为拿 size 先读整份"
+      // 的那次请求（用户 2026-12-13：「打开那一刻」卡）。
+      knownSize: _knownSizeOf(path),
     );
     if (!_split) return viewer;
     return Stack(
@@ -1330,6 +1344,11 @@ class _FilePanelState extends State<FilePanel> {
           });
         },
         onFileSelected: _openFile,
+        // 树列举时就有 size：顺手告诉面板，查看器打开时不必再为拿 size 读整份
+        onFileSizeKnown: (String path, int size) {
+          if (size <= 0) return;
+          _knownSizes[path] = size;
+        },
         // 改名 / 删除之后查看器要跟着走（见 _onTreePathRenamed / _onTreePathDeleted）
         onPathRenamed: _onTreePathRenamed,
         onPathDeleted: _onTreePathDeleted,

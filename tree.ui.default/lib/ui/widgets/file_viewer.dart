@@ -99,6 +99,16 @@ class FileViewer extends StatefulWidget {
   /// 测试给一个内存实现就能稳定验证"每块 100 行 / 自动补 / 保存前补齐"。
   final TextSource Function()? textSourceFactory;
 
+  /// 这个文件的字节数（**文件树已经知道**，由调用方传下来）。
+  ///
+  /// 为什么要传：判断"要不要分段读"只需要 size，而早先的实现为了拿 size 先发一次
+  /// **整份读**（`getFileContentInfo` 不带参数）——115 KB 的文件在"打开那一刻"
+  /// 就把全文拉回来解析一遍，然后再丢掉内容去分段（用户 2026-12-13：
+  /// 「打开那一刻」卡）。拿到 size 之后可以**直接**走分段，一次小请求都不要浪费。
+  ///
+  /// 0 / null = 调用方不知道（此时只能退回"先读一次拿元信息"的老路）。
+  final int? knownSize;
+
   /// 顶层 agent 显示名（下载列表里标注「来自哪个 team」）。
   final String? teamName;
 
@@ -133,6 +143,7 @@ class FileViewer extends StatefulWidget {
     this.buffer,
     this.paneNotice = '',
     this.textSourceFactory,
+    this.knownSize,
   });
 
   @override
@@ -309,6 +320,44 @@ class FileViewerState extends State<FileViewer> {
     return ChunkedTextSource.shouldChunk(info.size);
   }
 
+  /// 只看**已知大小**判断要不要分段（不发任何请求）。
+  ///
+  /// 与 [_shouldBrowseInChunks] 的分工：这个用于"**打开那一刻**"——文件树已经把
+  /// `size` 告诉我们了，够不够大是纯本地判断，没必要先读一次整份文件去拿这个数。
+  /// 拿到内容之后（比如外部触发的 reload）再走带 `info` 的那个版本。
+  ///
+  /// 判据与 [_shouldBrowseInChunks] 保持一致（文本类 + 超过阈值），只是少了
+  /// `info.binary` / `info.truncated` 两个"必须读内容才知道"的条件——它们由
+  /// [_loadChunkedFirstWindow] 里第一块回来后再兜（`binary` 会把界面切成卡）。
+  bool _shouldChunkByKnownSize() {
+    final int? size = widget.knownSize;
+    if (size == null || size <= 0) return false;
+    if (!_kind.isTextual && _kind != FileKind.unknown) return false;
+    return ChunkedTextSource.shouldChunk(size);
+  }
+
+  /// 不知道大小时先发一次**极小**的探测请求（`max_bytes` 取 4 KB）拿 size。
+  ///
+  /// 为什么需要它：不是所有打开路径都经过文件树（中栏 Markdown 里点路径走
+  /// [FileOpenRequest]），那些路径没有 `knownSize`。这时**不能**退回"读整份"——
+  /// 那正是用户在"打开那一刻"感知到的卡。用 4 KB 探测，代价可忽略。
+  ///
+  /// 返回 null = 探测失败（调用方退回老路）。
+  Future<FileContentInfo?> _probeSize() async {
+    try {
+      final FileContentInfo info = await ApiService.getFileContentInfo(
+        widget.workspaceId,
+        widget.filePath,
+        teamId: widget.teamId ?? '',
+        lineCount: 1,
+        maxBytes: 4096,
+      );
+      return info;
+    } on Exception {
+      return null;
+    }
+  }
+
   /// 加载首屏窗口（**大文件懒加载**，用户 2026-12-13 拍板：不要提示条、不要闸门，
   /// 自动边加载边渲染）
   ///
@@ -316,7 +365,9 @@ class FileViewerState extends State<FileViewer> {
   /// - **照样可编辑**：控制器照建，"懒加载"只是省首帧布局，不是只读的理由；
   /// - **没有提示条**：进度在内部消化，用户看到的就是正常编辑器；
   /// - 后续块由 [autoLoadMoreChunks] 自己补，不靠用户点。
-  Future<void> _loadChunkedFirstWindow(FileContentInfo info) async {
+  /// [info] 为 null 表示"打开那一刻按已知大小直接进分段"——此时 `size` 用
+  /// [FileViewer.knownSize]，`binary` / `truncated` 等第一块回来后才知道。
+  Future<void> _loadChunkedFirstWindow(FileContentInfo? info) async {
     final TextSource source = widget.textSourceFactory?.call() ??
         ChunkedTextSource(
           workspaceId: widget.workspaceId,
@@ -331,7 +382,7 @@ class FileViewerState extends State<FileViewer> {
       _content = window.text;
       _loadedThroughLine = _countWindowLines(window.text) + window.startLine - 1;
       _chunkTotalLines = window.totalLines;
-      _loadedSize = info.size;
+      _loadedSize = info?.size ?? widget.knownSize ?? window.byteSize;
       // 懒加载不是"读失败截断"，是**还没拉** ⇒ 不靠 _truncated 表达
       _truncated = false;
       _isBinary = window.binary;
@@ -1027,6 +1078,30 @@ class FileViewerState extends State<FileViewer> {
       _error = null;
     });
     try {
+      // **先看已知的大小**：文件树已经告诉我们这个文件多大，判断"要不要分段"不需要
+      // 再发一次整份读（早先为了拿 size 先拉全文——115 KB 在"打开那一刻"被完整
+      // 拉回并解析一遍，是用户 2026-12-13 报的卡顿来源之一）。
+      //
+      // 只有在**确实要走分段**时才直接进分段；否则走老路（整份读一次，与 P4 之前一致）。
+      if (_shouldChunkByKnownSize()) {
+        await _loadChunkedFirstWindow(null);
+        return;
+      }
+      // 不知道大小（不是从文件树打开的，如中栏点路径）：发一次**4 KB 探测**拿 size。
+      // 不能在这里退回"读整份"——那正是"打开那一刻"卡的原因。
+      final bool textLike = _kind.isTextual || _kind == FileKind.unknown;
+      if (widget.knownSize == null && textLike) {
+        final FileContentInfo? probe = await _probeSize();
+        if (!mounted) return;
+        // 探测也告诉我们 `truncated`（文件大到插件只回了一段）：那种文件**不许**
+        // 走懒加载 —— 编辑保存必然截短用户文件（不变量 12/43④ 的老理由）。
+        if (probe != null &&
+            !probe.truncated &&
+            ChunkedTextSource.shouldChunk(probe.size)) {
+          await _loadChunkedFirstWindow(probe);
+          return;
+        }
+      }
       // 用带元信息的接口：编辑要 size（外部改动检测）与 truncated（截断只读）
       final FileContentInfo info = await ApiService.getFileContentInfo(
         widget.workspaceId,

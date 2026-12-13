@@ -59,6 +59,14 @@ class FileTree extends StatefulWidget {
   /// 文件选中回调，参数为文件的相对路径（相对工作空间根，正斜杠）
   final ValueChanged<String>? onFileSelected;
 
+  /// 「文件大小已知」回调：点开文件时把**树里已有的大小**顺带给出去。
+  ///
+  /// 为什么要有它：查看器判断"要不要分段读"只需要 size，而早先它为了拿 size
+  /// 先发一次**整份读**（115 KB 的文件在"打开那一刻"被完整拉回并解析一遍再丢掉，
+  /// 用户 2026-12-13 报的卡顿）。树列举目录时**本来就有** `FileNode.size`，
+  /// 这里只是把它传给上层，不多发任何请求。
+  final void Function(String path, int size)? onFileSizeKnown;
+
   /// 文件/文件夹下载回调，参数为路径和是否为目录
   final void Function(String path, bool isDirectory)? onDownload;
 
@@ -84,6 +92,7 @@ class FileTree extends StatefulWidget {
     required this.workspaceId,
     this.teamId,
     this.onFileSelected,
+    this.onFileSizeKnown,
     this.onDownload,
     this.onPathChanged,
     this.onPathRenamed,
@@ -405,6 +414,8 @@ class _FileTreeState extends State<FileTree> {
       _toggleDirectory(row.path);
       return;
     }
+    // 先把**树里已有的大小**告诉上层（查看器据此省掉"为拿 size 先读整份"的一次请求）
+    widget.onFileSizeKnown?.call(row.path, node.size);
     widget.onFileSelected?.call(row.path);
   }
 
