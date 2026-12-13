@@ -1571,7 +1571,16 @@ class ResponseChain {
     prefixHash = 0;
   }
 
-  /// 端点明确不支持该参数：本进程内不再尝试增量。
+  /// 端点明确不支持该参数：**本会话**内不再尝试增量。
+  ///
+  /// 粒度＝一个 [ResponseChain] 实例。引擎按 `agentId|sessionId` 存实例
+  /// （见 `LlmAgentEngine._responseChains`），所以停用**只影响本会话**：
+  /// 别的会话（含之后新建的）拿到的是一条全新的链，`available` 重新从 true 开始，
+  /// 于是每个会话都会**在开始时试一次**增量。
+  ///
+  /// 这个粒度是刻意的（2026-12-13 用户拍板）：一次被拒只花一次 400 往返
+  /// （被拒请求不产生 usage），却让"端点将来支持了 / 换了原生 Responses 模型"
+  /// 能立刻被新会话用上——不做进程级永久停用，也不每跳都试。
   void disable() {
     available = false;
     clear();

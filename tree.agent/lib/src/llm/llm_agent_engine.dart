@@ -209,6 +209,14 @@ class LlmAgentEngine implements AgentEngine {
   ///
   /// 会话对象每轮新建，链必须活在这里才能跨轮续上。存的是计数与指纹
   /// （见 `ResponseChain`），不复制历史；上限 256，超出按最老插入顺序淘汰。
+  ///
+  /// **键的粒度就是试错粒度**（2026-12-13 用户拍板，勿改成进程级全局状态）：
+  /// 端点是否支持 `previous_response_id` 会被判在 `ResponseChain.disable()` 上，
+  /// 而 `available` 是**实例**字段 ⇒ 一次失败只停用**这一个会话**。
+  /// 这样每个会话都会在开始时花一次 400 往返试一下增量：
+  /// 试成了就省 token（只发增量），试不成也只亏那一次（被拒请求不产生 usage）。
+  /// 若改成进程级停用，"端点后来变支持了"或"换到原生 Responses 模型"就得重启
+  /// 才生效；若每跳都试，则会每跳白撞一次 400 并让那一半的输入翻倍（见已知问题 #75）。
   final Map<String, ResponseChain> _responseChains = <String, ResponseChain>{};
 
   void _trimResponseChains() {
