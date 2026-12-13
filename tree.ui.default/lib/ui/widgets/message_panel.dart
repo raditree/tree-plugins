@@ -149,6 +149,9 @@ class _MessagePanelState extends State<MessagePanel> {
   /// 单个会话的在途缓冲上限（异常堆积时的保险；正常一轮只有个位数条）。
   static const int _inFlightCap = 100;
 
+  /// 输入区在"空态 ↔ 常规态"之间过渡的时长（用户 2026-12-13：351px 不能一帧瞬移）。
+  static const Duration _kComposerTransition = Duration(milliseconds: 200);
+
   /// WebSocket 服务
   final WebSocketService _webSocket = WebSocketService();
 
@@ -3409,11 +3412,30 @@ class _MessagePanelState extends State<MessagePanel> {
         !_historyLoading &&
         _effectiveViewId.isEmpty &&
         _historyError.isEmpty;
+    // **父链在空态与常规态之间必须逐层一致**（2026-12-13）。
+    //
+    // 曾经是 `if (!empty) return composer;` 否则套 `Padding > Center > SizedBox`：
+    // 首条消息发出时 `empty` 在同一帧变 false ⇒ 元素树从 4 层变 1 层 ⇒ Flutter
+    // 重建 `MessageInput` 的 State。而 `_handleSend` 是在
+    // `sent = await widget.onSend(...)` 之后才 `_controller.clear()`，中间隔着
+    // 若干帧：老 State 在 `if (!mounted) return` 处直接返回 ⇒ **输入框不清空**、
+    // 草稿缓存也不清。同时输入组从"抬升 28% 视口 + 96% 宽 + 高 96"一帧跳到
+    // "贴底 + 满宽 + 高 34"（940×900 下纵向 ≈ 351px），就是用户说的"跳转"。
+    //
+    // 修法：父链固定为 `AnimatedPadding > Center > AnimatedContainer`，
+    // 两种态只在**参数**上不同（抬升 / 限宽 / 输入框最小高），由 200ms 过渡。
+    // 参数变化不换 widget 类型 ⇒ State 不重建 ⇒ 清空逻辑照常走完。
+    final double rise =
+        empty ? EmptyStateMetrics.composerRise(viewport.maxHeight) : 0;
+    final double width = empty
+        ? EmptyStateMetrics.composerWidth(viewport.maxWidth)
+        : viewport.maxWidth;
     final Widget composer = Column(
       mainAxisSize: MainAxisSize.min,
       children: <Widget>[
         MessageInput(
-          // 空会话输入框加高（按视口比例），有消息后回落到常规 34
+          // 空会话输入框加高（按视口比例），有消息后回落到常规 34。
+          // 这一项也是**动画参数**：跟着同一段过渡一起收，不再硬切。
           fieldMinHeight:
               empty ? EmptyStateMetrics.fieldHeight(viewport.maxHeight) : 34,
                   // 草稿按 team + session 隔离（M9 Q6）：切 agent/会话各自恢复
@@ -3467,41 +3489,50 @@ class _MessagePanelState extends State<MessagePanel> {
                     });
                   },
                 ),
-        // 快捷指令 chip：只在空会话出现，点击即作为用户消息发出
-        if (empty)
-          Padding(
-            // 与输入框的间距同样按视口比例（旧值是写死的 48px）
-            padding: EdgeInsets.only(
-              top: EmptyStateMetrics.chipGap(viewport.maxHeight),
-            ),
-            child: Wrap(
-              alignment: WrapAlignment.center,
-              spacing: 14,
-              children: <Widget>[
-                _quickPrompt('项目理解',
-                    '请阅读并分析当前工作区的代码，向我解释这个项目的整体架构、核心功能以及主要使用的技术栈。'),
-                _quickPrompt('代码审查',
-                    '请审查当前工作区的代码，找出潜在的 bug、性能问题与代码风格问题，并给出具体的改进建议。'),
-                _quickPrompt('文档生成',
-                    '请为当前工作区的代码生成一份清晰的文档，包括项目概述、模块划分、关键类与函数说明以及使用方式。'),
-                _quickPrompt('工具脚本',
-                    '请根据当前项目的需要，帮我编写一个实用的工具脚本，并说明它的用途、参数和运行方式。'),
-              ],
-            ),
-          ),
+        // 快捷指令 chip：点击即作为用户消息发出。
+        //
+        // 容器常驻、内容随空态淡入淡出（2026-12-13）：这里是空态与常规态
+        // **唯一**曾经整块增删的子树，若它仍然 `if (empty)` 增删，composer 这一列
+        // 的子节点数会变，`MessageInput` 仍可能被重建（元素复用按槽位）。
+        AnimatedSize(
+          duration: _kComposerTransition,
+          curve: Curves.easeOutCubic,
+          alignment: Alignment.topCenter,
+          child: empty
+              ? Padding(
+                  // 与输入框的间距同样按视口比例（旧值是写死的 48px）
+                  padding: EdgeInsets.only(
+                    top: EmptyStateMetrics.chipGap(viewport.maxHeight),
+                  ),
+                  child: Wrap(
+                    alignment: WrapAlignment.center,
+                    spacing: 14,
+                    children: <Widget>[
+                      _quickPrompt('项目理解',
+                          '请阅读并分析当前工作区的代码，向我解释这个项目的整体架构、核心功能以及主要使用的技术栈。'),
+                      _quickPrompt('代码审查',
+                          '请审查当前工作区的代码，找出潜在的 bug、性能问题与代码风格问题，并给出具体的改进建议。'),
+                      _quickPrompt('文档生成',
+                          '请为当前工作区的代码生成一份清晰的文档，包括项目概述、模块划分、关键类与函数说明以及使用方式。'),
+                      _quickPrompt('工具脚本',
+                          '请根据当前项目的需要，帮我编写一个实用的工具脚本，并说明它的用途、参数和运行方式。'),
+                    ],
+                  ),
+                )
+              : const SizedBox.shrink(),
+        ),
       ],
     );
-    // 有消息时：不限宽、贴底（与改动前一致，只是不再为空态留白）。
-    if (!empty) return composer;
-    // 空态：整组从贴底位置抬起（视口比例），宽度按中栏宽度的比例跟随并居中
-    // ——不再有 900px 的上限，宽屏上也保持同一个占比（"横向拉长一点"）。
-    return Padding(
-      padding: EdgeInsets.only(
-        bottom: EmptyStateMetrics.composerRise(viewport.maxHeight),
-      ),
+    // 同一个父链跑两种态：只换参数（抬升 / 限宽），由过渡吃掉那约 351px 的位移。
+    return AnimatedPadding(
+      duration: _kComposerTransition,
+      curve: Curves.easeOutCubic,
+      padding: EdgeInsets.only(bottom: rise),
       child: Center(
-        child: SizedBox(
-          width: EmptyStateMetrics.composerWidth(viewport.maxWidth),
+        child: AnimatedContainer(
+          duration: _kComposerTransition,
+          curve: Curves.easeOutCubic,
+          width: width,
           child: composer,
         ),
       ),

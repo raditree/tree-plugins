@@ -479,7 +479,17 @@ class _MessageInputState extends State<MessageInput> {
       // 回调本身的异常不该让输入框卡在"发送中"：一律按"没发出去"处理
       sent = false;
     }
-    if (!mounted) return;
+    if (!mounted) {
+      // 兜底（2026-12-13）：本 State 在这一跳里被重建/卸载时，`mounted` 为假，
+      // 但"消息已经发出去了"这件事是真的——输入框内容与草稿必须照样清掉，
+      // 否则用户看到"发出去了、字还在"，再点一次就是重复发送。
+      //
+      // 根因在面板那边已经修掉（空态与常规态共用同一层父链，不再因 `empty`
+      // 翻转重建 State），这里是**第二道**护栏：只要发送成功了，清空就不该
+      // 取决于这一次 await 之后 State 还活不活。
+      if (sent) _clearSentText();
+      return;
+    }
     setState(() {
       _sending = false;
     });
@@ -488,6 +498,18 @@ class _MessageInputState extends State<MessageInput> {
     setState(() {
       _filePaths.clear();
     });
+    final String? key = widget.cacheKey;
+    if (key != null) MessageDraftCache.instance.clear(key);
+  }
+
+  /// 发送成功后清空输入框与草稿缓存（**不碰 setState**，调用方决定怎么重建）。
+  ///
+  /// 抽出来是因为它有两个调用点：正常的 mounted 分支，以及"State 已经不在了"
+  /// 的兜底分支（见 [_handleSend]）。两处必须做**同样**的事，否则会出现
+  /// "撑过重建的那一半干净、没撑过的另一半留着字"这种更难查的形态。
+  void _clearSentText() {
+    _controller.clear();
+    _filePaths.clear();
     final String? key = widget.cacheKey;
     if (key != null) MessageDraftCache.instance.clear(key);
   }

@@ -111,6 +111,49 @@ void main() {
           reason: '窗口最新端就是会话末尾：滚到底应恢复跟随');
     });
 
+    // ── 空会话首条（2026-12-13）────────────────────────────────────────────
+    //
+    // 用户报的"第一次输入之后跳转"的主因：空窗口下 `following` 恒假，于是
+    // 首条及后续所有新消息全进缓冲，而合并只在"following 翻转沿"发生 ⇒ 自锁，
+    // 只能靠手点「回到底部 · N 条新消息」。下面三条钉住那个自锁不再存在。
+    group('空会话（窗口一行都没有）', () {
+      test('resetTail 空页 ⇒ 判贴尾、跟随为真（不再是恒假）', () {
+        final MessageFeed feed = feedOf(const <ChatMessage?>[]);
+        expect(feed.rows, isEmpty);
+        expect(feed.atTailIgnoringBuffer, isTrue,
+            reason: '窗口空 ⇒ 外面没有更旧的可保护内容 ⇒ 算贴尾');
+        expect(feed.following, isTrue,
+            reason: '视口在原点 + 贴尾 ⇒ 跟随，首条消息才会直接进窗口而不是缓冲');
+        expect(feed.isEmpty, isTrue);
+      });
+
+      test('空页后 appendTail 直接进 rows，不进缓冲', () {
+        final MessageFeed feed = feedOf(const <ChatMessage?>[]);
+        feed.appendTail(msg('m0'));
+        expect(feed.bufferedCount, 0, reason: '空会话的首条不许进缓冲（那是自锁的起点）');
+        expect(feed.rows.length, 1);
+        expect(feed.rows.first.message!.id, 'm0');
+        expect(feed.newestIndex, 0);
+        expect(feed.total, 1);
+
+        // 第二条（agent 回复）也一样
+        feed.appendTail(msg('m1'));
+        expect(feed.bufferedCount, 0);
+        expect(feed.rows.length, 2);
+        expect(feed.isEmpty, isFalse);
+      });
+
+      test('视口不在原点时报的观测仍能让它转成"不跟随"', () {
+        // 防止把上一条改成"空窗口恒跟随"这种粗暴口径：观测量仍有一票否决。
+        final MessageFeed feed = feedOf(const <ChatMessage?>[]);
+        expect(feed.observeViewportAtOrigin(false), isTrue,
+            reason: '从跟随转到不跟随，列表要据此重建按钮');
+        expect(feed.following, isFalse);
+        feed.appendTail(msg('m0'));
+        expect(feed.bufferedCount, 1, reason: '用户明确不在底部时，新消息仍应进缓冲');
+      });
+    });
+
     test('atTailIgnoringBuffer：定位重锚（窗口不在末尾）不判贴尾', () {
       final MessageFeed feed = feedOf(pageOf(0, 3), total: 3);
       feed.resetAround(offset: 40, total: 100, messages: pageOf(40, 3));

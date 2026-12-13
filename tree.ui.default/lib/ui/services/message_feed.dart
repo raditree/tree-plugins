@@ -413,8 +413,22 @@ class MessageFeed {
   ///
   /// 用户滚回底部（`pixels == 0`）时按它判定"该恢复跟随"：若仍用 [atTail]，
   /// 只要缓冲非空就永远判不贴底 ⇒ 缓冲永不合并、跟随不恢复（2026-11-25 真机报告）。
+  ///
+  /// **空窗口算贴尾**（2026-12-13）：窗口一行都没渲染时，外面没有比它更旧的内容
+  /// 值得保护，所以它在"会话最新端"上。
+  ///
+  /// 为什么曾经写 `_rows.isNotEmpty && …`（`78aa5c6`，车道 P 热修 H4）：那是为了修
+  /// "定位重锚被误判成贴尾"。但那个条件把**空会话装配阶段**一起否掉了，于是：
+  /// 空会话 ⇒ `_rows` 空 ⇒ 这里恒假 ⇒ `following` 恒假 ⇒ [appendTail] 把每条新消息
+  /// 都塞进 `_buffered`；而缓冲合并只发生在 `following` 翻转的那条路上（见
+  /// `message_list.dart` 的 `_flushCoordinate`）⇒ **自锁**：不合并 `_rows` 就永远空，
+  /// 于是只可能靠用户手点「回到底部 · N 条新消息」打破。这就是"第一次输入之后
+  /// 消息不上屏"。
+  ///
+  /// 重锚那条约束仍然成立：重锚时 `_rows` 非空（它是换一段窗口，不是清空），
+  /// 所以这里的行为与热修 H4 逐字一致。
   bool get atTailIgnoringBuffer =>
-      _rows.isNotEmpty && newestIndex >= total - 1 - bufferedCount;
+      _rows.isEmpty || newestIndex >= total - 1 - bufferedCount;
 
   /// 尾巴缓冲里积压的新消息条数（阅读模式下角标用）。
   int get bufferedCount => _buffered.length;

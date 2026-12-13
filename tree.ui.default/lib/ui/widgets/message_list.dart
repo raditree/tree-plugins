@@ -588,11 +588,17 @@ class _MessageListViewState extends State<_MessageListView>
     }
     // **跟随的唯一来源**（S5）：每帧把"视口是不是在原点"报给模型，`following`
     // 由它和"窗口是否贴尾"两个观测量乘出来——没有第二个状态机，也没有残留意图。
-    if (pos != null && _feed.observeViewportAtOrigin(pos.pixels <= 0.5)) {
-      // 刚回到尾部：缓冲里的新消息一次合并回来（同 frame 不画中间态）
-      if (_feed.following && _feed.bufferedCount > 0) _feed.mergeBuffered();
-      // 「回到底部」按钮的显隐跟着跟随状态走
-      setState(() {});
+    if (pos != null) {
+      final bool flipped = _feed.observeViewportAtOrigin(pos.pixels <= 0.5);
+      // 合并**不再只挂在翻转沿上**（2026-12-13）：缓冲可能由别的路径产生
+      // （空会话装配阶段曾把整批新消息全塞进缓冲，根本没有"翻转"可等），
+      // 等不到沿就永远不合并。只要此刻跟随且有积压，这一帧就把它并回来。
+      final bool merged =
+          _feed.following && _feed.bufferedCount > 0 && _feed.mergeBuffered() > 0;
+      if (flipped || merged) {
+        // 「回到底部」按钮的显隐跟着跟随状态走；合并也要重建一次
+        setState(() {});
+      }
     }
     final bool changed = _measureBuiltHeights();
     if (changed && mounted) {
