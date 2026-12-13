@@ -346,6 +346,204 @@ void main() {
     });
   });
 
+  group('附件摘要进显示行', () {
+    /// 真实形态（`conversation_service._attachments` 的产物）就是这四键；第二项额外
+    /// 塞一个 `base64`，用来证明投影**不是**原样复制、内容字段一律丢掉。
+    CoreMessage userWithAttachments(String id) => CoreMessage(
+          id: id,
+          agentId: 'agt',
+          sessionId: 'ses',
+          role: 'user',
+          content: '看这两个文件',
+          timestamp: 1000,
+          attachments: <Map<String, dynamic>>[
+            <String, dynamic>{
+              'name': 'a.png',
+              'size': 2048,
+              'type': 'image/png',
+              'path': '.input/a.png',
+            },
+            <String, dynamic>{
+              'name': 'b.md',
+              'size': 12,
+              'type': 'text/markdown',
+              'path': '.input/b.md',
+              'base64': 'AAAA',
+            },
+          ],
+        );
+
+    const List<Map<String, dynamic>> expected = <Map<String, dynamic>>[
+      <String, dynamic>{
+        'name': 'a.png',
+        'size': 2048,
+        'type': 'image/png',
+        'path': '.input/a.png',
+      },
+      <String, dynamic>{
+        'name': 'b.md',
+        'size': 12,
+        'type': 'text/markdown',
+        'path': '.input/b.md',
+      },
+    ];
+
+    test('buildDisplayRecord 写出四键摘要，附件内容不进显示行', () {
+      final Map<String, Object?> rec =
+          ConversationDb.buildDisplayRecord(userWithAttachments('u1'), 1);
+      final List<dynamic> atts = rec['attachments']! as List<dynamic>;
+      expect(atts, expected);
+      for (final dynamic item in atts) {
+        expect(
+          (item as Map<String, dynamic>).keys.toSet(),
+          <String>{'name', 'size', 'type', 'path'},
+          reason: '每项恰好四键（界面 Attachment.fromJson 只读这四个）',
+        );
+      }
+      expect(
+        jsonEncode(rec),
+        isNot(contains('AAAA')),
+        reason: '附件内容（内联图像的 base64 等）绝不进显示行：一进就顶爆分页字节预算',
+      );
+    });
+
+    test('没有附件的消息：显示行写 null，不是空列表也不是缺键', () {
+      final Map<String, Object?> rec = ConversationDb.buildDisplayRecord(
+        msg('u2', role: 'user'),
+        1,
+      );
+      expect(
+        rec.containsKey('attachments'),
+        isTrue,
+        reason: '键要在：键存在且为 null 是"这条没有附件"的权威形态',
+      );
+      expect(rec['attachments'], isNull);
+      // 老行（连键都没有）读侧同样回 null，不抛。
+      final Map<String, dynamic> legacy =
+          Map<String, dynamic>.from(rec)..remove('attachments');
+      expect(displayRowToJson(legacy, 'agt')['attachments'], isNull);
+    });
+
+    test('displayRowToJson / 列表端点把附件原样回给前端', () async {
+      final ConversationDb db = await openDb();
+      await db.appendMessage(userWithAttachments('u1'));
+      await db.appendMessage(msg('m1', content: '收到'));
+
+      final List<Map<String, dynamic>> rows = await db.displayRows();
+      expect(displayRowToJson(rows.first, 'agt')['attachments'], expected);
+      expect(displayRowToJson(rows.last, 'agt')['attachments'], isNull);
+
+      // 列表端点（中栏历史加载走这条）：附件卡以前就是在这里变成 null 的。
+      final Map<String, dynamic> page = await conversationPage(
+        db,
+        AgentDataPaths(temp.path),
+        'agt',
+        sessionId: 'ses',
+      );
+      final List<Map<String, dynamic>> messages =
+          (page['messages'] as List<dynamic>).cast<Map<String, dynamic>>();
+      expect(messages.first['attachments'], expected);
+      expect(messages.last['attachments'], isNull);
+
+      // 详细 payload 的形状不动：仍是完整那一份（含内容字段）。
+      final Map<String, dynamic> payload = Map<String, dynamic>.from(
+        (await db.detailRow('u1'))!['payload'] as Map,
+      );
+      expect(payload['attachments'], hasLength(2));
+      expect(
+        (payload['attachments'] as List<dynamic>).last,
+        containsPair('base64', 'AAAA'),
+      );
+      await db.close();
+    });
+
+    test('显示行里的 attachments 形状不对（老库 / 手工写坏）：回 null，不抛', () {
+      expect(
+        displayRowToJson(
+          <String, dynamic>{'msg_id': 'x', 'attachments': '一张图'},
+          'agt',
+        )['attachments'],
+        isNull,
+      );
+      expect(
+        displayRowToJson(
+          <String, dynamic>{
+            'msg_id': 'x',
+            'attachments': <dynamic>['a.png', 42],
+          },
+          'agt',
+        )['attachments'],
+        isNull,
+        reason: '整条没有可用条目 ⇒ 与"没有附件"同义',
+      );
+      expect(
+        displayRowToJson(
+          <String, dynamic>{
+            'msg_id': 'x',
+            'attachments': <dynamic>[
+              <String, dynamic>{'path': '.input/c.txt'},
+            ],
+          },
+          'agt',
+        )['attachments'],
+        <Map<String, dynamic>>[
+          <String, dynamic>{
+            'name': '',
+            'size': 0,
+            'type': '',
+            'path': '.input/c.txt',
+          },
+        ],
+        reason: '缺键按空串 / 0 兜底，一个脏元素不该让整页 500',
+      );
+    });
+
+    test('老库：显示行没有 attachments、detail 有 ⇒ 回填后 API 给得出并写回库', () async {
+      final ConversationDb db = await openDb();
+      await db.appendMessage(userWithAttachments('u1'));
+      await db.appendMessage(msg('u2', role: 'user', content: '没有附件的旧消息'));
+      // 模拟旧版本写下的行：老库根本没有 attachments 这个键。
+      final StoreRef<int, Map<String, Object?>> display =
+          StoreRef<int, Map<String, Object?>>(ConversationDb.storeDisplay);
+      for (final int seq in <int>[1, 2]) {
+        final Map<String, Object?>? row = await display.record(seq).get(
+          db.database,
+        );
+        final Map<String, Object?> copy =
+            Map<String, Object?>.from(row!)..remove('attachments');
+        await display.record(seq).put(db.database, copy);
+      }
+      expect(
+        displayRowToJson((await db.displayRows()).first, 'agt')['attachments'],
+        isNull,
+        reason: '回填前：正是用户看到"附件卡消失"的那种行',
+      );
+
+      final Map<String, dynamic> page = await conversationPage(
+        db,
+        AgentDataPaths(temp.path),
+        'agt',
+        sessionId: 'ses',
+      );
+      final List<Map<String, dynamic>> messages =
+          (page['messages'] as List<dynamic>).cast<Map<String, dynamic>>();
+      expect(messages.first['attachments'], expected);
+      expect(messages.last['attachments'], isNull);
+
+      // 回填要写回库：下次补页直接读到，不再为这条查详细数据。
+      final Map<String, Object?>? after = await display.record(1).get(
+        db.database,
+      );
+      expect(after!['attachments'], expected);
+      // 没有附件的老行**不写**（没有可写的形态，硬写 null 等于给老行改形状）。
+      final Map<String, Object?>? afterNoAtt = await display.record(2).get(
+        db.database,
+      );
+      expect(afterNoAtt!.containsKey('attachments'), isFalse);
+      await db.close();
+    });
+  });
+
   group('思考摘要与旧行回填', () {
     test('thinkingLinePreview：首行去 markdown、截断 40 字', () {
       expect(

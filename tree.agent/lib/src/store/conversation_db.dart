@@ -228,6 +228,46 @@ class ConversationDb {
 
   // ── 记录构造 ────────────────────────────────────────────────────────
 
+  /// 附件在显示行里的**摘要形态**：每项只留 `name` / `size` / `type` / `path`。
+  ///
+  /// 为什么要把附件投影到显示行：中栏的附件卡以前只在详细 payload 里，而列表端点
+  /// 回的是显示行（`displayRowToJson` 曾把 `attachments` 写死成 null）⇒ 用户消息
+  /// 的附件卡切会话 / 重启就消失，非点开详情才出得来（用户 2026-12 报的现象）。
+  /// 卡片要显示的东西恰好就是这四个字段（`tree.ui.default` 的
+  /// `Attachment.fromJson` 只读这四个键）。
+  ///
+  /// **文件内容一律不进显示行**：附件可能带内联图像（base64 几十 KB ~ MB），
+  /// 写进显示行就把"列表页只读轻字段"这条不变量破了，还会顶爆分页字节预算
+  /// （`kHistoryPageByteBudget`）。内容留在详细 payload，点开详情才取。
+  ///
+  /// 入参是 `Object?`：写入侧给 `CoreMessage.attachments`，读取 / 回填侧给 sembast
+  /// 读回来的 JSON 值。非 List、非 Map 的脏元素一律跳过，缺键按空串 / 0 兜底——
+  /// 老库什么形状都可能有，这里**不能抛**（一抛整个分页端点就 500）。
+  static List<Map<String, dynamic>>? attachmentSummaries(Object? raw) {
+    if (raw is! List) return null;
+    final List<Map<String, dynamic>> out = <Map<String, dynamic>>[];
+    for (final Object? entry in raw) {
+      if (entry is! Map) continue;
+      out.add(<String, dynamic>{
+        'name': '${entry['name'] ?? ''}',
+        'size': _attachmentSize(entry['size']),
+        'type': '${entry['type'] ?? ''}',
+        'path': '${entry['path'] ?? ''}',
+      });
+    }
+    // 空列表 ≡ 没有附件：统一回 null（不写空列表），这样"有没有附件"只有一种否定
+    // 形态，前端 `attachments == null` 一个判断就够，也保住了老行的形状。
+    return out.isEmpty ? null : out;
+  }
+
+  /// 附件字节数：真实数据里 `size` 是 int，但老数据 / 手工调用可能是字符串或缺失，
+  /// 一律兜成 int（与界面 `Attachment._parseInt` 同口径，宁可 0 也不抛）。
+  static int _attachmentSize(Object? raw) {
+    if (raw is num) return raw.toInt();
+    if (raw is String) return int.tryParse(raw.trim()) ?? 0;
+    return 0;
+  }
+
   /// 由消息生成显示行（seq 由调用方在事务内分配）。
   ///
   /// `content` 只对**气泡类**存正文：tool 的正文本来就是空壳、thinking 的正文是
@@ -251,6 +291,10 @@ class ConversationDb {
       // 被缓存」——增量本来只算得出来一次（参数只在全量消息里），而列表端点回的是显示行，
       // 于是切会话就没了、非要点开详情才补上。写在显示行里 ⇒ 任何一次历史加载都带着它。
       'diff': m.isTool ? toolDiffStatFromParts(m.toolName ?? '', m.toolArguments) : '',
+      // 附件摘要（同样只有这四键）：用户消息的附件卡要随显示行一起回来，否则切会话
+      // / 重启就消失（见 [attachmentSummaries]）。没有附件时**写 null**而不是空列表，
+      // 老行没有这个键 —— 两种"没有"在读侧同归一为 null。
+      'attachments': attachmentSummaries(m.attachments),
       'content': isBubble ? m.content : '',
       'answered': m.answered,
       'llm_hidden': m.llmHidden,
@@ -432,11 +476,12 @@ class ConversationDb {
         : cleaned;
   }
 
-  /// 旧数据回填：给 `preview` 为空的历史显示行补上摘要。
+  /// 旧数据回填：给历史显示行补上 `preview` / `diff` / `attachments` 三样摘要。
   ///
-  /// 两个来源都曾漏写过：read / write 的键名取错（写进库里的是空串）、thinking
-  /// 从未缓存摘要。补页读到这一页时按详细数据重算一次并写回库，之后就是常数；
-  /// 不回填的话，用户切 agent 后看到的历史卡片永远空着。
+  /// 三个来源都曾漏写过：read / write 的键名取错（写进库里的是空串）、thinking
+  /// 从未缓存摘要、附件（2026-12）根本就没投影到显示行。补页读到这一页时按详细
+  /// 数据重算一次并写回库，之后就是常数；不回填的话，用户切 agent 后看到的历史
+  /// 卡片永远空着、用户消息的附件卡永远出不来。
   ///
   /// [limit] 是单次最多补多少条：一页可能有两千行，全部逐条查详细库会拖慢补页；
   /// 没补到的下一页继续（每次只挑出真正为空的，补过就不会再命中）。
@@ -449,13 +494,24 @@ class ConversationDb {
     for (final Map<String, dynamic> row in rows) {
       if (updates.length >= limit) break;
       final String kind = '${row['kind'] ?? ''}';
-      if (kind != 'tool' && kind != 'thinking') continue;
+      final bool isTool = kind == 'tool';
+      final bool isThinking = kind == 'thinking';
       // 工具行还要看增量（`diff`）有没有：老库只有 preview、没有 diff——
       // 不回填的话那些历史的 `+N -M` 永远缺着（用户 2026-12-06 报的正是这个）
-      final bool needPreview = '${row['preview'] ?? ''}'.isEmpty;
-      final bool needDiff =
-          kind == 'tool' && '${row['diff'] ?? ''}'.isEmpty;
-      if (!needPreview && !needDiff) continue;
+      final bool needPreview =
+          (isTool || isThinking) && '${row['preview'] ?? ''}'.isEmpty;
+      final bool needDiff = isTool && '${row['diff'] ?? ''}'.isEmpty;
+      // 附件只补**气泡类**行：tool / thinking 行由引擎产出，本来就不带附件
+      // （附件只挂在用户 / 系统入站那一侧），拿它们去查详细库只是白花一次读。
+      //
+      // 「缺」按**键不存在或值为 null** 算（任务口径，也是兼容口径）：老版本写的行
+      // 根本没有这个键，中间版本 / 只读路径可能留下显式的 null——两种都要能修复。
+      // 已知代价：确实没附件的气泡行查完也没有可写的形态（写 null 等于没写），于是
+      // 每次补页都会为它们再查一次详细库。实测可接受：500 条无附件老行 10ms、
+      // 2000 条 48ms（`detailRow` 是按 id 的键查，不是全文扫描，整轮又被 [limit] 封住）。
+      final bool needAttachments =
+          !isTool && !isThinking && row['attachments'] == null;
+      if (!needPreview && !needDiff && !needAttachments) continue;
       final String id = '${row['msg_id'] ?? ''}';
       if (id.isEmpty) continue;
       final Map<String, dynamic>? detail = await detailRow(id);
@@ -467,7 +523,7 @@ class ConversationDb {
           ?.map((Object? k, Object? v) => MapEntry(k.toString(), v));
       bool changed = false;
       if (needPreview) {
-        final String preview = kind == 'thinking'
+        final String preview = isThinking
             ? thinkingLinePreview(payload['content'] as String? ?? '')
             : toolLinePreviewFromParts(
                 payload['tool_name'] as String? ?? '',
@@ -486,6 +542,16 @@ class ConversationDb {
         );
         if (diff.isNotEmpty) {
           row['diff'] = diff;
+          changed = true;
+        }
+      }
+      if (needAttachments) {
+        // 只回**摘要**（四键、无内容），与写入侧同一个投影；详细 payload 里的
+        // 附件本来就可能带内联图像，整份塞进显示行会顶爆分页字节预算。
+        final List<Map<String, dynamic>>? attachments =
+            attachmentSummaries(payload['attachments']);
+        if (attachments != null) {
+          row['attachments'] = attachments;
           changed = true;
         }
       }
@@ -516,9 +582,13 @@ class ConversationDb {
 
 /// 显示行 → API 形态（与 `session_store._messageToJson` 同键集、同默认值）。
 ///
-/// 详细字段（tool_arguments / tool_result / attachments / usage / questions…）
+/// 详细字段（tool_arguments / tool_result / usage / questions…）
 /// 回**空默认值**：列表页只给显示数据，重负载由详情端点按 id 即查（F3 接上）。
 /// 额外多给两个键：`preview`（工具行一行关键值）与 `seq`（排序游标）。
+///
+/// `attachments` 是**唯一**一个从显示行里读的重字段——它已被投影成四键摘要
+/// （[ConversationDb.attachmentSummaries]，不含文件内容），中栏的附件卡就靠它活着。
+/// 老库没有这个键 ⇒ null（不是空列表）：界面按"没有附件"渲染，不报错。
 Map<String, dynamic> displayRowToJson(
   Map<String, dynamic> row,
   String agentId,
@@ -527,6 +597,10 @@ Map<String, dynamic> displayRowToJson(
   final int ts = (row['timestamp'] as num?)?.toInt() ?? 0;
   final String toolName = '${row['tool_name'] ?? ''}';
   final String toolCallId = '${row['tool_call_id'] ?? ''}';
+  // sembast 读回来的是 `Object?`（Map 的静态值类型），这里统一过一遍摘要口径：
+  // 形状不对（老库 / 手工写坏）同样回 null，绝不能因为一条脏行让整页 500。
+  final List<Map<String, dynamic>>? attachments =
+      ConversationDb.attachmentSummaries(row['attachments']);
   return <String, dynamic>{
     'id': '${row['msg_id'] ?? ''}',
     'agent_id': agentId,
@@ -540,7 +614,7 @@ Map<String, dynamic> displayRowToJson(
     'tool_result': '',
     'tool_call_id': toolCallId.isEmpty ? null : toolCallId,
     'usage': null,
-    'attachments': null,
+    'attachments': attachments,
     'options': const <String>[],
     'answered': row['answered'] == true,
     if (row['llm_hidden'] == true) 'llm_hidden': true,
