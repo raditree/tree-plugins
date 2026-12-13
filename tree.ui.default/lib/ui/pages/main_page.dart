@@ -712,13 +712,11 @@ class _MainPageState extends State<MainPage> with WidgetsBindingObserver {
 
   /// 冷启动时应用「启动默认折叠右栏」。
   ///
-  /// 三条硬口径：
+  /// 两条硬口径：
   /// 1. **热重启续跑不覆盖**：有视图状态快照时（`UiStateRegistry.hasPending`）
   ///    用户此刻的折叠态是上一世带来的，不能被这条默认值推翻；
-  /// 2. **窗口本来就窄**（已经按宽度自动折叠过）时不动手，避免与
-  ///    [_autoCollapseSidesByWidth] 的状态记账打架；
-  /// 3. 折起来要记在 [_rightAutoCollapsed] 上：这样窗口变宽时它**自己会回来**
-  ///    （与"因窗口窄自动折叠"同一回滚口径），用户手动点开也仍以用户为准。
+  /// 2. 折起来要记在 [_rightAutoCollapsed] 上：这样窗口重新变宽越过阈值时它**自己会
+  ///    回来**（与"因窗口窄自动折叠"同一回滚口径），用户手动点开也仍以用户为准。
   void _applyStartupPersonalization() {
     if (!PersonalizationSettings.instance.collapseRightOnStart) return;
     if (UiStateRegistry.instance.hasPending) return;
@@ -744,9 +742,10 @@ class _MainPageState extends State<MainPage> with WidgetsBindingObserver {
   /// 这条与焦点**互补**而不是重复：中栏从启动起就一直有焦点，用户之后点它不会
   /// 产生焦点变化事件；反过来点右栏文件树会带来焦点变化，但那时也应该立即决策。
   void _onPanePointerDown(bool right) {
+    // 用户点哪一栏就把"注意力"放到哪一栏：两栏互斥（它们是兄弟节点，不可能同时持焦点）。
     if (right) {
       _rightFocusInside = true;
-      _centerFocusInside = _centerFocus.hasFocus && !_rightFocus.hasFocus;
+      _centerFocusInside = false;
     } else {
       _centerFocusInside = true;
       _rightFocusInside = false;
