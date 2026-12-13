@@ -5,6 +5,7 @@ import '../../io/memory_api.dart';
 import '../app_radius.dart';
 import '../services/model_pool.dart';
 import 'app_toast.dart';
+import 'builtin_tools_picker.dart';
 
 /// agent 配置页里本面板负责的段（AGENT-MEM M5）。
 ///
@@ -100,9 +101,21 @@ class _ModelInfoPanelState extends State<ModelInfoPanel> {
   /// 是否改动过勾选。没改就不下发 `tool_policy`——保持"未配置 = 全量默认"，
   /// 这样以后新增的工具对老 agent 依然默认可用。
   bool _toolsTouched = false;
-
   /// 是否点过「恢复默认（全开）」：保存时显式下发 `tool_policy: null`。
   bool _toolsResetToDefault = false;
+
+  /// 本 agent 声明的**内置工具**（`web_search` 等，服务端执行）。
+  ///
+  /// 用户 2026-12-13：归这里（工具配置 tab），与 `tool_policy` 同处——「本 agent 能调
+  /// 什么工具」是一个整体问题，不该一半在这页、一半在模型池。
+  ///
+  /// null = 未配置（一个都不声明，旧 agent 的默认）；空集合 = 显式全关。
+  /// **只在 responses 协议下真正下发**：chat 协议后端会丢掉并给一条可读说明（不 400）。
+  Set<String>? _builtinTools;
+  String _builtinToolChoice = '';
+
+  /// 是否改动过内置工具（没改就不下发该键，保持"未配置"与"显式全关"的区别）。
+  bool _builtinTouched = false;
 
   /// 是否回传历史思考的本 Agent 覆盖：'' = 不覆盖（跟随模型），'true' / 'false' = 覆盖。
   ///
@@ -247,6 +260,17 @@ class _ModelInfoPanelState extends State<ModelInfoPanel> {
         };
         _toolsTouched = false;
         _toolsResetToDefault = false;
+        // 内置工具（加法键）：老 agent yaml 没有这两个键 ⇒ null / ''。
+        final Object? rawBuiltin = data['builtin_tools'];
+        _builtinTools = rawBuiltin is List
+            ? <String>{
+                for (final Object? t in rawBuiltin)
+                  if (t != null && t.toString().trim().isNotEmpty)
+                    t.toString().trim(),
+              }
+            : null;
+        _builtinToolChoice = '${data['builtin_tool_choice'] ?? ''}'.trim();
+        _builtinTouched = false;
         _loading = false;
         _loadError = null;
       });
@@ -311,6 +335,14 @@ class _ModelInfoPanelState extends State<ModelInfoPanel> {
               ? (_toolsSelected.toList()..sort())
               : null,
           clearToolPolicy: _toolsResetToDefault,
+          // 内置工具（用户 2026-12-13）：没改就不下发该键。
+          //
+          // 三态必须分清：null = 未配置（不下发）；[] = 显式全关（下发空数组）；
+          // 非空 = 声明这几个。混了会让"没配过"变成"全关"。
+          builtinTools: _builtinTouched
+              ? ((_builtinTools ?? const <String>{}).toList()..sort())
+              : null,
+          builtinToolChoice: _builtinTouched ? _builtinToolChoice : null,
         );
         if (!mounted) return;
         _toast('工具配置已保存');
@@ -548,6 +580,74 @@ class _ModelInfoPanelState extends State<ModelInfoPanel> {
         ),
         const SizedBox(height: 6),
         _buildToolSection(cs),
+        const SizedBox(height: 18),
+        // 内置工具（用户 2026-12-13：归这一页，与上面那份工具白名单同处）。
+        //
+        // 与上面的**区别必须说清**：上面是"我们下发给模型的函数"（客户端执行、
+        // 每次调用要再发一次请求）；这里是"**服务端自己跑**的工具"（同一请求内
+        // 可连用多个 ⇒ 请求数不增加，但按次计费）。
+        Text(
+          '内置工具（服务端执行）',
+          style: TextStyle(
+            fontSize: 13,
+            fontWeight: FontWeight.w600,
+            color: cs.onSurface,
+          ),
+        ),
+        const SizedBox(height: 2),
+        Text(
+          '这些工具由 Responses 端点在**服务端**跑完，不用我们下发函数、也不多一次请求；'
+          '账单按调用次数另计。只在模型协议为 responses 时生效——'
+          'chat 协议会丢掉它们并给一句说明，不会报错。',
+          style: TextStyle(fontSize: 11, color: cs.outline, height: 1.4),
+        ),
+        const SizedBox(height: 4),
+        BuiltinToolsPicker(
+          key: const ValueKey<String>('agent-config-builtin-tools'),
+          value: (_builtinTools ?? const <String>{}).toList()..sort(),
+          onChanged: (List<String> tools) => setState(() {
+            _builtinTools = tools.toSet();
+            _builtinTouched = true;
+            // 取消全部声明时 tool_choice 一并清掉：没有工具可强制，留着是无效参数。
+            if (tools.isEmpty) _builtinToolChoice = '';
+          }),
+        ),
+        if ((_builtinTools ?? const <String>{}).isNotEmpty)
+          Padding(
+            padding: const EdgeInsets.only(top: 6),
+            child: DropdownButtonFormField<String>(
+              key: const ValueKey<String>('agent-config-builtin-tool-choice'),
+              initialValue: _builtinToolChoice,
+              isDense: true,
+              decoration: const InputDecoration(
+                labelText: '工具选择（tool_choice）',
+                helperText:
+                    '不指定 = 让模型自己决定要不要用；指定某个工具 = 强制它先用那个。'
+                    '「必须用工具」要求至少声明一个内置工具或自定义函数。',
+                isDense: true,
+              ),
+              items: <DropdownMenuItem<String>>[
+                const DropdownMenuItem<String>(
+                  value: '',
+                  child: Text('不指定（auto）'),
+                ),
+                const DropdownMenuItem<String>(
+                  value: 'required',
+                  child: Text('必须用工具（required）'),
+                ),
+                for (final String tool
+                    in ((_builtinTools ?? const <String>{}).toList()..sort()))
+                  DropdownMenuItem<String>(
+                    value: tool,
+                    child: Text('强制用 $tool'),
+                  ),
+              ],
+              onChanged: (String? v) => setState(() {
+                _builtinToolChoice = v ?? '';
+                _builtinTouched = true;
+              }),
+            ),
+          ),
       ],
     );
   }

@@ -9,6 +9,7 @@ import 'compat/protocol_types.dart';
 import 'agent_config.dart';
 import 'agent_store.dart';
 import 'conversation_store.dart';
+import 'llm/llm_types.dart' show normalizeBuiltinTools, validateBuiltinToolChoice;
 import 'llm/model_catalog_client.dart';
 import 'memory/memory_delegate.dart' show handleMemoryRoute;
 import 'model_catalog.dart';
@@ -1342,6 +1343,52 @@ Future<Map<String, dynamic>> _dispatchDelegate(
         });
       }
     }
+    // 内置工具（用户 2026-12-13：归 agent 配置 → 工具配置，与 tool_policy 同处）。
+    //
+    // null = 清除（回退"未配置"，一个都不声明）；数组 = 显式清单（空数组 = 全关）。
+    // 白名单校验 fail-closed：写错名字静默吞掉，用户会以为"已开启"实际永不出现。
+    bool builtinToolsChanged = false;
+    if (body.containsKey('builtin_tools')) {
+      final Object? raw = body['builtin_tools'];
+      if (raw == null) {
+        agent.builtinTools = null;
+        builtinToolsChanged = true;
+        touched = true;
+      } else if (raw is List) {
+        final ({List<String> tools, String error}) normalized =
+            normalizeBuiltinTools(<String>[
+              for (final Object? item in raw)
+                if (item != null && item.toString().trim().isNotEmpty)
+                  item.toString().trim(),
+            ]);
+        if (normalized.error.isNotEmpty) {
+          return _jsonReply(400, <String, dynamic>{
+            'detail': normalized.error,
+          });
+        }
+        agent.builtinTools = normalized.tools;
+        builtinToolsChanged = true;
+        touched = true;
+      } else {
+        return _jsonReply(400, <String, dynamic>{
+          'detail': 'builtin_tools 必须是内置工具名数组，或 null 清除声明',
+        });
+      }
+    }
+    if (body.containsKey('builtin_tool_choice')) {
+      final Object? raw = body['builtin_tool_choice'];
+      final String choice = raw == null ? '' : raw.toString().trim();
+      final String error = validateBuiltinToolChoice(
+        choice,
+        agent.builtinTools ?? const <String>[],
+      );
+      if (error.isNotEmpty) {
+        return _jsonReply(400, <String, dynamic>{'detail': error});
+      }
+      agent.builtinToolChoice = choice;
+      builtinToolsChanged = true;
+      touched = true;
+    }
     if (touched) {
       agent.updatedAt = DateTime.now().millisecondsSinceEpoch;
       runtime.store.putAgent(agent);
@@ -1349,6 +1396,16 @@ Future<Map<String, dynamic>> _dispatchDelegate(
     // 工具表是请求前缀的一部分：策略变了必须丢弃该 agent 的工具表快照，
     // 否则下一轮还会带着旧工具表（多付一次前缀缓存的钱、且白名单不生效）。
     if (toolPolicyChanged) runtime.llmEngine?.invalidateToolSnapshots(agentId);
+    // 内置工具**不进工具表**（它们是服务端执行的，不是我们下发给模型的函数），
+    // 所以不丢工具表快照；但它改的是请求体本身，下一轮自然生效（每轮现拼）。
+    // 这里只登记一句日志，便于"勾了没生效"时对得上：值确实落到 agent 上了。
+    if (builtinToolsChanged) {
+      stderr.writeln(
+        '[tree.agent] 内置工具已更新（$agentId）：'
+        '${agent.builtinTools ?? const <String>[]}'
+        '${agent.builtinToolChoice.isEmpty ? '' : '，tool_choice=${agent.builtinToolChoice}'}',
+      );
+    }
     // 目录改动 = 团队共享目录变了：与核心一样把生效目录镜像给成员。
     if (workspaceDirChanged) {
       await syncWorkspaceMirrors(

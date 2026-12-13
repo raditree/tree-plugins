@@ -202,6 +202,7 @@ class ModelEditorDraft {
 
   /// Responses 增量上下文（`previous_response_id`）；只对 chat 的 responses 协议有意义。
   final bool ifResponseChain;
+
   final int? dimensions;
   final int? maxInputTokens;
   final double? confidenceThreshold;

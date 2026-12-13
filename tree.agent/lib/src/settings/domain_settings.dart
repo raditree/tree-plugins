@@ -448,6 +448,23 @@ class CoreModelConfig {
     }
     final Object? reasoning = overrides['thinking'];
     if (reasoning is bool) copy.thinking = reasoning;
+    // 内置工具（agent 级覆盖，用户 2026-12-13）：与 tool_policy 同一处配置。
+    //
+    // 语义与模型池那份一致（null = 不声明任何内置工具），只是**来源换成 agent**：
+    // 同一模型，主 agent 可以联网、只许读代码的子 agent 不必。
+    // 空表要能表达"显式全关"，所以这里判的是"键在不在"，不是"列表空不空"。
+    final Object? builtin = overrides['builtin_tools'];
+    if (builtin is List) {
+      copy.builtinTools = <String>[
+        for (final Object? item in builtin)
+          if (item != null && item.toString().trim().isNotEmpty)
+            item.toString().trim(),
+      ];
+    } else if (overrides.containsKey('builtin_tools')) {
+      copy.builtinTools = <String>[];
+    }
+    final Object? builtinChoice = overrides['builtin_tool_choice'];
+    if (builtinChoice is String) copy.builtinToolChoice = builtinChoice.trim();
     return copy;
   }
 

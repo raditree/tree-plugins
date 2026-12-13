@@ -20,6 +20,8 @@ class AgentConfigView {
     required this.compressThreshold,
     required this.thinkingOverride,
     required this.toolPolicy,
+    this.builtinTools,
+    this.builtinToolChoice = '',
   });
 
   final String id;
@@ -33,6 +35,19 @@ class AgentConfigView {
 
   /// 工具白名单：null = 未配置（全量默认）；[] = 显式全关。
   final List<String>? toolPolicy;
+
+  /// **本 agent 声明的内置工具**（`web_search` / `file_search` /
+  /// `code_interpreter` / `image_generation` / `mcp`）。
+  ///
+  /// 用户 2026-12-13：内置工具归 **agent 配置 → 工具配置**（与 `tool_policy` 同一处），
+  /// 不跟模型池走——同一个模型，主 agent 可以联网、某个只许读代码的子 agent 不必。
+  ///
+  /// null = 未配置（= 一个都不声明，与改动前逐字一致）；[] = 显式全关。
+  /// 只在 `protocol=responses` 下真正下发；chat 协议会显式降级（丢掉 + 可读说明）。
+  final List<String>? builtinTools;
+
+  /// 内置工具的 `tool_choice`：空 = 不指定（auto）；见 `kBuiltinToolChoices`。
+  final String builtinToolChoice;
 }
 
 /// 读 `agents/<id>.yaml`。
@@ -62,6 +77,10 @@ AgentConfigView? readAgentConfig(
           (json['compress_threshold'] as num?)?.toDouble() ?? 0,
       thinkingOverride: json['thinking_override'] as bool?,
       toolPolicy: toolPolicyListOf(json['tool_policy']),
+      // 内置工具（加法键）：老 agents/<id>.yaml 没有这两个键 ⇒ null / ''，
+      // 行为与改动前逐字一致（不声明任何内置工具）。
+      builtinTools: toolPolicyListOf(json['builtin_tools']),
+      builtinToolChoice: '${json['builtin_tool_choice'] ?? ''}'.trim(),
     );
   } catch (_) {
     return null;
@@ -79,4 +98,10 @@ Map<String, Object?> memberOverridesOf(AgentConfigView agent) =>
       if (agent.compressThreshold > 0)
         'compress_threshold': agent.compressThreshold,
       if (agent.thinkingOverride != null) 'thinking': agent.thinkingOverride,
+      // 内置工具（用户 2026-12-13）：与 tool_policy 同源，都是 agent 级配置。
+      // null = 未配置 ⇒ **不下发**这个键（不是下发空表）：空表是"显式全关"，
+      // 两者语义不同，混了会让"没配过"变成"全关"。
+      if (agent.builtinTools != null) 'builtin_tools': agent.builtinTools,
+      if (agent.builtinToolChoice.trim().isNotEmpty)
+        'builtin_tool_choice': agent.builtinToolChoice.trim(),
     };

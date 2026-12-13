@@ -294,6 +294,11 @@ class ApiService {
       startLine: (data['start_line'] as num?)?.toInt() ?? 1,
       totalLines: (data['total_lines'] as num?)?.toInt() ?? 0,
       binary: data['binary'] == true,
+      // 编码：图片走 `base64`、其余 `utf-8`。缺字段按 utf-8（老核心没有这个键时
+      // 也只能是文本那条路，与 P5 之前的读法一致）。
+      encoding: (data['encoding'] as String?)?.trim().isNotEmpty == true
+          ? (data['encoding'] as String).trim()
+          : 'utf-8',
     );
   }
 
@@ -1063,6 +1068,10 @@ class ApiService {
     bool clearSsh = false,
     List<String>? toolPolicy,
     bool clearToolPolicy = false,
+    // 内置工具（用户 2026-12-13，agent 级，归工具配置 tab）：
+    // null = 不下发（保留原值）；[] = 显式全关；非空 = 声明这几个。
+    List<String>? builtinTools,
+    String? builtinToolChoice,
   }) async {
     return _patchJson(
       '/api/agents/$agentId',
@@ -1085,6 +1094,10 @@ class ApiService {
         // 工具白名单（P2）：null = 未配置（全量默认）；[] = 显式全关。
         if (clearToolPolicy) 'tool_policy': null,
         'tool_policy': ?toolPolicy,
+        // 内置工具：`?` 只在 null 时省略这个键（= 保留原值）；
+        // **空数组会照常下发**（= 显式全关）。这正是要的三态。
+        'builtin_tools': ?builtinTools,
+        'builtin_tool_choice': ?builtinToolChoice,
       },
     );
   }

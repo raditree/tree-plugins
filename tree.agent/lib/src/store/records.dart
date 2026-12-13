@@ -42,8 +42,13 @@ class CoreAgent {
     this.compressThreshold = 0,
     this.thinkingOverride,
     List<String>? toolPolicy,
+    List<String>? builtinTools,
+    String builtinToolChoice = '',
   }) : scores = scores ?? <String, double>{},
-       toolPolicy = toolPolicy == null ? null : List<String>.of(toolPolicy);
+       toolPolicy = toolPolicy == null ? null : List<String>.of(toolPolicy),
+       builtinTools =
+           builtinTools == null ? null : List<String>.of(builtinTools),
+       builtinToolChoice = builtinToolChoice.trim();
 
   final String id;
   String name;
@@ -117,6 +122,19 @@ class CoreAgent {
   /// 只影响 `specsFor` 暴露给模型的工具表与 `run()` 的兜底，不改变任何既有默认。
   List<String>? toolPolicy;
 
+  /// **本 Agent 声明的内置工具**（`web_search` / `file_search` /
+  /// `code_interpreter` / `image_generation` / `mcp`，加法键）。
+  ///
+  /// null = 未配置（一个都不声明，与改动前逐字一致）；空列表 = 显式全关。
+  ///
+  /// 用户 2026-12-13：归 **agent 配置 → 工具配置**（与 [toolPolicy] 同一处），
+  /// 不跟模型池走——同一个模型，主 agent 可以联网、只许读代码的子 agent 不必。
+  /// 只在 `protocol=responses` 下真正下发；chat 协议显式降级（丢掉 + 可读说明）。
+  List<String>? builtinTools;
+
+  /// 内置工具的 `tool_choice`：空 = 不指定（auto）。
+  String builtinToolChoice;
+
   final int createdAt;
   int updatedAt;
 
@@ -154,6 +172,9 @@ class CoreAgent {
     'thinking_override': thinkingOverride,
     // 加法键：null（未配置）不落盘，旧文件的"全量默认"语义因此保持不变。
     if (toolPolicy != null) 'tool_policy': toolPolicy,
+    // 内置工具（加法键，同上）：null 不落盘 ⇒ 旧 YAML 不声明任何内置工具。
+    if (builtinTools != null) 'builtin_tools': builtinTools,
+    if (builtinToolChoice.isNotEmpty) 'builtin_tool_choice': builtinToolChoice,
     'created_at': JsonTime.encode(createdAt),
     'updated_at': JsonTime.encode(updatedAt),
   };
@@ -190,6 +211,8 @@ class CoreAgent {
       compressThreshold: (json['compress_threshold'] as num?)?.toDouble() ?? 0,
       thinkingOverride: json['thinking_override'] as bool?,
       toolPolicy: toolPolicyListOf(json['tool_policy']),
+      builtinTools: toolPolicyListOf(json['builtin_tools']),
+      builtinToolChoice: '${json['builtin_tool_choice'] ?? ''}'.trim(),
       createdAt: JsonTime.decode(json['created_at']) ?? now,
       updatedAt: JsonTime.decode(json['updated_at']) ?? now,
     );

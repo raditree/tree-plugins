@@ -49,6 +49,18 @@ class _AgentPromptPanelState extends State<AgentPromptPanel> {
   String get _sessionId =>
       widget.sessionId.trim().isEmpty ? 'session_default' : widget.sessionId;
 
+  /// 全局种子的读取结果（用户 2026-12-13：全局那份**只是种子**）。
+  ///
+  /// 语义说清：全局那份（`<数据根>/config/system_prompt.md`）是**出厂约定的起点**，
+  /// 不是"压在每个 agent 上面的一层"。每个 agent 有自己的一份，可单独改——
+  /// 两者都在提示词里出现（全局在前、个人在后），但用户的编辑对象永远是"这个 agent 的"。
+  ///
+  /// 这里给的是**只读预览 + 一键带入**：想按种子改，就"用作起点"填进编辑框再改。
+  bool _seedLoading = false;
+  String? _seedError;
+  String _seedText = '';
+  String _seedPath = '';
+
   @override
   void initState() {
     super.initState();
@@ -60,6 +72,39 @@ class _AgentPromptPanelState extends State<AgentPromptPanel> {
     }
     _load();
     _loadSnapshot();
+    _loadSeed();
+  }
+
+  /// 读全局种子（`GET /api/settings/system-prompt` 只取展示用的两槽正文）。
+  Future<void> _loadSeed() async {
+    setState(() {
+      _seedLoading = true;
+      _seedError = null;
+    });
+    try {
+      final Map<String, dynamic> data = await ApiService.getSystemPrompt();
+      if (!mounted) return;
+      final String front = '${data['front'] ?? ''}'.trim();
+      final String rear = '${data['rear'] ?? ''}'.trim();
+      String combined = <String>[
+        if (front.isNotEmpty) front,
+        if (rear.isNotEmpty) rear,
+      ].join('\n\n');
+      if (combined.isEmpty) {
+        combined = '${data['factory'] ?? ''}'.trim();
+      }
+      setState(() {
+        _seedText = combined;
+        _seedPath = '${data['path'] ?? ''}';
+        _seedLoading = false;
+      });
+    } catch (error) {
+      if (!mounted) return;
+      setState(() {
+        _seedLoading = false;
+        _seedError = '$error';
+      });
+    }
   }
 
   @override
@@ -282,7 +327,98 @@ class _AgentPromptPanelState extends State<AgentPromptPanel> {
           style: TextStyle(fontSize: 11, color: cs.outline),
         ),
         const SizedBox(height: 16),
+        _buildSeedSection(cs),
+        const SizedBox(height: 16),
         _buildSnapshotSection(cs),
+      ],
+    );
+  }
+
+  /// 全局种子区（用户 2026-12-13：**全局那份只是种子**，每个 agent 单独改自己的）。
+  ///
+  /// 为什么要有这一块：用户在自己的编辑框里看不见上面压着什么，就没法判断
+  /// "这句该改全局还是改这个 agent"。所以把种子摆出来，但**只读**——
+  /// 编辑入口在设置页（那是所有 agent 共用的那份，改它影响所有人）。
+  Widget _buildSeedSection(ColorScheme cs) {
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: <Widget>[
+        Row(
+          children: <Widget>[
+            const Expanded(
+              child: Text(
+                '全局种子（所有 agent 的起点，只读）',
+                style: TextStyle(fontSize: 13, fontWeight: FontWeight.w600),
+              ),
+            ),
+            if (_seedText.isNotEmpty)
+              TextButton(
+                key: const ValueKey<String>('prompt-use-seed'),
+                onPressed: () => setState(() {
+                  // 带入当前编辑框 = "以种子为起点改一版这个 agent 自己的"。
+                  // 只改编辑框，不保存：用户还能看完再决定。
+                  _promptController.text = _seedText;
+                }),
+                style: TextButton.styleFrom(
+                  visualDensity: VisualDensity.compact,
+                  padding: const EdgeInsets.symmetric(horizontal: 8),
+                ),
+                child: const Text('用作起点', style: TextStyle(fontSize: 12)),
+              ),
+          ],
+        ),
+        const SizedBox(height: 2),
+        Text(
+          '这份在设置页「Agent」分类里改，**所有 agent 共用**。'
+          '下面是这个 agent 自己的一份：为空时它就靠全局种子，'
+          '填了就以这里为准（全局在前、个人在后，两者都会进提示词）。',
+          style: TextStyle(fontSize: 11, color: cs.outline, height: 1.4),
+        ),
+        const SizedBox(height: 6),
+        if (_seedLoading)
+          const SizedBox(
+            height: 18,
+            child: Align(
+              alignment: Alignment.centerLeft,
+              child: SizedBox(
+                width: 14,
+                height: 14,
+                child: CircularProgressIndicator(strokeWidth: 2),
+              ),
+            ),
+          )
+        else if (_seedError != null)
+          Text(
+            '全局种子读取失败：$_seedError',
+            style: TextStyle(fontSize: 11, color: cs.error),
+          )
+        else if (_seedText.isEmpty)
+          Text(
+            '全局种子为空（`${_seedPath.isEmpty ? '数据根/config/system_prompt.md' : _seedPath}` 还没写内容）。',
+            style: TextStyle(fontSize: 11, color: cs.outline),
+          )
+        else
+          Container(
+            key: const ValueKey<String>('prompt-seed-preview'),
+            width: double.infinity,
+            constraints: const BoxConstraints(maxHeight: 180),
+            padding: const EdgeInsets.all(8),
+            decoration: BoxDecoration(
+              color: cs.surfaceContainerHighest.withValues(alpha: 0.3),
+              borderRadius: BorderRadius.circular(AppRadius.sm),
+              border: Border.all(color: cs.outlineVariant, width: 0.5),
+            ),
+            child: SingleChildScrollView(
+              child: SelectableText(
+                _seedText,
+                style: TextStyle(
+                  fontSize: 11,
+                  height: 1.5,
+                  color: cs.onSurfaceVariant,
+                ),
+              ),
+            ),
+          ),
       ],
     );
   }
