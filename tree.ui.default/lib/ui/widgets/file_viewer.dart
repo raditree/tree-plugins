@@ -13,6 +13,7 @@ import '../app_radius.dart';
 import '../models/file_content.dart';
 import '../services/code_gutter_layout.dart';
 import '../services/code_highlight.dart';
+import '../services/file_perf_trace.dart';
 import '../services/chunked_text_source.dart';
 import '../services/download_center.dart';
 import '../services/editor_buffer.dart';
@@ -376,6 +377,8 @@ class FileViewerState extends State<FileViewer> {
         );
     final TextWindow window = await source.loadFirst();
     if (!mounted) return;
+    FilePerfTrace.mark('首块回来（${window.text.length} 字符 / '
+        '总 ${window.totalLines} 行）');
     setState(() {
       _textSource = source;
       _isChunkedBrowse = true;
@@ -389,10 +392,12 @@ class FileViewerState extends State<FileViewer> {
       _isLoading = false;
     });
     _prepareEditor();
+    FilePerfTrace.mark('建编辑器控制器');
     _publishBufferReason();
     // 首块上屏后**后台继续把整份拉完**（用户 2026-12-13：要看到拇指长高、
     // 但视界不许被顶走）。驱动方式见 [_pumpChunks]。
     _startBackgroundChunks();
+    FilePerfTrace.end();
   }
 
   /// 后台连续加载：把剩下的块一块块拉完，**每块之间真正让出事件循环**。
@@ -416,6 +421,10 @@ class FileViewerState extends State<FileViewer> {
   }
 
   Future<void> _pumpChunks() async {
+    // 懒加载期间**暂停着色**：每追加一批都会触发全文词法 + 全文 span（112 KB 文本
+    // 低于着色上限 128 KiB，所以走的是真着色路径），批批变慢就是用户看到的"随机卡住"。
+    // 内容还在变，着色出来马上作废——这段时间直接单色，拉完再一次性着色。
+    _editor?.pausedHighlight = true;
     try {
       while (mounted && _isChunkedBrowse) {
         final TextSource? source = _textSource;
@@ -442,6 +451,12 @@ class FileViewerState extends State<FileViewer> {
       // 补块失败不炸界面：已拿到的内容照常可编辑；保存前会再补齐
     } finally {
       _backgroundChunksRunning = false;
+      // 拉完了：恢复着色并触发一次重绘（这一次全文着色只付一次，之后按键才重算）
+      final CodeEditingController? editor = _editor;
+      if (editor != null) {
+        editor.pausedHighlight = false;
+        if (mounted) setState(() {});
+      }
     }
   }
 
@@ -489,6 +504,8 @@ class FileViewerState extends State<FileViewer> {
     if (_pendingChunkText.isEmpty || !mounted) return;
     final String text = _pendingChunkText.toString();
     _pendingChunkText.clear();
+    FilePerfTrace.mark('刷新一批（+${text.length} 字符，'
+        '已到第 $_loadedThroughLine / $_chunkTotalLines 行）');
     _appendTextPreservingViewport(text);
   }
 
@@ -674,6 +691,8 @@ class FileViewerState extends State<FileViewer> {
 
   /// 按类型分派加载
   void _startLoad() {
+    FilePerfTrace.begin('打开 ${widget.filePath.split('/').last} '
+        '(${widget.knownSize ?? -1} B)');
     final FileKind kind = _kind;
     // Office 为二进制格式，不支持预览，直接结束加载状态
     if (kind == FileKind.office) {

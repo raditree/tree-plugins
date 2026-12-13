@@ -792,6 +792,18 @@ class CodeEditingController extends TextEditingController {
   /// 当前语言（可随文件切换；切了就丢缓存重算）
   CodeLanguage language;
 
+  /// **暂停着色**（懒加载还在往末尾追加内容时置 true）。
+  ///
+  /// 用户 2026-12-13：「首页很快出现，但随机卡住（估计是在加载剩余块）」——
+  /// 根因是：112 KB 的文本**低于** [kHighlightMaxChars]（128 KiB），于是每追加一批
+  /// 内容都走一次**全文词法 + 全文 span 构建**（实测词法 27ms / 全文 200ms 量级），
+  /// 一批一次、批批变慢。
+  ///
+  /// 懒加载期间内容本来就还在变，着色出来马上又作废 —— 所以这段时间直接返回单色，
+  /// 加载完（[isChunkedLoading] 置回 false）再一次性着色。用户看到的差别只有
+  /// "刚打开那一两秒没有彩色"，换来的是**不卡**。
+  bool pausedHighlight = false;
+
   /// 缓存：同一段文本 + 同一套配色只切一次 span（按键才重算，不是每帧重算）
   String? _cacheText;
   CodeTheme? _cacheTheme;
@@ -804,6 +816,10 @@ class CodeEditingController extends TextEditingController {
     required bool withComposing,
   }) {
     final String text = this.text;
+    // 懒加载期间不着色（见 [pausedHighlight]）
+    if (pausedHighlight) {
+      return TextSpan(style: style, text: text);
+    }
     // 大文件不加色：每次按键重扫几百 KB 会让输入发涩（见 kHighlightMaxChars）
     if (text.length > kHighlightMaxChars) {
       return TextSpan(style: style, text: text);
