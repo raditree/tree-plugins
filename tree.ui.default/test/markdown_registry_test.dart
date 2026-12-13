@@ -8,7 +8,6 @@ import 'package:tree_ui_default/ui/text/markdown/graph_view.dart';
 import 'package:tree_ui_default/ui/text/markdown/html_block_view.dart';
 import 'package:tree_ui_default/ui/text/markdown/registry.dart';
 import 'package:tree_ui_default/ui/text/markdown/render.dart';
-import 'package:tree_ui_default/ui/text/markdown/styles.dart';
 
 /// 块渲染注册表（插座⑤ / W-9）与围栏特殊化（P6b）。
 ///

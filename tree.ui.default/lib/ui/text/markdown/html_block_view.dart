@@ -308,7 +308,7 @@ class _HtmlFallbackNotice extends StatelessWidget {
       crossAxisAlignment: CrossAxisAlignment.stretch,
       mainAxisSize: MainAxisSize.min,
       children: <Widget>[
-        if (child != null) child!,
+        ?child,
         Padding(
           padding: const EdgeInsets.only(top: 4, left: 2),
           child: Text('HTML 未渲染：$reason', style: noteStyle),
