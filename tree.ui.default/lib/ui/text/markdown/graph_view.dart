@@ -64,15 +64,32 @@ class GraphLayout {
     required double maxWidth,
     required GraphPaintStyle style,
   }) {
-    // 先算每个节点的尺寸（文字按 6.6px/字符估宽：中英混排的偏保守估计，
-    // 偏窄一点只会让长标签多一点横向滚动，偏宽会让整张图空得厉害）。
+    // 节点尺寸**用真实 TextPainter 量**，不按字符数估算。
+    //
+    // 曾经这里写的是 `label.length * 6.6`：中英混排时一个汉字几乎占两个字符宽，
+    // 于是 `Markdown 原文`（5 汉字 + 8 英文字符）被低估约三成，而节点框宽又按这个
+    // 估出来的值定 ⇒ 绘制时 `TextPainter` 用 `框宽 - 内边距` 一折，文字就被截成
+    // `Markdown ...`。像素问题不能靠"估得保守一点"解决，只有真量才对。
     final Map<String, _NodeMetric> metrics = <String, _NodeMetric>{};
     for (final GraphNode node in diagram.nodes) {
-      final int lines = _wrapLines(node.label, node.shape);
-      final double textWidth = node.label.length * 6.6;
-      final double width = (textWidth / (lines > 1 ? 2 : 1) + _kNodePadH * 2)
-          .clamp(_kNodeMinWidth, _kNodeMaxWidth);
-      final double height = lines * _kLineHeight + _kNodePadV * 2;
+      // 先按"一行放下"量出固有宽度；超过上限才折行（折行后重算高度）。
+      final _MeasuredText single = _measureText(node.label, style.textStyle, 1e6);
+      // 菱形上下收尖：文字放在中段，可用宽度只有矩形的一半左右
+      // （菱形在文字高度范围内的实际内切宽 ≈ 框宽 × 0.5）。
+      // 不给这个余量，菱形里的文字会比矩形里更容易被折/截——
+      // 用户截图里 `白名单...` 就是菱形那一个。
+      final bool diamond = node.shape == GraphNodeShape.diamond;
+      final double shapeFactor = diamond ? 2.0 : 1.0;
+      final double intrinsic = single.width * shapeFactor + _kNodePadH * 2;
+      final double width = intrinsic.clamp(_kNodeMinWidth, _kNodeMaxWidth);
+      // 可用文字宽度（折行与绘制必须用同一个数，否则量出来与实际排出来不一致）
+      final double textMax = textWidthFor(width, node.shape);
+      final _MeasuredText wrapped = intrinsic > _kNodeMaxWidth
+          ? _measureText(node.label, style.textStyle, textMax)
+          : single;
+      final int lines = math.max(1, wrapped.lines);
+      final double height =
+          math.max(lines, 1) * _kLineHeight + _kNodePadV * 2;
       metrics[node.id] =
           _NodeMetric(width: width, height: height, lines: lines);
     }
@@ -117,7 +134,14 @@ class GraphLayout {
 
     final Map<String, GraphNodeBox> boxes = <String, GraphNodeBox>{};
 
-    double layerCursor = 0;
+    // 层方向（TD 的纵向 / LR 的横向）也要居中：画布可能比内容宽（短图），
+    // 若不补齐偏移，横向图会整张贴在左边——用户 2026-12-13 报的就是这个
+    // （LR 图右侧空出一大块，看着"怪怪的"）。
+    final double layerOffset = vertical
+        ? math.max(0, (canvasHeight - totalThickness) / 2)
+        : math.max(0, (canvasWidth - totalThickness) / 2);
+
+    double layerCursor = layerOffset;
     for (int l = 0; l < layers.length; l++) {
       final List<GraphNode> layer = layers[l];
       double spread = 0;
@@ -145,11 +169,7 @@ class GraphLayout {
                 metric.width,
                 metric.height,
               );
-        boxes[node.id] = GraphNodeBox(
-          node: node,
-          rect: rect,
-          lines: _splitLabel(node.label, metric.lines),
-        );
+        boxes[node.id] = GraphNodeBox(node: node, rect: rect);
         cursor += (vertical ? metric.width : metric.height) + _kSiblingGap;
       }
       layerCursor += layerThickness[l] + _kLayerGap;
@@ -200,21 +220,48 @@ class GraphLayout {
     );
   }
 
-  /// 标签折成几行：宽标签折成两行（超过两行的按两行算，多出的截断）。
-  static int _wrapLines(String label, GraphNodeShape shape) {
-    final double raw = label.length * 6.6;
-    if (raw <= _kNodeMaxWidth - _kNodePadH * 2) return 1;
-    return 2;
+  /// 某个节点框内**可用的文字宽度**（量宽与绘制共用这一份算式）。
+  ///
+  /// 菱形上下收尖，文字既要躲开斜边，又要留内边距，所以可用宽度约为矩形的一半；
+  /// 给不出这个余量，菱形里的长标签会先于矩形被折行/截断（用户截图里
+  /// `白名单...` 正是菱形那一个）。
+  static double textWidthFor(double boxWidth, GraphNodeShape shape) {
+    final double factor = shape == GraphNodeShape.diamond ? 2.0 : 1.0;
+    return math.max(1, (boxWidth - _kNodePadH * 2) / factor);
   }
 
-  /// 按行数均分文字（不做真实断行：自绘层的 `TextPainter` 会给准确折行，
-  /// 这里只决定"画几行、画在哪"，见 [GraphPainter]）。
-  static List<String> _splitLabel(String label, int lines) {
-    if (lines <= 1) return <String>[label];
-    final int half = (label.length / 2).ceil();
-    if (half >= label.length) return <String>[label];
-    return <String>[label.substring(0, half), label.substring(half)];
+  /// 量一段文字在 [maxWidth] 下的尺寸与行数（只算不画）。
+  static _MeasuredText _measureText(
+    String text,
+    TextStyle style,
+    double maxWidth,
+  ) {
+    final TextPainter painter = TextPainter(
+      text: TextSpan(text: text, style: style),
+      textDirection: TextDirection.ltr,
+      maxLines: null,
+    )..layout(maxWidth: maxWidth);
+    final _MeasuredText result = _MeasuredText(
+      width: painter.width,
+      height: painter.height,
+      lines: painter.computeLineMetrics().length,
+    );
+    painter.dispose();
+    return result;
   }
+}
+
+/// 量出来的文字尺寸。
+class _MeasuredText {
+  const _MeasuredText({
+    required this.width,
+    required this.height,
+    required this.lines,
+  });
+
+  final double width;
+  final double height;
+  final int lines;
 }
 
 /// 一个节点的度量（布局期用）。
@@ -232,17 +279,10 @@ class _NodeMetric {
 
 /// 一个节点摆好之后的样子。
 class GraphNodeBox {
-  const GraphNodeBox({
-    required this.node,
-    required this.rect,
-    required this.lines,
-  });
+  const GraphNodeBox({required this.node, required this.rect});
 
   final GraphNode node;
   final Rect rect;
-
-  /// 文字按行切好（1~2 行）。
-  final List<String> lines;
 }
 
 /// 一条摆好的边。
@@ -339,6 +379,11 @@ class _GraphViewState extends State<GraphView> {
             showModeSwitch: widget.source.trim().isNotEmpty,
             onModeChanged: (BlockViewMode next) =>
                 setState(() => _mode = next),
+            // 「复制」只在**源码态**出现：预览态复制的是图，没有可复制的文本；
+            // 而看到源码就是想拿施工图去改，复制是那里最常做的一件事。
+            trailing: _mode == BlockViewMode.source
+                ? BlockCopyAction(text: widget.source, styles: styles)
+                : null,
             onFullscreen: () => BlockFullscreenViewer.open(
               context,
               title: '流程图',
@@ -486,23 +531,24 @@ class GraphPainter extends CustomPainter {
   }
 
   void _drawNodeText(Canvas canvas, GraphNodeBox box) {
-    final double lineHeight = _kLineHeight;
-    final double totalHeight = box.lines.length * lineHeight;
-    double y = box.rect.center.dy - totalHeight / 2;
-    for (final String line in box.lines) {
-      final TextPainter painter = TextPainter(
-        text: TextSpan(text: line, style: layout.style.textStyle),
-        textDirection: TextDirection.ltr,
-        maxLines: 1,
-        ellipsis: '…',
-      )..layout(maxWidth: box.rect.width - _kNodePadH);
-      painter.paint(
-        canvas,
-        Offset(box.rect.center.dx - painter.width / 2, y + (lineHeight - painter.height) / 2),
-      );
-      painter.dispose();
-      y += lineHeight;
-    }
+    // 直接用 `TextPainter` 排整段（自动折行 + 居中），不再手工拆行。
+    // 手工拆行必须"猜"断点，而断点与真实排版不一致时就会截字——这正是
+    // 之前 `Markdown ...` 那批截断的来源。让它自己排，就是所见即所得。
+    final TextPainter painter = TextPainter(
+      text: TextSpan(text: box.node.label, style: layout.style.textStyle),
+      textDirection: TextDirection.ltr,
+      textAlign: TextAlign.center,
+      maxLines: null,
+      // 与量宽端**同一个算式**（同一份内边距、同一份形状系数），否则又会对不上
+    )..layout(maxWidth: GraphLayout.textWidthFor(box.rect.width, box.node.shape));
+    painter.paint(
+      canvas,
+      Offset(
+        box.rect.center.dx - painter.width / 2,
+        box.rect.center.dy - painter.height / 2,
+      ),
+    );
+    painter.dispose();
   }
 
   void _drawLabel(Canvas canvas, GraphLine line) {

@@ -1,6 +1,10 @@
+import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 
+import 'package:tree_ui_default/ui/app_theme.dart';
 import 'package:tree_ui_default/ui/text/markdown/graph_parse.dart';
+import 'package:tree_ui_default/ui/text/markdown/graph_view.dart';
+import 'package:tree_ui_default/ui/text/markdown/styles.dart';
 
 /// 流程图解析（`mermaid` 的 `graph TD/LR` 子集，P6b / T6-2）。
 ///
@@ -207,6 +211,153 @@ void main() {
       clearGraphMemo();
       const String bad = 'sequenceDiagram\n A->>B: x';
       expect(identical(parseGraphCached(bad), parseGraphCached(bad)), isTrue);
+    });
+  });
+
+  group('布局几何（用户 2026-12-13 报的两个视觉问题）', () {
+    /// 用真实主题量布局：节点宽高与居中都要与实际渲染一致。
+    Future<GraphLayout> layoutOf(
+      WidgetTester tester,
+      String source, {
+      double width = 520,
+    }) async {
+      late GraphLayout layout;
+      final GraphDiagram diagram = parseGraph(source).diagram!;
+      await tester.pumpWidget(
+        MaterialApp(
+          theme: AppTheme.light(const Color(0xFF00FF8C)),
+          home: Scaffold(
+            body: Builder(
+              builder: (BuildContext ctx) {
+                final MdStyles styles =
+                    MdStyles.of(ctx, fontSize: 14, height: 1.55);
+                layout = GraphLayout.compute(
+                  diagram,
+                  maxWidth: width,
+                  style: GraphPaintStyle.of(styles),
+                );
+                return const SizedBox();
+              },
+            ),
+          ),
+        ),
+      );
+      return layout;
+    }
+
+    testWidgets('中英混排的节点文字要被量准（不许截成 `Markdown ...`）',
+        (WidgetTester tester) async {
+      const String label = 'Markdown 原文';
+      final GraphLayout layout =
+          await layoutOf(tester, 'graph TD\n  A[$label] --> B[结束]');
+
+      final GraphNodeBox box = layout.boxes.values
+          .firstWhere((GraphNodeBox b) => b.node.label == label);
+
+      // 节点内容宽度必须真的放得下这段文字（留出左右内边距）。
+      // 曾经按 `label.length * 6.6` 估宽，汉字被低估近一半 ⇒ 文字被
+      // `maxWidth` 折成 `Markdown ...`。
+      final TextPainter painter = TextPainter(
+        text: TextSpan(text: label, style: layout.style.textStyle),
+        textDirection: TextDirection.ltr,
+        maxLines: 1,
+      )..layout();
+      final double intrinsic = painter.width;
+      painter.dispose();
+
+      expect(
+        box.rect.width,
+        greaterThanOrEqualTo(intrinsic),
+        reason: '节点框(${box.rect.width}) 必须容得下单行文字($intrinsic)，'
+            '否则绘制时会被折行/截断成 `Markdown ...`',
+      );
+    });
+
+    testWidgets('横向图（LR）在画布内水平居中，不贴左边', (WidgetTester tester) async {
+      final GraphLayout layout = await layoutOf(
+        tester,
+        'graph LR\n  A[原文] --> B{围栏语言}\n  B -->|html| C[webview]',
+        width: 520,
+      );
+
+      double minLeft = double.infinity;
+      double maxRight = double.negativeInfinity;
+      for (final GraphNodeBox box in layout.boxes.values) {
+        minLeft = box.rect.left < minLeft ? box.rect.left : minLeft;
+        maxRight = box.rect.right > maxRight ? box.rect.right : maxRight;
+      }
+      final double leftGap = minLeft;
+      final double rightGap = layout.size.width - maxRight;
+      expect(
+        (leftGap - rightGap).abs(),
+        lessThan(2),
+        reason: '横向图要居中：左边空 $leftGap / 右边空 $rightGap '
+            '（曾经 layerCursor 从 0 起，整张贴左，右侧空一大块）',
+      );
+    });
+
+    testWidgets('纵向图（TD）也垂直居中', (WidgetTester tester) async {
+      final GraphLayout layout = await layoutOf(
+        tester,
+        'graph TD\n  A[甲] --> B[乙]',
+        width: 520,
+      );
+      double minTop = double.infinity;
+      double maxBottom = double.negativeInfinity;
+      for (final GraphNodeBox box in layout.boxes.values) {
+        minTop = box.rect.top < minTop ? box.rect.top : minTop;
+        maxBottom = box.rect.bottom > maxBottom ? box.rect.bottom : maxBottom;
+      }
+      final double topGap = minTop;
+      final double bottomGap = layout.size.height - maxBottom;
+      expect(
+        (topGap - bottomGap).abs(),
+        lessThan(2),
+        reason: '纵向图要居中：上边空 $topGap / 下边空 $bottomGap',
+      );
+    });
+
+    testWidgets('菱形节点留出斜边余量（不然它比矩形先被截断）',
+        (WidgetTester tester) async {
+      final GraphLayout layout =
+          await layoutOf(tester, 'graph TD\n  A[短] --> B{白名单净化}');
+
+      final GraphNodeBox diamond = layout.boxes.values
+          .firstWhere((GraphNodeBox b) => b.node.shape == GraphNodeShape.diamond);
+      final GraphNodeBox rect = layout.boxes.values
+          .firstWhere((GraphNodeBox b) => b.node.shape == GraphNodeShape.rect);
+
+      // 同一段长度的文字，菱形要比矩形更宽才装得下（斜边吃掉横向空间）。
+      expect(
+        GraphLayout.textWidthFor(diamond.rect.width, GraphNodeShape.diamond),
+        lessThan(GraphLayout.textWidthFor(diamond.rect.width, GraphNodeShape.rect)),
+        reason: '菱形可用文字宽度必须小于同宽矩形',
+      );
+      // 菱形净空必须 ≥ 文字实测宽（否则折行/截断）
+      final TextPainter painter = TextPainter(
+        text: TextSpan(text: '白名单净化', style: layout.style.textStyle),
+        textDirection: TextDirection.ltr,
+        maxLines: 1,
+      )..layout();
+      final double intrinsic = painter.width;
+      painter.dispose();
+      expect(
+        GraphLayout.textWidthFor(diamond.rect.width, GraphNodeShape.diamond),
+        greaterThanOrEqualTo(intrinsic - 0.5),
+        reason: '菱形的文字净空(${GraphLayout.textWidthFor(diamond.rect.width, GraphNodeShape.diamond)})'
+            ' 必须容得下「白名单净化」($intrinsic)',
+      );
+      expect(rect.rect.width, greaterThan(0));
+    });
+
+    testWidgets('画布永远不小于可用宽度（短图不缩成一小条）',
+        (WidgetTester tester) async {
+      final GraphLayout layout = await layoutOf(
+        tester,
+        'graph TD\n  A[甲]',
+        width: 520,
+      );
+      expect(layout.size.width, greaterThanOrEqualTo(520));
     });
   });
 }

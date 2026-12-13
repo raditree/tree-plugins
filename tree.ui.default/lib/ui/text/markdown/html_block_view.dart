@@ -286,6 +286,10 @@ class _HtmlBlockViewState extends State<HtmlBlockView> {
             showModeSwitch: true,
             onModeChanged: (BlockViewMode next) =>
                 setState(() => _mode = next),
+            // 「复制」只在源码态出现（预览态没有可复制的文本）
+            trailing: _mode == BlockViewMode.source
+                ? BlockCopyAction(text: widget.source, styles: widget.styles)
+                : null,
             onFullscreen: () => BlockFullscreenViewer.open(
               context,
               title: 'HTML',

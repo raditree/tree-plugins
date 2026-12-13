@@ -57,7 +57,7 @@ class BlockViewBar extends StatelessWidget {
   /// 全屏回调；null 表示不提供全屏。
   final VoidCallback? onFullscreen;
 
-  /// 右侧附加控件（例如代码块的「复制」键）。
+  /// 右侧附加控件（例如源码态的「复制」键）。
   final Widget? trailing;
 
   @override
