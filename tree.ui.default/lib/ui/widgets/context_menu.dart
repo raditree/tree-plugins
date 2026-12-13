@@ -349,11 +349,21 @@ class TreeMenuButton<T> extends StatelessWidget {
 /// 选中文本右键时那排按钮的**统一实现**（`SelectionArea.contextMenuBuilder`）。
 ///
 /// 为什么也放这里：选区右键走的是**另一套 API**（`SelectableRegionContextMenuBuilder`），
-/// 默认渲染成 Material 桌面工具栏 —— 150ms 淡入 + 左右各 20 内边距 + 48×48 最小按钮
-/// （SDK `text_selection.dart:1588` / `desktop_text_selection_toolbar_button.dart`）。
-/// 不统一的话会出现"文件里右键是一种菜单、消息里右键是另一种"，用户会当成 bug。
+/// 默认渲染成 Material 桌面工具栏。不统一的话会出现"文件里右键是一种菜单、消息里右键
+/// 是另一种"，用户会当成 bug。
 ///
-/// 口径与 [showContextMenu] 同源：同样 28px 行高、13 号字、8 圆角、1px 描边、90ms。
+/// **必须套 [TextSelectionToolbar]**（用户 2026-12-13：「右键后弹出的工具覆盖全屏」）：
+/// `SelectableRegion` 把 builder 的返回值放进一个**铺满全屏**的 Overlay 条目
+/// （`_SelectionToolbarWrapper` 只做偏移、不给内容定尺寸）。只有
+/// [TextSelectionToolbar] 会按 `contextMenuAnchors` 把内容挤到鼠标那一角并夹进
+/// 安全区——裸 `Material` 直接摊在那个全屏盒子里，表现就是"一个盖住整个窗口的浮层"。
+///
+/// **children 必须是自带固有宽度的横向按钮**：SDK 的 `_TextSelectionToolbarItemsLayout`
+/// 是**横向**排布、按 `child.size.width` 累加着分空间的。塞进一个纵向的
+/// `Padding > Container > Text`（我们最早的写法）会量出 0 宽 ⇒ 工具条塌成一条竖线
+/// （实测 Material 尺寸 `Size(0, 36)`）。所以这里用 SDK 的
+/// [TextSelectionToolbarTextButton]：外观仍由我们的常量决定（行高 / 字号 / 内边距），
+/// 但**宽度由文字自己撑开**。
 Widget buildTreeSelectionToolbar(
   BuildContext context,
   SelectableRegionState selectableRegionState,
@@ -363,33 +373,39 @@ Widget buildTreeSelectionToolbar(
   if (buttons.isEmpty) return const SizedBox.shrink();
   final ColorScheme cs = Theme.of(context).colorScheme;
 
-  return Padding(
-    // 与 Flutter 默认工具栏一样贴边 8，但不再额外加 20 的按钮内边距
-    padding: const EdgeInsets.all(8),
-    child: Material(
-      color: cs.surface,
-      elevation: kContextMenuElevation,
-      shape: menuShapeOf(context),
-      child: Padding(
-        padding: const EdgeInsets.symmetric(vertical: kContextMenuPaddingY),
-        child: IntrinsicWidth(
-          child: Column(
-            mainAxisSize: MainAxisSize.min,
-            crossAxisAlignment: CrossAxisAlignment.stretch,
-            children: <Widget>[
-              for (final ContextMenuButtonItem button in buttons)
-                _TreeToolbarItem(
-                  label: _toolbarLabel(button.type),
-                  onPressed: () {
-                    button.onPressed?.call();
-                    selectableRegionState.hideToolbar();
-                  },
-                ),
-            ],
-          ),
-        ),
+  return TextSelectionToolbar(
+    anchorAbove: selectableRegionState.contextMenuAnchors.primaryAnchor,
+    anchorBelow:
+        selectableRegionState.contextMenuAnchors.secondaryAnchor ??
+        selectableRegionState.contextMenuAnchors.primaryAnchor,
+    // 容器交给我们自己画（与 [showContextMenu] 同一套常量）
+    toolbarBuilder: (BuildContext context, Widget child) => Padding(
+      padding: const EdgeInsets.all(8),
+      child: Material(
+        color: cs.surface,
+        elevation: kContextMenuElevation,
+        shape: menuShapeOf(context),
+        child: child,
       ),
     ),
+    children: <Widget>[
+      for (final ContextMenuButtonItem button in buttons)
+        TextSelectionToolbarTextButton(
+          padding: const EdgeInsets.symmetric(
+            horizontal: kContextMenuPaddingX,
+            vertical: kContextMenuPaddingY,
+          ),
+          onPressed: () {
+            button.onPressed?.call();
+            selectableRegionState.hideToolbar();
+          },
+          alignment: Alignment.center,
+          child: Text(
+            _toolbarLabel(button.type),
+            style: TextStyle(fontSize: kContextMenuFontSize, color: cs.onSurface),
+          ),
+        ),
+    ],
   );
 }
 
@@ -406,27 +422,3 @@ String _toolbarLabel(ContextMenuButtonType type) => switch (type) {
   ContextMenuButtonType.liveTextInput => '实时文本',
   ContextMenuButtonType.custom => '自定义',
 };
-
-class _TreeToolbarItem extends StatelessWidget {
-  const _TreeToolbarItem({required this.label, required this.onPressed});
-
-  final String label;
-  final VoidCallback onPressed;
-
-  @override
-  Widget build(BuildContext context) {
-    final ColorScheme cs = Theme.of(context).colorScheme;
-    return InkWell(
-      onTap: onPressed,
-      child: Container(
-        height: kContextMenuRowHeight,
-        alignment: Alignment.centerLeft,
-        padding: const EdgeInsets.symmetric(horizontal: kContextMenuPaddingX),
-        child: Text(
-          label,
-          style: TextStyle(fontSize: kContextMenuFontSize, color: cs.onSurface),
-        ),
-      ),
-    );
-  }
-}
