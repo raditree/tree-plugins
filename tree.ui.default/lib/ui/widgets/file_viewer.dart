@@ -82,6 +82,16 @@ class FileViewer extends StatefulWidget {
   /// 顶层 agent（team）ID，用于后端三模式分派；为空时后端按 workspaceId 兜底
   final String? teamId;
 
+  /// 大文件的文本源工厂（**测试注入点**；生产一律走默认的 HTTP 实现）。
+  ///
+  /// 为什么需要这个口子：自动懒加载是"后台按块拉 + 每块渲染"的循环，只有在
+  /// **真实 IO** 下才自然推进；而 `flutter_test` 用假时钟，HTTP 完成回调等不到推进、
+  /// 推进又要等请求回来，互相等死（实测把这组用例挂到 10 分钟超时）。
+  ///
+  /// 注入之后：生产行为一个字都不变（默认 null ⇒ 走 [ChunkedTextSource]），
+  /// 测试给一个内存实现就能稳定验证"每块 100 行 / 自动补 / 保存前补齐"。
+  final TextSource Function()? textSourceFactory;
+
   /// 顶层 agent 显示名（下载列表里标注「来自哪个 team」）。
   final String? teamName;
 
@@ -115,6 +125,7 @@ class FileViewer extends StatefulWidget {
     this.readOnlyReason = '',
     this.buffer,
     this.paneNotice = '',
+    this.textSourceFactory,
   });
 
   @override
@@ -256,12 +267,9 @@ class FileViewerState extends State<FileViewer> {
   /// 正在补拉下一块（防滚动到底时连发几次）
   bool _loadingMoreChunks = false;
 
-  /// 已拉到第几行 / 文件总共几行（浏览态的状态栏与"还差多少"都看它）
+  /// 已拉到第几行 / 文件总共几行（懒加载进度；保存前补齐要看它）
   int _loadedThroughLine = 0;
   int _chunkTotalLines = 0;
-
-  /// 分块浏览态下"用户明确要求编辑"（T2-4 的闸门状态）
-  bool _requestingFullText = false;
 
   /// 这个文件该不该按分块浏览（T2-3 的**唯一**判定入口）
   ///
@@ -269,7 +277,7 @@ class FileViewerState extends State<FileViewer> {
   /// - 是文本类（图片 / PDF / Office / 二进制卡根本走不到这条分支）；
   /// - 插件报的字节数超过 [ChunkedTextSource.shouldChunk]；
   /// - **没有**已经在别的窗格编辑中的控制器（那是同一份文档的第二个视图，
-  ///   必须看到同一份内容，不能切成一段）。
+  ///   必须看到**同一份**内容：共享缓冲里已经是完整文本，切片反而会两边不一致）。
   bool _shouldBrowseInChunks(
     FileContentInfo info, {
     CodeEditingController? open,
@@ -278,16 +286,27 @@ class FileViewerState extends State<FileViewer> {
     if (open != null && !reload) return false;
     if (info.binary) return false;
     if (!_kind.isTextual && _kind != FileKind.unknown) return false;
+    // **整份读已经被截断**（> 插件上限）⇒ 不进懒加载：懒加载的每一块本身是完整的，
+    // 但"这份文件大到连整份都读不全"时，编辑保存必然截短文件（不变量 12 的老理由）。
+    // 让它走老路 → 只读 + 说明原因，用户知道要下载后用专门工具改。
+    if (info.truncated) return false;
     return ChunkedTextSource.shouldChunk(info.size);
   }
 
-  /// 加载首屏窗口（浏览态）
+  /// 加载首屏窗口（**大文件懒加载**，用户 2026-12-13 拍板：不要提示条、不要闸门，
+  /// 自动边加载边渲染）
+  ///
+  /// 与上一版（浏览态只读 + 提示条 + 「加载全文并编辑」按钮）的差别：
+  /// - **照样可编辑**：控制器照建，"懒加载"只是省首帧布局，不是只读的理由；
+  /// - **没有提示条**：进度在内部消化，用户看到的就是正常编辑器；
+  /// - 后续块由 [autoLoadMoreChunks] 自己补，不靠用户点。
   Future<void> _loadChunkedFirstWindow(FileContentInfo info) async {
-    final TextSource source = ChunkedTextSource(
-      workspaceId: widget.workspaceId,
-      path: widget.filePath,
-      teamId: widget.teamId ?? '',
-    );
+    final TextSource source = widget.textSourceFactory?.call() ??
+        ChunkedTextSource(
+          workspaceId: widget.workspaceId,
+          path: widget.filePath,
+          teamId: widget.teamId ?? '',
+        );
     final TextWindow window = await source.loadFirst();
     if (!mounted) return;
     setState(() {
@@ -297,16 +316,68 @@ class FileViewerState extends State<FileViewer> {
       _loadedThroughLine = _countWindowLines(window.text) + window.startLine - 1;
       _chunkTotalLines = window.totalLines;
       _loadedSize = info.size;
-      // 浏览态不是"读失败截断"，是**按需**只拿了这一段 ⇒ 不靠 _truncated 表达
+      // 懒加载不是"读失败截断"，是**还没拉** ⇒ 不靠 _truncated 表达
       _truncated = false;
       _isBinary = window.binary;
       _isLoading = false;
     });
+    _prepareEditor();
     _publishBufferReason();
-    // 浏览态**不建控制器**（只读），所以不走 _prepareEditor
+    // 首块上屏后**预取下一块**（用户还没滚也先垫一块，滚起来才不断档）；
+    // 之后由滚动继续推（见 _onCodeScroll），不再自己喂自己。
+    _prefetchNextChunk();
   }
 
-  /// 补拉下一块（滚到底时调；已经在拉 / 已经到底就什么都不做）
+  /// 自动补拉后续块，直到到底（或失败 / 被卸载）。
+  ///
+  /// 自动补拉后续块（**一次只补一块**，补完再排下一块）。
+  ///
+  /// 用户 2026-12-13：「自动懒加载，每块 100 行，边加载边渲染」。这里在**首块上屏后
+  /// 立刻预取下一块**（不等用户滚），此后由滚动（[_onCodeScroll]）继续推。
+  ///
+  /// **为什么不一口气循环到底**（试过，踩了两次）：
+  /// ① `while` 循环 + 立即续拉：`_appendWindow` 改控制器 → 触发重建 → 又进这里，
+  ///    自反馈下循环不放手（把 `flutter test` 挂到 10 分钟超时）；
+  /// ② `addPostFrameCallback` 每帧一块：没有帧在画时（测试假时钟 / 窗口最小化）
+  ///    整条异步链永远不推进，同样挂死。
+  /// 改成"首块后预取一块 + 滚动驱动"之后：每一块都由**确定的**事件触发
+  /// （加载完成 / 用户滚动），任何时候都能停，也不会自己喂自己。
+  void _prefetchNextChunk() {
+    if (!mounted || !_isChunkedBrowse || _loadingMoreChunks) return;
+    unawaited(_loadMoreChunks());
+  }
+
+  /// 把一块窗口拼到正文末尾（并更新进度）
+  ///
+  /// **同时同步控制器**：可编辑态的正文真源是控制器（`_editor.text`），只改
+  /// `_content` 的话界面上看不到新块（实测：自动补拉跑了，文本域里还是首块）。
+  void _appendWindow(TextWindow next) {
+    // 上块末尾已带 `\n`，下一块从下一行起，直接加
+    _content = _content.endsWith('\n') || _content.isEmpty
+        ? '$_content${next.text}'
+        : '$_content\n${next.text}';
+    _loadedThroughLine = _countWindowLines(next.text) + next.startLine - 1;
+    if (next.totalLines > _chunkTotalLines) {
+      _chunkTotalLines = next.totalLines;
+    }
+    // 追加到控制器末尾（不动用户光标：这里只在"用户还没编辑"的间隙跑；
+    // 真在编辑时也安全 —— 只 append，不替换已有内容）
+    final CodeEditingController? editor = _editor;
+    if (editor != null) {
+      final String appended = editor.text.endsWith('\n') || editor.text.isEmpty
+          ? '${editor.text}${next.text}'
+          : '${editor.text}\n${next.text}';
+      if (appended != editor.text) {
+        editor.value = editor.value.copyWith(
+          text: appended,
+          selection: editor.selection,
+          composing: TextRange.empty,
+        );
+      }
+    }
+  }
+
+  /// 滚动到接近底部时补拉一块（滚动比自动补更快到位时就是它兜底）
   Future<void> _loadMoreChunks() async {
     if (!_isChunkedBrowse || _loadingMoreChunks) return;
     final TextSource? source = _textSource;
@@ -316,14 +387,7 @@ class FileViewerState extends State<FileViewer> {
       final TextWindow? next = await source.loadNext();
       if (!mounted || next == null) return;
       setState(() {
-        // 拼接：上一块末尾已带 `\n`，下一块从下一行起，直接加
-        _content = _content.endsWith('\n') || _content.isEmpty
-            ? '$_content${next.text}'
-            : '$_content\n${next.text}';
-        _loadedThroughLine = _countWindowLines(next.text) + next.startLine - 1;
-        if (next.totalLines > _chunkTotalLines) {
-          _chunkTotalLines = next.totalLines;
-        }
+        _appendWindow(next);
       });
     } catch (_) {
       // 补块失败不炸界面：已经拿到的内容照常看，滚动时再试
@@ -339,43 +403,52 @@ class FileViewerState extends State<FileViewer> {
     return count;
   }
 
-  /// **编辑闸门**（T2-4）：浏览态下用户要求编辑 ⇒ 先拉全文 → 校验未截断 → 再放开。
+  /// 写盘前**补齐剩余块**（数据安全，不是 UI 闸门）。
   ///
-  /// 为什么必须有这道闸：手上只有一段内容，直接用控制器改再写回去，等于把文件
-  /// **截短**（老 `truncated` 只读的理由）。所以"点编辑"不是一个开关，而是一次
-  /// 带失败路径的加载：拿不到全文就如实说原因、保持只读。
-  Future<void> _requestEditFromBrowse() async {
-    if (!_isChunkedBrowse || _requestingFullText) return;
-    final TextSource? source = _textSource;
-    if (source == null) return;
-    setState(() {
-      _requestingFullText = true;
-    });
-    try {
-      final String full = await source.loadAll();
-      if (!mounted) return;
-      setState(() {
-        _content = full;
-        _isChunkedBrowse = false;
-        _requestingFullText = false;
-        _chunkTotalLines = _countWindowLines(full);
-        _loadedThroughLine = _chunkTotalLines;
-      });
-      _prepareEditor();
-      _toast('已加载全文（${_mb(_loadedSize)}），现在可以编辑');
-    } on TextSourceException catch (e) {
-      if (!mounted) return;
-      setState(() => _requestingFullText = false);
-      _toast(e.message);
-    } on Exception catch (e) {
-      if (!mounted) return;
-      setState(() => _requestingFullText = false);
-      _toast('加载全文失败：${e.toString().replaceFirst('Exception: ', '')}');
-    }
-  }
+  /// 为什么必须有：懒加载只拉了前 N 块时，控制器里的文本是**前缀**；直接写回去
+  /// 等于把用户文件截短。这里把剩下的块按顺序取回来、拼在**当前已编辑文本**后面，
+  /// 再交给保存——用户改过的前段保持原样，没加载的后段补全。
+  ///
+  /// **不复用 [loadNext] 的进度游标**：那个游标是给"边看边补"用的，保存时我们只需要
+  /// 文件尾巴；而 `loadNext` 会推进它，保存失败再保存就会第二遍从更后面开始。
+  /// 所以这里**按行号显式取**（从 `_loadedThroughLine + 1` 到末尾）。
+  ///
+  /// 返回补齐后的完整文本；补不齐就抛 [TextSourceException]（宁可报错不写坏文件）。
+  Future<String> _completeTextForSave(String edited) async {
+    if (!_isChunkedBrowse) return edited;
+    final bool needMore =
+        _chunkTotalLines <= 0 || _loadedThroughLine < _chunkTotalLines;
+    if (!needMore) return edited; // 已经拉全
 
-  static String _mb(int bytes) =>
-      '${(bytes / (1024 * 1024)).toStringAsFixed(1)} MB';
+    final StringBuffer buffer = StringBuffer(
+      edited.endsWith('\n') || edited.isEmpty ? edited : '$edited\n',
+    );
+    final int from = _loadedThroughLine + 1;
+    final int loadedThrough = _loadedThroughLine;
+    final TextSource? source = _textSource;
+    if (source == null) {
+      throw const TextSourceException('保存前补齐失败：文本源已失效，请重新打开该文件再改');
+    }
+    try {
+      // **一次取完剩下的全部**（不按 100 行一块循环）：
+      // 保存是同步语义，逐块 await 会把它变成一个长异步链（假时钟下每块要一帧，
+      // 几十块就挂；真实网络下也白白多几十次往返）。
+      final int want = _chunkTotalLines > 0
+          ? _chunkTotalLines - from + 1
+          : 1000000; // 总行数未知：让后端给到结尾
+      if (want <= 0) return buffer.toString();
+      final String tail = await source.loadRange(startLine: from, count: want);
+      buffer.write(tail);
+    } on TextSourceException {
+      rethrow;
+    } on Exception catch (e) {
+      throw TextSourceException(
+        '保存前补齐剩余内容失败（已保留前 $loadedThrough 行）：'
+        '${e.toString().replaceFirst('Exception: ', '')}',
+      );
+    }
+    return buffer.toString();
+  }
 
   @override
   void initState() {
@@ -1245,8 +1318,17 @@ class FileViewerState extends State<FileViewer> {
     final CodeEditingController? editor = _editor;
     if (editor == null || _saving) return false;
     if (!_dirty && !force) return true;
-    final String content = editor.text;
     _saving = true;
+    String content;
+    try {
+      // **懒加载保护**：控制器里可能只有前 N 块，直接写回去会把文件截短。
+      // 保存前把剩余块补齐，拼在**用户已编辑的文本**后面（前段改动原样保留）。
+      content = await _completeTextForSave(editor.text);
+    } on TextSourceException catch (e) {
+      _saving = false;
+      if (!silent) _toast(e.message);
+      return false;
+    }
     try {
       final int written = await ApiService.saveFileContent(
         widget.workspaceId,
@@ -1638,20 +1720,7 @@ class FileViewerState extends State<FileViewer> {
             ),
           ],
         );
-        if (editable || reason.isEmpty) {
-          // 浏览态插在正文上方（不覆盖内容），滚动补拉由 _buildCodeArea 的
-          // 滚动通知驱动（见 [_onCodeScroll]）
-          if (_isChunkedBrowse) {
-            return Column(
-              crossAxisAlignment: CrossAxisAlignment.stretch,
-              children: <Widget>[
-                _buildChunkedBrowseBanner(cs),
-                Expanded(child: area),
-              ],
-            );
-          }
-          return area;
-        }
+        if (editable || reason.isEmpty) return area;
         // 只读时上面还有一条「为什么不能编辑」的提示条（行号槽跟着正文一起缩进到它下面）
         return Column(
           crossAxisAlignment: CrossAxisAlignment.stretch,
@@ -1826,54 +1895,6 @@ class FileViewerState extends State<FileViewer> {
               style: TextStyle(fontSize: 11, color: cs.onSurfaceVariant),
             ),
           ),
-        ],
-      ),
-    );
-  }
-
-  /// 分块浏览态的提示条（T2-3/T2-4）：说明"只加载了一部分"并给两颗动作。
-  ///
-  /// 为什么必须有一条而不是静默只读：用户滚到底会以为文件就这么长。这条同时承担
-  /// 三件事——说清现状（已到第几行 / 共几行）、给「加载全文」的入口（编辑闸门）、
-  /// 并在加载中如实显示"正在加载全文…"（不许点了一下没反应）。
-  Widget _buildChunkedBrowseBanner(ColorScheme cs) {
-    final bool known = _chunkTotalLines > 0;
-    final String progress = known
-        ? '已加载 $_loadedThroughLine / $_chunkTotalLines 行'
-        : '已加载到第 $_loadedThroughLine 行';
-    return Container(
-      width: double.infinity,
-      padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
-      color: cs.primary.withValues(alpha: 0.06),
-      child: Row(
-        children: <Widget>[
-          Icon(Icons.unfold_more, size: 13, color: cs.primary),
-          const SizedBox(width: 6),
-          Expanded(
-            child: Text(
-              '大文件按需加载：$progress（共 ${_mb(_loadedSize)}）'
-              '${_requestingFullText ? ' · 正在加载全文…' : ''}',
-              style: TextStyle(fontSize: 11, color: cs.primary),
-            ),
-          ),
-          if (_requestingFullText)
-            const SizedBox(
-              width: 12,
-              height: 12,
-              child: CircularProgressIndicator(strokeWidth: 1.6),
-            )
-          else
-            TextButton(
-              key: const ValueKey<String>('chunked-load-all'),
-              onPressed: _requestEditFromBrowse,
-              style: TextButton.styleFrom(
-                minimumSize: const Size(0, 22),
-                padding: const EdgeInsets.symmetric(horizontal: 8),
-                tapTargetSize: MaterialTapTargetSize.shrinkWrap,
-                textStyle: const TextStyle(fontSize: 11),
-              ),
-              child: const Text('加载全文并编辑'),
-            ),
         ],
       ),
     );

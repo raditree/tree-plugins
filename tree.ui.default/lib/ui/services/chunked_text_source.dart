@@ -36,6 +36,11 @@ abstract class TextSource {
 
   /// 取**完整**全文（编辑闸门 / 小文件）。失败抛异常。
   Future<String> loadAll();
+
+  /// 按行号取一段（保存前补齐剩余块用）。
+  ///
+  /// 与 [loadNext] 的区别：这个**不推进游标**——保存失败再保存不该从更后面开始。
+  Future<String> loadRange({required int startLine, required int count});
 }
 
 /// 一次读取返回的窗口。
@@ -137,6 +142,17 @@ class WholeTextSource implements TextSource {
     return _text;
   }
 
+  @override
+  Future<String> loadRange({required int startLine, required int count}) async {
+    // 整份源：手上就是全文，按行切一段返回（与分段源同语义，供保存补齐复用）
+    if (!_loaded) await loadFirst();
+    final List<String> lines = _text.split('\n');
+    final int from = (startLine - 1).clamp(0, lines.length);
+    final int to = (from + count).clamp(0, lines.length);
+    if (from >= to) return '';
+    return '${lines.sublist(from, to).join('\n')}\n';
+  }
+
   static int _countLines(String text) {
     if (text.isEmpty) return 0;
     int count = 1;
@@ -152,7 +168,7 @@ class WholeTextSource implements TextSource {
 /// **大文件**：按行窗口拉取（浏览态只读、滚到底再拉下一块）。
 ///
 /// 口径（分册 C §3 的表）：
-/// - 首屏 [kFirstWindowLines] 行、后续每块 [kNextWindowLines] 行；
+/// - **每块 [kChunkLines]（100）行**，首屏就是第一块，后续块同节奏；
 /// - 块的**行号偏移**由 [TextWindow.startLine] 给出，查看器据此把行号槽对齐到真实行号；
 /// - [loadAll] 是**编辑闸门**：整份拉回来并校验未截断，才允许进编辑态
 ///   （拿分块内容写回去会把文件截短，这正是老 `truncated` 只读的理由）；
@@ -186,14 +202,17 @@ class ChunkedTextSource implements TextSource {
   /// "超大可编辑文件"两条线不再有一大段重叠的灰区。
   static const int kChunkThresholdBytes = 64 * 1024;
 
-  /// 首屏行数：一屏 ≈ 40 行，**120 行**足够填满三屏视线，又不至于首帧就等大 JSON
+  /// 每次拉取的行数（**每块 100 行**）
   ///
-  /// 2026-12-13 从 400 降到 120：基准实测 400 行 + 高亮在测试环境就吃掉 1.3s
-  /// （真机放大更久），而用户打开文件头 1~2 秒内实际只看得到第一屏。
-  static const int kFirstWindowLines = 120;
+  /// 用户 2026-12-13：「每块 100 行，边加载边渲染」。首屏与后续用同一个块大小，
+  /// 于是"首屏"就是"第一块"，不用维护两套数字、也不用在滚动时换节奏。
+  static const int kChunkLines = 100;
 
-  /// 后续每块行数
-  static const int kNextWindowLines = 400;
+  /// 首屏行数（= 第一块的行数；保留这个名字是为了让"首屏"这个概念仍有单一出处）
+  static const int kFirstWindowLines = kChunkLines;
+
+  /// 后续每块行数（与首屏同值：一条流水线、一个节奏）
+  static const int kNextWindowLines = kChunkLines;
 
   /// 这个大小的文件该不该走分段读
   static bool shouldChunk(int byteSize) => byteSize > kChunkThresholdBytes;
@@ -266,6 +285,18 @@ class ChunkedTextSource implements TextSource {
     if (info.binary || info.content.contains('\u0000')) {
       throw TextSourceException('内容含二进制字节，不能作为文本编辑');
     }
+    return info.content;
+  }
+
+  @override
+  Future<String> loadRange({required int startLine, required int count}) async {
+    final FileContentInfo info = await ApiService.getFileContentInfo(
+      workspaceId,
+      path,
+      teamId: teamId,
+      startLine: startLine,
+      lineCount: count,
+    );
     return info.content;
   }
 

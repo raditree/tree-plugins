@@ -1027,28 +1027,30 @@
     用默认程序打开），后两颗走插座② 并在算不出本机路径时**置灰 + 把原因写在卡上**；
     ③ 树里**不隐藏**二进制文件（树陈述"这里有什么"，能不能看是查看器的事）。
 
-43. **大文件按需加载：只看一段、编辑前必须拉全文并校验**
-    （[ui/services/chunked_text_source.dart](ui/services/chunked_text_source.dart)、
-    [ui/widgets/file_viewer.dart](ui/widgets/file_viewer.dart)、
-    `test/chunked_text_source_test.dart` / `test/file_viewer_chunked_test.dart` 钉住）：
-    ① **阈值与分块只在一处判**：`ChunkedTextSource.shouldChunk`（512 KiB）/
-    `kFirstWindowLines`（400 行）/ `kNextWindowLines`，查看器只认 `TextSource` 接口。
-    小文件走 `WholeTextSource`（就是 P4 之前的老路，**零行为变化**）；
-    ② **浏览态是只读的**：不建控制器（`TextField` 都不出现），
-    正文上方一条提示条写「已加载 N / M 行（共 X MB）」+「加载全文并编辑」；
-    滚到离底部还有一屏就补拉下一块（`kChunkPrefetchViewports = 1.0`）；
-    ③ **编辑闸门**：点「加载全文并编辑」= 一次**带失败路径的加载**——
-    `loadAll()` 拉整份并校验 `truncated` / `binary`，任一条不满足就**保持只读**
-    并把原因说出来（拿分块内容写回去会把文件截短，这正是老 `truncated` 只读的理由）；
-    ④ **降级契约**：分段读失败（插件没升级 / 端点不认参数 / 网络抖）⇒ 退回整份读；
-    整份也失败才把异常抛给查看器显示可读错误。**绝不画"看着能滚却没内容"的东西**；
-    ⑤ **阈值是 64 KiB，不是凭感觉定的**（2026-12-13 从 512 KiB 收紧，用户实测：
-    112 KB / 2721 行的 `.dart` 打开要 10s+ 且整个 UI 卡住）：`test/text_render_perf_test.dart`
-    实测**一次性布局全文**首帧就要 **只读 549ms / 可编辑 691ms**（本机 · 软件渲染，
-    真机还要叠行号槽逐行量宽与光栅化）。**词法只 25ms、IO 不是瓶颈**——"打开卡住"
-    就是"把全文塞进一帧里布局"。首屏也从 400 行收到 120 行（够三屏，又不至于首帧等大 JSON）。
-    这条门禁同时断言"全文布局确实很贵"：哪天 Flutter 把它优化到几十毫秒，
-    用例会红，提醒重新评估阈值，而不是让门禁悄悄失效。
+43. **大文件自动懒加载：每块 100 行、边加载边渲染，保存前补齐**
+    （用户 2026-12-13 拍板：「按需加载与编辑不矛盾，不用显示按需加载，自动懒加载，
+    每块 100 行，边加载边渲染。反正 AST 语法扫描不是瓶颈，懒渲染没问题」；
+    [ui/services/chunked_text_source.dart](ui/services/chunked_text_source.dart)、
+    [ui/widgets/file_viewer.dart](ui/widgets/file_viewer.dart)，
+    `test/chunked_text_source_test.dart` / `test/file_viewer_chunked_test.dart` /
+    `test/text_render_perf_test.dart` 钉住）：
+    ① **阈值与分块只在一处判**：`ChunkedTextSource.shouldChunk`（64 KiB）/ `kChunkLines`
+    （100 行，首屏与后续同值）。小文件走 `WholeTextSource`（P4 之前的老路，零行为变化）；
+    ② **可编辑，且没有任何"按需加载"提示**：大文件照样给 `TextField`、照样能改能存；
+    界面上**没有**提示条、没有「加载全文并编辑」按钮——进度是内部的事；
+    ③ **首块上屏后预取一块，滚动继续补**：每块都由**确定的**事件触发（加载完成 /
+    用户滚动）。**不能**用 `while` 一口气拉到底，也不能用"每帧一块"的帧驱动——
+    前者在"改控制器 → 触发重建 → 又进来"的自反馈下不放手，后者在没有帧在画时
+    （测试假时钟 / 窗口最小化）整条链永不推进；两种都实测把 `flutter test` 挂到超时。
+    滚动在离底部还剩一屏时补（`kChunkPrefetchViewports`）；
+    ④ **保存前补齐剩余块**（**数据安全，不是 UI 闸门**）：懒加载时控制器里只有前缀，
+    直接写回会**把文件截短**。`_completeTextForSave` 按行号把尾巴**一次**取完，拼在
+    **用户已编辑的文本**后面再写盘；取不回来就报错**不写**（宁可失败也不写坏文件）；
+    ⑤ **阈值 64 KiB 是量出来的**：`test/text_render_perf_test.dart` 实测**一次性布局
+    全文**首帧就要只读 549ms / 可编辑 691ms（本机 · 软件渲染，真机还要叠行号槽逐行
+    量宽与光栅化），而**词法只 25ms**——"打开卡住"就是"把全文塞进一帧里布局"。
+    门禁同时断言"全文布局确实很贵"：哪天 Flutter 优化到几十毫秒，用例会红，
+    提醒重新评估阈值，而不是让门禁悄悄失效。
 
 
 ## 测试

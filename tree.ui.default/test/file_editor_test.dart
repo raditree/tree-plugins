@@ -564,12 +564,10 @@ void main() {
       await pumpViewer(tester, path: 'big.log');
 
       expect(find.byType(TextField), findsNothing);
-      // P4 起 50 MB 的文件走**分块浏览态**（分段读），提示语从"截断只读"
-      // 换成了"大文件按需加载：已加载 N / M 行"——同样是只读 + 说清原因，
-      // 只是说得更准（它是按需只拿了一段，不是"读失败被截断"）。
-      expect(find.textContaining('大文件按需加载'), findsOneWidget);
-      expect(find.byKey(const ValueKey<String>('chunked-load-all')), findsOneWidget);
-      expect(find.textContaining('截短'), findsNothing);
+      // 50 MB 的文件给核心时已被截断（core.truncated=true）⇒ 不进自动懒加载，
+      // 走老路：只读 + 说明原因（"保存会把文件截短"）。这是**故意的**：
+      // 大到整份都读不全的文件，编辑保存必然截短用户文件（见不变量 43④）。
+      expect(find.textContaining('截短'), findsOneWidget);
     });
 
     testWidgets('含 NUL 的二进制给「二进制文件不支持查看」卡（P3 行为变更）', (

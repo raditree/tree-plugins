@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 
@@ -10,29 +11,31 @@ import 'package:tree_ui_default/ui/services/chunked_text_source.dart';
 import 'package:tree_ui_default/ui/services/editor_settings.dart';
 import 'package:tree_ui_default/ui/widgets/file_viewer.dart';
 
-/// 大文件分段浏览与编辑闸门（P4 T2-3 / T2-4）的**端到端**接线。
+/// 大文件**自动懒加载**（用户 2026-12-13 拍板）：
+/// 「按需加载与编辑不矛盾，不用显示按需加载，自动懒加载，每块 100 行，边加载边渲染」
 ///
-/// 单测在 test/chunked_text_source_test.dart（插座本身）；这里只钉"查看器看到什么"：
-/// 大文件首帧进浏览态（只读、带提示条、不一次读整份）、滚到底补拉、点「加载全文并编辑」
-/// 之后的三种结局（成功 / 截断 / 二进制）。
+/// 钉四件事：
+/// 1. 大文件**照样可编辑**，且**没有**「按需加载」提示条 / 「加载全文并编辑」按钮；
+/// 2. 每块 **100 行**，自动补（用户不滚也会长）；
+/// 3. 小文件走老路（一次整份、不带分段参数）；
+/// 4. **保存前补齐剩余块**——懒加载不许把文件截短（数据安全）。
+///
+/// 为什么给 [FileViewer] 注入 [TextSource]：自动补是"后台按块拉 + 每块渲染"的循环，
+/// 只有在**真实 IO** 下才自然推进；`flutter_test` 的假时钟里 HTTP 完成回调等不到
+/// 推进、推进又要等请求回来，两者互等把用例挂了 10 分钟（实测）。注入内存实现后
+/// 逻辑照样真跑，且可以精确用 `pump()` 步进。
 class FakeCore {
   FakeCore._(this._http);
   final HttpServer _http;
 
   int totalLines = 0;
   int byteSize = 0;
-  bool binary = false;
-
-  /// 整份读（不带行参数）被插件截断
-  bool wholeTruncated = false;
 
   final List<Map<String, String>> queries = <Map<String, String>>[];
+  final List<String> saves = <String>[];
 
   static Future<FakeCore> start() async {
-    final HttpServer http = await HttpServer.bind(
-      InternetAddress.loopbackIPv4,
-      0,
-    );
+    final HttpServer http = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
     final FakeCore core = FakeCore._(http);
     http.listen(core._handle);
     return core;
@@ -42,6 +45,21 @@ class FakeCore {
   Future<void> close() => _http.close(force: true);
 
   Future<void> _handle(HttpRequest request) async {
+    final String raw = await utf8.decoder.bind(request).join();
+    if (request.method == 'PUT') {
+      final Map<String, dynamic> body = jsonDecode(raw) as Map<String, dynamic>;
+      saves.add(body['content'] as String? ?? '');
+      request.response.statusCode = 200;
+      request.response.headers.contentType = ContentType.json;
+      request.response.write(
+        jsonEncode(<String, dynamic>{
+          'success': true,
+          'size': (body['content'] as String? ?? '').length,
+        }),
+      );
+      await request.response.close();
+      return;
+    }
     final Map<String, String> q = request.uri.queryParameters;
     queries.add(q);
     final int? startLine = int.tryParse(q['start_line'] ?? '');
@@ -49,28 +67,14 @@ class FakeCore {
     final bool windowed = startLine != null || lineCount != null;
 
     String content;
-    bool truncated;
-    if (windowed) {
-      final int start = startLine ?? 1;
-      final int want = lineCount ?? totalLines;
-      final int end = (start + want - 1).clamp(1, totalLines);
-      final StringBuffer buffer = StringBuffer();
-      for (int i = start; i <= end; i++) {
-        buffer.writeln('line-$i');
-      }
-      content = buffer.toString();
-      truncated = end < totalLines;
-    } else {
-      final int end = wholeTruncated
-          ? (totalLines > 400 ? 400 : totalLines)
-          : totalLines;
-      final StringBuffer buffer = StringBuffer();
-      for (int i = 1; i <= end; i++) {
-        buffer.writeln('line-$i');
-      }
-      content = buffer.toString();
-      truncated = end < totalLines;
+    final int start = windowed ? (startLine ?? 1) : 1;
+    final int want = windowed ? (lineCount ?? totalLines) : totalLines;
+    final int end = (start + want - 1).clamp(1, totalLines);
+    final StringBuffer buffer = StringBuffer();
+    for (int i = start; i <= end; i++) {
+      buffer.writeln('line-$i');
     }
+    content = buffer.toString();
 
     request.response.statusCode = 200;
     request.response.headers.contentType = ContentType.json;
@@ -80,20 +84,94 @@ class FakeCore {
         'path': q['path'] ?? '',
         'size': byteSize,
         'encoding': 'utf-8',
-        'truncated': truncated,
+        'truncated': end < totalLines,
         if (windowed) 'start_line': startLine,
         if (windowed) 'total_lines': totalLines,
-        'binary': binary,
+        'binary': false,
       }),
     );
     await request.response.close();
   }
 }
 
-Future<void> settleIo(WidgetTester tester, {int rounds = 14}) async {
+/// **内存文本源**（测试专用）：同步给块，不碰网络。
+class MemoryTextSource implements TextSource {
+  MemoryTextSource({required this.lines, this.chunk = 100});
+
+  /// 全文行（`line-1` … `line-N`）
+  final int lines;
+  final int chunk;
+
+  int _cursor = 1;
+  int _total = 0;
+  int _loaded = 0;
+
+  /// 每块取了几次（测试断言"是不是真的按块拉"）
+  final List<int> requestedStarts = <int>[];
+
+  @override
+  int get totalLines => _total;
+
+  @override
+  int get byteSize => lines * 8;
+
+  @override
+  bool get isBinary => false;
+
+  @override
+  bool get isComplete => _loaded >= lines;
+
+  @override
+  Future<TextWindow> loadFirst() async {
+    _total = lines;
+    return _windowFrom(1);
+  }
+
+  @override
+  Future<TextWindow?> loadNext() async {
+    if (_loaded >= lines) return null;
+    return _windowFrom(_cursor);
+  }
+
+  @override
+  Future<String> loadAll() async => _range(1, lines);
+
+  @override
+  Future<String> loadRange({required int startLine, required int count}) async =>
+      _range(startLine, count);
+
+  TextWindow _windowFrom(int start) {
+    requestedStarts.add(start);
+    final int end = (start + chunk - 1).clamp(1, lines);
+    final String text = _range(start, end - start + 1);
+    _cursor = end + 1;
+    _loaded = end;
+    return TextWindow(
+      text: text,
+      startLine: start,
+      totalLines: lines,
+      atEnd: end >= lines,
+      truncated: end < lines,
+      binary: false,
+      byteSize: lines * 8,
+    );
+  }
+
+  String _range(int start, int count) {
+    if (start > lines || count <= 0) return '';
+    final int end = (start + count - 1).clamp(1, lines);
+    final StringBuffer buffer = StringBuffer();
+    for (int i = start; i <= end; i++) {
+      buffer.writeln('line-$i');
+    }
+    return buffer.toString();
+  }
+}
+
+Future<void> settleIo(WidgetTester tester, {int rounds = 12}) async {
   for (int i = 0; i < rounds; i++) {
     await tester.runAsync(
-      () => Future<void>.delayed(const Duration(milliseconds: 15)),
+      () => Future<void>.delayed(const Duration(milliseconds: 10)),
     );
     await tester.pump();
   }
@@ -119,148 +197,163 @@ void main() {
     await core.close();
   });
 
-  Future<void> pumpViewer(WidgetTester tester, {required String path}) async {
+  FileViewer viewer({MemoryTextSource? source, String path = 'huge.log'}) =>
+      FileViewer(
+        workspaceId: 'ws1',
+        teamId: 'ws1',
+        filePath: path,
+        textSourceFactory: source == null ? null : () => source,
+      );
+
+  Future<void> pump(
+    WidgetTester tester,
+    FileViewer widget, {
+    double width = 900,
+    double height = 620,
+  }) async {
     await tester.pumpWidget(
       MaterialApp(
         home: Scaffold(
-          body: SizedBox(
-            width: 900,
-            height: 620,
-            child: FileViewer(
-              workspaceId: 'ws1',
-              teamId: 'ws1',
-              filePath: path,
-            ),
-          ),
+          body: SizedBox(width: width, height: height, child: widget),
         ),
       ),
     );
     await settleIo(tester);
   }
 
-  group('T2-3 大文件首帧进浏览态', () {
-    testWidgets('3 MB 文件：只读、带「已加载 N / M 行」提示条、首屏只拉一块', (
+  group('自动懒加载：可编辑、无提示条、每块 100 行', () {
+    testWidgets('大文件照样可编辑，且没有「按需加载」提示条与按钮', (
+      WidgetTester tester,
+    ) async {
+      core.totalLines = 3000;
+      core.byteSize = 3 * 1024 * 1024;
+      final MemoryTextSource source = MemoryTextSource(lines: 3000);
+      await pump(tester, viewer(source: source));
+
+      expect(
+        find.byType(TextField),
+        findsOneWidget,
+        reason: '懒加载与编辑不矛盾：照样给文本域',
+      );
+      expect(find.textContaining('大文件按需加载'), findsNothing);
+      expect(find.textContaining('加载全文'), findsNothing);
+      expect(find.byKey(const ValueKey<String>('chunked-load-all')), findsNothing);
+    });
+
+    testWidgets('每块 100 行；首块后预取一块，滚动继续补', (
       WidgetTester tester,
     ) async {
       core.totalLines = 5000;
       core.byteSize = 3 * 1024 * 1024;
-      await pumpViewer(tester, path: 'huge.log');
+      final MemoryTextSource source = MemoryTextSource(lines: 5000);
+      await pump(tester, viewer(source: source));
 
-      // 只读：没有文本域（浏览态不建控制器）
-      expect(find.byType(TextField), findsNothing);
-      // 提示条如实说进度与总大小
-      expect(find.textContaining('大文件按需加载'), findsOneWidget);
-      expect(find.textContaining('已加载 120 / 5000 行'), findsOneWidget);
-      expect(find.textContaining('3.0 MB'), findsOneWidget);
-      // 有「加载全文并编辑」这颗入口
-      expect(find.byKey(const ValueKey<String>('chunked-load-all')), findsOneWidget);
-      // **首屏只发了一次分段请求**（不是整份）
-      final List<Map<String, String>> windowed = core.queries
-          .where((Map<String, String> q) => q.containsKey('start_line'))
-          .toList();
-      expect(windowed, hasLength(1));
-      expect(windowed.single['line_count'], '120');
-    });
+      // 首块从第 1 行起，且**首块之后立刻预取了一块**（用户还没滚）
+      expect(source.requestedStarts.first, 1);
+      expect(
+        source.requestedStarts.length,
+        greaterThan(1),
+        reason: '首块上屏后预取下一块，滚起来才不断档',
+      );
+      expect(
+        source.requestedStarts[1],
+        101,
+        reason: '每块 100 行：第二块从第 101 行起',
+      );
 
-    testWidgets('小文件不受影响：照常出文本域、没有浏览提示条', (WidgetTester tester) async {
-      core.totalLines = 30;
-      core.byteSize = 900;
-      await pumpViewer(tester, path: 'small.txt');
-      expect(find.byType(TextField), findsWidgets);
-      expect(find.textContaining('大文件按需加载'), findsNothing);
-    });
+      final TextField field =
+          tester.widget<TextField>(find.byType(TextField).first);
+      expect(field.controller!.text, contains('line-101'));
 
-    testWidgets('滚到底补拉下一块：提示条进度跟着涨', (WidgetTester tester) async {
-      core.totalLines = 5000;
-      core.byteSize = 3 * 1024 * 1024;
-      await pumpViewer(tester, path: 'huge.log');
-      expect(find.textContaining('已加载 120 / 5000 行'), findsOneWidget);
-
-      // 滚到底（触发 NotificationListener 的补拉）。补拉一次多一块，
-      // 每次滚动后内容变长、maxScrollExtent 也跟着变大，所以反复滚。
-      //
-      // 断言用"进度**单调递增且确实补到了**"，不钉死具体行数：每块多少行是
-      // `nextWindowLines` 的事（首屏 120 / 后续 400），改常量不该让这条用例红。
+      // 滚到底 ⇒ 继续补（滚动是真实事件，每次滚都推进一块）
       final Finder scrollable = find
           .descendant(
             of: find.byType(FileViewer),
             matching: find.byType(Scrollable),
           )
           .first;
-      int previous = 120;
+      final int before = source.requestedStarts.length;
       for (int i = 0; i < 3; i++) {
         final ScrollableState state = tester.state<ScrollableState>(scrollable);
         state.position.jumpTo(state.position.maxScrollExtent);
         await tester.pump();
-        await settleIo(tester);
-        final String banner = tester
-            .widgetList<Text>(find.byType(Text))
-            .map((Text t) => t.data ?? '')
-            .firstWhere((String s) => s.contains('已加载'));
-        final int loaded = int.parse(
-          RegExp(r'已加载 (\d+) /').firstMatch(banner)!.group(1)!,
-        );
-        expect(loaded, greaterThan(previous), reason: '第 $i 次滚动后应当补拉了');
-        previous = loaded;
+        await settleIo(tester, rounds: 4);
       }
-      expect(previous, greaterThan(120), reason: '确实补过块');
-    });
-  });
-
-  group('T2-4 编辑闸门', () {
-    testWidgets('点「加载全文并编辑」：拉全文成功后变成可编辑', (WidgetTester tester) async {
-      core.totalLines = 1200;
-      core.byteSize = 2 * 1024 * 1024;
-      await pumpViewer(tester, path: 'huge.log');
-      expect(find.byType(TextField), findsNothing, reason: '浏览态只读');
-
-      await tester.tap(find.byKey(const ValueKey<String>('chunked-load-all')));
-      await settleIo(tester);
-
-      // 变成可编辑：有文本域，浏览提示条消失
-      expect(find.byType(TextField), findsOneWidget);
-      expect(find.textContaining('大文件按需加载'), findsNothing);
-      // 内容确实是全文（能看到最后一行）
-      final TextField field = tester.widget<TextField>(find.byType(TextField).first);
-      expect(field.controller!.text, contains('line-1200'));
-    });
-
-    testWidgets('全文仍被截断 ⇒ 保持只读并给出可读原因', (WidgetTester tester) async {
-      core.totalLines = 20000;
-      core.byteSize = 12 * 1024 * 1024;
-      core.wholeTruncated = true; // 整份读也只回了前 400 行
-      await pumpViewer(tester, path: 'huge.log');
-
-      await tester.tap(find.byKey(const ValueKey<String>('chunked-load-all')));
-      await settleIo(tester);
-
-      expect(find.byType(TextField), findsNothing, reason: '拿不到全文就不许编辑');
       expect(
-        find.textContaining('完整内容请下载'),
-        findsOneWidget,
-        reason: '必须说清为什么不给编辑（不是静默拒绝）',
+        source.requestedStarts.length,
+        greaterThan(before),
+        reason: '滚到底会继续补块',
       );
     });
 
-    testWidgets('全文判为二进制 ⇒ 保持只读并说明', (WidgetTester tester) async {
-      core.totalLines = 3000;
-      core.byteSize = 2 * 1024 * 1024;
-      await pumpViewer(tester, path: 'huge.log');
-      core.binary = true;
-
-      await tester.tap(find.byKey(const ValueKey<String>('chunked-load-all')));
-      await settleIo(tester);
-
-      expect(find.byType(TextField), findsNothing);
-      expect(find.textContaining('二进制'), findsOneWidget);
+    testWidgets('小文件不受影响：一次整份读，不带分段参数', (
+      WidgetTester tester,
+    ) async {
+      core.totalLines = 30;
+      core.byteSize = 900;
+      await pump(tester, viewer(path: 'small.txt'));
+      expect(find.byType(TextField), findsWidgets);
+      expect(
+        core.queries.where((Map<String, String> q) => q.containsKey('start_line')),
+        isEmpty,
+        reason: '小文件走老路',
+      );
     });
   });
 
-  group('阈值常量与查看器同源', () {
-    test('kChunkedLoadThreshold 就是插座里的那个阈值', () {
-      expect(kChunkedLoadThreshold, ChunkedTextSource.kChunkThresholdBytes);
-      // 2026-12-13 从 512 KiB 降到 64 KiB：115 KB 的文件打开要 10s+（全文本一次性布局）
-      expect(kChunkedLoadThreshold, 64 * 1024);
+  group('数据安全：保存前补齐剩余块（不许把文件截短）', () {
+    testWidgets('只加载了前几块就保存 → 写回去的是**完整**文件', (
+      WidgetTester tester,
+    ) async {
+      core.totalLines = 5000;
+      core.byteSize = 3 * 1024 * 1024;
+      final MemoryTextSource source = MemoryTextSource(lines: 5000);
+      await pump(tester, viewer(source: source));
+
+      // 前提：**还远没拉到底**（首块 + 预取一块 = 200 行，5000 行的大半还没下来）
+      final TextField field =
+          tester.widget<TextField>(find.byType(TextField).first);
+      final String beforeEdit = field.controller!.text;
+      expect(
+        beforeEdit,
+        isNot(contains('line-5000')),
+        reason: '前提：懒加载还没拉到底，保存时才需要补齐',
+      );
+
+      // 改一个字 → 保存（走公开入口 saveIfDirty，与 tab 菜单同一条路）
+      await tester.tap(find.byType(TextField).first);
+      await tester.pump();
+      await tester.enterText(
+        find.byType(TextField).first,
+        '$beforeEdit用户加的一行\n',
+      );
+      await tester.pumpAndSettle();
+
+      final FileViewerState state =
+          tester.state<FileViewerState>(find.byType(FileViewer));
+      expect(state.isDirty, isTrue, reason: '前提：改动要点亮脏标记');
+      // **不要直接 await**：saveIfDirty 里有真实 HTTP（补齐 + PUT），
+      // 在假时钟里那个 await 永不返回（实测把用例挂到 10 分钟超时）。
+      // 正确做法是发起后交给 settleIo 逐帧推进真实事件循环。
+      unawaited(state.saveIfDirty());
+      await settleIo(tester, rounds: 40);
+
+      expect(core.saves, isNotEmpty, reason: '确实写了盘');
+      final String written = core.saves.last;
+      expect(
+        written,
+        contains('line-5000'),
+        reason: '**保存前必须补齐**：懒加载只拉了前几块，直接写回会把文件截短',
+      );
+      expect(written, contains('用户加的一行'), reason: '用户的改动要保留');
+    });
+  });
+
+  group('常量', () {
+    test('每块 100 行（首屏与后续同值）', () {
+      expect(ChunkedTextSource.kChunkLines, 100);
+      expect(ChunkedTextSource.kFirstWindowLines, 100);
+      expect(ChunkedTextSource.kNextWindowLines, 100);
     });
   });
 }
