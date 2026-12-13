@@ -417,6 +417,9 @@
     与 [FileOpenRequest](ui/services/file_open_request.dart) 的一点差别：**同一文件再次请求也自增 revision**
     （树可能已经滚走了），不做"同路径去重"。**不自动把树叫回来**——面板太窄时树本来就显示不出来
     （`_treeSplitDegradeBelow`），悄悄把树拉出来会挤掉查看器。
+    **左键点 tab 也算一次定位请求**（用户 2026-12-13：「左键单击一次文件 tab 时目录树重新移到对应文件处
+    ——用户可能在看别的路径时移开了」）：这一发在 `_activateFile` 的"已是活动文件就提前返回"**之前**，
+    因为最容易踩的正是"点当前那个 tab 想回到它所在位置"——放在后面那次点击就成了"点了没反应"。
 
 17. **首次使用有八步新手引导，处处可跳过**（[ui/services/onboarding_steps.dart](ui/services/onboarding_steps.dart)、
     [ui/services/onboarding_state.dart](ui/services/onboarding_state.dart)、

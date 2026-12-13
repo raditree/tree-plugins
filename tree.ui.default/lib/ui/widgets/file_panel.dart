@@ -860,7 +860,17 @@ class _FilePanelState extends State<FilePanel> {
   }
 
   /// 切到某个已打开的文件（不丢别的文件，也不必问未保存——缓冲还在）
+  ///
+  /// **左键点 tab = 把树重新定位到它**（用户 2026-12-13：「左键单击一次文件 tab 时
+  /// 目录树重新移到对应文件处——用户可能在看别的路径时移开了」）。这一发**在提前
+  /// 返回之前**：点**已经是活动的**那个 tab 同样要把树叫回来（这正是最容易踩的场景
+  /// ——用户在树里逛到别处，回头点一下当前 tab 想回到它所在位置）。若把广播放在
+  /// 提前返回之后，那一次点击就成了"点了没反应"。
+  ///
+  /// 与 [_openFile] 的那一发是**两条路**：那边是"打开 / 切换文件"，这边是"把树的
+  /// 视线拉回来"，语义不同但落点相同（都是 [_revealInTree]）。
   void _activateFile(String path) {
+    _revealInTree(path);
     if (_activeFile == path) return;
     setState(() {
       _activeFile = path;

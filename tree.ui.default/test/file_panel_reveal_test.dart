@@ -153,6 +153,87 @@ void main() {
     });
   });
 
+  group('左键点 tab 也要把树定位回来（用户 2026-12-13）', () {
+    /// 打开 a/b/c.txt 并把树收起来（模拟"用户在看别的路径时移开了"）
+    Future<void> openThenCollapseTree(WidgetTester tester) async {
+      FileOpenRequest.instance.updateScope(
+        workspaceId: 'ws1',
+        workspaceRoot: '',
+      );
+      FileOpenRequest.instance.open('a/b/c.txt');
+      await pumpUntil(
+        tester,
+        () =>
+            find.byKey(FileTree.selectionBarKey('a/b/c.txt')).evaluate().isNotEmpty,
+      );
+      await tester.tap(find.text('a'));
+      await settleIo(tester);
+      expect(
+        find.byKey(FileTree.rowKey('a/b/c.txt')),
+        findsNothing,
+        reason: '已收起：子行不在树里',
+      );
+    }
+
+    testWidgets('点**当前活动**的那个 tab：树重新展开并选中它', (
+      WidgetTester tester,
+    ) async {
+      await pumpPanel(tester);
+      await openThenCollapseTree(tester);
+
+      // 它本来就是活动 tab：这一下不切文件，只把树的视线拉回来
+      await tester.tap(
+        find.byKey(const ValueKey<String>('file-tab-a/b/c.txt')),
+      );
+      await settleIo(tester);
+      await pumpUntil(
+        tester,
+        () => find.byKey(FileTree.rowKey('a/b/c.txt')).evaluate().isNotEmpty,
+      );
+      expect(
+        find.byKey(FileTree.selectionBarKey('a/b/c.txt')),
+        findsOneWidget,
+      );
+    });
+
+    testWidgets('点**另一个**tab：切过去并且树定位到那一个', (
+      WidgetTester tester,
+    ) async {
+      await pumpPanel(tester);
+      // 先开两个文件：top.txt 与 a/b/c.txt
+      FileOpenRequest.instance.updateScope(
+        workspaceId: 'ws1',
+        workspaceRoot: '',
+      );
+      FileOpenRequest.instance.open('top.txt');
+      await settleIo(tester);
+      FileOpenRequest.instance.open('a/b/c.txt');
+      await pumpUntil(
+        tester,
+        () =>
+            find.byKey(FileTree.selectionBarKey('a/b/c.txt')).evaluate().isNotEmpty,
+      );
+      // 收起树，再点 top.txt 的 tab（非活动）
+      await tester.tap(find.text('a'));
+      await settleIo(tester);
+
+      await tester.tap(
+        find.byKey(const ValueKey<String>('file-tab-top.txt')),
+      );
+      await settleIo(tester);
+      await pumpUntil(
+        tester,
+        () =>
+            find.byKey(FileTree.selectionBarKey('top.txt')).evaluate().isNotEmpty,
+      );
+      expect(
+        find.byKey(FileTree.selectionBarKey('a/b/c.txt')),
+        findsNothing,
+        reason: '选中态跟着切到新文件，不是两个都亮',
+      );
+    });
+  });
+
   group('tab 右键「在树中定位」', () {
     testWidgets('菜单里有这一条，点它之后树展开到该文件', (
       WidgetTester tester,
