@@ -17,4 +17,5 @@ library;
 export 'src/plugin_methods.dart';
 export 'src/self_updater_loop.dart';
 export 'src/selftest.dart';
+export 'src/tool_doc.dart';
 export 'src/tool_surface.dart';

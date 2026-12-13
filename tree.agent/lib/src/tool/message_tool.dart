@@ -1,6 +1,7 @@
 import 'dart:convert';
 
 import '../team/message_dispatcher.dart';
+import 'tool_doc.dart';
 import 'tool_runner.dart';
 
 /// `message` 工具（M5c）：团队通信域——派活、点对点沟通、直属广播、等待交付。
@@ -18,25 +19,38 @@ abstract final class MessageTool {
 
   static ToolSpec spec() => ToolSpec(
     name: name,
-    description:
-        '[团队协作-通信域] 向成员派活、点对点沟通、直属广播、等待交付。\n'
-        'send_message：给成员/直属 leader/其他 TOP 发消息（写明工作内容、预期产出与'
-        '**回执要求**）；broadcast：给全部直属成员广播；wait_for：等待成员完成'
-        '当前工作（**没有静态时长上限**：活着的成员一直等，只有心跳丢失 / 未响应的'
-        '成员才会被列进 unresponsive 并返回部分结果），**并把它本次等待期间的最后一段'
-        '正文作为 report 带回**（超长按首尾折叠）；list_members/list_teams：'
-        '与 team 工具同一实现。\n'
+    description: toolDoc(
+      domain: '[团队协作-通信域]',
+      summary: '向成员派活、点对点沟通、直属广播、等待交付。',
+      routes: const <ToolRoute>[
+        ToolRoute('给一个成员派活 / 发消息', <String>['action', 'target_member_id', 'message']),
+        ToolRoute('一对多派活', <String>['action', 'target_ids', 'message']),
+        ToolRoute('给全部直属成员广播', <String>['action', 'message']),
+        ToolRoute('连文件一起投递',
+            <String>['action', 'target_member_id', 'message', 'files']),
+        ToolRoute('投递到指定目录',
+            <String>['action', 'target_member_id', 'message', 'files', 'dest_dir']),
+        ToolRoute('等成员干完并取回它的最后一段正文',
+            <String>['action', 'target_member_ids']),
+        ToolRoute('看本团队成员 / 团队名单', <String>['action']),
+      ],
+      tips: const <String>[
         '**回执口径（派活前必须想清楚）**：系统不替任何人转达内容——成员这一轮跑完，'
-        '它的报告只落在它自己的会话里，**不会自动出现在你面前**；`wait_for` 带回来的'
-        'report 只是它最后一段正文，不等于完整交付。所以要结果时必须在消息正文里写明'
-        '"做完用 send_message 把 <什么> 按 <什么格式> 回发给我"，对方回发的消息才会'
-        '以新一轮进到你的会话。禁止仅为确认收到/寒暄/复述而互发。\n'
-        '（**别与临时员工混淆**：`subagent` 的 background 才有"完成后报告注入本会话"，'
-        '团队成员**没有**这条通道。）\n'
-        'files 为本 agent 工作空间内的相对路径，会复制到接收方 .input/<日期>/'
-        '（可用 dest_dir 指定目录）；**本机与 SSH 成员之间都能投递**（local↔SSH、SSH↔SSH 都行），'
-        '跨机时经**本机进程中转**、单文件上限 32 MB——超限或路径越界只记该文件失败，其余照投，'
-        '结果里会如实回"已投递 N 个 / 失败：…"（两侧的工作空间都解析不到才整单回"未投递"）。',
+            '它的报告只落在它自己的会话里，**不会自动出现在你面前**；`wait_for` 带回来的 '
+            'report 只是它最后一段正文，不等于完整交付。所以要结果时必须在消息正文里写明'
+            '"做完用 send_message 把 <什么> 按 <什么格式> 回发给我"。'
+            '禁止仅为确认收到 / 寒暄 / 复述而互发。',
+        '`wait_for` **没有静态时长上限**：活着的成员一直等；只有心跳丢失 / 未响应的成员'
+            '才会被列进 unresponsive 并返回部分结果。',
+        '`broadcast` 只发给**直属**成员（不跨层级）。',
+        '**别与临时员工混淆**：`subagent` 的 background 才有"完成后报告注入本会话"，'
+            '团队成员**没有**这条通道。',
+        'files 是本 agent 工作空间内的相对路径，会复制到接收方 `.input/<日期>/`'
+            '（或用 dest_dir 指定目录）；**本机与 SSH 成员之间都能投递**（local↔SSH、'
+            'SSH↔SSH 都行），跨机经本机进程中转、单文件上限 32 MB——'
+            '超限或路径越界只记该文件失败、其余照投，结果里会如实回"已投递 N 个 / 失败：…"。',
+      ],
+    ).render(),
     parameters: <String, dynamic>{
       'type': 'object',
       'properties': <String, dynamic>{

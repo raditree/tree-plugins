@@ -22,6 +22,7 @@ import 'dart:convert';
 
 import 'dart:io';
 
+import '../tool/tool_doc.dart';
 import '../tool/tool_runner.dart' show ToolSpec;
 import 'memory_config.dart';
 import 'memory_db.dart';
@@ -44,16 +45,31 @@ ToolSpec memoryToolSpec() => ToolSpec(
       name: kMemoryToolName,
       // 描述只写"每个动作做什么 + 两条最容易用错的规矩（merge 必须给统一表述、
       // id 取自结果行首）"。字段级说明只留会填错的那些，其余靠字段名。
-      description:
-          '跨会话长期记忆：`in` 写入（一点一条，直接落库并回附相似条目）/ '
-          '`update` 修正（按 id，可改层级）/ '
-          '`merge` 合并多条（**必须给出合并后的 title/content**，生成新条目、源条目归档；'
-          '两条叙述矛盾时加 `conflict:true` 保留双方原始表述）/ '
-          '`merge_show` 全量相似扫描（只读）/ '
-          '`recall` 检索（缺省 lexical，可含归档）/ '
-          '`forget` 移入归档 / `archive` `restore` 切换状态 / `overview` 读会话摘要。'
+      description: toolDoc(
+        domain: '[记忆]',
+        summary: '跨会话长期记忆：写入、检索、修正、合并、归档。',
+        routes: const <ToolRoute>[
+          ToolRoute('记一点（一点一条，直接落库并回附相似条目）', <String>['action', 'content']),
+          ToolRoute('写入并标层级（`level` L0 = 用户明确要求长期记住）',
+              <String>['action', 'content', 'level']),
+          ToolRoute('检索', <String>['action', 'query']),
+          ToolRoute('按层级过滤检索', <String>['action', 'query', 'level']),
+          ToolRoute('修正一条已有记忆', <String>['action', 'id']),
+          ToolRoute('合并多条（必须给出合并后的统一表述）', <String>['action', 'ids', 'content']),
+          ToolRoute('两条叙述矛盾、要保留双方原始表述',
+              <String>['action', 'ids', 'content', 'conflict']),
+          ToolRoute('全量相似扫描（只读）', <String>['action']),
+          ToolRoute('归档 / 恢复 / 移入归档', <String>['action', 'id']),
+          ToolRoute('读会话摘要', <String>['action']),
+        ],
+        tips: const <String>[
+          '`merge` **必须给出合并后的 title/content**（生成新条目、源条目归档）；'
+              '两条叙述矛盾时加 `conflict:true` 保留双方原始表述。',
           '结果行以 `id:<记忆id>` 开头——update / merge / forget / archive / restore '
-          '要的 id 就取这一串，不要自己编。',
+              '要的 id 就取这一串，不要自己编。',
+          '写入前先 recall 去重（相似条目会附在 in 的回包里）。',
+        ],
+      ).render(),
       parameters: <String, dynamic>{
         'type': 'object',
         'properties': <String, dynamic>{

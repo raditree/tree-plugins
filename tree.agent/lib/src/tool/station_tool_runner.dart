@@ -6,6 +6,7 @@ import 'image_digest.dart';
 import 'media_digest.dart';
 import 'spec_tool.dart';
 import 'terminal_hook_manager.dart';
+import 'tool_doc.dart';
 import 'tool_policy.dart';
 import 'tool_run_registry.dart';
 import 'tool_runner.dart';
@@ -154,9 +155,23 @@ class StationToolRunner implements ToolRunner {
   List<ToolSpec> _buildSpecs() => <ToolSpec>[
         ToolSpec(
           name: 'read',
-          description: '读取工作空间内的文本文件（相对路径；可指定起始行与行数）。'
-              '二进制文件不返回内容；图像 / 音频 / 视频会按模型能力交给模型查看，'
-              '其余如实说明字节数与非文本。',
+          description: toolDoc(
+            domain: '[文件]',
+            summary: '读取工作空间内的文本文件——按行取、按字节取、看图片/音视频。',
+            routes: const <ToolRoute>[
+              ToolRoute('读整个文本文件', <String>['path']),
+              ToolRoute('只读其中一段（大文件别整读）',
+                  <String>['path', 'start_line', 'line_count']),
+              ToolRoute('按字节分块取任意文件（图片/压缩包，回 base64）',
+                  <String>['path', 'offset', 'length']),
+            ],
+            tips: const <String>[
+              '二进制文件不返回内容；图像 / 音频 / 视频会按模型能力直接给模型查看，'
+                  '其余如实说明字节数与非文本。',
+              '给了 offset 或 length 就走按字节取（无论什么文件都回 base64）——'
+                  '要读文本内容就别带这两个字段。',
+            ],
+          ).render(),
           parameters: <String, dynamic>{
             'type': 'object',
             'properties': <String, dynamic>{
@@ -178,7 +193,17 @@ class StationToolRunner implements ToolRunner {
         ),
         ToolSpec(
           name: 'write',
-          description: '写入工作空间内的文件（自动创建父目录）。',
+          description: toolDoc(
+            domain: '[文件]',
+            summary: '写入工作空间内的文件（自动创建父目录）。',
+            routes: const <ToolRoute>[
+              ToolRoute('新建或整体覆盖一个文件', <String>['path', 'content']),
+            ],
+            tips: const <String>[
+              '整体覆盖：要改文件中的一小段用 `edit`，别整篇重写（重写会丢掉你上下文里'
+                  '没看到的部分）。',
+            ],
+          ).render(),
           parameters: <String, dynamic>{
             'type': 'object',
             'properties': <String, dynamic>{
@@ -190,7 +215,19 @@ class StationToolRunner implements ToolRunner {
         ),
         ToolSpec(
           name: 'list',
-          description: '列出工作空间内的目录。',
+          description: toolDoc(
+            domain: '[文件]',
+            summary: '列出工作空间内的目录结构。',
+            routes: const <ToolRoute>[
+              ToolRoute('看一层目录', <String>['path']),
+              ToolRoute('往下看几层', <String>['path', 'max_depth']),
+              ToolRoute('连 .git / .dart_tool 这类隐藏项一起看',
+                  <String>['path', 'include_hidden']),
+            ],
+            tips: const <String>[
+              '隐藏项与依赖产物目录缺省都不列——找源码时这是你要的，找配置时才打开。',
+            ],
+          ).render(),
           parameters: <String, dynamic>{
             'type': 'object',
             'properties': <String, dynamic>{
@@ -206,7 +243,21 @@ class StationToolRunner implements ToolRunner {
         ),
         ToolSpec(
           name: 'grep',
-          description: '在工作空间内按正则/字面搜索文件内容。',
+          description: toolDoc(
+            domain: '[文件]',
+            summary: '在工作空间内按正则/字面搜索文件内容。',
+            routes: const <ToolRoute>[
+              ToolRoute('字面搜一个词', <String>['pattern']),
+              ToolRoute('正则搜', <String>['pattern', 'regex']),
+              ToolRoute('忽略大小写搜', <String>['pattern', 'ignore_case']),
+              ToolRoute('只在某个子目录里搜', <String>['pattern', 'path']),
+              ToolRoute('连依赖产物目录一起搜', <String>['pattern', 'include_ignored']),
+            ],
+            tips: const <String>[
+              '隐藏项（.git/.dart_tool）与依赖产物目录（node_modules/build/dist）缺省都跳过；'
+                  '要搜它们得显式打开对应开关。',
+            ],
+          ).render(),
           parameters: <String, dynamic>{
             'type': 'object',
             'properties': <String, dynamic>{
@@ -231,13 +282,24 @@ class StationToolRunner implements ToolRunner {
           // 描述按"模型要知道的三件事"写：本机 shell 是哪个、purpose 为什么必填、
           // 什么时候必须转后台。平台细节（pwsh → Windows PowerShell → cmd 的回退链）
           // 与事故叙事都删了——它们不改变模型的任何一次调用决策，只白烧每轮 token。
-          description:
-              '在工作空间执行一条 shell 命令，返回输出与退出码（失败也返回）。'
+          description: toolDoc(
+            domain: '[命令]',
+            summary: '在工作空间执行一条 shell 命令，返回输出与退出码（失败也返回）。',
+            routes: const <ToolRoute>[
+              ToolRoute('跑一条快命令（前台，等它返回）', <String>['purpose', 'command']),
+              ToolRoute('跑一条慢命令（构建/全量测试/装包，转后台）',
+                  <String>['purpose', 'command', 'hook']),
+              ToolRoute('按调用设软超时', <String>['purpose', 'command', 'timeout_seconds']),
+              ToolRoute('查/停一个后台任务', <String>['hook_action', 'task_id']),
+            ],
+            tips: const <String>[
               '本机 Windows 走 PowerShell（`ls`/`dir` 即 Get-ChildItem，无 GNU `-la`），'
-              'POSIX 与 SSH 走 sh -c。'
-              'purpose 必填：一句话说明这条命令在做什么（给用户看，不要复述命令本身）。'
-              '预计超 30 秒的命令（构建 / 全量测试 / 装包 / 全量 grep）用 hook:true 转后台——'
-              '前台长命令期间这一轮没有插入点，别人的消息与后台完成通知都要等它返回。',
+                  'POSIX 与 SSH 走 sh -c。',
+              'purpose 必填：一句话说明这条命令在做什么（给用户看，不要复述命令本身）。',
+              '预计超 30 秒的命令（构建 / 全量测试 / 装包 / 全量 grep）用 hook=true 转后台——'
+                  '前台长命令期间这一轮没有插入点，别人的消息与后台完成通知都要等它返回。',
+            ],
+          ).render(),
           parameters: <String, dynamic>{
             'type': 'object',
             'properties': <String, dynamic>{
@@ -265,7 +327,20 @@ class StationToolRunner implements ToolRunner {
         ),
         ToolSpec(
           name: 'edit',
-          description: '在文件中把 old_text 替换为 new_text（默认要求唯一匹配）。',
+          description: toolDoc(
+            domain: '[文件]',
+            summary: '在文件中把一段原文替换成新文本。',
+            routes: const <ToolRoute>[
+              ToolRoute('改一处（默认要求唯一匹配）', <String>['file_path', 'old_text', 'new_text']),
+              ToolRoute('同一段出现多次、全部改掉',
+                  <String>['file_path', 'old_text', 'new_text', 'replace_all']),
+            ],
+            tips: const <String>[
+              '默认要求 old_text 唯一匹配：多处命中会报错，这是护栏——请把上下文带足再试，'
+                  '或确认确实要全改时用 replace_all=true。',
+              '改之前先 read 一段确认现状；拿不准就小步改，别一次替换一大段。',
+            ],
+          ).render(),
           parameters: <String, dynamic>{
             'type': 'object',
             'properties': <String, dynamic>{
@@ -282,11 +357,18 @@ class StationToolRunner implements ToolRunner {
         if (handoverRunner != null)
           ToolSpec(
             name: 'handover',
-            description:
-                '[上下文管理] 在开启一件新任务前，把自己的上下文收束成一段交接说明。'
+            description: toolDoc(
+              domain: '[上下文管理]',
+              summary: '在开启一件新任务前，把自己的上下文收束成一段交接说明。',
+              routes: const <ToolRoute>[
+                ToolRoute('切换到一件新任务时收束上下文', <String>['summary']),
+              ],
+              tips: const <String>[
                 '本轮工具批结束后生效：旧历史不再进入模型上下文（界面上仍可回看），'
-                '下一轮请求从「系统提示词 + 这段交接说明」重新开始。'
+                    '下一轮请求从「系统提示词 + 这段交接说明」重新开始。',
                 '只在确实准备切换任务时用；继续当前任务 / 普通追问不要用。',
+              ],
+            ).render(),
             parameters: <String, dynamic>{
               'type': 'object',
               'properties': <String, dynamic>{
@@ -302,7 +384,21 @@ class StationToolRunner implements ToolRunner {
         if (toolRunsRunner != null)
           ToolSpec(
             name: 'tool_runs',
-            description: '查看/显式关闭本 agent 与其直属下级正在执行的工具调用。',
+            description: toolDoc(
+              domain: '[工具运行]',
+              summary: '查看 / 显式关闭本 agent 与其直属下级正在执行的工具调用。',
+              routes: const <ToolRoute>[
+                ToolRoute('看现在有哪些工具在跑', <String>['action']),
+                ToolRoute('按 handle 关掉一个卡住的调用', <String>['action', 'handle']),
+                ToolRoute('关掉某个下级成员名下的调用',
+                    <String>['action', 'handle', 'member_id']),
+              ],
+              tips: const <String>[
+                'close 是**显式收手**：用于下级卡住 / 跑偏的工具，关掉后那一轮按被取消处理，'
+                    '不会自己重试。',
+                'handle 从 list 的结果里取；不指名就关不掉（不会"关最近一个"猜你的意思）。',
+              ],
+            ).render(),
             parameters: <String, dynamic>{
               'type': 'object',
               'properties': <String, dynamic>{

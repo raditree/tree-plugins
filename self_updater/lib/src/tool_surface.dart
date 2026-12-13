@@ -1,4 +1,5 @@
 import 'plugin_methods.dart';
+import 'tool_doc.dart';
 
 /// 本插件对外提供的**唯一 agent tool**：`plugin_hot_restart`。
 ///
@@ -67,15 +68,34 @@ abstract final class SelfUpdaterTool {
   };
 
   /// 工具描述（原样进模型工具表 ⇒ 这就是模型看到的说明书）。
-  static const String description =
-      '热重启一个插件进程（含重启我自己所在的插件），可保留可续跑状态。'
-      'restart 只按配置里的启动命令把已经装好的那件成品重新拉起来：不编译、不打包、不安装。'
-      '改完插件源码先构建并**替换成品**，再 restart 才会加载新代码：'
-      '用 `dart run tool/build_plugins.dart --only <id> --install-dir <安装目录>/plugins`'
-      '（把运行中的 exe 改名腾位再落新文件，.py 入口同样适用），然后 restart 该插件；'
-      '没换成品就重启，跑的还是旧成品。'
+  ///
+  /// 三段式契约见 `docs/architecture.md` §8.2（插件侧独立实现，见 `tool_doc.dart`）。
+  static final String description = toolDoc(
+    domain: '[插件]',
+    summary: '热重启一个插件进程（含重启我自己所在的插件），可保留可续跑状态。',
+    routes: const <ToolRoute>[
+      ToolRoute('看所有插件的 id / 是否启用 / 阶段 / 活性', <String>['action']),
+      ToolRoute('看一个插件的运行态（含它按哪条 command 拉起）',
+          <String>['action', 'plugin_id']),
+      ToolRoute('热重启一个插件（尽量保留状态）', <String>['action', 'plugin_id']),
+      ToolRoute('重启但不续跑（按冷启动处理）',
+          <String>['action', 'plugin_id', 'keep_state']),
+      ToolRoute('重启后不要回读新一世阶段', <String>['action', 'plugin_id', 'wait_ready']),
+      ToolRoute('只请求转储挂起、不换进程', <String>['action', 'plugin_id']),
+    ],
+    tips: const <String>[
+      'restart **只按配置里的启动命令把已经装好的那件成品重新拉起来**：不编译、'
+          '不打包、不安装。改完插件源码要先构建并**替换成品**，再 restart 才会加载新代码'
+          '（`dart run tool/build_plugins.dart --only <id> --install-dir <安装目录>/plugins`）；'
+          '没换成品就重启，跑的还是旧成品。',
       '重启期间核心照常响应这个插件的站点请求（暂存后重放），会话不因此失败；'
-      '失败一律以可读原因返回，不会把一个插件拖成整个框架。';
+          '失败一律以可读原因返回，不会把一个插件拖成整个框架。',
+      '填自己的 id 就是"重启我自己"，这是允许的：核心会先应答再动手。'
+          '重启自己时 wait_ready 无效——应答必须先发给正在退出的我。',
+      '目标插件没声明 `suspension: keep` 时核心按冷启动处理，这不算失败，回包会写明。',
+      'UI 插件用 `restart`（内部已含挂起），不要单独 `suspend`。',
+    ],
+  ).render();
 
   /// `tools/list` 形状（name / description / inputSchema）。
   static List<Map<String, Object>> toolsListEntries() => <Map<String, Object>>[

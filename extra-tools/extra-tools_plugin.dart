@@ -18,6 +18,7 @@ import 'dart:convert';
 import 'dart:io';
 
 import '../_kit/plugin_kit.dart';
+import 'lib/tool_doc.dart';
 
 const String kPluginId = 'extra-tools';
 const String kDisplayName = '扩展工具';
@@ -268,10 +269,23 @@ List<Map<String, dynamic>> toolSpecs() => <Map<String, dynamic>>[
 
 Map<String, dynamic> _todoSpec() => <String, dynamic>{
   'name': 'set_todo_list',
-  'description':
-      '把任务拆成可跟踪的待办清单并持续汇报进度。action=set 整体替换（返回带 id '
-      '的清单）、update 按 id 增量更新、clear 清空、get 读取。'
-      '每完成/推进一项就立即 update，不要攒到全部完成才标注。',
+  'description': toolDoc(
+    domain: '[待办]',
+    summary: '把任务拆成可跟踪的待办清单，并持续汇报进度。',
+    routes: const <ToolRoute>[
+      ToolRoute('把任务拆成一份新清单（set，整体替换；返回带 id 的清单）',
+          <String>['action', 'todos']),
+      ToolRoute('推进/完成其中几项（update，按 id 增量更新）',
+          <String>['action', 'todos']),
+      ToolRoute('清空清单（clear）', <String>['action']),
+      ToolRoute('读回当前清单（get）', <String>['action']),
+    ],
+    tips: const <String>[
+      '每完成/推进一项就立即 update，不要攒到全部完成才标注——待办是给用户看的进度，'
+          '不是收尾时补写的总结。',
+      'set 整体替换：想保留的旧项必须一起带上；只想改几项就用 update（带 id）。',
+    ],
+  ).render(),
   'parameters': <String, dynamic>{
     'type': 'object',
     'properties': <String, dynamic>{
@@ -302,13 +316,21 @@ Map<String, dynamic> _todoSpec() => <String, dynamic>{
 
 Map<String, dynamic> _questionSpec() => <String, dynamic>{
   'name': 'ask_user_question',
-  'description':
-      '向用户提问并**等待**用户回答（本轮生成会暂停直到作答）。'
-      '只在"必须由用户决定/补充信息"时使用；能从工作空间自己查到的不要问。'
-      'questions 可以一次问多道（每题各自给 options 候选答案，用户也可以自由输入），'
-      '把待确认的事一次问完，别挤牙膏式地反复打断用户；'
-      '只有一道题时可用 question/options 简写。'
+  'description': toolDoc(
+    domain: '[提问]',
+    summary: '向用户提问并**等待**回答（本轮生成会暂停直到作答）。',
+    routes: const <ToolRoute>[
+      ToolRoute('一次问多道，每题带候选答案', <String>['questions']),
+      ToolRoute('只问一道（简写）', <String>['question']),
+      ToolRoute('只问一道、并给候选答案', <String>['question', 'options']),
+    ],
+    tips: const <String>[
+      '只在"必须由用户决定 / 补充信息"时使用；能从工作空间自己查到的不要问。',
+      '把待确认的事**一次问完**（每题各自给候选答案，用户也可以自由输入），'
+          '别挤牙膏式地反复打断用户。',
       '**问题要各自独立**（用户逐题作答后一次性提交）：别把多个决定塞进一道题里。',
+    ],
+  ).render(),
   'parameters': <String, dynamic>{
     'type': 'object',
     'properties': <String, dynamic>{
@@ -347,20 +369,35 @@ Map<String, dynamic> _questionSpec() => <String, dynamic>{
 
 Map<String, dynamic> _subagentSpec() => <String, dynamic>{
   'name': 'subagent',
-  'description':
-      '[临时员工] 现场召一个临时员工干活：召之即来、干完还在（同一会话内可复用）。\n'
-      '什么时候用：把**边界清晰、能独立完成**的活派出去——多个互不依赖的子任务'
-      '（多份文件的同类改动、独立检索与调研、各自可验收的验证），或一件会把自己的'
-      '上下文拖长的活；要同时推进几件，就用 background 一次开几个。\n'
-      '什么时候不用：单文件小改、自己顺手就能干完的活、验收标准还说不清的事'
-      '（先跟用户对齐再派）。\n'
-      '它是什么：工作空间与模型**继承你**，工具集继承你的读写/命令/搜索/待办/提问/'
-      '规范/MCP/插件工具，但**没有** team / message；它只活在会话里（不写 '
-      'agents/<id>.yaml、不进团队名册、不能被 message 寻址）——跨会话的长期协作、'
-      '需要正式团队流程（会议 / 名册 / 验收）的活请用 team。\n'
-      '调用口径：task 必须**自包含**（它看不到你的会话历史，所需上下文都要写进 '
-      'task）；默认阻塞，background=true 时立刻返回并稍后把报告注入本会话；'
-      '工具结果里回传的 id（sub_…）就是 subagent_id 复用入口。',
+  'description': toolDoc(
+    domain: '[临时员工]',
+    summary: '现场召一个临时员工干活：召之即来、干完还在（同一会话内可复用）。',
+    routes: const <ToolRoute>[
+      ToolRoute('召一个新的、等它干完拿报告', <String>['task']),
+      ToolRoute('召一个新的、并行开几个不阻塞', <String>['task', 'background']),
+      ToolRoute('给它起个显示名（界面与消息标记用）', <String>['task', 'name']),
+      ToolRoute('复用一个已有临时员工（职责/范围一致时）',
+          <String>['task', 'subagent_id']),
+      ToolRoute('复用并后台执行', <String>['task', 'subagent_id', 'background']),
+    ],
+    tips: const <String>[
+      '**什么时候用**：把**边界清晰、能独立完成**的活派出去——多个互不依赖的子任务'
+          '（多份文件的同类改动、独立检索与调研、各自可验收的验证），或一件会把自己的'
+          '上下文拖长的活。要同时推进几件，就用 background 一次开几个。',
+      '**什么时候不用**：单文件小改、自己顺手就能干完的活、验收标准还说不清的事'
+          '（先跟用户对齐再派）。',
+      '**它是什么**：工作空间与模型**继承你**，工具集继承你的读写/命令/搜索/待办/提问/'
+          '规范/MCP/插件工具，但**没有** team / message；它只活在会话里（不写 '
+          'agents/<id>.yaml、不进团队名册、不能被 message 寻址）——跨会话的长期协作、'
+          '需要正式团队流程（会议 / 名册 / 验收）的活请用 team。',
+      'task 必须**自包含**：它看不到你的会话历史，所需上下文（文件路径、背景、验收标准、'
+          '产出格式）都要写进 task。',
+      '默认阻塞（background 缺省 false）；工具结果里回传的 id（sub_…）就是 subagent_id '
+          '复用入口。**只有当新任务与它被召来时的职责/范围一致时**才复用同一个。',
+      'background=true 时并行临时员工**共享同一个工作空间**：按文件/目录划分好各自的'
+          '改写范围，不要同时改同一个文件。',
+    ],
+  ).render(),
   'parameters': <String, dynamic>{
     'type': 'object',
     'properties': <String, dynamic>{
@@ -397,22 +434,36 @@ Map<String, dynamic> _subagentSpec() => <String, dynamic>{
 
 Map<String, dynamic> _teamSpec() => <String, dynamic>{
   'name': 'team',
-  'description':
-      '[团队协作-管理域] 建队、成员档案、分工与状态查询。\n'
-      '何时使用：list_teams 查看名下团队；list_members 查看本团队名单与拓扑；'
-      'create_member 应用户自然语言要求创建成员（仅限 team leader）；'
-      'remove_member 应用户明确要求移除成员（默认连同下级子树）；'
-      'query_member/update_member 看/改 role、duty、can_lead_team 等档案；'
-      'review_member 应用户明确要求同步放行/驳回；query_status 看实时状态。\n'
-      '何时不用：发消息/派活/等待完成用 message 工具。\n'
-      '模型边界：本工具**没有**模型能力——create_member/update_member/'
-      'review_member 不接受 model_id（传了就报错）。成员模型由用户本人在'
-      '「团队成员 → 模型配置」页选择。\n'
-      '成员就绪：新成员 model_id 为空、review_status=pending_model，'
-      '在用户赋模型并审核通过前不接收也不执行任何消息；list_members 返回'
-      'not_ready_count 与 hint。\n'
-      '注意：remove_member 只能移除自己的直属/下级成员，不可移除自身或任何上级；'
-      '目标仍有下级时必须显式 cascade=true。',
+  'description': toolDoc(
+    domain: '[团队协作-管理域]',
+    summary: '建队、成员档案、分工与状态查询。',
+    routes: const <ToolRoute>[
+      ToolRoute('看名下有哪些团队 / 本团队名单与拓扑', <String>['action']),
+      ToolRoute('应用户要求建一个成员（create_member）', <String>['action', 'member_name']),
+      ToolRoute('连下级子树一起移除一个成员（remove_member）',
+          <String>['action', 'target_member_id', 'cascade']),
+      ToolRoute('看一个成员的档案（query_member）', <String>['action', 'target_member_id']),
+      ToolRoute('改成员的 role / duty / can_lead_team 等（update_member）', <String>[
+        'action', 'target_member_id', 'name', 'role', 'duty', 'can_lead_team',
+      ]),
+      ToolRoute('应用户要求放行 / 驳回成员的模型审核（review_member）',
+          <String>['action', 'target_member_id', 'review_status', 'comment']),
+      ToolRoute('看成员实时状态（query_status）', <String>['action', 'target_member_id']),
+      ToolRoute('给成员打评分', <String>['action', 'target_member_id', 'scores']),
+    ],
+    tips: const <String>[
+      '**本工具没有模型能力**：create_member / update_member / review_member 不接受 '
+          'model_id（传了会报错）。成员模型由用户本人在「团队成员 → 模型配置」页选择。',
+      '**成员就绪**：新成员 model_id 为空、review_status=pending_model，'
+          '在用户赋模型并审核通过前**不接收也不执行任何消息**；'
+          'list_members 返回 not_ready_count 与 hint。',
+      'create_member / remove_member / review_member 属破坏性或权限性动作，'
+          '**未经用户明确要求不要调用**。',
+      'remove_member 只能移除自己的直属/下级成员，不可移除自身或任何上级；'
+          '目标仍有下级时必须显式 cascade=true。',
+      '要发消息 / 派活 / 等待完成请用 `message` 工具，不是这个。',
+    ],
+  ).render(),
   'parameters': <String, dynamic>{
     'type': 'object',
     'properties': <String, dynamic>{
@@ -492,24 +543,37 @@ Map<String, dynamic> _teamSpec() => <String, dynamic>{
 
 Map<String, dynamic> _messageSpec() => <String, dynamic>{
   'name': 'message',
-  'description':
-      '[团队协作-通信域] 向成员派活、点对点沟通、直属广播、等待交付。\n'
-      'send_message：给成员/直属 leader/其他 TOP 发消息（写明工作内容、预期产出与'
-      '**回执要求**）；broadcast：给全部直属成员广播；wait_for：等待成员完成'
-      '当前工作（没有静态时长上限：活着的成员一直等，只有心跳丢失 / 未响应的'
-      '成员才会被列进 unresponsive 并返回部分结果），**并把它本次等待期间的最后一段'
-      '正文作为 report 带回**（超长按首尾折叠）；list_members/list_teams：'
-      '与 team 工具同一实现。\n'
+  'description': toolDoc(
+    domain: '[团队协作-通信域]',
+    summary: '向成员派活、点对点沟通、直属广播、等待交付。',
+    routes: const <ToolRoute>[
+      ToolRoute('给一个成员派活 / 发消息', <String>['action', 'target_member_id', 'message']),
+      ToolRoute('一对多派活', <String>['action', 'target_ids', 'message']),
+      ToolRoute('给全部直属成员广播', <String>['action', 'message']),
+      ToolRoute('连文件一起投递',
+          <String>['action', 'target_member_id', 'message', 'files']),
+      ToolRoute('投递到指定目录',
+          <String>['action', 'target_member_id', 'message', 'files', 'dest_dir']),
+      ToolRoute('等成员干完并取回它的最后一段正文', <String>['action', 'target_member_ids']),
+      ToolRoute('看本团队成员 / 团队名单', <String>['action']),
+      ToolRoute('把消息落进指定会话', <String>['action', 'message', 'session_id']),
+    ],
+    tips: const <String>[
       '**回执口径（派活前必须想清楚）**：系统不替任何人转达内容——成员这一轮跑完，'
-      '它的报告只落在它自己的会话里，**不会自动出现在你面前**；`wait_for` 带回来的 '
-      'report 只是它最后一段正文，不等于完整交付。所以要结果时必须在消息正文里写明'
-      '"做完用 send_message 把 <什么> 按 <什么格式> 回发给我"，对方回发的消息才会'
-      '以新一轮进到你的会话。禁止仅为确认收到/寒暄/复述而互发。\n'
-      '（**别与临时员工混淆**：`subagent` 的 background 才有"完成后报告注入本会话"，'
-      '团队成员**没有**这条通道。）\n'
-      'files 为本 agent 工作空间内的相对路径，会复制到接收方 .input/<日期>/'
-      '（可用 dest_dir 指定目录）；本机与 SSH 成员之间都能投递，跨机时经本机进程'
-      '中转、单文件上限 32 MB——超限或路径越界只记该文件失败，其余照投。',
+          '它的报告只落在它自己的会话里，**不会自动出现在你面前**；`wait_for` 带回来的 '
+          'report 只是它最后一段正文，不等于完整交付。所以要结果时必须在消息正文里写明'
+          '"做完用 send_message 把 <什么> 按 <什么格式> 回发给我"。'
+          '禁止仅为确认收到 / 寒暄 / 复述而互发。',
+      '`wait_for` **没有静态时长上限**：活着的成员一直等；只有心跳丢失 / 未响应的成员'
+          '才会被列进 unresponsive 并返回部分结果。',
+      '`broadcast` 只发给**直属**成员（不跨层级）。',
+      '**别与临时员工混淆**：`subagent` 的 background 才有"完成后报告注入本会话"，'
+          '团队成员**没有**这条通道。',
+      'files 是本 agent 工作空间内的相对路径，会复制到接收方 `.input/<日期>/`'
+          '（或用 dest_dir 指定目录）；**本机与 SSH 成员之间都能投递**，'
+          '跨机经本机进程中转、单文件上限 32 MB——超限或路径越界只记该文件失败、其余照投。',
+    ],
+  ).render(),
   'parameters': <String, dynamic>{
     'type': 'object',
     'properties': <String, dynamic>{

@@ -437,6 +437,57 @@ void main() {
     expect(SelfUpdaterTool.description, contains('不编译'));
     expect(actionParam['description'], contains('不重新编译'));
   });
+
+  // 三段式契约（docs/architecture.md §8.2，用户 2026-12-12 定稿）。
+  // 插件侧是独立实现，所以独立守卫一遍；**不限体积** ⇒ 只断言结构。
+  group('工具描述三段式（§8.2）', () {
+    List<String> routeLines(String description) {
+      final int start = description.indexOf('目的 → 字段组合');
+      if (start < 0) return const <String>[];
+      final int end = description.indexOf('特殊情况与技巧');
+      return description
+          .substring(start, end < 0 ? description.length : end)
+          .split('\n')
+          .where((String l) => l.trimLeft().startsWith('- '))
+          .map((String l) => l.trim())
+          .toList();
+    }
+
+    test('三段齐全且段间有空行', () {
+      final String desc = SelfUpdaterTool.description;
+      expect(desc, contains('\n\n目的 → 字段组合'));
+      expect(desc, contains('\n\n特殊情况与技巧'));
+      expect(desc.split('\n\n').first.trim(), isNotEmpty);
+    });
+
+    test('映射表每行 `+` 之后都是裸字段名（不是 `a=…` 取值枚举）', () {
+      final RegExp bareField = RegExp(r'^[A-Za-z_][A-Za-z0-9_]*$');
+      final List<String> lines = routeLines(SelfUpdaterTool.description);
+      expect(lines, isNotEmpty);
+      for (final String line in lines) {
+        final int colon = line.indexOf('：');
+        expect(colon, greaterThan(0), reason: '映射表行缺「：」：$line');
+        for (final String raw in line.substring(colon + 1).split('+')) {
+          final String field = raw.trim();
+          expect(bareField.hasMatch(field), isTrue,
+              reason: '`$field` 不是裸字段名（只写字段名，值的说明归第三段）：$line');
+        }
+      }
+    });
+
+    test('映射表引用的字段名都在 schema 里', () {
+      final Set<String> keys = propertyKeysOf(SelfUpdaterTool.parameters);
+      for (final String line in routeLines(SelfUpdaterTool.description)) {
+        for (final String raw in line.substring(line.indexOf('：') + 1).split('+')) {
+          final String field = raw.trim();
+          if (field.isEmpty) continue;
+          expect(keys, contains(field),
+              reason: '描述引用了 schema 里没有的字段 `$field`'
+                  '（实际字段：${keys.join(', ')}）');
+        }
+      }
+    });
+  });
 }
 
 // ───────────────────────── 假核心 ─────────────────────────

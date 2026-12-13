@@ -1,6 +1,7 @@
 import 'dart:convert';
 
 import '../team/team_service.dart';
+import 'tool_doc.dart';
 import 'tool_runner.dart';
 
 /// `team` 工具（M5b）：模型面向的团队管理入口（建队/名单/档案/审核状态）。
@@ -17,22 +18,37 @@ abstract final class TeamTool {
   /// 工具声明（顺序稳定：便于提示词缓存与测试断言）。
   static ToolSpec spec() => ToolSpec(
     name: name,
-    description:
-        '[团队协作-管理域] 建队、成员档案、分工与状态查询。\n'
-        '何时使用：list_teams 查看名下团队；list_members 查看本团队名单与拓扑；'
-        'create_member 应用户自然语言要求创建成员（仅限 team leader）；'
-        'remove_member 应用户明确要求移除成员（默认连同下级子树）；'
-        'query_member/update_member 看/改 role、duty、can_lead_team 等档案；'
-        'review_member 应用户明确要求同步放行/驳回；query_status 看实时状态。\n'
-        '何时不用：发消息/派活/等待完成用 message 工具。\n'
-        '模型边界：本工具**没有**模型能力——create_member/update_member/'
-        'review_member 不接受 model_id（传了就报错）。成员模型由用户本人在'
-        '「团队成员 → 模型配置」页选择。\n'
-        '成员就绪：新成员 model_id 为空、review_status=pending_model，'
-        '在用户赋模型并审核通过前不接收也不执行任何消息；list_members 返回'
-        'not_ready_count 与 hint。\n'
-        '注意：remove_member 只能移除自己的直属/下级成员，不可移除自身或任何上级；'
-        '目标仍有下级时必须显式 cascade=true。',
+    description: toolDoc(
+      domain: '[团队协作-管理域]',
+      summary: '建队、成员档案、分工与状态查询。',
+      routes: const <ToolRoute>[
+        ToolRoute('看名下有哪些团队', <String>['action']),
+        ToolRoute('看本团队名单与拓扑', <String>['action']),
+        ToolRoute('应用户要求建一个成员', <String>['action', 'member_name']),
+        ToolRoute('连下级子树一起移除一个成员',
+            <String>['action', 'target_member_id', 'cascade']),
+        ToolRoute('看一个成员的档案', <String>['action', 'target_member_id']),
+        ToolRoute('改成员的 role / duty / can_lead_team 等', <String>[
+          'action', 'target_member_id', 'name', 'role', 'duty', 'can_lead_team',
+        ]),
+        ToolRoute('应用户要求放行 / 驳回成员的模型审核',
+            <String>['action', 'target_member_id', 'review_status', 'comment']),
+        ToolRoute('看成员实时状态', <String>['action', 'target_member_id']),
+        ToolRoute('给成员打评分', <String>['action', 'target_member_id', 'scores']),
+      ],
+      tips: const <String>[
+        '**本工具没有模型能力**：create_member / update_member / review_member 不接受 '
+            'model_id（传了会报错）。成员模型由用户本人在「团队成员 → 模型配置」页选择。',
+        '**成员就绪**：新成员 model_id 为空、review_status=pending_model，'
+            '在用户赋模型并审核通过前**不接收也不执行任何消息**；'
+            'list_members 会返回 not_ready_count 与 hint。',
+        'create_member / remove_member / review_member 属破坏性或权限性动作，'
+            '**未经用户明确要求不要调用**。',
+        'remove_member 只能移除自己的直属/下级成员，不可移除自身或任何上级；'
+            '目标仍有下级时必须显式 cascade=true。',
+        '要发消息 / 派活 / 等待完成请用 `message` 工具，不是这个。',
+      ],
+    ).render(),
     parameters: <String, dynamic>{
       'type': 'object',
       'properties': <String, dynamic>{

@@ -2,6 +2,7 @@ import 'dart:convert';
 
 import '../spec/spec_service.dart';
 import '../workspace/workspace_io.dart';
+import 'tool_doc.dart';
 import 'tool_runner.dart';
 
 /// `spec` 工具（S1）：Spec 规范域的**工具入口**。
@@ -49,14 +50,29 @@ abstract final class SpecTool {
   /// 强调与逐字段说明都压掉了——它们不改变任何一次调用，却每轮都重发一遍。
   static ToolSpec spec() => ToolSpec(
     name: name,
-    description:
-        '[规范] 开工前挂上任务规范，收尾把经验沉淀成新规范。\n'
+    description: toolDoc(
+      domain: '[规范]',
+      summary: '开工前挂上任务规范，收尾把经验沉淀成新规范。',
+      routes: const <ToolRoute>[
+        ToolRoute('会改动文件 / 需要多步执行的任务，第一步挂规范（select）',
+            <String>['action', 'spec_ids']),
+        ToolRoute('列出清单与本会话已选（list）', <String>['action']),
+        ToolRoute('不挂、只读一篇原文（read）', <String>['action', 'spec_id']),
+        ToolRoute('取消全部已挂规范（select + 空数组）', <String>['action', 'spec_ids']),
+        ToolRoute('把经验沉淀成新规范（create）', <String>[
+          'action', 'title', 'task_type', 'description', 'when', 'workflow', 'rules',
+        ]),
+        ToolRoute('改一篇自定义规范（update）', <String>['action', 'spec_id']),
+        ToolRoute('备份并重建规范目录（reset，破坏性）', <String>['action']),
+      ],
+      tips: const <String>[
         '会改动文件或需要多步执行的任务，第一步就必须 select（"先探索再说"也不行）；'
-        '只有纯问答/查资料（不改任何文件）可以不挂。\n'
-        'list=清单与本会话已选 / read=按 id 读原文（不挂）/ '
-        'select=挂 hook 并**直接返回全文**（不必先 read；空数组=取消全部，会话级）/ '
-        'create=新建自定义 / update=改自定义（内置规范只读）/ '
-        'reset=先备份再重建规范目录（**破坏性**，只在用户明确要求时调用）。',
+            '只有纯问答/查资料（不改任何文件）可以不挂。',
+        'select 会挂 hook 并**直接返回全文**（不必先 read）；空数组 = 取消全部，会话级。',
+        '内置规范只读（update 改不了它，只能 create 一份自定义的）；'
+            'reset 是**破坏性**的（先备份再重建规范目录），只在用户明确要求时调用。',
+      ],
+    ).render(),
     parameters: <String, dynamic>{
       'type': 'object',
       'properties': <String, dynamic>{

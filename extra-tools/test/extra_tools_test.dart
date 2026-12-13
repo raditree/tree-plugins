@@ -9,6 +9,8 @@
 // 本文件用「退出码 0」把它挂进 dart test，避免两份夹具漂。
 import 'package:test/test.dart';
 
+import 'package:extra_tools/tool_doc.dart';
+
 import '../extra-tools_plugin.dart' as plugin;
 
 Map<String, dynamic> _map(Object? value) => value is Map
@@ -212,6 +214,127 @@ void main() {
       expect(_map(_map(_prop('message', 'files'))['items'])['type'], 'string');
       expect(_map(_prop('message', 'dest_dir'))['type'], 'string');
       expect(_map(_prop('message', 'session_id'))['type'], 'string');
+    });
+  });
+
+  // 三段式契约（docs/architecture.md §8.2，用户 2026-12-12 定稿）。
+  //
+  // 插件侧是**独立实现**（插件不依赖 tree.agent），所以这里独立断言一遍：
+  // 契约靠人记就会漂，得有一条测试在插件仓里守卫它。
+  // **不限体积**——所以这里一条字数上限都没有，全是结构断言。
+  group('工具描述三段式（§8.2）', () {
+    List<String> routeLines(String description) {
+      final int start = description.indexOf('目的 → 字段组合');
+      if (start < 0) return const <String>[];
+      final int end = description.indexOf('特殊情况与技巧');
+      return description
+          .substring(start, end < 0 ? description.length : end)
+          .split('\n')
+          .where((String l) => l.trimLeft().startsWith('- '))
+          .map((String l) => l.trim())
+          .toList();
+    }
+
+    String summaryOf(String description) {
+      final int end = description.indexOf('目的 → 字段组合');
+      return (end < 0 ? description : description.substring(0, end)).trim();
+    }
+
+    test('五个工具都有三段，且段间有空行', () {
+      for (final Map<String, dynamic> spec in plugin.toolSpecs()) {
+        final String desc = spec['description'] as String;
+        final String name = spec['name'] as String;
+        expect(desc, contains('\n\n目的 → 字段组合'), reason: '`$name` 缺第二段或没空行');
+        expect(desc, contains('\n\n特殊情况与技巧'), reason: '`$name` 缺第三段或没空行');
+        expect(summaryOf(desc), isNotEmpty, reason: '`$name` 第一段为空');
+      }
+    });
+
+    test('映射表每行的 `+` 之后都是裸字段名（不是 `a=…` 取值枚举）', () {
+      final RegExp bareField = RegExp(r'^[A-Za-z_][A-Za-z0-9_]*$');
+      for (final Map<String, dynamic> spec in plugin.toolSpecs()) {
+        final String name = spec['name'] as String;
+        final List<String> lines = routeLines(spec['description'] as String);
+        expect(lines, isNotEmpty, reason: '`$name` 映射表一条都没有');
+        for (final String line in lines) {
+          final int colon = line.indexOf('：');
+          expect(colon, greaterThan(0), reason: '`$name` 映射表行缺「：」：$line');
+          for (final String raw in line.substring(colon + 1).split('+')) {
+            final String field = raw.trim();
+            expect(bareField.hasMatch(field), isTrue,
+                reason: '`$name` 映射表里 `$field` 不是裸字段名（只写字段名，'
+                    '值的说明归第三段）：$line');
+          }
+        }
+      }
+    });
+
+    test('映射表引用的字段名都在该工具 schema 里', () {
+      for (final Map<String, dynamic> spec in plugin.toolSpecs()) {
+        final String name = spec['name'] as String;
+        final Set<String> keys =
+            propertyKeysOf(_map(spec['parameters']));
+        for (final String line in routeLines(spec['description'] as String)) {
+          final String tail = line.substring(line.indexOf('：') + 1);
+          for (final String raw in tail.split('+')) {
+            final String field = raw.trim();
+            if (field.isEmpty) continue;
+            expect(keys, contains(field),
+                reason: '`$name` 描述引用了 schema 里没有的字段 `$field`'
+                    '（实际字段：${keys.join(', ')}）');
+          }
+        }
+      }
+    });
+
+    test('toolDoc().check() 对五个真实工具全部通过', () {
+      for (final Map<String, dynamic> spec in plugin.toolSpecs()) {
+        final String name = spec['name'] as String;
+        final String desc = spec['description'] as String;
+        final List<ToolRoute> routes = <ToolRoute>[];
+        for (final String line in routeLines(desc)) {
+          final int colon = line.indexOf('：');
+          if (colon < 0) {
+            routes.add(ToolRoute(line, const <String>[]));
+            continue;
+          }
+          routes.add(ToolRoute(
+            line.substring(2, colon).trim(),
+            line
+                .substring(colon + 1)
+                .split('+')
+                .map((String f) => f.trim())
+                .where((String f) => f.isNotEmpty)
+                .toList(),
+          ));
+        }
+        final int tipsAt = desc.indexOf('特殊情况与技巧');
+        final List<String> tips = tipsAt < 0
+            ? const <String>[]
+            : desc
+                .substring(tipsAt)
+                .split('\n')
+                .where((String l) => l.trimLeft().startsWith('- '))
+                .map((String l) => l.trim().substring(2).trim())
+                .toList();
+        final String summary = summaryOf(desc);
+        String domain = '';
+        String pure = summary;
+        if (summary.startsWith('[')) {
+          final int close = summary.indexOf(']');
+          if (close > 0) {
+            domain = summary.substring(0, close + 1);
+            pure = summary.substring(close + 1).trim();
+          }
+        }
+        final List<String> errors = toolDoc(
+          domain: domain,
+          summary: pure,
+          routes: routes,
+          tips: tips,
+        ).check(propertyKeysOf(_map(spec['parameters'])));
+        expect(errors, isEmpty, reason: '`$name`：${errors.join('；')}');
+      }
     });
   });
 
