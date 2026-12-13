@@ -10,6 +10,7 @@ import '../app_radius.dart';
 import '../models/file_listing.dart';
 import '../models/file_node.dart';
 import '../models/git_status.dart';
+import '../services/file_tree_reveal.dart';
 import '../services/workspace_paths.dart';
 import '../services/workspace_reveal.dart';
 import 'app_toast.dart';
@@ -188,9 +189,15 @@ class _FileTreeState extends State<FileTree> {
   void initState() {
     super.initState();
     unawaited(_reloadAll());
+    // 树定位请求（插座⑥）：中栏点的路径 / tab 菜单的「在树中定位」都走这里
+    FileTreeReveal.instance.addListener(_onRevealRequested);
     // 初始作用域（根）在首帧后通知父组件：initState 里回调会撞上父组件 build
     WidgetsBinding.instance.addPostFrameCallback((_) {
-      if (mounted) widget.onPathChanged?.call('');
+      if (!mounted) return;
+      widget.onPathChanged?.call('');
+      // 树是**后挂载**的（右栏从没开过文件窗时，请求先到、树后到）：
+      // 首帧后补认一次当前请求，否则"打开文件时树自动展开"第一次会哑火。
+      _onRevealRequested();
     });
   }
 
@@ -209,6 +216,7 @@ class _FileTreeState extends State<FileTree> {
 
   @override
   void dispose() {
+    FileTreeReveal.instance.removeListener(_onRevealRequested);
     _renameController.dispose();
     _renameFocus.dispose();
     _treeFocus.dispose();
@@ -511,6 +519,83 @@ class _FileTreeState extends State<FileTree> {
     );
     if ((clamped - position.pixels).abs() < 0.5) return;
     _scrollController.jumpTo(clamped);
+  }
+
+  // ==================== 树定位（插座⑥） ====================
+
+  /// 全局「在树里定位某个文件」请求到达（插座⑥）。
+  ///
+  /// 落地的三件事，顺序不能换：
+  /// 1. **逐级展开父目录**（'' → `a` → `a/b`）：每级都 `_loadDir` 后再继续，
+  ///    因为下一步要的索引来自**展开之后**的 [_visibleRows]——目录没拉下来，
+  ///    那一层根本不在可见行里；
+  /// 2. **选中它**：`_selectedPath` 是树里"当前这一行"的唯一真源（键盘导航也读它）；
+  /// 3. **滚进视口**：按 `itemExtent` 精算（[_scrollIntoView]），不猜。
+  ///
+  /// 失败与降级：
+  /// - `workspaceId` 不匹配 ⇒ 静默忽略（本树不是那个工作空间，抢过来只会把用户的树搞乱）；
+  /// - 某一级拉不下来（目录不存在 / 远端断链）⇒ **停在那一级**并 toast 可读原因，
+  ///   不把树滚到一个不存在的行；
+  /// - 文件不在列出的条目里（被截断的超大目录 / 已被删）⇒ 展开照做、选中照做（下次刷新
+  ///   出现时已经选中）、**不滚**（没有那一行，滚了也是滚到别处）。
+  void _onRevealRequested() {
+    final FileTreeReveal request = FileTreeReveal.instance;
+    if (request.path.isEmpty) return;
+    if (request.workspaceId != widget.workspaceId) return;
+    if (!request.claim(request.revision)) return;
+    unawaited(_revealPath(request.path));
+  }
+
+  /// 逐级展开到 [path] 的父目录并选中它、滚进视口（见 [_onRevealRequested]）。
+  Future<void> _revealPath(String path) async {
+    // 世代号：请求在途时切了工作空间 ⇒ 别再往新树里塞旧路径的展开态
+    final int generation = _generation;
+    final List<String> ancestors = <String>[];
+    String parent = workspacePathParent(path);
+    while (parent.isNotEmpty && !ancestors.contains(parent)) {
+      ancestors.insert(0, parent);
+      final String next = workspacePathParent(parent);
+      if (next == parent) break;
+      parent = next;
+    }
+
+    for (final String dir in ancestors) {
+      if (!mounted || generation != _generation) return;
+      if (!_expanded.contains(dir)) {
+        setState(() {
+          _expanded.add(dir);
+        });
+      }
+      // 已经加载过（含正在加载）就不再发一次请求：`_loadDir` 自带 in-flight 去重，
+      // 但"已加载"这一层它仍会重拉一遍——定位只需要那一层**存在**，不需要最新。
+      if (!_listings.containsKey(dir) && !_loading.contains(dir)) {
+        await _loadDir(dir);
+      }
+      if (!mounted || generation != _generation) return;
+      final String? error = _errors[dir] ?? (dir.isEmpty ? _rootError : null);
+      if (error != null) {
+        _toast('无法在树里定位：$dir 打不开（$error）');
+        return;
+      }
+    }
+
+    if (!mounted || generation != _generation) return;
+    setState(() {
+      _selectedPath = path;
+    });
+    // 「同步到本地」的作用域跟着走（与手点一行同一口径：文件取它所在目录）
+    widget.onPathChanged?.call(workspacePathParent(path));
+
+    // 滚进视口：索引要等**这一帧**的行结构落地之后才准（setState 刚标记待重建）。
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted || generation != _generation) return;
+      final List<_TreeRow> rows = _visibleRows();
+      final int index = rows.indexWhere(
+        (_TreeRow row) => row.isNode && row.path == path,
+      );
+      if (index < 0) return;
+      _scrollIntoView(index);
+    });
   }
 
   // ==================== 行结构 ====================
