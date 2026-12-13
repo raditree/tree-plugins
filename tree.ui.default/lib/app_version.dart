@@ -48,7 +48,9 @@ import 'io/core_attachment.dart';
 /// `FileTreeReveal`）、三张扩展名表合一（插座① `FileKind`）⇒ 升 `1.0.40`。
 /// 2026-12-13：P3 二进制与快捷键——「二进制文件不支持查看」卡（插座①）+ 查找/替换条
 /// 与 `Ctrl+F/H/O/W`（插座⑦ `EditorCommands`，键位表唯一真源）⇒ 升 `1.0.41`。
-const String kAppVersion = '1.0.41';
+/// 2026-12-13：P4 大文件不卡——按需分段读 + 编辑闸门（插座 `TextSource`），
+/// 顺带修「文本选区右键工具条覆盖全屏」⇒ 升 `1.0.42`。
+const String kAppVersion = '1.0.42';
 
 /// 应用构建号（pubspec `version:` 的 `+` 后半段，同一处测试钉住）。
 ///
