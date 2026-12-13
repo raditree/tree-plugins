@@ -54,6 +54,7 @@ class UsageCall {
     this.completionTokens = 0,
     this.estimated = false,
     this.durationMs = 0,
+    this.builtinToolCalls = 0,
   });
 
   /// 这次调用**结束**的时刻（与 `session.json` / `messages.jsonl` 同口径：
@@ -81,7 +82,26 @@ class UsageCall {
   /// 这一跳从发出请求到收流的耗时（毫秒）。
   final int durationMs;
 
+  /// **内置工具调用次数**（② 口径：账单上的"工具费"，**不是** HTTP 请求数）。
+  ///
+  /// 三口径的分工（这就是为什么右栏要分三列而不是一列）：
+  /// - ① HTTP 请求次数 = **账本的行数**（一行一次调用，`source=turn` 那一类）；
+  /// - ② 内置工具调用次数 = 本字段：**一次请求内**端点替我跑了几次内置工具
+  ///   （web search 每检索一次算一次）。它与 ① **不成比例**——一次 `/responses`
+  ///   里可以跑 0 次、也可以跑 5 次，请求数始终是 1；
+  /// - ③ 计费 token = [promptTokens] / [completionTokens]（含缓存折扣）。
+  ///
+  /// 反过来，**我们自己的函数工具**每批都要再发一次请求 ⇒ ① 增加而 ② 不变。
+  /// 两条曲线因此会分叉，混在一列里必然对不上账单。
+  ///
+  /// **加法键**：老账本行没有这个键 ⇒ 按 0 读（[tryFromJson] / [tryFromCallUsage]
+  /// 都这样处理），不迁移、不改格式、不补写历史文件。
+  final int builtinToolCalls;
+
   /// `usage.jsonl` 的一行（**字段表就是对外契约**，插件面板按它消费）。
+  ///
+  /// `builtin_tool_calls` 是**加法键**：`> 0` 才写——0 次（绝大多数请求）时这一行
+  /// 与改动前的字节完全一致，老前端忽略这个键也不会看到空字段。
   Map<String, dynamic> toJson() => <String, dynamic>{
     'at': JsonTime.encode(at.millisecondsSinceEpoch),
     'source': source,
@@ -91,6 +111,7 @@ class UsageCall {
     'completion_tokens': completionTokens,
     'estimated': estimated,
     'duration_ms': durationMs,
+    if (builtinToolCalls > 0) 'builtin_tool_calls': builtinToolCalls,
   };
 
   /// 从 `usage.jsonl` 的一行还原；**看不懂就返回 null**（由调用方跳过并计数）。
@@ -112,6 +133,8 @@ class UsageCall {
       completionTokens: _asInt(raw['completion_tokens']) ?? 0,
       estimated: raw['estimated'] == true,
       durationMs: _asInt(raw['duration_ms']) ?? 0,
+      // 老账本行没有这个键 ⇒ 0（不迁移、不改格式，也不需要回填）。
+      builtinToolCalls: _asInt(raw['builtin_tool_calls']) ?? 0,
     );
   }
 
@@ -136,6 +159,8 @@ class UsageCall {
       completionTokens: _asInt(raw['completion_tokens']) ?? 0,
       estimated: raw['estimated'] == true,
       durationMs: _asInt(raw['duration_ms']) ?? 0,
+      // 同样按 0 读：会话没报内置工具用量时，读数里就没有这个键。
+      builtinToolCalls: _asInt(raw['builtin_tool_calls']) ?? 0,
     );
   }
 

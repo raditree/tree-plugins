@@ -425,6 +425,20 @@ class LlmAgentEngine implements AgentEngine {
       model: config.modelId,
       tools: toolSpecs,
       toolRunner: toolRunner,
+      // 内置工具（用户 2026-12-12 拍板 B2：可声明）。
+      //
+      // 三件东西一起给，少一件就有一种"勾了没生效还没人解释"的形态：
+      // - builtinTools / builtinToolChoice: 只在 responses 协议下进请求体（chat 没有
+      //   对应形态，硬塞只会 400）。空表 ⇒ 请求体一个字节都不变（零变化路径）。
+      // - builtinToolsUnsupportedNote: 协议不是 responses 而用户勾了工具时，给一句
+      //   可读说明（`llm_hidden` 提示，看得到但不回灌历史），把"为什么没生效"说破。
+      builtinTools: config.protocol == kModelProtocolResponses
+          ? config.builtinTools
+          : const <String>[],
+      builtinToolChoice: config.builtinToolChoice,
+      builtinToolsUnsupportedNote: config.protocol == kModelProtocolResponses
+          ? ''
+          : builtinToolsUnavailableNote(config.builtinTools),
       // 工具久不返回时的**对账探针**（见 ToolResultProbe）：存储里已有真实结果就采用它，
       // 让批能收尾；没有就继续等显式取消（用户 / 插件 / agent 的 tool_runs）。
       toolResultProbe: toolResultProbe,

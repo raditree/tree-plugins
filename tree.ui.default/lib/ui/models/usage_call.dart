@@ -26,6 +26,7 @@ class UsageCallView {
     this.estimated = false,
     this.durationMs,
     this.at,
+    this.builtinToolCalls = 0,
   });
 
   /// 调用来源：`turn`（对话）/ `compact`（内置压缩）/ `llm.call`（插件发起）/
@@ -53,6 +54,15 @@ class UsageCallView {
   /// 这条读数的时间（实时帧没有 ⇒ null）。
   final DateTime? at;
 
+  /// **内置工具调用次数**（三口径里的 ②：账单上的"工具费"）。
+  ///
+  /// 与 [promptTokens] / [completionTokens]（③ token）以及"账本行数"（① HTTP 请求
+  /// 次数）**分开**：一次请求里端点可以跑 0~N 次内置工具，所以 ① 与 ② 不成比例；
+  /// 反过来我们自己的函数工具每批都要再发一次请求 ⇒ ① 增而 ② 不增。
+  ///
+  /// 老账本行没有 `builtin_tool_calls` 这个键 ⇒ 0（加法键，不迁移、不改格式）。
+  final int builtinToolCalls;
+
   /// 这次调用的总 token（输入 + 输出；不采信 `total_tokens` 字段，口径自洽）。
   int get totalTokens => promptTokens + completionTokens;
 
@@ -70,6 +80,7 @@ class UsageCallView {
       estimated: _asBool(json['estimated']) ?? false,
       durationMs: _asInt(json['duration_ms']),
       at: _asTime(json['at']),
+      builtinToolCalls: _asInt(json['builtin_tool_calls']) ?? 0,
     );
   }
 

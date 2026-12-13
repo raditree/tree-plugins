@@ -647,6 +647,94 @@ class LlmToolSpec {
   }
 }
 
+/// **内置工具**（Responses 的 `tools[].type`）：由**端点在服务端执行**，不经过我们的
+/// 工具循环，因此没有 `function_call` / `function_call_output` 那一对。
+///
+/// 为什么单独列白名单（而不是把用户输入原样透传）：`tools[].type` 写错一个名字，
+/// 端点会直接 **400**，而错误文案往往只指向 `tools[0].type`，用户看不出该填什么。
+/// 白名单让"填错"在设置页就变成一句可读错误（见 [normalizeBuiltinTools]）。
+const List<String> kBuiltinToolTypes = <String>[
+  'web_search',
+  'file_search',
+  'code_interpreter',
+  'image_generation',
+  'mcp',
+];
+
+/// 已知但**本期明确不落地**的内置工具：识别出来给一句可读错误，而不是"未知类型"。
+///
+/// `computer` 要用起来必须做动作回放（B3），本期拍板不做；把它报成"未知类型"
+/// 会让人以为是拼写问题，去改拼写、再改、再 400。
+const List<String> kBuiltinToolTypesNotSupported = <String>[
+  'computer',
+  'computer_use_preview',
+];
+
+/// [tool_choice] 的通用取值（其余取值必须是一个已声明的内置工具名）。
+const List<String> kBuiltinToolChoiceValues = <String>[
+  'auto',
+  'none',
+  'required',
+];
+
+/// 白名单校验 + 归一：去空白、去重、保持声明顺序。
+///
+/// 返回 `(tools, error)`：`error` 非空时 `tools` 为空——调用方**不要**带着半份
+/// 声明继续（少一个工具比报错更难查）。
+({List<String> tools, String error}) normalizeBuiltinTools(
+  Iterable<String> raw,
+) {
+  final List<String> out = <String>[];
+  for (final String item in raw) {
+    final String value = item.trim();
+    if (value.isEmpty) continue;
+    if (kBuiltinToolTypes.contains(value)) {
+      if (!out.contains(value)) out.add(value);
+      continue;
+    }
+    if (kBuiltinToolTypesNotSupported.contains(value)) {
+      return (
+        tools: const <String>[],
+        error:
+            '内置工具 `$value` 本期不支持：它需要动作回放（审批 / 屏幕操作），'
+            '不在当前支持范围内。可用的内置工具：${kBuiltinToolTypes.join(' / ')}',
+      );
+    }
+    return (
+      tools: const <String>[],
+      error:
+          '未知内置工具：`$value`（可选：${kBuiltinToolTypes.join(' / ')}）',
+    );
+  }
+  return (tools: out, error: '');
+}
+
+/// 校验 [tool_choice]：空串（= 不发这个字段）、通用取值、或一个已声明的内置工具。
+///
+/// 返回空串 = 合法；非空 = 可读错误。
+String validateBuiltinToolChoice(String choice, List<String> declared) {
+  final String value = choice.trim();
+  if (value.isEmpty) return '';
+  if (kBuiltinToolChoiceValues.contains(value)) return '';
+  if (declared.contains(value)) return '';
+  return '未知 tool_choice：`$value`（可选：'
+      '${<String>[...kBuiltinToolChoiceValues, ...declared].join(' / ')}）';
+}
+
+/// **chat 协议下内置工具不可用**时给用户看的一句话（显式降级，不是错误）。
+///
+/// 为什么必须说出来：内置工具在 chat/completions 里**根本没有对应形态**（把
+/// `{"type":"web_search"}` 混进 `tools` 会被端点 400）。正确做法是丢掉它们照常
+/// 请求——但用户勾了 `web_search` 却什么都没发生，会以为是自己没勾上或程序坏了。
+/// 这句话把"为什么没生效"与"怎么办"一次说清。
+String builtinToolsUnavailableNote(List<String> tools) {
+  if (tools.isEmpty) return '';
+  return '本模型走 chat/completions 协议，内置工具（${tools.join('、')}）不可用：'
+      '它们由 Responses 端点在服务端执行，chat 协议没有对应形态，'
+      '已按「不声明」继续本次请求（不影响对话）。'
+      '要用它们请把该模型的协议改成 responses。';
+}
+
 /// 一次补全请求（与厂商无关；由 codec 转成具体请求体）。
 class LlmRequest {
   const LlmRequest({
@@ -661,6 +749,8 @@ class LlmRequest {
     this.includeReasoning = false,
     this.previousResponseId = '',
     this.inputStart = 0,
+    this.builtinTools = const <String>[],
+    this.builtinToolChoice = '',
   });
 
   final String model;
@@ -704,6 +794,20 @@ class LlmRequest {
   /// 不会丢历史。`0` = 全量。
   final int inputStart;
 
+  /// **要声明的内置工具**（Responses 的 `tools[].type`；空 = 一个都不声明）。
+  ///
+  /// 只放白名单里的值（见 [kBuiltinToolTypes]）：responses 的 codec 直接拼进
+  /// `tools`，chat 的 codec **忽略**它（chat 没有对应形态，混进去会 400）。
+  ///
+  /// 它不是线协议字段（`toWire` / [tryFromWire] 都不认它）：插件改写请求体时它
+  /// 由会话在改写点之后重新挂回来，与 [includeReasoning] 同一个处理口径。
+  final List<String> builtinTools;
+
+  /// 内置工具的 `tool_choice`（空串 = 不发这个字段）。
+  ///
+  /// 取值 = [kBuiltinToolChoiceValues] 之一，或一个已声明的内置工具名（让它强制）。
+  final String builtinToolChoice;
+
   /// 真正要发往 Responses 的输入消息（增量或全量）。
   List<LlmMessage> get chainInput {
     final int start = inputStart.clamp(0, messages.length);
@@ -728,6 +832,8 @@ class LlmRequest {
         includeReasoning: includeReasoning ?? this.includeReasoning,
         previousResponseId: previousResponseId,
         inputStart: inputStart,
+        builtinTools: builtinTools,
+        builtinToolChoice: builtinToolChoice,
       );
 
   /// 挂上 / 清掉 Responses 增量链（[inputStart] 只在链有效时有意义）。
@@ -744,6 +850,8 @@ class LlmRequest {
         includeReasoning: includeReasoning,
         previousResponseId: previousResponseId,
         inputStart: previousResponseId.isEmpty ? 0 : inputStart,
+        builtinTools: builtinTools,
+        builtinToolChoice: builtinToolChoice,
       );
 
   /// 估算输入 token（用于上下文裁剪与 usage 兜底）。
@@ -846,7 +954,8 @@ class LlmUsage {
     this.completionTokens = 0,
     this.totalTokens = 0,
     this.cachedTokens = 0,
-  });
+    this.builtinToolCalls = 0,
+  }) : _builtinToolUsage = const <String, int>{};
 
   final int promptTokens;
   final int completionTokens;
@@ -855,8 +964,63 @@ class LlmUsage {
   /// 命中前缀缓存的输入 token（部分厂商提供，仅作展示）。
   final int cachedTokens;
 
+  /// **内置工具调用次数**（账单上的"工具费"口径，**不是** HTTP 请求数）。
+  ///
+  /// 一次 `/responses` 请求里端点可以跑多次内置工具（web search 每检索一次算一次），
+  /// 所以它与"我们发了几个请求"**不成比例**——这正是三口径要分开的原因：
+  /// `usage.jsonl` 一行 = ① 一次 HTTP 请求；本字段 = ② 该次请求内的工具调用次数；
+  /// `prompt/completion` = ③ 计费 token。
+  ///
+  /// `0` = 端点没报这个字段 **或** 确实没用内置工具（两者在展示上等价：
+  /// "没有可记的工具费"）。要区分"没报"与"报了 0"请看 [builtinToolUsage] 是否为空。
+  final int builtinToolCalls;
+
+  /// 明细（工具名 → 次数），例如 `{web_search: 2, file_search: 1}`。
+  ///
+  /// 空 = 端点没报（不是"报了 0 次"）：展示层据此显示 `—` 而不是 `0`。
+  /// 字段是常量空表时不可变，所以这里也用 `const` 兜底。
+  Map<String, int> get builtinToolUsage => _builtinToolUsage;
+  final Map<String, int> _builtinToolUsage;
+
+  /// 端点是否报过内置工具用量（判据：明细非空）。
+  bool get hasBuiltinToolUsage => _builtinToolUsage.isNotEmpty;
+
   bool get isEmpty =>
       promptTokens == 0 && completionTokens == 0 && totalTokens == 0;
+
+  /// 带内置工具明细的构造（[builtinToolCalls] 缺省由明细求和得出）。
+  ///
+  /// 刻意**不是 const**：缺省值要算明细之和，那是一个表达式而不是常量。
+  LlmUsage.withBuiltinTools({
+    this.promptTokens = 0,
+    this.completionTokens = 0,
+    this.totalTokens = 0,
+    this.cachedTokens = 0,
+    Map<String, int> builtinToolUsage = const <String, int>{},
+    int? builtinToolCalls,
+  }) : _builtinToolUsage = builtinToolUsage,
+       builtinToolCalls = builtinToolCalls ?? _sumOrZero(builtinToolUsage);
+
+  static int _sumOrZero(Map<String, int> usage) =>
+      usage.values.fold<int>(0, (int sum, int value) => sum + value);
+
+  /// 在当前用量上挂内置工具明细（其余字段原样）。
+  LlmUsage withBuiltinUsage(Map<String, int> usage) {
+    if (usage.isEmpty) return this;
+    final Map<String, int> merged = <String, int>{
+      ..._builtinToolUsage,
+      for (final MapEntry<String, int> entry in usage.entries)
+        entry.key: (_builtinToolUsage[entry.key] ?? 0) + entry.value,
+    };
+    return LlmUsage.withBuiltinTools(
+      promptTokens: promptTokens,
+      completionTokens: completionTokens,
+      totalTokens: totalTokens,
+      cachedTokens: cachedTokens,
+      builtinToolUsage: merged,
+      builtinToolCalls: builtinToolCalls + _sumOrZero(usage),
+    );
+  }
 }
 
 /// 传输层流式事件。
@@ -901,6 +1065,139 @@ final class LlmToolCallDelta extends LlmStreamEvent {
   final String? id;
   final String? name;
   final String argumentsDelta;
+}
+
+/// **内置工具被执行了一次**（Responses 的 `web_search_call` / `file_search_call` /
+/// `code_interpreter_call` / `image_generation_call` / `mcp_call`）。
+///
+/// 与 [LlmToolCallDelta] 的**本质区别**（也是三口径的由来）：
+/// - [LlmToolCallDelta] = 模型请**我们**执行一个工具：执行完还要再发一次 HTTP 请求，
+///   所以 ① 请求数会增加；
+/// - 本事件 = **端点自己**跑完了一个工具：这一次请求里跑了几次都不会再多一次 HTTP，
+///   账单上的工具费却按次叠加 ⇒ ① 与 ② 不成比例。
+///
+/// 它**不是**对话内容：不拼正文、不进请求历史（内置工具没有 `function_call_output`
+/// 那一半），只用来渲染一行"联网搜索 / 代码解释器…"并记一次工具费。
+final class LlmBuiltinToolEvent extends LlmStreamEvent {
+  const LlmBuiltinToolEvent({
+    required this.tool,
+    required this.kind,
+    this.id = '',
+    this.status = '',
+    this.index = 0,
+    this.detail = '',
+  });
+
+  /// 归一名：`web_search` / `file_search` / `code_interpreter` / `image_generation` /
+  /// `mcp` / `mcp_approval`（**取内置工具名，不是 item.type**：`web_search_call`
+  /// 去掉 `_call` 才是账单上的名字）。
+  final String tool;
+
+  /// 端点的原始 `item.type`（`web_search_call` …）：排查时用它对照协议文档。
+  final String kind;
+
+  /// 端点给的 item id（`ws_…` / `fs_…`）；空 = 这个 item 没带。
+  final String id;
+
+  /// 端点报告的执行状态（`in_progress` / `completed` / `failed` / `searching`…）。
+  final String status;
+
+  /// 该 item 在 `output` 里的下标（同一响应里多次调用按它排序）。
+  final int index;
+
+  /// 一句**可读**补充（查询词、失败原因、审批提示…）；空 = 没有可说的。
+  ///
+  /// 它只给人看，绝不拼进请求上下文。
+  final String detail;
+
+  /// 是否已经跑完（`completed` 或端点压根没给 status）。
+  bool get done => status.isEmpty || status == 'completed';
+
+  /// 是否失败（`failed` / `incomplete`）。
+  bool get failed => status == 'failed' || status == 'incomplete';
+}
+
+/// **`mcp_approval_request`：端点要求人来批准一次 MCP 调用**。
+///
+/// 本期**不做审批流**（B3 明确不做），所以这里只做一件事：把"端点正在等人批准"
+/// 这件事**如实**变成一条可读提示，而不是静默丢弃——静默丢弃的表现是"模型停住了，
+/// 界面什么都没有"，用户只会以为卡死。说明文案见 [message]。
+final class LlmBuiltinToolApprovalRequired extends LlmStreamEvent {
+  const LlmBuiltinToolApprovalRequired({
+    required this.message,
+    this.id = '',
+    this.serverLabel = '',
+  });
+
+  /// 可读说明（直接可展示给用户）。
+  final String message;
+
+  /// 审批请求的 id（本期只用于日志/去重，不做回执）。
+  final String id;
+
+  /// 服务端名字（`item.server_label`，可能为空）。
+  final String serverLabel;
+}
+
+/// **`message.content[].annotations` 里的 `url_citation`**：联网结果的出处。
+///
+/// 官方要求"展示网络结果时必须给出可点引用"，所以这些数据**不能丢**：它挂在
+/// 本轮正文上（[LlmAnnotationEvent.index] = 该正文 item 的 output_index）。
+///
+/// 与正文增量分开的原因：正文是逐片到达的，引用是**检索完成后一次性**给的；
+/// 混进 [LlmTextDelta] 会让"用户看到的正文"与"端点发的正文"不再逐字一致。
+final class LlmAnnotationEvent extends LlmStreamEvent {
+  const LlmAnnotationEvent({
+    required this.citations,
+    this.index = 0,
+  });
+
+  /// 该正文 item 上的引用（去重后）。
+  final List<LlmUrlCitation> citations;
+
+  /// 正文 item 的 output_index。
+  final int index;
+}
+
+/// 一条 `url_citation`（字段照协议：`url` / `title` / `start_index` / `end_index`）。
+class LlmUrlCitation {
+  const LlmUrlCitation({
+    required this.url,
+    this.title = '',
+    this.startIndex = -1,
+    this.endIndex = -1,
+  });
+
+  final String url;
+  final String title;
+
+  /// 引用在正文里的起止字符（端点可能不给 ⇒ -1）。
+  final int startIndex;
+  final int endIndex;
+
+  bool get hasRange => startIndex >= 0 && endIndex > startIndex;
+
+  Map<String, dynamic> toJson() => <String, dynamic>{
+    'url': url,
+    if (title.isNotEmpty) 'title': title,
+    if (hasRange) 'start_index': startIndex,
+    if (hasRange) 'end_index': endIndex,
+  };
+
+  /// 从线协议解析；`url` 为空返回 null（没有 url 的引用点不开，不算引用）。
+  static LlmUrlCitation? tryFromWire(Object? raw) {
+    if (raw is! Map) return null;
+    final String type = (raw['type'] ?? '').toString();
+    if (type.isNotEmpty && type != 'url_citation') return null;
+    final String url = (raw['url'] ?? '').toString().trim();
+    if (url.isEmpty) return null;
+    return LlmUrlCitation(
+      url: url,
+      title: (raw['title'] ?? '').toString(),
+      startIndex: (raw['start_index'] as num?)?.toInt() ?? -1,
+      endIndex: (raw['end_index'] as num?)?.toInt() ?? -1,
+    );
+  }
 }
 
 /// 用量（通常只在最后一帧出现）。

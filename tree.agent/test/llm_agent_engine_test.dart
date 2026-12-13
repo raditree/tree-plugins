@@ -409,6 +409,82 @@ void main() {
     });
   });
 
+  group('内置工具的接线（B2 可声明）', () {
+    // 这一组**必须走 LlmAgentEngine**，不能直接构造 LlmSession。
+    // 教训：builtin_tools_test.dart 里全是直接 new LlmSession(builtinTools: …)，
+    // 于是 engine 忘了把 config 上的勾选传下来时，那一整套测试**全绿**——
+    // "勾了没生效"这种缺陷正好从缝里漏过去。所以这里从 config 出发钉端到端。
+    LlmAgentEngine engineWith(CoreModelConfig model, FakeTransport transport) =>
+        LlmAgentEngine(
+          resolveModel: (String id) => id == model.modelId ? model : null,
+          toolRunner: const EmptyToolRunner(),
+          transportFactory: (CoreModelConfig c) => transport,
+        );
+
+    CoreModelConfig modelWith({
+      required String protocol,
+      List<String> builtinTools = const <String>[],
+      String builtinToolChoice = '',
+    }) => CoreModelConfig(
+      modelId: 'demo',
+      name: '演示',
+      protocol: protocol,
+      baseUrl: 'https://api.example.com/v1',
+      apiKey: 'sk-test',
+      builtinTools: builtinTools,
+      builtinToolChoice: builtinToolChoice,
+    );
+
+    test('responses 协议 + 勾了 web_search ⇒ 请求体真的带上了它', () async {
+      final FakeTransport transport = FakeTransport(<List<LlmStreamEvent>>[
+        textScript('好'),
+      ]);
+      await engineWith(
+        modelWith(
+          protocol: kModelProtocolResponses,
+          builtinTools: const <String>['web_search'],
+        ),
+        transport,
+      ).run(context(), isCancelled: () => false).toList();
+
+      expect(transport.requests.single.builtinTools, <String>['web_search'],
+          reason: 'engine 必须把 config 上的勾选传到请求里，否则"可声明"是空转');
+    });
+
+    test('chat 协议 + 勾了 web_search ⇒ 不带工具，并给一句可读说明', () async {
+      final FakeTransport transport = FakeTransport(<List<LlmStreamEvent>>[
+        textScript('好'),
+      ]);
+      final List<AgentEvent> events = await engineWith(
+        modelWith(
+          protocol: kModelProtocolOpenai,
+          builtinTools: const <String>['web_search'],
+        ),
+        transport,
+      ).run(context(), isCancelled: () => false).toList();
+
+      expect(transport.requests.single.builtinTools, isEmpty,
+          reason: 'chat 协议下带内置工具会被端点 400，必须丢掉');
+      expect(events.whereType<AgentError>(), isEmpty, reason: '降级不是失败');
+      final Iterable<AgentNotice> notes = events.whereType<AgentNotice>();
+      expect(notes, isNotEmpty, reason: '丢了工具就必须说破，否则用户不知道为啥没生效');
+      expect(notes.first.text, contains('web_search'));
+    });
+
+    test('没勾任何内置工具 ⇒ 一句话都不多说（零变化路径）', () async {
+      final FakeTransport transport = FakeTransport(<List<LlmStreamEvent>>[
+        textScript('好'),
+      ]);
+      final List<AgentEvent> events = await engineWith(
+        modelWith(protocol: kModelProtocolOpenai),
+        transport,
+      ).run(context(), isCancelled: () => false).toList();
+
+      expect(transport.requests.single.builtinTools, isEmpty);
+      expect(events.whereType<AgentNotice>(), isEmpty);
+    });
+  });
+
   group('历史翻译', () {
     test('system 在最前，thinking 不回灌，空内容跳过', () async {
       final FakeTransport transport = FakeTransport(<List<LlmStreamEvent>>[

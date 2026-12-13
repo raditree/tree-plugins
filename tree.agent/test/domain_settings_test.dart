@@ -426,6 +426,144 @@ void main() {
       isFalse,
     );
   });
+
+  // ── B2：内置工具（加法键）────────────────────────────────────────────
+  group('内置工具 builtin_tools（B2 可声明）', () {
+    test('老配置没有这个键 ⇒ 空表，toJson 不多键（行为与改前一致）', () {
+      final DomainSettings settings = loadDomainSettings(paths);
+      final CoreModelConfig m1 = settings.model('m1')!;
+      expect(m1.builtinTools, isEmpty);
+      expect(m1.builtinToolChoice, isEmpty);
+      expect(m1.toJson().containsKey('builtin_tools'), isFalse);
+      expect(m1.toJson().containsKey('builtin_tool_choice'), isFalse);
+      // 前端视图始终下发（老 UI 忽略），形状稳定
+      expect(m1.toApiJson()['builtin_tools'], isEmpty);
+    });
+
+    test('写入 / 读回 / 落盘：只认白名单，空表不写键', () async {
+      final DomainSettings settings = loadDomainSettings(paths);
+      final FileDomainSettingsSink sink = FileDomainSettingsSink(paths);
+      settings.sink = sink;
+      // m1 默认 protocol=openai ⇒ 声明内置工具要被拦（chat 协议下它们没有形态）
+      expect(
+        DomainSettings.validateModelKindFields(
+          <String, dynamic>{
+            'builtin_tools': <String>['web_search'],
+          },
+          base: settings.model('m1'),
+        ),
+        contains('只在 protocol=responses 下可用'),
+        reason: 'chat 协议下声明内置工具会被 400，必须在这里拦住',
+      );
+
+      final CoreModelConfig patched = settings.updateModel('m1', <String, dynamic>{
+        'provider': 'p',
+        'protocol': kModelProtocolResponses,
+        'builtin_tools': <String>['web_search', 'file_search'],
+        'builtin_tool_choice': 'auto',
+      })!;
+      expect(patched.builtinTools, <String>['web_search', 'file_search']);
+      expect(patched.builtinToolChoice, 'auto');
+      await sink.flush();
+
+      final DomainSettings reloaded = loadDomainSettings(paths);
+      final CoreModelConfig m1 = reloaded.model('m1')!;
+      expect(m1.protocol, kModelProtocolResponses);
+      expect(m1.builtinTools, <String>['web_search', 'file_search']);
+      expect(m1.builtinToolChoice, 'auto');
+      expect(m1.toJson()['builtin_tools'], <String>[
+        'web_search',
+        'file_search',
+      ]);
+      // 协议对了之后，同一份声明必须放行
+      expect(
+        DomainSettings.validateModelKindFields(
+          <String, dynamic>{
+            'builtin_tools': <String>['web_search', 'file_search'],
+            'builtin_tool_choice': 'auto',
+          },
+          base: m1,
+        ),
+        isNull,
+        reason: '合法声明不该被拒（null = 校验通过）',
+      );
+
+      // 清空 ⇒ 键消失（回到"与改前一致"的形状），choice 一并清掉
+      reloaded.updateModel('m1', <String, dynamic>{
+        'builtin_tools': <String>[],
+        'builtin_tool_choice': 'auto',
+      });
+      expect(reloaded.model('m1')!.builtinTools, isEmpty);
+      expect(reloaded.model('m1')!.builtinToolChoice, isEmpty);
+      expect(
+        reloaded.model('m1')!.toJson().containsKey('builtin_tools'),
+        isFalse,
+      );
+    });
+
+    test('未知 / 不支持的内置工具给可读错误（不静默透传）', () {
+      // 用一个 responses 协议的基线，这样错误一定是白名单本身的问题
+      final CoreModelConfig base = CoreModelConfig(
+        modelId: 'resp',
+        protocol: kModelProtocolResponses,
+      );
+      expect(base.protocol, kModelProtocolResponses);
+      final String? unknown = DomainSettings.validateModelKindFields(
+        <String, dynamic>{
+          'builtin_tools': <String>['web_serch'],
+        },
+        base: base,
+      );
+      expect(unknown, contains('未知内置工具'));
+      expect(unknown, contains('web_search'), reason: '要告诉用户能填什么');
+
+      final String? computer = DomainSettings.validateModelKindFields(
+        <String, dynamic>{
+          'builtin_tools': <String>['computer'],
+        },
+        base: base,
+      );
+      expect(computer, contains('本期不支持'), reason: 'B3 明确不做，但不是"拼错"');
+
+      final String? badChoice = DomainSettings.validateModelKindFields(
+        <String, dynamic>{
+          'builtin_tools': <String>['web_search'],
+          'builtin_tool_choice': 'file_search',
+        },
+        base: base,
+      );
+      expect(badChoice, contains('未知 tool_choice'));
+    });
+
+    test('成员级覆盖带得走内置工具声明（新字段不许漏）', () {
+      final CoreModelConfig model = CoreModelConfig(
+        modelId: 'resp',
+        protocol: kModelProtocolResponses,
+        builtinTools: <String>['web_search'],
+        builtinToolChoice: 'auto',
+      );
+      final CoreModelConfig copy = model.withOverrides(
+        <String, Object?>{'max_seqlen': 32000},
+      );
+      expect(copy.builtinTools, <String>['web_search']);
+      expect(copy.builtinToolChoice, 'auto');
+    });
+
+    test('存量文件里的未知值被丢弃（不让整份配置读不出来）', () {
+      File(p.join(paths.modelsDir, 'bad.yaml')).writeAsStringSync(
+        'model_id: bad\n'
+        'protocol: responses\n'
+        'base_url: https://api.example.com/v1\n'
+        'builtin_tools: [web_search, 不存在的工具]\n',
+      );
+      final DomainSettings settings = loadDomainSettings(paths);
+      expect(
+        settings.model('bad')!.builtinTools,
+        <String>['web_search'],
+        reason: '少一个工具可以恢复，整份配置读不出来不行',
+      );
+    });
+  });
 }
 
 class _RecordingSink implements DomainSettingsSink {

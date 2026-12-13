@@ -205,4 +205,90 @@ void main() {
   test('UsageSource 取值表就是契约', () {
     expect(UsageSource.all, <String>['turn', 'compact', 'llm.call', 'plugin']);
   });
+
+  // ── 三口径里的 ②：内置工具调用次数（加法键，老行按 0 读）──────────────
+  test('内置工具次数：0 次不写键（字节与改前一致），>0 才写并读得回来', () async {
+    final UsageLog log = UsageLog(paths);
+    // 第一条：没有内置工具（绝大多数请求）⇒ 这一行一个字节都不多
+    log.record('agt_1', 'ses_1', call());
+    // 第二条：这一跳端点跑了 3 次内置工具
+    log.record(
+      'agt_1',
+      'ses_1',
+      UsageCall(
+        at: DateTime(2026, 10, 3, 17, 21),
+        source: UsageSource.turn,
+        model: 'demo',
+        promptTokens: 100,
+        completionTokens: 7,
+        durationMs: 900,
+        builtinToolCalls: 3,
+      ),
+    );
+    await log.flush();
+
+    final List<Map<String, dynamic>> lines = linesOf(usagePath());
+    expect(
+      lines.first.containsKey('builtin_tool_calls'),
+      isFalse,
+      reason: '0 次不写键：老账本的字节形状保持不变',
+    );
+    expect(lines.last['builtin_tool_calls'], 3);
+    // **HTTP 请求次数（①）与内置工具次数（②）是两件事**：两行 = 2 次请求，
+    // 但工具次数合计 3 ⇒ 两者不成比例，这正是右栏要分成两列的原因。
+    expect(lines, hasLength(2), reason: '① 请求次数 = 行数（不受工具次数影响）');
+
+    final UsageHistory history = await UsageLog.read(paths, 'agt_1', 'ses_1');
+    expect(history.calls, hasLength(2));
+    expect(history.calls.first.builtinToolCalls, 0);
+    expect(history.calls.last.builtinToolCalls, 3);
+  });
+
+  test('老账本行（无 builtin_tool_calls 键）读成 0，不迁移、不改格式', () async {
+    final String path = usagePath();
+    Directory(p.dirname(path)).createSync(recursive: true);
+    // 这是**改动前**写下的行：8 个键，没有 builtin_tool_calls
+    File(path).writeAsStringSync(
+      '{"at":"2026-10-03T10:00:00.000","source":"turn","model":"demo",'
+      '"prompt_tokens":11,"cached_tokens":null,"completion_tokens":2,'
+      '"estimated":false,"duration_ms":5}\n',
+    );
+    final UsageHistory history = await UsageLog.read(paths, 'agt_1', 'ses_1');
+    expect(history.skipped, 0, reason: '老行是合法行，不是坏行');
+    expect(history.calls.single.builtinToolCalls, 0);
+    expect(history.calls.single.promptTokens, 11, reason: '其余字段照读');
+    // 读不写：文件内容一个字节都没变
+    expect(
+      File(path).readAsStringSync(),
+      '{"at":"2026-10-03T10:00:00.000","source":"turn","model":"demo",'
+      '"prompt_tokens":11,"cached_tokens":null,"completion_tokens":2,'
+      '"estimated":false,"duration_ms":5}\n',
+    );
+  });
+
+  test('逐调用读数（内部键）也能带上内置工具次数', () {
+    final UsageCall? withTools = UsageCall.tryFromCallUsage(
+      <String, dynamic>{
+        'prompt_tokens': 10,
+        'completion_tokens': 2,
+        'estimated': false,
+        'duration_ms': 100,
+        'builtin_tool_calls': 2,
+      },
+      source: UsageSource.turn,
+      model: 'demo',
+    );
+    expect(withTools?.builtinToolCalls, 2);
+    final UsageCall? without = UsageCall.tryFromCallUsage(
+      <String, dynamic>{
+        'prompt_tokens': 10,
+        'completion_tokens': 2,
+        'estimated': false,
+        'duration_ms': 100,
+      },
+      source: UsageSource.turn,
+      model: 'demo',
+    );
+    expect(without?.builtinToolCalls, 0, reason: '缺键按 0 读，不编造');
+  });
 }

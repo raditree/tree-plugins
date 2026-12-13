@@ -1,5 +1,9 @@
 import 'dart:io';
 
+import '../llm/llm_types.dart' show
+    kBuiltinToolTypes,
+    normalizeBuiltinTools,
+    validateBuiltinToolChoice;
 import '../paths.dart';
 import '../store/atomic_file.dart';
 import '../store/yaml_codec.dart';
@@ -67,10 +71,18 @@ class CoreModelConfig {
     this.maxOutputTokens = 0,
     this.tokenScale = kDefaultTokenScale,
     this.longestSessionTokens = 0,
+    List<String>? builtinTools,
+    this.builtinToolChoice = '',
   }) : kind = _readKind(kind),
        protocol = _readProtocol(protocol, kind),
        reasoningEffortOptions =
-           reasoningEffortOptions ?? List<String>.of(defaultReasoningEfforts);
+           reasoningEffortOptions ?? List<String>.of(defaultReasoningEfforts),
+       // 白名单之外的存量值**丢弃**（而不是让整份配置读不出来）：老文件被手改坏时，
+       // 少一个内置工具比"这个模型完全用不了"更容易恢复。
+       builtinTools = <String>[
+         for (final String tool in builtinTools ?? const <String>[])
+           if (kBuiltinToolTypes.contains(tool.trim())) tool.trim(),
+       ];
 
   /// token_scale 的可接受区间（超出区间的"学习样本"一律不采纳）。
   static const double minTokenScale = 0.2;
@@ -152,6 +164,21 @@ class CoreModelConfig {
   int maxSeqlen;
   int maxOutputTokens;
 
+  /// **内置工具**（`web_search` / `file_search` / `code_interpreter` /
+  /// `image_generation` / `mcp`）：勾了就由 Responses 端点在**服务端**执行。
+  ///
+  /// **加法键**：老配置没有 `builtin_tools` 这个键 ⇒ 空表（= 一个都不声明），
+  /// 行为与改动前**逐字一致**（请求体里不会多出 `tools` 项，也不会多出 `tool_choice`）。
+  ///
+  /// 只在 `protocol=responses` 下真正生效；chat 协议会**显式降级**（丢掉这些声明
+  /// 并给用户一句可读说明，见 `builtinToolsUnavailableNote`），绝不因此 400。
+  List<String> builtinTools;
+
+  /// 内置工具的 `tool_choice`（空串 = 不发这个字段，用端点默认）。
+  ///
+  /// 只在 [builtinTools] 非空时有意义：一个都没声明时发 `tool_choice` 是无效参数。
+  String builtinToolChoice;
+
   /// 逐模型的 字符→token 换算比例（学习状态，不参与 [merge]）。
   double tokenScale;
 
@@ -193,6 +220,10 @@ class CoreModelConfig {
     if (ifAudio) 'if_audio': ifAudio,
     if (ifVideo) 'if_video': ifVideo,
     if (ifResponseChain) 'if_response_chain': ifResponseChain,
+    // 加法键：一个都没勾就**不写这个键**——老文件保存后仍逐键保持原样（TC-MP-01 口径）。
+    if (builtinTools.isNotEmpty) 'builtin_tools': builtinTools,
+    if (builtinTools.isNotEmpty && builtinToolChoice.trim().isNotEmpty)
+      'builtin_tool_choice': builtinToolChoice.trim(),
     'reasoning_effort': reasoningEffort,
     'reasoning_effort_options': reasoningEffortOptions,
     'max_seqlen': maxSeqlen,
@@ -222,6 +253,8 @@ class CoreModelConfig {
     'if_audio': ifAudio,
     'if_video': ifVideo,
     'if_response_chain': ifResponseChain,
+    'builtin_tools': builtinTools,
+    'builtin_tool_choice': builtinToolChoice.trim(),
     'reasoning_effort': reasoningEffort,
     'reasoning_effort_options': reasoningEffortOptions,
     'max_seqlen': maxSeqlen,
@@ -247,6 +280,10 @@ class CoreModelConfig {
       ifAudio: json['if_audio'] as bool? ?? false,
       ifVideo: json['if_video'] as bool? ?? false,
       ifResponseChain: json['if_response_chain'] as bool? ?? false,
+      builtinTools: (json['builtin_tools'] as List<dynamic>?)
+          ?.map((dynamic e) => e.toString())
+          .toList(),
+      builtinToolChoice: json['builtin_tool_choice'] as String? ?? '',
       reasoningEffort: json['reasoning_effort'] as String? ?? '',
       reasoningEffortOptions:
           (json['reasoning_effort_options'] as List<dynamic>?)
@@ -316,6 +353,24 @@ class CoreModelConfig {
       ifResponseChain =
           payload['if_response_chain'] as bool? ?? ifResponseChain;
     }
+    if (payload.containsKey('builtin_tools')) {
+      final Object? raw = payload['builtin_tools'];
+      final List<String> requested = raw is List
+          ? <String>[for (final Object? item in raw) '${item ?? ''}']
+          : const <String>[];
+      // 白名单校验在 [validateModelKindFields] 里先做过一遍（给用户可读错误）；
+      // 这里再兜一次：能走到 merge 的值必须是干净的，未知值**丢掉**而不是透传。
+      builtinTools = <String>[
+        for (final String tool in normalizeBuiltinTools(requested).tools)
+          tool,
+      ];
+      if (builtinTools.isEmpty) builtinToolChoice = '';
+    }
+    if (payload.containsKey('builtin_tool_choice')) {
+      final String choice =
+          (payload['builtin_tool_choice'] as String? ?? '').trim();
+      builtinToolChoice = builtinTools.isEmpty ? '' : choice;
+    }
     if (payload.containsKey('reasoning_effort')) {
       reasoningEffort = payload['reasoning_effort'] as String? ?? '';
     }
@@ -368,6 +423,8 @@ class CoreModelConfig {
       ifAudio: ifAudio,
       ifVideo: ifVideo,
       ifResponseChain: ifResponseChain,
+      builtinTools: List<String>.of(builtinTools),
+      builtinToolChoice: builtinToolChoice,
       reasoningEffort: reasoningEffort,
       reasoningEffortOptions: reasoningEffortOptions,
       maxSeqlen: maxSeqlen,
@@ -801,6 +858,33 @@ class DomainSettings {
     }
     if (kind == kModelKindDecision && threshold <= 0) {
       return 'decision 模型必须配置 confidence_threshold（(0,1)）';
+    }
+    // 内置工具（B2）：只接受白名单，未知类型给**可读错误**而不是静默透传——
+    // 静默透传的后果是端点 400，错误文案只指向 `tools[0].type`，用户看不出该填什么。
+    final List<String> builtinTools = <String>[
+      ...?base?.builtinTools,
+      if (payload.containsKey('builtin_tools'))
+        for (final Object? item
+            in (payload['builtin_tools'] is List
+                ? payload['builtin_tools'] as List<dynamic>
+                : const <dynamic>[]))
+          '${item ?? ''}',
+    ];
+    final ({List<String> tools, String error}) normalized =
+        normalizeBuiltinTools(builtinTools);
+    if (normalized.error.isNotEmpty) return normalized.error;
+    // 内置工具只由 Responses 端点在服务端执行；chat 协议下声明它们是无效的——
+    // 这里**不拒绝**（用户可能先勾工具再改协议），只要求真正声明时协议对得上，
+    // 免得"勾了却没生效"没人解释。
+    if (normalized.tools.isNotEmpty && protocol != kModelProtocolResponses) {
+      return '内置工具（${normalized.tools.join('、')}）只在 protocol=responses 下可用'
+          '（当前 $protocol）；请先改协议，或取消勾选这些工具';
+    }
+    if (payload.containsKey('builtin_tool_choice')) {
+      final String choice =
+          (payload['builtin_tool_choice'] as String? ?? '').trim();
+      final String error = validateBuiltinToolChoice(choice, normalized.tools);
+      if (error.isNotEmpty) return error;
     }
     return null;
   }

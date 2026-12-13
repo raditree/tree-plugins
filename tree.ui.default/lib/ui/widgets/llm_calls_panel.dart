@@ -281,16 +281,26 @@ class _LlmCallsPanelState extends State<LlmCallsPanel> {
     return null;
   }
 
-  /// 汇总条：总数 / 输入合计 / 输出合计 / 估算次数（+ 坏行数）。
+  /// 汇总条：总数 / 输入合计 / 输出合计 / 内置工具合计 / 估算次数（+ 坏行数）。
+  ///
+  /// **三口径在这里并排出现**（用户 2026-12-12 拍板 P3）：
+  /// - `调用` = ① HTTP 请求次数（账本行数，一行一次请求）；
+  /// - `内置工具` = ② 该次请求里端点跑的内置工具次数（账单上的工具费）；
+  /// - `输入` / `输出` = ③ 计费 token。
+  ///
+  /// ①② 共用同一个筛选范围（来源 / 模型），所以两列的差值就是"这个范围内有多少
+  /// 工具费没体现在请求数上"。
   Widget _buildSummary(ColorScheme cs) {
     final List<UsageCallView> filtered = _filtered;
     int prompt = 0;
     int completion = 0;
     int estimated = 0;
+    int builtin = 0;
     for (final UsageCallView call in filtered) {
       prompt += call.promptTokens;
       completion += call.completionTokens;
       if (call.estimated) estimated++;
+      builtin += call.builtinToolCalls;
     }
     return Padding(
       padding: const EdgeInsets.fromLTRB(10, 8, 6, 4),
@@ -302,6 +312,13 @@ class _LlmCallsPanelState extends State<LlmCallsPanel> {
               runSpacing: 4,
               children: <Widget>[
                 _MetricChip(label: '调用', value: '${filtered.length} 次'),
+                if (builtin > 0)
+                  _MetricChip(
+                    key: const ValueKey<String>('llm-calls-builtin-summary'),
+                    label: '内置工具',
+                    value: '$builtin 次',
+                    color: cs.primary,
+                  ),
                 _MetricChip(
                   label: '输入',
                   value: formatCompactTokens(prompt),
@@ -526,7 +543,12 @@ class _LlmCallsPanelState extends State<LlmCallsPanel> {
 
 /// 汇总条上的一格（小标签 + 值）。
 class _MetricChip extends StatelessWidget {
-  const _MetricChip({required this.label, required this.value, this.color});
+  const _MetricChip({
+    super.key,
+    required this.label,
+    required this.value,
+    this.color,
+  });
 
   final String label;
   final String value;
@@ -658,6 +680,24 @@ class _UsageCallTileState extends State<_UsageCallTile> {
                         color: cs.onSurface,
                       ),
                     ),
+                    // ② 内置工具次数：**独立一列**，不和上面的 token 混算。
+                    // 0 次显示 `—`（绝大多数请求）：placeholder 比 `0` 更能说明
+                    // "这次没有工具费"，也不会让列表里全是 0 干扰视线。
+                    SizedBox(
+                      width: 44,
+                      child: Text(
+                        call.builtinToolCalls > 0
+                            ? '工具 ${call.builtinToolCalls}'
+                            : '—',
+                        textAlign: TextAlign.right,
+                        style: TextStyle(
+                          fontSize: 10,
+                          color: call.builtinToolCalls > 0
+                              ? cs.primary
+                              : cs.onSurfaceVariant,
+                        ),
+                      ),
+                    ),
                     const SizedBox(width: 6),
                     SizedBox(
                       width: 46,
@@ -698,7 +738,17 @@ class _UsageCallTileState extends State<_UsageCallTile> {
                       label: '输出',
                       value: formatTokenCount(call.completionTokens),
                     ),
-                    _DetailCell(label: '总计', value: formatTokenCount(call.totalTokens)),
+                    _DetailCell(
+                      label: '总计',
+                      value: formatTokenCount(call.totalTokens),
+                    ),
+                    _DetailCell(
+                      // ② 内置工具次数：与上面的 token（③）严格分开列
+                      label: '内置工具',
+                      value: call.builtinToolCalls > 0
+                          ? '${call.builtinToolCalls} 次'
+                          : '—',
+                    ),
                     _DetailCell(
                       label: '耗时',
                       value: call.durationMs == null

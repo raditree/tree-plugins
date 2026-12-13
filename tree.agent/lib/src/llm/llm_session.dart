@@ -19,6 +19,42 @@ import 'llm_types.dart';
 // （引擎 / 测试）从本文件即可拿到它，不必额外认识一个内部文件。
 export 'llm_result_gate.dart';
 
+/// 联检索引用 → 一条**可读**提示（内置工具 / `url_citation` 的最小呈现）。
+///
+/// 为什么要有它：官方要求"展示网络结果时必须给出可点引用"，而这些引用目前只能在
+/// 会话里以**一条 `llm_hidden` 提示**的形式落地（挂在正文消息上需要改
+/// `conversation_service` 的落库形状与 UI 渲染，那是另一处改动）。
+/// 这个函数保证**数据不丢**：标题 + URL 原样进会话库，用户看得到、模型看不到。
+///
+/// 纯函数，测试直接打这里。
+String citationNoticeText(List<LlmUrlCitation> citations) {
+  if (citations.isEmpty) return '';
+  final StringBuffer buffer = StringBuffer('联网检索引用（${citations.length} 条）：');
+  for (final LlmUrlCitation citation in citations) {
+    buffer.write('\n- ');
+    if (citation.title.trim().isNotEmpty) {
+      buffer.write('${citation.title.trim()}：');
+    }
+    buffer.write(citation.url);
+  }
+  return buffer.toString();
+}
+
+/// 内置工具事件的**一行**可读文案（`kind:'tool'` 那行用的就是它）。
+///
+/// 形状：`内置工具 web_search（web_search_call）· 查询：xxx`——工具名在前（它是
+/// 账单上认得的名字），原始 `item.type` 括起来给排查用，细节有才写。
+String builtinToolLine(LlmBuiltinToolEvent event) {
+  final StringBuffer buffer = StringBuffer('内置工具 ${event.tool}');
+  if (event.failed) {
+    buffer.write('（失败）');
+  } else if (!event.done) {
+    buffer.write('（进行中${event.status.isEmpty ? '' : '：${event.status}'}）');
+  }
+  if (event.detail.isNotEmpty) buffer.write(' · ${event.detail}');
+  return buffer.toString();
+}
+
 /// 「LLM 处理」**接管钩子**（中转站点位 `system.relay.llm.handle`）。
 ///
 /// 返回非 null = 这一跳交给插件：会话消费这条流而**不调用** [LlmSession.invoker]；
@@ -250,6 +286,9 @@ class LlmSession {
     this.tokenScale = defaultTokenScale,
     this.thinkingTurn = false,
     this.inlineToolMedia = false,
+    this.builtinTools = const <String>[],
+    this.builtinToolChoice = '',
+    this.builtinToolsUnsupportedNote = '',
     this.resultGate,
     this.statusText,
     this.compactContext,
@@ -323,6 +362,22 @@ class LlmSession {
   /// 只有 [imagesFor] 非空（模型开了视觉）时才走内联媒体；没开视觉仍然只给一句
   /// 可核对的说明，与 chat 路径一致。
   final bool inlineToolMedia;
+
+  /// **要声明的内置工具**（见 [LlmRequest.builtinTools]）：空 = 一个都不声明。
+  ///
+  /// 由引擎按模型配置传入（`builtin_tools` 加法键）。只有 responses 的 codec 认它，
+  /// chat 的 codec 会忽略——忽略时**必须**有一条可读说明（见
+  /// [builtinToolsUnsupportedNote]），否则"勾了没生效"没人解释。
+  final List<String> builtinTools;
+
+  /// 内置工具的 `tool_choice`（空串 = 不发这个字段）。
+  final String builtinToolChoice;
+
+  /// **chat 协议下内置工具不可用**时给用户的那一句说明（空串 = 不适用）。
+  ///
+  /// 由引擎拼好传进来（`builtinToolsUnavailableNote`），会话只负责在**本轮开始时**
+  /// 把它作为一条 [AgentNotice] 下发一次——不要每跳都发，否则工具循环里会刷屏。
+  final String builtinToolsUnsupportedNote;
 
   /// 超长工具结果门控（Q1-②）；null = 不做门控（无工作空间的测试场景）。
   ///
@@ -465,6 +520,16 @@ class LlmSession {
     bool overflowRetried = false;
     // `previous_response_id` 失效（过期 / 端点不支持）只退回全量重试一次。
     bool chainRetried = false;
+    // **chat 协议下的显式降级**：内置工具在 chat/completions 里没有对应形态，
+    // 所以这里一个都不往请求里放（放了会 400），改为**开场说一句可读说明**。
+    //
+    // 为什么在会话这一层说而不是在 codec 里：codec 只产请求体，没有"说话"的通道；
+    // 而这句话必须落成用户看得到的会话消息（上层把 AgentNotice 落成 llm_hidden），
+    // 否则"勾了 web_search 却什么都没发生"就是一个无法解释的空操作。
+    final String builtinNote = builtinToolsUnsupportedNote.trim();
+    if (builtinNote.isNotEmpty) {
+      yield AgentNotice(builtinNote);
+    }
     final List<LlmToolSpec> toolSpecs = tools
         .map(
           (ToolSpec t) => LlmToolSpec(
@@ -496,6 +561,13 @@ class LlmSession {
       // 消息交存储层；加载历史时再插回请求（chat 协议不会产生）。
       final List<Map<String, dynamic>> turnReasoningItems =
           <Map<String, dynamic>>[];
+      // **内置工具调用次数**（② 口径：账单上的工具费）：这一跳里端点替我跑了几次。
+      // 与本跳的 HTTP 请求数（恒为 1）**不是一回事**，所以分开计数、分开落账。
+      int builtinToolCalls = 0;
+      // 各内置工具最后一次报的状态（`web_search: completed` …），只用于日志与落账。
+      final Map<String, String> builtinToolStatus = <String, String>{};
+      // 这一跳的 `url_citation`（官方要求"展示网络结果必须给可点引用"）。
+      final List<LlmUrlCitation> citations = <LlmUrlCitation>[];
       // 工具循环内压缩（Q1-③，照旧后端 llm.py:976-982 在每轮 API 调用前调
       // _compress_context）：长任务里上下文是一轮轮长起来的，只在生成前检查一次
       // 的话，任务跑到一半就已经超过 max_seqlen 了。
@@ -547,6 +619,10 @@ class LlmSession {
         includeReasoning: thinkingTurn,
         previousResponseId: chaining ? responseChain.responseId : '',
         inputStart: chaining ? responseChain.coveredCount : 0,
+        // 内置工具声明：只有 responses 的 codec 认它（chat 忽略，见
+        // [builtinToolsUnsupportedNote]）。空表 ⇒ 请求体一个字节都不变。
+        builtinTools: builtinTools,
+        builtinToolChoice: builtinToolChoice,
       );
       // 只有内置路径（没被插件接管 / 没被改写）才能安全地推进链。
       bool chainEligible = true;
@@ -703,6 +779,31 @@ class LlmSession {
           }
         } else if (event is LlmToolCallDelta) {
           drafts.putIfAbsent(event.index, _ToolCallDraft.new).accept(event);
+        } else if (event is LlmBuiltinToolEvent) {
+          // **内置工具**（端点服务端执行）：它不是我们的工具调用——没有
+          // `function_call_output` 那一半要回灌，也**不占我们的工具循环**（这一跳
+          // 的 HTTP 请求数仍是 1）。所以要做的只有两件：记一次工具费 + 让它可见。
+          builtinToolCalls += 1;
+          if (event.status.isNotEmpty) {
+            builtinToolStatus[event.tool] = event.status;
+          }
+          // 只在本跳真正收尾后落账（见下面 `_callUsage`）——这里先攒着。
+          log?.call(
+            '内置工具被执行：${event.tool}（${event.kind}）'
+            '状态=${event.status.isEmpty ? '未报' : event.status}'
+            '${event.detail.isEmpty ? '' : ' ${event.detail}'}',
+          );
+          yield AgentNotice(builtinToolLine(event));
+        } else if (event is LlmBuiltinToolApprovalRequired) {
+          // 本期不做审批流（B3）：**如实**告诉用户"端点要求批准、但这次不会执行"，
+          // 静默丢弃的表现是"模型停住了、界面什么都没有"。
+          log?.call('端点要求 MCP 审批（本期不支持审批流）：${event.message}');
+          yield AgentNotice(event.message);
+        } else if (event is LlmAnnotationEvent) {
+          // `url_citation`：数据不丢（标题 + URL 进会话库），但模型看不到
+          // （上层把它落成 `llm_hidden` 提示）。
+          citations.addAll(event.citations);
+          yield AgentNotice(citationNoticeText(event.citations));
         } else if (event is LlmRetryNotice) {
           // 重试进度是**说给用户听的**（不是对话内容，也不属于模型输出）：
           // 日志留痕 + 交给上层落一条 llm_hidden 的消息；不打断这一轮的继续重试。
@@ -757,6 +858,12 @@ class LlmSession {
           estimated: false,
           durationMs: hopClock.elapsedMilliseconds,
           pluginHandled: pluginStream != null,
+          // ② 口径：**端点自己报的**内置工具次数优先（那是账单口径）；
+          // 端点没报就退回"这一跳实际收到的内置工具 item 数"——两者口径一致
+          // （都是"这次请求里端点跑了几次工具"），后者只是没有官方数字时的下限。
+          builtinToolCalls: endpointUsage.builtinToolCalls > 0
+              ? endpointUsage.builtinToolCalls
+              : builtinToolCalls,
         );
         yield AgentUsage(usage);
       }
@@ -941,6 +1048,8 @@ class LlmSession {
             estimated: true,
             durationMs: hopClock.elapsedMilliseconds,
             pluginHandled: pluginStream != null,
+            // 没有端点 usage 时，② 口径就是"这一跳收到的内置工具 item 数"。
+            builtinToolCalls: builtinToolCalls,
           ),
         );
       }
@@ -1425,6 +1534,7 @@ class LlmSession {
     required int durationMs,
     int? cachedTokens,
     bool pluginHandled = false,
+    int builtinToolCalls = 0,
   }) => <String, dynamic>{
     'prompt_tokens': promptTokens,
     if (cachedTokens != null && cachedTokens > 0) 'cached_tokens': cachedTokens,
@@ -1432,6 +1542,8 @@ class LlmSession {
     'estimated': estimated,
     'duration_ms': durationMs,
     if (pluginHandled) 'plugin': true,
+    // 加法键：0 次（绝大多数请求）**不写这个键**，读数形状与改动前逐字一致。
+    if (builtinToolCalls > 0) 'builtin_tool_calls': builtinToolCalls,
   };
 
   /// 工具循环内压缩（Q1-③）：把重建后的基础上下文取回来。

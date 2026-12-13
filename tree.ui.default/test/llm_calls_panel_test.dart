@@ -34,6 +34,7 @@ void main() {
     required int prompt,
     int completion = 100,
     int? durationMs = 500,
+    int? builtinToolCalls,
   }) =>
       jsonEncode(<String, dynamic>{
         'at': at,
@@ -44,6 +45,8 @@ void main() {
         'completion_tokens': completion,
         'estimated': false,
         'duration_ms': durationMs,
+        // 加法键：不传就**不写这个键**（老账本的形状），与核心侧口径一致。
+        'builtin_tool_calls': ?builtinToolCalls,
       });
 
   void writeLedger(List<String> lines) {
@@ -322,5 +325,151 @@ void main() {
     expect(find.text('总计'), findsOneWidget);
     expect(find.text('832ms'), findsWidgets);
     expect(find.text('端点返回'), findsOneWidget);
+  });
+
+  // ── 三口径：① 请求次数 / ② 内置工具次数 / ③ 计费 token ────────────────
+  group('三口径（用户 2026-12-12 拍板 P3）', () {
+    testWidgets('② 内置工具次数：汇总合计 + 每行一列，与账本读数一致',
+        (WidgetTester tester) async {
+      writeLedger(<String>[
+        // ① 第 1 次请求：这一跳端点跑了 3 次内置工具
+        line(
+          at: '2026-12-12T10:00:00',
+          source: 'turn',
+          model: 'gpt-5',
+          prompt: 1000,
+          completion: 100,
+          builtinToolCalls: 3,
+        ),
+        // ① 第 2 次请求：没有内置工具（老账本形状，没有这个键）
+        line(
+          at: '2026-12-12T10:01:00',
+          source: 'turn',
+          model: 'gpt-5',
+          prompt: 2000,
+          completion: 200,
+        ),
+        // ① 第 3 次请求：2 次
+        line(
+          at: '2026-12-12T10:02:00',
+          source: 'turn',
+          model: 'gpt-5',
+          prompt: 3000,
+          completion: 300,
+          builtinToolCalls: 2,
+        ),
+      ]);
+
+      await pumpPanel(tester);
+
+      // ① 请求次数：3 行 = 3 次（不受工具次数影响）
+      expect(find.text('共 3 次 · 每页 20 条'), findsOneWidget);
+      // ② 汇总合计 = 3 + 0 + 2 = 5
+      final Finder summary =
+          find.byKey(const ValueKey<String>('llm-calls-builtin-summary'));
+      expect(summary, findsOneWidget);
+      expect(
+        find.descendant(of: summary, matching: find.text('5 次')),
+        findsOneWidget,
+        reason: '汇总与账本逐条读数之和一致',
+      );
+      // 每行一列：3 次 / —（0 次显示占位）/ 2 次
+      expect(find.text('工具 3'), findsOneWidget);
+      expect(find.text('工具 2'), findsOneWidget);
+    });
+
+    testWidgets('账本里完全没有内置工具次数 ⇒ 汇总不出现（零变化）',
+        (WidgetTester tester) async {
+      writeLedger(<String>[
+        line(
+          at: '2026-12-12T10:00:00',
+          source: 'turn',
+          model: 'qwen3',
+          prompt: 1000,
+        ),
+      ]);
+      await pumpPanel(tester);
+      expect(
+        find.byKey(const ValueKey<String>('llm-calls-builtin-summary')),
+        findsNothing,
+        reason: '0 次时不占位置：界面与改动前一致',
+      );
+      expect(find.textContaining('工具 '), findsNothing);
+    });
+
+    testWidgets('展开明细：内置工具与 token 是两格（不混算）',
+        (WidgetTester tester) async {
+      writeLedger(<String>[
+        line(
+          at: '2026-12-12T10:00:00',
+          source: 'turn',
+          model: 'gpt-5',
+          prompt: 1000,
+          completion: 100,
+          builtinToolCalls: 4,
+        ),
+      ]);
+      await pumpPanel(tester);
+      await tester.tap(find.text('1,100 tok'));
+      await tester.pumpAndSettle();
+
+      // 汇总条与展开明细里各有一个「内置工具」标签：明细那一格才是要断言的对象。
+      expect(
+        find.text('内置工具'),
+        findsNWidgets(2),
+        reason: '汇总一格 + 明细一格（两个入口都能看到这条读数）',
+      );
+      expect(find.text('4 次'), findsWidgets, reason: '② 的读数');
+      expect(find.text('总计'), findsOneWidget, reason: '③ 的 token 合计另有一格');
+      expect(
+        find.text('1,100'),
+        findsOneWidget,
+        reason: '③ 的合计仍是 1000 + 100，不被工具次数污染',
+      );
+    });
+
+    testWidgets('筛选某个来源后，② 跟着一起收敛', (WidgetTester tester) async {
+      writeLedger(<String>[
+        line(
+          at: '2026-12-12T10:00:00',
+          source: 'turn',
+          model: 'gpt-5',
+          prompt: 1000,
+          builtinToolCalls: 2,
+        ),
+        line(
+          at: '2026-12-12T10:01:00',
+          source: 'compact',
+          model: 'gpt-5',
+          prompt: 9000,
+          builtinToolCalls: 7,
+        ),
+      ]);
+      await pumpPanel(tester);
+      expect(
+        find.descendant(
+          of: find.byKey(const ValueKey<String>('llm-calls-builtin-summary')),
+          matching: find.text('9 次'),
+        ),
+        findsOneWidget,
+        reason: '全部来源：2 + 7',
+      );
+
+      await tester.tap(
+        find.byKey(const ValueKey<String>('llm-calls-source-filter')),
+      );
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('内置压缩').last);
+      await tester.pumpAndSettle();
+
+      expect(
+        find.descendant(
+          of: find.byKey(const ValueKey<String>('llm-calls-builtin-summary')),
+          matching: find.text('7 次'),
+        ),
+        findsOneWidget,
+        reason: '筛选后只算内置压缩那一笔',
+      );
+    });
   });
 }
