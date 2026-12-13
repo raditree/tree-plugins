@@ -50,7 +50,9 @@ import 'io/core_attachment.dart';
 /// 与 `Ctrl+F/H/O/W`（插座⑦ `EditorCommands`，键位表唯一真源）⇒ 升 `1.0.41`。
 /// 2026-12-13：P4 大文件不卡——按需分段读 + 编辑闸门（插座 `TextSource`），
 /// 顺带修「文本选区右键工具条覆盖全屏」⇒ 升 `1.0.42`。
-const String kAppVersion = '1.0.42';
+/// 2026-12-13：**打开 112 KB 文本要 10s+ 且 UI 卡住**（用户实测）——实测根因是
+/// "全文一次性布局"（词法只 25ms），把分块阈值 512→64 KiB、首屏 400→120 行 ⇒ 升 `1.0.43`。
+const String kAppVersion = '1.0.43';
 
 /// 应用构建号（pubspec `version:` 的 `+` 后半段，同一处测试钉住）。
 ///
