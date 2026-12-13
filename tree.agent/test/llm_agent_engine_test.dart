@@ -1,4 +1,5 @@
 import 'dart:convert';
+import 'dart:io';
 
 import 'package:test/test.dart';
 import 'ported_core.dart';
@@ -1240,6 +1241,114 @@ void main() {
       expect(transport.requests, hasLength(3));
       expect(transport.requests[2].previousResponseId, isEmpty);
       expect(transport.requests[2].inputStart, 0);
+    });
+
+    // 2026-12-13 用户拍板：「会话内首次试一次（成本低），但**系统重启后不应再试**」
+    // ——重启后续跑的上下文可能已上百万字符（实测 1,422,035），再撞一次 400 的代价
+    // 与新建会话差两个数量级。这条钉住"落盘标记命中 ⇒ 首跳就是全量"。
+    test('落盘标记命中 ⇒ 重启后首跳直接全量，不再试增量', () async {
+      final Directory temp = Directory.systemTemp.createTempSync('chain_mark_e2e_');
+      addTearDown(() {
+        if (temp.existsSync()) temp.deleteSync(recursive: true);
+      });
+      final CoreModelConfig chainConfig = CoreModelConfig(
+        modelId: 'demo',
+        name: '演示',
+        baseUrl: 'https://api.example.com/v1',
+        apiKey: 'sk-test',
+        protocol: kModelProtocolResponses,
+        ifResponseChain: true,
+        maxSeqlen: 64000,
+      );
+      final String modelKey =
+          '${chainConfig.modelId}|${chainConfig.effectiveBaseUrl}';
+
+      // 模拟"上一世已经确认不支持"（进程重启后内存没了，标记还在盘上）
+      final ChainUnsupportedMark mark = ChainUnsupportedMark(
+        ChainUnsupportedMark.fileFor(temp.path),
+      );
+      mark.write(modelKey);
+
+      final FakeTransport transport = FakeTransport(<List<LlmStreamEvent>>[
+        <LlmStreamEvent>[
+          const LlmTextDelta('好'),
+          const LlmFinishEvent('stop', responseId: 'resp_1'),
+        ],
+      ]);
+      final LlmAgentEngine chainEngine = LlmAgentEngine(
+        resolveModel: (String id) => id == chainConfig.modelId ? chainConfig : null,
+        toolRunner: const EmptyToolRunner(),
+        transportFactory: (CoreModelConfig c) => transport,
+        chainMarkFor: (String agentId, String sessionId) => ChainUnsupportedMark(
+          ChainUnsupportedMark.fileFor(temp.path),
+        ),
+      );
+      await chainEngine.run(context(), isCancelled: () => false).toList();
+
+      expect(
+        transport.requests[0].previousResponseId,
+        isEmpty,
+        reason: '重启后不该再带着长上下文撞 400——标记命中就该直接发全量',
+      );
+      expect(transport.requests[0].inputStart, 0);
+    });
+
+    test('标记里的 modelKey 不同 ⇒ 仍然试增量（换原生 Responses 模型要能用上）', () async {
+      final Directory temp = Directory.systemTemp.createTempSync('chain_mark_other_');
+      addTearDown(() {
+        if (temp.existsSync()) temp.deleteSync(recursive: true);
+      });
+      final CoreModelConfig chainConfig = CoreModelConfig(
+        modelId: 'demo',
+        name: '演示',
+        baseUrl: 'https://api.example.com/v1',
+        apiKey: 'sk-test',
+        protocol: kModelProtocolResponses,
+        ifResponseChain: true,
+        maxSeqlen: 64000,
+      );
+      // 标记记的是**别的** modelKey（例如旧的 chat-only 模型）
+      ChainUnsupportedMark(
+        ChainUnsupportedMark.fileFor(temp.path),
+      ).write('other-model|https://elsewhere');
+
+      final FakeTransport transport = FakeTransport(<List<LlmStreamEvent>>[
+        <LlmStreamEvent>[
+          const LlmTextDelta('好'),
+          const LlmFinishEvent('stop', responseId: 'resp_1'),
+        ],
+        <LlmStreamEvent>[
+          const LlmTextDelta('嗯'),
+          const LlmFinishEvent('stop', responseId: 'resp_2'),
+        ],
+      ]);
+      final LlmAgentEngine chainEngine = LlmAgentEngine(
+        resolveModel: (String id) => id == chainConfig.modelId ? chainConfig : null,
+        toolRunner: const EmptyToolRunner(),
+        transportFactory: (CoreModelConfig c) => transport,
+        chainMarkFor: (String agentId, String sessionId) => ChainUnsupportedMark(
+          ChainUnsupportedMark.fileFor(temp.path),
+        ),
+      );
+      await chainEngine.run(context(), isCancelled: () => false).toList();
+      await chainEngine
+          .run(
+            context(
+              history: const <CoreMessageRef>[
+                CoreMessageRef(role: 'user', content: '你好'),
+                CoreMessageRef(role: 'agent', content: '好'),
+                CoreMessageRef(role: 'user', content: '第二轮'),
+              ],
+            ),
+            isCancelled: () => false,
+          )
+          .toList();
+
+      expect(
+        transport.requests[1].previousResponseId,
+        'resp_1',
+        reason: '标记只对那个 modelKey 有效；换模型必须重新获得试错机会',
+      );
     });
   });
 }

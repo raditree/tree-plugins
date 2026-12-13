@@ -7,6 +7,7 @@ import '../settings/core_settings.dart';
 import '../tool/tool_runner.dart';
 import '../util/ids.dart';
 import '../util/tokens.dart';
+import 'chain_unsupported_mark.dart';
 import 'llm_invoker.dart';
 import 'llm_chain_support.dart';
 import 'llm_relay.dart';
@@ -266,6 +267,7 @@ class LlmSession {
     this.shouldTerminate,
     this.llmRelay,
     this.relayTimeout = const Duration(seconds: 30),
+    this.chainMark,
     this.log,
   }) : assert(
          transport != null || invoker != null,
@@ -351,6 +353,13 @@ class LlmSession {
   /// 必须活在外面。任何本地改写历史（压缩 / handover / 修复 / 换模型）都会让
   /// 前缀校验失败，会话自动退回全量并清空链。
   final ResponseChain? chain;
+
+  /// 「本会话该 modelKey 已确认不支持增量」的**落盘标记**（可为空）。
+  ///
+  /// 只在 [ResponseChain.disable] 那一刻写一次，作用是让**下一次进程启动**知道
+  /// "别再试了"——重启后上下文可能上百万字符，再撞 400 的代价与新建会话差两个数量级
+  /// （实测 1,422,035 字符那次）。写失败只记日志，绝不打断生成。
+  final ChainUnsupportedMark? chainMark;
 
   /// 工具调用看门狗的检查间隔（测试可注入更短的值）。
   final Duration toolWatchdogInterval;
@@ -762,6 +771,11 @@ class LlmSession {
           final ResponseChain? rc = chain;
           if (looksLikeUnsupportedResponseChain(failure)) {
             rc?.disable();
+            // 落盘：让下一次进程启动直接发全量（重启后上下文可能极长，再试太贵）。
+            final ChainUnsupportedMark? mark = chainMark;
+            if (mark != null && mark.write(rc?.modelKey ?? '')) {
+              log?.call('已落盘"该端点不支持增量"标记：${mark.path}');
+            }
             log?.call('端点不认识 previous_response_id，已停用增量上下文：$failure');
           } else {
             rc?.clear();

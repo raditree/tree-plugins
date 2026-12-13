@@ -19,6 +19,7 @@ export 'package:tree_agent_loop/src/llm/llm_fallback_transport.dart';
 export 'package:tree_agent_loop/src/llm/llm_result_gate.dart';
 export 'package:tree_agent_loop/src/llm/llm_session.dart';
 export 'package:tree_agent_loop/src/llm/llm_chain_support.dart';
+export 'package:tree_agent_loop/src/llm/chain_unsupported_mark.dart';
 export 'package:tree_agent_loop/src/llm/vision_files.dart';
 export 'package:tree_agent_loop/src/llm/llm_agent_engine.dart';
 export 'package:tree_agent_loop/src/llm/llm_summarizer.dart';

@@ -8,6 +8,7 @@ import '../agent/tool_result_repair.dart';
 import '../settings/domain_settings.dart';
 import '../store/usage_log.dart';
 import '../tool/tool_runner.dart';
+import 'chain_unsupported_mark.dart';
 import 'llm_invoker.dart';
 import 'llm_relay.dart';
 import 'llm_session.dart';
@@ -78,6 +79,7 @@ class LlmAgentEngine implements AgentEngine {
     this.usageLog,
     this.llmRelay,
     this.invokerFactory,
+    this.chainMarkFor,
     this.log,
   });
 
@@ -196,6 +198,15 @@ class LlmAgentEngine implements AgentEngine {
 
   final Map<String, LlmTransport> _transports = <String, LlmTransport>{};
 
+  /// 「该 agent×会话 的该 modelKey 已确认不支持增量链」的**落盘标记**解析器。
+  ///
+  /// 为空时退化为纯内存判定（单测 / 不接线场景）：重启后标记丢失，会再试一次。
+  /// 生产接线见 `agent_runtime.dart`（指向 `<data>/<agent>/<session>/chain_unsupported.json`）。
+  ///
+  /// 为什么要落盘：见 [ChainUnsupportedMark] 的类注释——"会话内首次试"成本极低，
+  /// 而"重启后带着百万字符续跑再试"成本极高（实测 1,422,035 字符那次）。
+  final ChainUnsupportedMark? Function(String agentId, String sessionId)? chainMarkFor;
+
   /// 每个 **agent×会话** 的工具表快照（C6-b）。
   ///
   /// 工具表是请求前缀的一部分（`tools` 数组变了，端点缓存从第 0 个 token 起失效），
@@ -300,6 +311,21 @@ class LlmAgentEngine implements AgentEngine {
       ResponseChain? existing = _responseChains[chainKey];
       if (existing == null || existing.modelKey != modelKey) {
         existing = ResponseChain(modelKey: modelKey);
+        // **重启后不试**（2026-12-13 用户拍板）：若这个会话此前已确认"这个
+        // modelKey 不支持增量"，重启后应当**直接发全量**，而不是带着可能上百万
+        // 字符的上下文再撞一次 400（实测重启后首跳 1,422,035 字符）。
+        // 标记按 modelKey 比对：换到原生 Responses 模型就重新获得试错机会。
+        final ChainUnsupportedMark? mark = chainMarkFor?.call(
+          context.agentId,
+          context.sessionId,
+        );
+        if (mark != null && mark.matchesModelKey(modelKey)) {
+          existing.disable();
+          log?.call(
+            '增量链此前已被该端点拒绝（落盘标记命中），本会话直接发全量：'
+            'agent=${context.agentId} session=${context.sessionId} modelKey=$modelKey',
+          );
+        }
         _responseChains[chainKey] = existing;
         _trimResponseChains();
       }
@@ -423,6 +449,8 @@ class LlmAgentEngine implements AgentEngine {
       mediaFor: mediaFor,
       // Responses 增量链（跨轮存续；会话只负责校验与推进）。
       chain: responseChain,
+      // 「已确认不支持」的落盘标记：只在 disable 那一刻写，供下次进程启动读取。
+      chainMark: chainMarkFor?.call(context.agentId, context.sessionId),
       // 「运行中的 LLM 请求」登记（沉默才登记；关闭即取消这一跳）。
       llmRequestRegistrar: llmRequestRegistrar,
       maxSeqlen: config.effectiveMaxSeqlen,

@@ -27,6 +27,7 @@ import '../agent_store.dart';
 import '../compat/protocol_types.dart';
 import '../llm/embedding_client.dart';
 import '../message/inbox_ledger.dart';
+import '../llm/chain_unsupported_mark.dart';
 import '../llm/llm_agent_engine.dart';
 import '../llm/llm_json_caller.dart';
 import '../llm/llm_relay.dart';
@@ -229,6 +230,15 @@ class AgentRuntime {
           // 现象是"输入 token 在 44 万 / 80 万两档交替"，而唯一能区分"全量重发还是
           // 增量链"的那条日志一条都没落盘，只能靠 usage 反推。接线见下方门禁。
           log: mediaLog,
+          // 「该端点不支持增量链」的**落盘标记**（每会话一份）。
+          // 用户 2026-12-13 的口径：会话内首次试一次（成本低），但**系统重启后不应
+          // 再试**——那时上下文可能已上百万字符（实测 1,422,035），再撞一次 400 的
+          // 代价与新建会话差两个数量级。落盘后重启读到标记就直接发全量。
+          chainMarkFor: (String agentId, String sessionId) => ChainUnsupportedMark(
+            ChainUnsupportedMark.fileFor(
+              TreePaths(paths.root).sessionDir(agentId, sessionId),
+            ),
+          ),
           // `if_vision` 的像素送达链路（Files API 首选，端点不支持时自动回退内联
           // base64）。不接线时模型只拿到附件路径——迁移到插件后曾漏掉这一行。
           visionResolver: WorkspaceVisionFileResolver(
