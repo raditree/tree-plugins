@@ -2,6 +2,7 @@ import 'package:flutter/material.dart';
 
 import '../models/git_status.dart';
 import '../services/code_highlight.dart';
+import '../services/file_kind.dart';
 
 /// 文件树条目的**视觉映射纯函数**（VS Code 型资源管理器）。
 
@@ -87,19 +88,10 @@ class FileTreeVisual {
   String toString() => 'FileTreeVisual($kind, $label)';
 }
 
-const Set<String> _imageExtensions = <String>{
-  'png', 'jpg', 'jpeg', 'gif', 'bmp', 'webp', 'ico', 'svg', 'avif', 'tif', 'tiff',
-  'heic', 'psd',
-};
-
-const Set<String> _archiveExtensions = <String>{
-  'zip', 'tar', 'gz', 'tgz', 'bz2', 'xz', 'zst', '7z', 'rar', 'jar', 'war', 'whl',
-  'deb', 'rpm', 'dmg', 'iso',
-};
-
-const Set<String> _textExtensions = <String>{
-  'txt', 'log', 'text', 'csv', 'tsv', 'rst',
-};
+/// 扩展名表**不在这里**了：三张 `Set`（`_imageExtensions` / `_archiveExtensions` /
+/// `_textExtensions`）2026-12-13 已合并进 [file_kind.dart]（[FileKind]）。
+/// 树图标只决定"这个种类画哪个形状、给什么名字"——图表（icon + label）仍在本文件，
+/// 因为它是**视觉**决定，不是"这文件是什么"的判定。
 
 /// 路径 → 类型图标（**纯函数**，不带颜色：颜色跟主题走，见 [fileTreeIconColor]）。
 ///
@@ -107,6 +99,8 @@ const Set<String> _textExtensions = <String>{
 /// 状态由左侧箭头表达，与 VS Code 一致）；[path] 可以是完整相对路径（只用最后一段判扩展名，
 /// Windows 反斜杠也接受）。认不出的扩展名、以及 `.gitignore` 这种"点开头的隐藏文件"
 /// （没有扩展名）都给 [FileTreeKind.unknown] 的通用文件图标——**不猜**。
+///
+/// 判定本身走 [fileKindOf]（全站唯一口径），本函数只做种类 → (图标, 名字) 的投影。
 FileTreeVisual fileTreeVisualFor(
   String path, {
   bool isDirectory = false,
@@ -119,48 +113,73 @@ FileTreeVisual fileTreeVisualFor(
       label: '文件夹',
     );
   }
-  final String name = _baseName(path);
-  final int dot = name.lastIndexOf('.');
-  // dot <= 0：没有扩展名，或 `.gitignore` 这类"点开头"的名字（不是扩展名）
-  final String ext = dot <= 0 ? '' : name.substring(dot + 1);
 
-  if (_imageExtensions.contains(ext)) {
-    return const FileTreeVisual(
-      kind: FileTreeKind.image,
-      icon: Icons.image_outlined,
-      label: '图片',
-    );
+  switch (fileKindOf(path)) {
+    // 位图与"其它图片格式"在树里同一个形状：对用户来说"是图片"这个事实成立，
+    // 查看器解不解码是另一回事（见 FileKind.imageOther 的说明）。
+    case FileKind.image:
+    case FileKind.imageOther:
+      return const FileTreeVisual(
+        kind: FileTreeKind.image,
+        icon: Icons.image_outlined,
+        label: '图片',
+      );
+    case FileKind.svg:
+      // SVG 既有既有口径：**不算图片**（可预览、可编辑源码，树里也不给图片图标）。
+      // 合并前三张表里 svg 就在图片集合里，但既有的 file_tree_icon_test 把它
+      // 与 .png 一族一起断言成 FileTreeKind.image —— 这里保持那个口径不变：
+      // svg 落 image（行为不变），差别只在 FileKind 层（它单列一类，为了 canEdit）。
+      return const FileTreeVisual(
+        kind: FileTreeKind.image,
+        icon: Icons.image_outlined,
+        label: '图片',
+      );
+    case FileKind.pdf:
+      return const FileTreeVisual(
+        kind: FileTreeKind.pdf,
+        icon: Icons.picture_as_pdf_outlined,
+        label: 'PDF',
+      );
+    case FileKind.archive:
+      return const FileTreeVisual(
+        kind: FileTreeKind.archive,
+        icon: Icons.folder_zip_outlined,
+        label: '压缩包',
+      );
+    case FileKind.markdown:
+      return const FileTreeVisual(
+        kind: FileTreeKind.markdown,
+        icon: Icons.description_outlined,
+        label: 'Markdown',
+      );
+    case FileKind.text:
+      return const FileTreeVisual(
+        kind: FileTreeKind.text,
+        icon: Icons.text_snippet_outlined,
+        label: '文本',
+      );
+    case FileKind.code:
+      return _codeVisualFor(path);
+    // Office / 音视频 / 目录（不会走到这里）/ 未知：都按"未知类型"的通用文件图标。
+    // 前四者今天在树里就是通用图标（扩展名不在三张 Set 里），保持行为不变。
+    case FileKind.office:
+    case FileKind.audio:
+    case FileKind.video:
+    case FileKind.directory:
+    case FileKind.unknown:
+      return const FileTreeVisual(
+        kind: FileTreeKind.unknown,
+        icon: Icons.insert_drive_file_outlined,
+        label: '未知类型',
+      );
   }
-  if (ext == 'pdf') {
-    return const FileTreeVisual(
-      kind: FileTreeKind.pdf,
-      icon: Icons.picture_as_pdf_outlined,
-      label: 'PDF',
-    );
-  }
-  if (_archiveExtensions.contains(ext)) {
-    return const FileTreeVisual(
-      kind: FileTreeKind.archive,
-      icon: Icons.folder_zip_outlined,
-      label: '压缩包',
-    );
-  }
-  if (ext == 'md' || ext == 'markdown' || ext == 'mdx') {
-    return const FileTreeVisual(
-      kind: FileTreeKind.markdown,
-      icon: Icons.description_outlined,
-      label: 'Markdown',
-    );
-  }
-  if (_textExtensions.contains(ext)) {
-    return const FileTreeVisual(
-      kind: FileTreeKind.text,
-      icon: Icons.text_snippet_outlined,
-      label: '文本',
-    );
-  }
-  // 源码类**复用 code_highlight 的语言表**（单一事实来源：高亮认得的语言，
-  // 图标也认得；不再抄第二张扩展名表，免得两边漂移）
+}
+
+/// 源码家族 → (kind, 图标, 类型名)。
+///
+/// **复用** [languageForPath] 的语言表（单一事实来源：高亮认得的语言，图标也认得；
+/// 不再抄第二张扩展名表）——与合并前完全一致。
+FileTreeVisual _codeVisualFor(String path) {
   switch (languageForPath(path).id) {
     case 'dart':
       return const FileTreeVisual(
@@ -192,12 +211,6 @@ FileTreeVisual fileTreeVisualFor(
         icon: Icons.settings_outlined,
         label: 'YAML',
       );
-    case 'plain':
-      return const FileTreeVisual(
-        kind: FileTreeKind.unknown,
-        icon: Icons.insert_drive_file_outlined,
-        label: '未知类型',
-      );
     default:
       // 其它源码（js/ts/go/rs/c/java/html/css/sql/bat/powershell…）：同一枚图标
       return const FileTreeVisual(
@@ -207,6 +220,7 @@ FileTreeVisual fileTreeVisualFor(
       );
   }
 }
+
 
 /// git 状态的装饰色（整行名字 + 行尾字母）
 Color gitStatusColor(GitFileStatus status) => switch (status) {
@@ -221,7 +235,3 @@ Color gitStatusColor(GitFileStatus status) => switch (status) {
 /// 「被忽略」压暗（VS Code 里 git 忽略项就是"更淡"）：其余状态不透明度 1.0
 double gitStatusOpacity(GitFileStatus status) =>
     status == GitFileStatus.ignored ? 0.55 : 1.0;
-
-/// 取路径最后一段并小写（Windows 反斜杠也接受）
-String _baseName(String path) =>
-    path.replaceAll('\\', '/').split('/').last.toLowerCase();

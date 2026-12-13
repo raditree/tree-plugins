@@ -16,80 +16,19 @@ import '../services/code_highlight.dart';
 import '../services/download_center.dart';
 import '../services/editor_buffer.dart';
 import '../services/editor_settings.dart';
+import '../services/file_kind.dart';
 import '../services/workspace_paths.dart';
 import 'app_toast.dart';
 import 'input_style.dart';
 import 'markdown_view.dart';
 import 'pdf_preview.dart';
 
-/// 文本文件扩展名
-const List<String> textExtensions = [
-  '.txt',
-  '.py',
-  '.js',
-  '.ts',
-  '.json',
-  '.yaml',
-  '.yml',
-  '.xml',
-  '.csv',
-  '.dart',
-  '.go',
-  '.rs',
-  '.sh',
-  '.bat',
-  '.css',
-  '.html',
-  '.java',
-  '.c',
-  '.cpp',
-  '.h',
-  '.hpp',
-  '.cs',
-  '.rb',
-  '.php',
-  '.swift',
-  '.kt',
-  '.sql',
-  '.toml',
-  '.ini',
-  '.cfg',
-  '.conf',
-  '.log',
-  '.jsx',
-  '.tsx',
-  '.scss',
-];
-
-/// 图片扩展名
-const List<String> imageExtensions = [
-  '.jpg',
-  '.jpeg',
-  '.png',
-  '.gif',
-  '.bmp',
-  '.webp',
-];
-
-/// Markdown 扩展名
-const List<String> mdExtensions = ['.md', '.markdown'];
-
-/// SVG 扩展名
-const List<String> svgExtensions = ['.svg'];
-
-/// PDF 扩展名
-const List<String> pdfExtensions = ['.pdf'];
-
-/// Office 文档扩展名
-const List<String> officeExtensions = [
-  '.docx',
-  '.doc',
-  '.odt',
-  '.rtf',
-  '.pptx',
-  '.xlsx',
-  '.xls',
-];
+/// 文件种类判定**不在这里**：三张扩展名表（本文件的 `textExtensions` 等 5 张
+/// `const List`、[file_tree_icon.dart] 的 3 个 `Set`）2026-12-13 已合并进
+/// [file_kind.dart] 的 `FileKind` / `fileKindOf()`——同一件事只有一个家，
+/// 否则每加一个能力就要在至少三处各改一遍，而三处迟早会漂（`.mdx` 就漂了）。
+///
+/// 本文件只做**投影**：把 [FileKind] 映射成"这个窗格该怎么渲染"（见 [_buildBody]）。
 
 /// 源码视图正文的 contentPadding（上下左右都是它）。
 ///
@@ -173,8 +112,15 @@ class FileViewer extends StatefulWidget {
   State<FileViewer> createState() => FileViewerState();
 }
 
-/// 文件类型分类
-enum _FileType { text, markdown, svg, image, pdf, office, unknown }
+/// 文件类型分类**不在这里**了：种类判定收口到 [FileKind]（[file_kind.dart]）。
+///
+/// 原先这里有一张私有的 `enum _FileType { text, markdown, svg, image, pdf, office,
+/// unknown }` + 5 张 `const List` 扩展名表 + 一个 `_fileType` getter。它们与
+/// [file_tree_icon.dart] 的 3 个 `Set`、以及 files 插件自己的表各说各话，
+/// 其中 `.mdx` 已经漂成"树里是 Markdown、查看器里是未知文本"。
+///
+/// 现在只有一条口径：`_kind` 取 [fileKindOf] 的结果，本文件只负责把它**投影**成
+/// "这个窗格该怎么渲染"（见 [_buildBody] 与 [_documentReadOnlyReason]）。
 
 /// 查看器状态。**公开**是为了让分屏（file_panel）能用 GlobalKey 在换文件 / 关窗格
 /// 前调 [confirmLeave]——未保存的内容必须先处理掉。
@@ -331,14 +277,15 @@ class FileViewerState extends State<FileViewer> {
 
   /// 按类型分派加载
   void _startLoad() {
+    final FileKind kind = _kind;
     // Office 为二进制格式，不支持预览，直接结束加载状态
-    if (_fileType == _FileType.office) {
+    if (kind == FileKind.office) {
       setState(() {
         _isLoading = false;
       });
       // 这里跑在 build 里（initState / didUpdateWidget 直接调过来）：帧后再写
       _publishBufferReasonAfterFrame();
-    } else if (_fileType == _FileType.pdf) {
+    } else if (kind == FileKind.pdf) {
       // PDF：核心给字节，前端用 pdfrx 渲染（M7e 方案②）
       unawaited(_loadPdf());
     } else {
@@ -416,17 +363,11 @@ class FileViewerState extends State<FileViewer> {
     return name.substring(idx).toLowerCase();
   }
 
-  /// 根据扩展名判断文件类型
-  _FileType get _fileType {
-    final String ext = _extension;
-    if (mdExtensions.contains(ext)) return _FileType.markdown;
-    if (svgExtensions.contains(ext)) return _FileType.svg;
-    if (imageExtensions.contains(ext)) return _FileType.image;
-    if (pdfExtensions.contains(ext)) return _FileType.pdf;
-    if (officeExtensions.contains(ext)) return _FileType.office;
-    if (textExtensions.contains(ext)) return _FileType.text;
-    return _FileType.unknown;
-  }
+  /// 文件种类（**唯一判定的投影**，见 [fileKindOf]）。
+  ///
+  /// 本文件不再有扩展名表：种类判定收口到 `file_kind.dart`，查看器与树图标读同一份。
+  /// `_buildBody` / `_documentReadOnlyReason` 只管"这种类在我的窗格里怎么显示"。
+  FileKind get _kind => fileKindOf(widget.filePath);
 
   /// 加载文件内容
   ///
@@ -437,14 +378,14 @@ class FileViewerState extends State<FileViewer> {
   /// 内容**覆盖**共享缓冲。普通加载（含同文件第二个窗格的首载）只读磁盘，
   /// 绝不用重读到的旧内容把另一个窗格正在编辑的那份重建或清掉。
   Future<void> _loadContent({bool reload = false}) async {
-    final _FileType type = _fileType;
+    final FileKind kind = _kind;
     // PDF 通过专用方法加载
-    if (type == _FileType.pdf) {
+    if (kind == FileKind.pdf) {
       await _loadPdf();
       return;
     }
     // Office 不获取内容
-    if (type == _FileType.office) {
+    if (kind == FileKind.office) {
       if (mounted) {
         setState(() {
           _isLoading = false;
@@ -465,7 +406,7 @@ class FileViewerState extends State<FileViewer> {
         teamId: widget.teamId ?? '',
       );
       if (!mounted) return;
-      if (type == _FileType.image) {
+      if (kind == FileKind.image) {
         // 图片内容按 base64 解码
         final Uint8List? bytes = _decodeBase64(info.content);
         if (bytes == null) {
@@ -656,8 +597,8 @@ class FileViewerState extends State<FileViewer> {
   /// 能不能切换预览/源码（Markdown / SVG，且加载成功）
   bool get canTogglePreview {
     if (_isLoading || _error != null) return false;
-    final _FileType type = _fileType;
-    return type == _FileType.markdown || type == _FileType.svg;
+    final FileKind kind = _kind;
+    return kind == FileKind.markdown || kind == FileKind.svg;
   }
 
   /// 当前是不是预览态（决定菜单写「切到源码」还是「切到预览」）
@@ -669,9 +610,7 @@ class FileViewerState extends State<FileViewer> {
 
   /// 能不能重新读盘（PDF / Office 没有源码可重读）
   bool get canReload =>
-      _fileType != _FileType.pdf &&
-      _fileType != _FileType.office &&
-      !_isLoading;
+      _kind != FileKind.pdf && _kind != FileKind.office && !_isLoading;
 
   /// 切预览/源码（仅 Markdown / SVG；不能切时不动）
   void togglePreview() {
@@ -693,28 +632,38 @@ class FileViewerState extends State<FileViewer> {
 
   /// 构建内容主体
   ///
-  /// 根据加载状态与文件类型分别展示对应视图。
+  /// 根据加载状态与文件种类分别展示对应视图。
+  ///
+  /// **投影**：种类（[FileKind]，全站唯一判定）→ 本窗格的渲染分支。
+  /// 表里没点的种类（archive / audio / video / imageOther）落到 `_buildCodeView`
+  /// 的文本兜底——这是**今天的行为**（P3 会用「二进制文件不支持查看」卡收口）。
   Widget _buildBody() {
-    final _FileType type = _fileType;
+    final FileKind kind = _kind;
     if (_isLoading) {
       return const Center(child: CircularProgressIndicator());
     }
     if (_error != null) {
       return _buildErrorView(_error!);
     }
-    switch (type) {
-      case _FileType.image:
+    switch (kind) {
+      case FileKind.image:
         return _buildImageView();
-      case _FileType.markdown:
+      case FileKind.markdown:
         return _showPreview ? _buildMarkdownPreview() : _buildCodeView();
-      case _FileType.svg:
+      case FileKind.svg:
         return _showPreview ? _buildSvgPreview() : _buildCodeView();
-      case _FileType.pdf:
+      case FileKind.pdf:
         return _buildPdfView();
-      case _FileType.office:
+      case FileKind.office:
         return _buildOfficeView();
-      case _FileType.text:
-      case _FileType.unknown:
+      case FileKind.directory:
+      case FileKind.text:
+      case FileKind.imageOther:
+      case FileKind.archive:
+      case FileKind.audio:
+      case FileKind.video:
+      case FileKind.code:
+      case FileKind.unknown:
         return _buildCodeView();
     }
   }
@@ -742,17 +691,25 @@ class FileViewerState extends State<FileViewer> {
 
   /// 这份**文档自身**不能编辑的原因（空串 = 可编辑）；外部 readOnly 不在这里判
   String get _documentReadOnlyReason {
-    switch (_fileType) {
-      case _FileType.image:
+    switch (_kind) {
+      case FileKind.image:
         return '图片不支持编辑';
-      case _FileType.pdf:
+      case FileKind.pdf:
         return 'PDF 不支持编辑（复杂格式不在编辑范围内，需要下载后用专用工具改）';
-      case _FileType.office:
+      case FileKind.office:
         return 'Office 文档不支持编辑（复杂格式不在编辑范围内，需要下载后用专用工具改）';
-      case _FileType.markdown:
-      case _FileType.svg:
-      case _FileType.text:
-      case _FileType.unknown:
+      // 其余种类今天都按文本兜底打开，只受"内容层面"的两条闸门约束
+      // （被截断 / 含 NUL）；这是合并前三张表里 unknown 分支的既有口径。
+      case FileKind.directory:
+      case FileKind.markdown:
+      case FileKind.svg:
+      case FileKind.text:
+      case FileKind.code:
+      case FileKind.imageOther:
+      case FileKind.archive:
+      case FileKind.audio:
+      case FileKind.video:
+      case FileKind.unknown:
         if (_truncated) {
           return '文件较大，只预览了前一段：保存会把文件截短，因此只读（完整内容请下载）';
         }
