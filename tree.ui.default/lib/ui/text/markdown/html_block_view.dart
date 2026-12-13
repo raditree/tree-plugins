@@ -150,7 +150,26 @@ class _HtmlBlockViewState extends State<HtmlBlockView> {
   /// 上次装进 webview 的文档（源码没变就不重装，避免滚动时反复 reload）。
   String? _loadedDocument;
 
-  late final bool _dark = Theme.of(context).brightness == Brightness.dark;
+  /// 是否深色主题。
+  ///
+  /// **不能**用 `late final ... = Theme.of(context)...`：那样首次求值会发生在
+  /// `initState → _boot()` 里，而 `Theme.of` 依赖 `InheritedWidget` 查找，
+  /// 在 `initState` 阶段访问是受限的（框架明确不建议）。改成 `didChangeDependencies`
+  /// 时取一次（那时依赖已就绪，且主题变化会再进来）。
+  bool _dark = false;
+  bool _darkResolved = false;
+
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    final bool dark = Theme.of(context).brightness == Brightness.dark;
+    if (!_darkResolved || dark != _dark) {
+      _darkResolved = true;
+      _dark = dark;
+      // 主题换了要重新注入排版色：文档变了，重装一次
+      if (_controller != null) unawaited(_boot());
+    }
+  }
 
   @override
   void initState() {

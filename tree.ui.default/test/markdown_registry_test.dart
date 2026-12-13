@@ -45,6 +45,22 @@ void main() {
   });
 
   group('注册表本身', () {
+    test('**不手动初始化**也能取到内建能力（生产路径不依赖调用方记得初始化）', () {
+      // 这条用例专门钉一个真缺陷：注册表曾经只提供 `ensureBuiltins()`，却没有任何
+      // 生产代码调用它 ⇒ 真机上注册表永远是空的、HTML 与流程图静默失效。
+      // 而其它用例都在 setUp 里手动初始化，反而把这个缺陷盖住了。
+      MdRendererRegistry.instance.resetForTest();
+      expect(MdRendererRegistry.instance.builtinsRegistered, isFalse);
+
+      // 直接走 render.dart 的取用路径（不带任何前置初始化）
+      expect(
+        MdRendererRegistry.instance.fenceFor('mermaid'),
+        isA<MermaidFenceSpecializer>(),
+        reason: '取用时就该自带初始化——否则真机上围栏分派永远返回 null',
+      );
+      expect(MdRendererRegistry.instance.builtinsRegistered, isTrue);
+    });
+
     test('内建注册是幂等的，围栏 token 都已登记', () {
       final MdRendererRegistry registry = MdRendererRegistry.instance
         ..ensureBuiltins();

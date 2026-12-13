@@ -187,10 +187,19 @@ class MdRendererRegistry {
   }
 
   /// 按 AST 类型取渲染器；null = 没注册（调用方落到内建 switch）。
-  MdBlockRenderer? rendererFor(MdBlock block) => _byType[block.runtimeType];
+  ///
+  /// **自己保证已初始化**（[ensureBuiltins] 幂等，命中只是一次 bool 判断）：
+  /// 让"取用"这条路不依赖调用方记得先初始化。曾经就是因为只提供
+  /// `ensureBuiltins()` 而没有任何生产代码调用它，注册表在真机上永远是空的——
+  /// 测试里各文件在 `setUp` 手动初始化，把这个缺陷盖住了。
+  MdBlockRenderer? rendererFor(MdBlock block) {
+    ensureBuiltins();
+    return _byType[block.runtimeType];
+  }
 
-  /// 按围栏语言标识取特殊化器；null = 按普通代码块渲染。
+  /// 按围栏语言标识取特殊化器；null = 按普通代码块渲染。同样自带初始化。
   MdFenceSpecializer? fenceFor(String? info) {
+    ensureBuiltins();
     final String token = (info ?? '').trim().toLowerCase();
     if (token.isEmpty) return null;
     // 围栏 info 可能带参数（```` ```mermaid {theme=dark} ````），只取第一个词
