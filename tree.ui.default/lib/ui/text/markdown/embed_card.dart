@@ -68,6 +68,21 @@ MdEmbedTier embedTierOf(FileKind kind, {required bool image}) {
   };
 }
 
+/// 这个种类**值不值得出缩略图 / 封面**（是否要读图片字节去渲染一张图）。
+///
+/// 为什么单独一个判据而不是复用 [embedTierOf]：档位回答"卡有几行"，
+/// 这个回答"要不要真的去取图"。两者对**非媒体**的答案是同一个（不取图、走文件卡档），
+/// 但对**媒体**必须一致——历史上曾经不一致：`embedTierOf(kind, image: true)` 会给
+/// 媒体 4 行，而调用方（对话页附件卡）传的是 `image: false` ⇒ 卡片按文件卡画、
+/// 图片附件永远只显示一枚图标（用户 2026-12-13：「没有显示缩略图」）。
+///
+/// 所以：**调用方想不想看图**（[wantsThumbnail]）与**值不值得看**在这里合成一个答案，
+/// 附件卡与 `![](路径)` 用同一条判据，不会再各判一次。
+bool wantsThumbnail(FileKind kind) => switch (kind) {
+  FileKind.image || FileKind.svg || FileKind.video || FileKind.audio => true,
+  _ => false,
+};
+
 /// 档位 × 正文行高 ⇒ 卡高（渲染与标尺共用同一算式）。
 double embedTierHeight(MdEmbedTier tier, MdStyles styles) {
   final int lines = switch (tier) {

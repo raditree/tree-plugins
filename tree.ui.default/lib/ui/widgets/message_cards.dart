@@ -437,10 +437,13 @@ class _MessageBubbleState extends State<_MessageBubble>
   /// | `path` | `path`（工作区相对路径；空 ⇒ 卡片仍显示文件名，但不挂点击） |
   /// | `name` | `label`（卡标题） |
   /// | `size` | `knownMeta.size`（**不再问目录**：附件的大小消息里就有） |
-  /// | `type` | 只用于种类兜底（`fileKindOf(path)` 认不出时才用 MIME） |
+  /// | `type` | 种类兜底（`path` 认不出时按 MIME 判） |
+  /// | （种类） | `image` = **图片 / 视频 / 音频要出缩略图**（见 [wantsThumbnail]） |
   ///
-  /// 为什么不在这里各自画一张（P5 之前就是那样）：附件卡与 `[](路径)` 的卡片
-  /// 会长成两个样子，而用户已经把两者当成同一件事（"用自研内嵌文件"）。
+  /// 最后一行的来历（**一次真实的需求收窄，已修**）：第一版这里写死 `image: false`，
+  /// 于是图片附件永远只显示一枚图标、不显示缩略图——而用户对附件卡的原始要求
+  /// （分册 E §1 C1「预览：图片缩略图」）明确要图。现在按种类判：媒体附件走媒体档
+  /// （出缩略图 / 封面），其余仍是文件卡。
   Widget _buildAttachments() {
     final List<Attachment> attachments = widget.message.attachments!;
     final MdStyles styles = MdStyles.of(context, fontSize: 12, height: 1.4);
@@ -449,10 +452,12 @@ class _MessageBubbleState extends State<_MessageBubble>
       runSpacing: 6,
       children: attachments.map((Attachment a) {
         final String path = a.path.trim();
+        final FileKind kind = _kindOfAttachment(a);
         return MdEmbedCard(
           path: path,
           label: a.name,
-          image: false,
+          // 值不值得出图与"想不想出图"是同一条判据（见 wantsThumbnail 的注释）
+          image: wantsThumbnail(kind),
           styles: styles,
           // 附件的大小 / 名字消息里就有，不必为了一张卡再发一次目录列举
           knownMeta: FileMeta(
@@ -460,11 +465,30 @@ class _MessageBubbleState extends State<_MessageBubble>
             name: a.name,
             size: a.size,
             modified: '',
-            kind: fileKindOf(path),
+            kind: kind,
           ),
         );
       }).toList(),
     );
+  }
+
+  /// 附件的种类：**先看路径**（与全站同一条判据 [fileKindOf]），认不出再看 MIME。
+  ///
+  /// 为什么需要 MIME 兜底：`path` 可能为空（旧数据）、也可能是 `.input/xxx/<无扩展名>`
+  /// 这种上传产物；而 `type` 在真实数据里经常带 Info（`image/png`）。
+  /// 只看路径会把一张 png 判成"未知类型"⇒ 又退化成不显示缩略图。
+  static FileKind _kindOfAttachment(Attachment a) {
+    final FileKind byPath = fileKindOf(a.path);
+    if (byPath != FileKind.unknown) return byPath;
+    final String type = a.type.toLowerCase().trim();
+    if (type.startsWith('image/')) {
+      // `image/svg+xml` 是矢量文本（可编辑源码），与全站口径一致地单列
+      return type.contains('svg') ? FileKind.svg : FileKind.image;
+    }
+    if (type.startsWith('video/')) return FileKind.video;
+    if (type.startsWith('audio/')) return FileKind.audio;
+    if (type == 'application/pdf') return FileKind.pdf;
+    return byPath;
   }
 }
 
