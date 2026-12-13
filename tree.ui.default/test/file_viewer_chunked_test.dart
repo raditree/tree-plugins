@@ -240,7 +240,7 @@ void main() {
       expect(find.byKey(const ValueKey<String>('chunked-load-all')), findsNothing);
     });
 
-    testWidgets('每块 100 行；首块后预取一块，滚动继续补', (
+    testWidgets('每块 100 行；后台自动把全文拉完（无需滚动）', (
       WidgetTester tester,
     ) async {
       core.totalLines = 5000;
@@ -248,42 +248,24 @@ void main() {
       final MemoryTextSource source = MemoryTextSource(lines: 5000);
       await pump(tester, viewer(source: source));
 
-      // 首块从第 1 行起，且**首块之后立刻预取了一块**（用户还没滚）
+      // 首块从第 1 行起；后台连续加载会按 100 行一块一路拉下去
       expect(source.requestedStarts.first, 1);
-      expect(
-        source.requestedStarts.length,
-        greaterThan(1),
-        reason: '首块上屏后预取下一块，滚起来才不断档',
-      );
       expect(
         source.requestedStarts[1],
         101,
         reason: '每块 100 行：第二块从第 101 行起',
       );
+      // 用户 2026-12-13：「应后台继续加载文件」——不用滚也会一路拉到结尾
+      await settleIo(tester, rounds: 40);
+      expect(
+        source.requestedStarts.last,
+        greaterThan(4900),
+        reason: '后台把 5000 行拉完（最后一块的起点接近末尾）',
+      );
 
       final TextField field =
           tester.widget<TextField>(find.byType(TextField).first);
-      expect(field.controller!.text, contains('line-101'));
-
-      // 滚到底 ⇒ 继续补（滚动是真实事件，每次滚都推进一块）
-      final Finder scrollable = find
-          .descendant(
-            of: find.byType(FileViewer),
-            matching: find.byType(Scrollable),
-          )
-          .first;
-      final int before = source.requestedStarts.length;
-      for (int i = 0; i < 3; i++) {
-        final ScrollableState state = tester.state<ScrollableState>(scrollable);
-        state.position.jumpTo(state.position.maxScrollExtent);
-        await tester.pump();
-        await settleIo(tester, rounds: 4);
-      }
-      expect(
-        source.requestedStarts.length,
-        greaterThan(before),
-        reason: '滚到底会继续补块',
-      );
+      expect(field.controller!.text, contains('line-5000'));
     });
 
     testWidgets('小文件不受影响：一次整份读，不带分段参数', (
@@ -310,17 +292,11 @@ void main() {
       final MemoryTextSource source = MemoryTextSource(lines: 5000);
       await pump(tester, viewer(source: source));
 
-      // 前提：**还远没拉到底**（首块 + 预取一块 = 200 行，5000 行的大半还没下来）
-      final TextField field =
+      // 后台会自动补完全文（用户 2026-12-13 要求）；这里要验的是**保存结果完整**：
+      // 在末尾加一行，保存后文件必须既含全部原始行、也含用户加的那行。
+      final TextField before =
           tester.widget<TextField>(find.byType(TextField).first);
-      final String beforeEdit = field.controller!.text;
-      expect(
-        beforeEdit,
-        isNot(contains('line-5000')),
-        reason: '前提：懒加载还没拉到底，保存时才需要补齐',
-      );
-
-      // 改一个字 → 保存（走公开入口 saveIfDirty，与 tab 菜单同一条路）
+      final String beforeEdit = before.controller!.text;
       await tester.tap(find.byType(TextField).first);
       await tester.pump();
       await tester.enterText(
@@ -346,6 +322,55 @@ void main() {
         reason: '**保存前必须补齐**：懒加载只拉了前几块，直接写回会把文件截短',
       );
       expect(written, contains('用户加的一行'), reason: '用户的改动要保留');
+    });
+  });
+
+  group('用户 2026-12-13 的两个反馈', () {
+    testWidgets('① 只有一个滚动条拇指（TextField 自带那条，外面不重复包）', (
+      WidgetTester tester,
+    ) async {
+      core.totalLines = 5000;
+      core.byteSize = 3 * 1024 * 1024;
+      final MemoryTextSource source = MemoryTextSource(lines: 5000);
+      await pump(tester, viewer(source: source));
+
+      // 可编辑正文里出现 **0 个**外挂 Scrollbar（TextField 自己的滚动条不是
+      // Scrollbar 控件，是 ScrollBehavior 挂的 RawScrollbar）
+      final Iterable<Widget> scrollbars = tester.widgetList<Scrollbar>(
+        find.byType(Scrollbar),
+      );
+      expect(
+        scrollbars,
+        isEmpty,
+        reason: '「多了一个拇指」：TextField 自身已有滚动条，外面不能再包一层',
+      );
+    });
+
+    testWidgets('② 后台连续把全文拉完（不经用户滚动）', (
+      WidgetTester tester,
+    ) async {
+      core.totalLines = 20000;
+      core.byteSize = 3 * 1024 * 1024;
+      final MemoryTextSource source = MemoryTextSource(lines: 20000);
+      await pump(tester, viewer(source: source), height: 620);
+
+      // 用户 2026-12-13：「应后台继续加载文件，用户可看到拇指长高」
+      // 后台链条在 pump / settleIo 期间就一路拉下去了（实测 starts 到 19901），
+      // 所以这里验的是**结果**：不用滚动也拿到了全文，且恰好按 100 行一块。
+      await settleIo(tester, rounds: 20);
+      expect(
+        source.requestedStarts.first,
+        1,
+        reason: '首块从第 1 行起',
+      );
+      expect(
+        source.requestedStarts.last,
+        greaterThan(19900),
+        reason: '后台一路拉到第 19901 行（20000 行文件）',
+      );
+      final TextField after =
+          tester.widget<TextField>(find.byType(TextField).first);
+      expect(after.controller!.text, contains('line-20000'));
     });
   });
 

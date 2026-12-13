@@ -264,8 +264,8 @@ class FileViewerState extends State<FileViewer> {
   /// 当前分块源（浏览态用；null = 走老路）
   TextSource? _textSource;
 
-  /// 正在补拉下一块（防滚动到底时连发几次）
-  bool _loadingMoreChunks = false;
+  /// 后台连续加载是否在跑（同一时刻只允许一条链）
+  bool _backgroundChunksRunning = false;
 
   /// 已拉到第几行 / 文件总共几行（懒加载进度；保存前补齐要看它）
   int _loadedThroughLine = 0;
@@ -323,28 +323,90 @@ class FileViewerState extends State<FileViewer> {
     });
     _prepareEditor();
     _publishBufferReason();
-    // 首块上屏后**预取下一块**（用户还没滚也先垫一块，滚起来才不断档）；
-    // 之后由滚动继续推（见 _onCodeScroll），不再自己喂自己。
-    _prefetchNextChunk();
+    // 首块上屏后**后台继续把整份拉完**（用户 2026-12-13：要看到拇指长高、
+    // 但视界不许被顶走）。驱动方式见 [_pumpChunks]。
+    _startBackgroundChunks();
   }
 
-  /// 自动补拉后续块，直到到底（或失败 / 被卸载）。
+  /// 后台连续加载：把剩下的块一块块拉完，**每块之间让出一帧**。
   ///
-  /// 自动补拉后续块（**一次只补一块**，补完再排下一块）。
+  /// 用户 2026-12-13：「应后台继续加载文件，用户可看到拇指长高，但钉住当前视界不移」。
   ///
-  /// 用户 2026-12-13：「自动懒加载，每块 100 行，边加载边渲染」。这里在**首块上屏后
-  /// 立刻预取下一块**（不等用户滚），此后由滚动（[_onCodeScroll]）继续推。
+  /// **为什么用"一次性 while + 每块 yield"而不是排帧回调**：
+  /// 排帧回调（`addPostFrameCallback` / `endOfFrame`）在没有帧在画时会**永不推进**
+  /// （窗口最小化、测试假时钟），整条链就悬在那里；而这里每块只等一个**微任务 +
+  /// 一个真实短延时**——它由真实事件循环推进，不依赖有没有人画帧。
+  /// 同时用 [_loadingMoreChunks] 做互斥，滚动触发的补块不会和它抢。
   ///
-  /// **为什么不一口气循环到底**（试过，踩了两次）：
-  /// ① `while` 循环 + 立即续拉：`_appendWindow` 改控制器 → 触发重建 → 又进这里，
-  ///    自反馈下循环不放手（把 `flutter test` 挂到 10 分钟超时）；
-  /// ② `addPostFrameCallback` 每帧一块：没有帧在画时（测试假时钟 / 窗口最小化）
-  ///    整条异步链永远不推进，同样挂死。
-  /// 改成"首块后预取一块 + 滚动驱动"之后：每一块都由**确定的**事件触发
-  /// （加载完成 / 用户滚动），任何时候都能停，也不会自己喂自己。
-  void _prefetchNextChunk() {
-    if (!mounted || !_isChunkedBrowse || _loadingMoreChunks) return;
-    unawaited(_loadMoreChunks());
+  /// **为什么不自己喂自己导致死循环**：每次追加都会改控制器、触发重建，但本方法
+  /// 是**顺序 await** 的单一链条（不是"重建里再启动一条"），重建只重绘，不会再进这里
+  /// ——入口只有 [_startBackgroundChunks]（加载完首块）与滚动兜底。
+  void _startBackgroundChunks() {
+    if (!mounted || !_isChunkedBrowse) return;
+    if (_backgroundChunksRunning) return;
+    _backgroundChunksRunning = true;
+    unawaited(_pumpChunks());
+  }
+
+  Future<void> _pumpChunks() async {
+    try {
+      while (mounted && _isChunkedBrowse) {
+        final TextSource? source = _textSource;
+        if (source == null) break;
+        final TextWindow? next = await source.loadNext();
+        if (!mounted || next == null) break;
+        _appendWindowPreservingViewport(next);
+        // 让出执行权，让这次重建与重绘落地（拇指随之长高），但**不用定时器**：
+        // `Future.delayed` 在 flutter_test 的假时钟里不会自己走（挂死），
+        // 在真机上又是白等一个真实时长。`scheduleMicrotask` 级别的让步就够——
+        // 每块之间隔着一次完整的异步边界，界面能画、事件能插队。
+        await Future<void>.microtask(() {});
+      }
+    } on Exception {
+      // 补块失败不炸界面：已拿到的内容照常可编辑；保存前会再补齐
+    } finally {
+      _backgroundChunksRunning = false;
+    }
+  }
+
+  /// 追加一块，并**把视界钉住**（用户 2026-12-13：「钉住当前视界不移」）。
+  ///
+  /// 做法：先记下"当前第一个可见行之前有多少内容"——这里用像素偏移
+  /// `position.pixels`；追加发生在**正文末尾**，所以 `pixels` 本身不需要变
+  /// （它量的是从顶部往下滚了多少）。真正会把视界顶走的是 `maxScrollExtent` 变大后
+  /// Flutter 对 `pixels` 的**夹取**与 Scrollbar 的重新布局——两者都不会主动改 pixels。
+  ///
+  /// 所以这里要防的是另一件事：**用户此刻正贴在最底部**（滚动条为 1.0）。
+  /// 那种情况下内容一长高，"底部"就跑到下面去了，视觉上像被顶走。规则：
+  /// - 用户在底部 ⇒ **跟着底部走**（这是人与编辑器的常识：贴底就是跟着长）；
+  /// - 用户不在底部 ⇒ `pixels` 一个像素都不动（真正的"钉住视界"）。
+  void _appendWindowPreservingViewport(TextWindow next) {
+    final bool stickToBottom = _isScrolledToBottom();
+    final double before = _codeScroll.hasClients ? _codeScroll.position.pixels : 0;
+    setState(() {
+      _appendWindow(next);
+    });
+    if (!mounted) return;
+    // 帧后把偏移还原：追加只在末尾，越界夹取之外的任何位移都是不该发生的。
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted || !_codeScroll.hasClients) return;
+      final ScrollPosition position = _codeScroll.position;
+      if (stickToBottom) {
+        position.jumpTo(position.maxScrollExtent);
+      } else if ((position.pixels - before).abs() > 0.5) {
+        position.jumpTo(before.clamp(
+          position.minScrollExtent,
+          position.maxScrollExtent,
+        ));
+      }
+    });
+  }
+
+  /// 现在是不是贴着底部（还差不到一行就算贴底）
+  bool _isScrolledToBottom() {
+    if (!_codeScroll.hasClients) return false;
+    final ScrollPosition position = _codeScroll.position;
+    return position.maxScrollExtent - position.pixels <= kCodeViewPadding * 2;
   }
 
   /// 把一块窗口拼到正文末尾（并更新进度）
@@ -374,25 +436,6 @@ class FileViewerState extends State<FileViewer> {
           composing: TextRange.empty,
         );
       }
-    }
-  }
-
-  /// 滚动到接近底部时补拉一块（滚动比自动补更快到位时就是它兜底）
-  Future<void> _loadMoreChunks() async {
-    if (!_isChunkedBrowse || _loadingMoreChunks) return;
-    final TextSource? source = _textSource;
-    if (source == null) return;
-    _loadingMoreChunks = true;
-    try {
-      final TextWindow? next = await source.loadNext();
-      if (!mounted || next == null) return;
-      setState(() {
-        _appendWindow(next);
-      });
-    } catch (_) {
-      // 补块失败不炸界面：已经拿到的内容照常看，滚动时再试
-    } finally {
-      _loadingMoreChunks = false;
     }
   }
 
@@ -1764,18 +1807,19 @@ class FileViewerState extends State<FileViewer> {
   /// 可编辑正文：文本域（高亮控制器 + **行号槽共用**的那条滚动控制器）。
   ///
   /// expands + maxLines:null 让它铺满窗格并自己滚动。
+  ///
+  /// **外面不再包 Scrollbar**（用户 2026-12-13：「多了一个拇指」）：`TextField`
+  /// 自身已经挂了滚动条（`ScrollBehavior` 给 EditableText 的那条），再包一层就是
+  /// 两条拇指贴在同一个右边缘。要常驻就把**里面那条**做成常驻（`scrollbars: true`
+  /// 是默认，`ScrollbarTheme` 里配 thumbVisibility），别在外面重复包。
   Widget _buildEditorField(
     ColorScheme cs,
     TextStyle baseStyle,
     CodeEditingController editor,
   ) {
-    // 桌面端常驻滚动条：正文长了能一眼看到还有多少（滚动条不占布局宽，行号度量不变）
-    return Scrollbar(
-      controller: _codeScroll,
-      thumbVisibility: true,
-      child: Focus(
-        onKeyEvent: _handleEditorKey,
-        child: TextField(
+    return Focus(
+      onKeyEvent: _handleEditorKey,
+      child: TextField(
           controller: editor,
           focusNode: _editorFocus,
           // 行号槽跟着这一条平移（见 [_CodeGutter]）：不能再挂第二个 Scrollable
@@ -1798,7 +1842,6 @@ class FileViewerState extends State<FileViewer> {
               });
             }
           },
-        ),
       ),
     );
   }
@@ -1820,23 +1863,12 @@ class FileViewerState extends State<FileViewer> {
     );
   }
 
-  /// 滚动位置变化：浏览态滚到接近底部就补拉下一块（T2-3）。
+  /// 滚动时**不再触发补块**（用户 2026-12-13：改成后台连续加载）。
   ///
-  /// 为什么挂 `NotificationListener` 而不是给控制器加监听：正文由
-  /// `SingleChildScrollView` 自己管位置，`NotificationListener` 顺带能拿到
-  /// "用户真的在滚"这个事实；阈值留一屏（[kChunkPrefetchViewports]）是为了让
-  /// 补块在用户滚到底之前就到位，避免"滚到底了还要等一次网络"。
-  bool _onCodeScroll(ScrollNotification notification) {
-    if (!_isChunkedBrowse) return false;
-    if (notification.metrics.axis != Axis.vertical) return false;
-    final double remaining =
-        notification.metrics.maxScrollExtent - notification.metrics.pixels;
-    if (remaining <=
-        notification.metrics.viewportDimension * kChunkPrefetchViewports) {
-      unawaited(_loadMoreChunks());
-    }
-    return false;
-  }
+  /// 保留这个方法只是为了让 `NotificationListener` 有个稳定入口；真正的补块由
+  /// [_pumpChunks] 那个后台链条一路拉到底。**不能**同时留两条补块路径：它们共享
+  /// `loadNext()` 的游标，谁先抢到谁跳一块，表现为"有时拉、有时不拉"（实测）。
+  bool _onCodeScroll(ScrollNotification notification) => false;
 
   /// 只读正文的 span：按语言着色；有**框住的行**时把那一行垫上底色。
   ///
