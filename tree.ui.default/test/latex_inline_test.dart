@@ -31,6 +31,10 @@ void main() {
           case MdDel(:final List<MdInline> children):
           case MdLink(:final List<MdInline> children):
             walk(children);
+          case MdEmbed(:final String label):
+            // P5 起 `[](p)` / `![](p)` 是独立节点；纯文本化只留 label
+            // （空 label 的卡片显示文件名，但那是"卡"不是正文，不计入文字流）
+            out.write(label);
           case MdLatex(:final String source):
             out.write(source);
         }

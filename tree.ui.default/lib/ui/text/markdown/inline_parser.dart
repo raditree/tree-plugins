@@ -1,7 +1,11 @@
 /// 行内解析：把一行文本切成行内节点序列（RENDER M1 / M4 补公式）。
 ///
 /// 覆盖：`` `code` ``、`**strong**` / `__strong__`、`*em*` / `_em_`、`~~del~~`、
-/// `[text](href)`、`![alt](src)`（只留 alt）、`$…$` 行内公式。转义 `\*` 按字面量处理。
+/// `[text](href)`、`![alt](src)`、`$…$` 行内公式。转义 `\*` 按字面量处理。
+///
+/// **P5 加了一条分流**（T3-1）：`[](路径)` 与 `![](路径)` 在 href 是工作区路径时产
+/// [MdEmbed]（内嵌卡片 / 内嵌预览），否则保持老形态（`MdLink`，图片只留 alt 文本）。
+/// 判据在 [embeddablePathOf]（纯函数，只回答"语法上像不像工作区文件"）。
 ///
 /// **`$…$` 的口径（M4）**：正文里的 `$` 绝大多数是 shell 变量（`$HOME`、`$1`、
 /// `${VAR}`），所以公式判定刻意保守——三条同时满足才认：
@@ -16,6 +20,7 @@
 library;
 
 import 'ast.dart';
+import 'embed_path.dart';
 
 /// 解析一段行内文本。
 List<MdInline> parseInlines(String text) {
@@ -106,14 +111,19 @@ List<MdInline> parseInlines(String text) {
       continue;
     }
 
-    // 图片（M1 只留 alt 文本）
+    // 图片 `![alt](src)`：**工作区路径产 MdEmbed（P5 的内嵌预览）**，
+    // 其余（外链 / 锚点 / 空）保持 M1 的老形态 `MdLink(image: true)`（只显示 alt 文本）。
     if (c == 0x21 &&
         i + 1 < text.length &&
         text.codeUnitAt(i + 1) == 0x5B) {
       final _LinkParts? parts = _readLink(text, i + 1);
       if (parts != null) {
         flush();
-        out.add(MdLink(parseInlines(parts.label), parts.href, image: true));
+        out.add(
+          embeddablePathOf(parts.href) != null
+              ? MdEmbed(parts.href, label: parts.label, image: true)
+              : MdLink(parseInlines(parts.label), parts.href, image: true),
+        );
         i = parts.end;
         continue;
       }
@@ -122,12 +132,23 @@ List<MdInline> parseInlines(String text) {
       continue;
     }
 
-    // 链接
+    // 链接 `[label](href)`：**只有文字为空**（`[](docs/a.md)`，用户点名的"矩形卡"写法）
+    // 且 href 是工作区路径时才产 MdEmbed；`[有文字](p)` 仍是可点链接（行为不变）。
+    //
+    // 为什么用"文字为空"当判据而不是"所有相对路径都出卡"：`[work-log.md](work-log.md)`
+    // 这类写法在历史消息里成千上万（模型习惯），把它们全变成卡片等于改掉全部既有渲染，
+    // 而 `[](p)` 是一个**显式**的空文字语法 —— 想写卡的人自然会这么写。
     if (c == 0x5B) {
       final _LinkParts? parts = _readLink(text, i);
       if (parts != null) {
         flush();
-        out.add(MdLink(parseInlines(parts.label), parts.href));
+        final bool card = parts.label.trim().isEmpty &&
+            embeddablePathOf(parts.href) != null;
+        out.add(
+          card
+              ? MdEmbed(parts.href, label: parts.label)
+              : MdLink(parseInlines(parts.label), parts.href),
+        );
         i = parts.end;
         continue;
       }

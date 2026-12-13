@@ -427,74 +427,44 @@ class _MessageBubbleState extends State<_MessageBubble>
   }
 
   /// 构建附件卡片列表
+  ///
+  /// **P5（T3-4）起与 Markdown 内嵌卡是同一个控件**（[MdEmbedCard]）：用户 2026-12-07
+  /// 的原话是「用户消息中带的文件持久化显示（用自研内嵌文件）」，所以附件卡不是
+  /// "另画一张临时卡片"，而是把附件元数据**投影成同一张卡**：
+  ///
+  /// | 附件字段 | 卡的入参 |
+  /// | --- | --- |
+  /// | `path` | `path`（工作区相对路径；空 ⇒ 卡片仍显示文件名，但不挂点击） |
+  /// | `name` | `label`（卡标题） |
+  /// | `size` | `knownMeta.size`（**不再问目录**：附件的大小消息里就有） |
+  /// | `type` | 只用于种类兜底（`fileKindOf(path)` 认不出时才用 MIME） |
+  ///
+  /// 为什么不在这里各自画一张（P5 之前就是那样）：附件卡与 `[](路径)` 的卡片
+  /// 会长成两个样子，而用户已经把两者当成同一件事（"用自研内嵌文件"）。
   Widget _buildAttachments() {
     final List<Attachment> attachments = widget.message.attachments!;
-    final cs = Theme.of(context).colorScheme;
-    // 气泡已中性化（用户 2026-11-08）：附件卡跟随气泡文字色，用中性描边/底色，
-    // 不再用 onPrimary 的半透明绿。
-    final Color textColor = cs.onSurface;
-    final Color subColor = cs.onSurfaceVariant;
-    final Color borderColor = Theme.of(context).dividerColor;
+    final MdStyles styles = MdStyles.of(context, fontSize: 12, height: 1.4);
     return Wrap(
       spacing: 6,
       runSpacing: 6,
       children: attachments.map((Attachment a) {
-        final Widget card = Container(
-          padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 6),
-          decoration: BoxDecoration(
-            color: cs.surface,
-            borderRadius: BorderRadius.circular(AppRadius.sm),
-            border: Border.all(color: borderColor),
-          ),
-          child: Row(
-            mainAxisSize: MainAxisSize.min,
-            children: <Widget>[
-              Icon(Icons.insert_drive_file, size: 16, color: subColor),
-              const SizedBox(width: 6),
-              Flexible(
-                child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  mainAxisSize: MainAxisSize.min,
-                  children: <Widget>[
-                    Text(
-                      a.name,
-                      maxLines: 1,
-                      overflow: TextOverflow.ellipsis,
-                      style: TextStyle(
-                        fontSize: 12,
-                        fontWeight: FontWeight.w500,
-                        color: textColor,
-                      ),
-                    ),
-                    Text(
-                      _formatSize(a.size),
-                      style: TextStyle(fontSize: 10, color: subColor),
-                    ),
-                  ],
-                ),
-              ),
-            ],
+        final String path = a.path.trim();
+        return MdEmbedCard(
+          path: path,
+          label: a.name,
+          image: false,
+          styles: styles,
+          // 附件的大小 / 名字消息里就有，不必为了一张卡再发一次目录列举
+          knownMeta: FileMeta(
+            path: path,
+            name: a.name,
+            size: a.size,
+            modified: '',
+            kind: fileKindOf(path),
           ),
         );
-        // 附件在**工作空间**里的相对路径（发送时上传得到，核心把它写进提示词）。
-        // 只是提示，不占版面；旧数据没有该字段时不显示。
-        if (a.path.isEmpty) return card;
-        return Tooltip(message: '工作空间路径：${a.path}', child: card);
       }).toList(),
     );
-  }
-
-  /// 格式化文件大小
-  String _formatSize(int bytes) {
-    if (bytes <= 0) return '';
-    const List<String> units = <String>['B', 'KB', 'MB', 'GB'];
-    double size = bytes.toDouble();
-    int unitIdx = 0;
-    while (size >= 1024 && unitIdx < units.length - 1) {
-      size /= 1024;
-      unitIdx++;
-    }
-    return '${size.toStringAsFixed(size >= 10 ? 0 : 1)} ${units[unitIdx]}';
   }
 }
 

@@ -184,25 +184,37 @@ void main() {
       expect(second.startLine, 101, reason: '接着上一块的行号，不重叠');
       expect(second.text.split('\n').first, 'line-101');
 
-      // 900 行 / 每块 100 ⇒ 共 9 块
+      // 900 行 / 每块 100 ⇒ 共 9 个**渲染块**（second 是第 2 块，循环再取 7 块）
       TextWindow window = second;
-      int requests = 2;
+      int renderBlocks = 2;
       while (!window.atEnd) {
         final TextWindow? next = await source.loadNext();
         expect(next, isNotNull);
         window = next!;
-        requests++;
-        expect(requests, lessThan(30), reason: '别死循环');
+        renderBlocks++;
+        expect(renderBlocks, lessThan(30), reason: '别死循环');
       }
       expect(window.atEnd, isTrue);
       expect(window.totalLines, 900);
-      expect(requests, 9, reason: '900 行 / 每块 100 行 = 9 块');
+      expect(renderBlocks, 9, reason: '900 行 / 每块 100 行 = 9 个渲染块');
+      // **渲染块数**与**请求次数**是两件事（用户 2026-12-13）：
+      // - 首块单独发一次（100 行，保证首屏快）；
+      // - 之后每次请求拉 kFetchLines=1000 行，供 10 次渲染。
+      // 900 行 ⇒ 首块 1 次 + 后续 1 次 = **2 次**往返（不是 9 次）。
+      final List<Map<String, String>> windowed = core.queries
+          .where((Map<String, String> q) => q.containsKey('start_line'))
+          .toList();
+      expect(
+        windowed,
+        hasLength(2),
+        reason: '首块 100 行 + 后续一次 1000 行 = 2 次往返（早先是 9 次）',
+      );
+      expect(windowed.last['line_count'], '1000', reason: '后续请求按 kFetchLines 拉');
       expect(
         await source.loadNext(),
         isNull,
         reason: '到底就不再发请求',
       );
-      expect(core.queries, hasLength(requests));
     });
 
     test('小文件走整份源：一次请求、atEnd 立即为真', () async {

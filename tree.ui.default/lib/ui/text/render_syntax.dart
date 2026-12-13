@@ -147,6 +147,13 @@ List<RenderSyntaxItem> _blockItems() {
         '表格：`:` 控制对齐（`:---` 左 / `:---:` 中 / `---:` 右），可横向滚动'))
     ..add(const RenderSyntaxItem('---', '分隔线（`***` / `___` 同效）'))
     ..add(const RenderSyntaxItem('\$\$ … \$\$', '块级公式：独占一行、居中'))
+    ..add(const RenderSyntaxItem('```html … ```', 'HTML 子集：```` ```html ```` 围栏（或正文里'
+        '独立的 HTML 块）按白名单渲染成真实排版；白名单外标签 / `<script>` 等危险标签'
+        '整块显示源码。不执行脚本、不加载远程资源'))
+    ..add(const RenderSyntaxItem('```mermaid\\ngraph TD\\n A --> B\\n```',
+        '流程图：只认 `graph`/`flowchart` 的 TD/TB/LR/RL 子集（`A[矩形]` / `B(圆角)` / '
+        '`C{菱形}`、`A -->|标签| B`）；其余 mermaid 语法（时序图 / 类图 / subgraph）'
+        '整块显示源码'))
     ..add(const RenderSyntaxItem('空行分段', '普通段落；行内换行不保留（要换行请分段或用列表）'));
   return out;
 }
@@ -163,6 +170,7 @@ List<RenderSyntaxItem> _inlineItems() {
       case MdEm():
       case MdDel():
       case MdLink():
+      case MdEmbed():
       case MdLatex():
         return;
     }
@@ -177,7 +185,10 @@ List<RenderSyntaxItem> _inlineItems() {
     ..add(const RenderSyntaxItem('~~删除线~~', '删除线'))
     ..add(const RenderSyntaxItem('[文字](docs/a.md)', '工作区相对路径可点开右侧文件；'
         '`http(s)` 外链与 `#锚点` 不响应点击，按普通文本显示'))
-    ..add(const RenderSyntaxItem('![alt](path)', '图片只显示 alt 文本，**不加载图片**'))
+    ..add(const RenderSyntaxItem('[](docs/a.md)', '**内嵌文件卡**（方括号留空才是卡片）：'
+        '类型图标 + 文件名 + 大小/种类，点击在右栏打开'))
+    ..add(const RenderSyntaxItem('![](a.png)', '**内嵌预览**：图片出缩略图、视频出封面 + 播放角标'
+        '（不内嵌播放）、音频出时长；非媒体文件退回文件卡；`http(s)` 外链只显示 alt 文本'))
     ..add(const RenderSyntaxItem('\$x^2\$', '行内公式；判定保守：`\$HOME`、`\$1`、`echo \$x\$y` '
         '不会被当成公式'));
   return out;
@@ -242,7 +253,11 @@ UiRenderSyntax currentRenderSyntax({
       r'\\ 换行——整段回退成源码',
       // 软失败：能解析但**不生效**（未知命令按原文显示）。
       r'\color / \overbrace / \underbrace——不生效，按原文显示',
-      'HTML 标签——按原文显示，不渲染',
+      // 2026-12-13 起 HTML 有了白名单渲染（见 blocks 里的 ```html 条目），这句改准：
+      // 能渲染的是"白名单内的标签"，白名单外仍然按原文显示。
+      '白名单外的 HTML 标签——整块按原文显示，不渲染',
+      '`<script>` / `<style>` / `<iframe>` 等危险标签——整块按原文显示，绝不执行',
+      '网络图片与链接——远程资源一律不加载',
       '任务列表 `- [ ]`——按普通列表项显示（没有勾选框）',
       '脚注——按原文显示',
     ],

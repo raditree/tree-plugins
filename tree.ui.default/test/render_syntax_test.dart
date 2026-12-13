@@ -65,7 +65,9 @@ void main() {
         '_斜_': MdEm,
         '~~删~~': MdDel,
         '[文字](docs/a.md)': MdLink,
-        '![alt](a.png)': MdLink,
+        // P5：`[](p)` 是内嵌文件卡、`![](p)` 是内嵌预览，两者同一个节点
+        '[](docs/a.md)': MdEmbed,
+        '![](a.png)': MdEmbed,
         r'$x^2$': MdLatex,
       };
       for (final MapEntry<String, Type> entry in cases.entries) {

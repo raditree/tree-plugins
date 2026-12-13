@@ -2,6 +2,7 @@ import 'dart:async';
 
 import '../../io/api_service.dart';
 import '../models/file_content.dart';
+import 'file_perf_trace.dart';
 
 /// 「查看器怎么拿到文本」的**唯一插座**（P4 T2-3，分册 C §3 的 `TextSource`）。
 ///
@@ -204,14 +205,23 @@ class ChunkedTextSource implements TextSource {
 
   /// 每次拉取的行数（**每块 100 行**）
   ///
-  /// 用户 2026-12-13：「每块 100 行，边加载边渲染」。首屏与后续用同一个块大小，
-  /// 于是"首屏"就是"第一块"，不用维护两套数字、也不用在滚动时换节奏。
+  /// 用户 2026-12-13：「每块 100 行，边加载边渲染」——这说的是**渲染**节奏。
+  /// 早先我把这个数字同时当成**请求**粒度，导致 2720 行的文件要发 28 次串行 HTTP
+  /// 往返（UI → 核心 → files 插件 → 磁盘），每次 150~200ms 就是 4~6 秒
+  /// ——这正是用户报的「着色前卡 5~10s」。**请求粒度与渲染粒度必须分开**：
+  /// 见 [kChunkLines]（渲染）/ [kFetchLines]（请求）。
   static const int kChunkLines = 100;
 
-  /// 首屏行数（= 第一块的行数；保留这个名字是为了让"首屏"这个概念仍有单一出处）
+  /// **每次请求**拉的行数：比渲染块大一个数量级，把往返次数从 28 次降到 3 次。
+  ///
+  /// 为什么不干脆一次拉完：文件可能几百 MB（虽然那样会走别路），而一次拉太多会让
+  /// 首块的等待变长；1000 行 ≈ 35 KB，单次往返代价可控，3 次就能覆盖 3000 行。
+  static const int kFetchLines = 1000;
+
+  /// 首屏行数（= 渲染第一块的行数）
   static const int kFirstWindowLines = kChunkLines;
 
-  /// 后续每块行数（与首屏同值：一条流水线、一个节奏）
+  /// 后续每块行数（渲染节奏，与首屏同值）
   static const int kNextWindowLines = kChunkLines;
 
   /// 这个大小的文件该不该走分段读
@@ -243,7 +253,12 @@ class ChunkedTextSource implements TextSource {
   @override
   Future<TextWindow> loadFirst() async {
     try {
-      return await _fetch(startLine: 1, lineCount: firstWindowLines);
+      final TextWindow first =
+          await _fetch(startLine: 1, lineCount: firstWindowLines);
+      // 首块也是"请求"：把请求游标推进到它末尾，否则 loadNext 会从第 1 行重拉
+      // （实测：不推进时第二块 startLine=1，行号全错、内容重复）。
+      _fetchedThroughLine = _countLines(first.text);
+      return first;
     } catch (_) {
       // 降级：插件没升级 / 端点不认参数 / 网络抖 ⇒ 说明这份文件其实读不成分块，
       // 退回整份读（老路确定可用）。整份也失败就把异常抛给查看器。
@@ -257,14 +272,76 @@ class ChunkedTextSource implements TextSource {
     }
   }
 
+  /// 已经拉到本地、还没交给渲染的行（一次请求拉 [kFetchLines] 行，分多次交付）
+  final List<String> _bufferLines = <String>[];
+
+  /// [_bufferLines] 里的第一行在文件里的行号（1 基）
+  int _bufferStartLine = 1;
+
   @override
   Future<TextWindow?> loadNext() async {
-    if (_atEnd) return null;
     if (_fallbackWhole != null) return null;
-    return _fetch(
-      startLine: _loadedThroughLine + 1,
-      lineCount: nextWindowLines,
+
+    // ① 缓冲区够一块就直接交付（**不联网**）——这是"请求粒度 1000 行、
+    //    渲染粒度 100 行"的落实处：一次往返供 10 次渲染。
+    if (_bufferLines.isNotEmpty) {
+      return _takeFromBuffer();
+    }
+
+    // ② 缓冲空了：只有真到底才停，否则再拉一批
+    if (_atEnd) return null;
+    final int fetchFrom = _fetchedThroughLine + 1;
+    final TextWindow fetched = await _fetch(
+      startLine: fetchFrom,
+      lineCount: kFetchLines,
     );
+    _fetchedThroughLine = fetchFrom + _countLines(fetched.text) - 1;
+    // 把这一批拆成行放进缓冲，随后按渲染块大小交付
+    final List<String> lines = fetched.text.split('\n');
+    // 末尾换行会 split 出一个空串：去掉它，免得渲染层多出一行空行
+    if (lines.isNotEmpty && lines.last.isEmpty) lines.removeLast();
+    _bufferLines
+      ..clear()
+      ..addAll(lines);
+    _bufferStartLine = fetchFrom;
+    if (_bufferLines.isEmpty) return null;
+    return _takeFromBuffer();
+  }
+
+  /// 从缓冲里取一个渲染块（[nextWindowLines] 行）
+  TextWindow _takeFromBuffer() {
+    final int take =
+        _bufferLines.length < nextWindowLines ? _bufferLines.length : nextWindowLines;
+    final List<String> chunk = _bufferLines.sublist(0, take);
+    _bufferLines.removeRange(0, take);
+    final int startLine = _bufferStartLine;
+    _bufferStartLine += take;
+    final String text = '${chunk.join('\n')}\n';
+    _loadedThroughLine = startLine + take - 1;
+    // **atEnd 只看"缓冲空 + 后端说到底 + 行数够"**：缓冲里还有内容时绝不能算到底，
+    // 否则调用方（查看器后台链）会提前收工，用户看到"只加载了一部分就没动静了"。
+    final bool atEnd = _bufferLines.isEmpty &&
+        _atEnd &&
+        (_totalLines <= 0 || _loadedThroughLine >= _totalLines);
+    return TextWindow(
+      text: text,
+      startLine: startLine,
+      totalLines: _totalLines,
+      atEnd: atEnd,
+      truncated: false,
+      binary: _binary,
+      byteSize: _byteSize,
+    );
+  }
+
+  /// 已经**请求**到第几行（与 [_loadedThroughLine] 分开：后者是"已交给渲染"的行）
+  int _fetchedThroughLine = 0;
+
+  static int _countLines(String text) {
+    if (text.isEmpty) return 0;
+    int n = '\n'.allMatches(text).length + 1;
+    if (text.endsWith('\n')) n--;
+    return n;
   }
 
   @override
@@ -304,6 +381,7 @@ class ChunkedTextSource implements TextSource {
     required int startLine,
     required int lineCount,
   }) async {
+    final Stopwatch rpc = Stopwatch()..start();
     final FileContentInfo info = await ApiService.getFileContentInfo(
       workspaceId,
       path,
@@ -311,6 +389,12 @@ class ChunkedTextSource implements TextSource {
       startLine: startLine,
       lineCount: lineCount,
     );
+    rpc.stop();
+    // 埋点：**每一次分段请求花了多久**。用户报「着色前卡 5~10s」而首块 9ms 就回来，
+    // 说明时间花在后续那几十次往返上——这里把每次的耗时打出来，一眼能看出是
+    // "次数太多"还是"单次太慢"。
+    FilePerfTrace.mark('  请求 start=$startLine count=$lineCount '
+        '→ ${info.content.length} 字符 / ${rpc.elapsedMilliseconds}ms');
     final String text = info.content;
     final int linesInThisWindow =
         text.isEmpty ? 0 : '\n'.allMatches(text).length + (text.endsWith('\n') ? 0 : 1);

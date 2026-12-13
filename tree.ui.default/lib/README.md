@@ -1052,6 +1052,50 @@
     门禁同时断言"全文布局确实很贵"：哪天 Flutter 优化到几十毫秒，用例会红，
     提醒重新评估阈值，而不是让门禁悄悄失效。
 
+44. **内嵌文件卡只有一个控件、档位是纯函数、字节还原必须精确**（P5；
+    用户 2026-12-07：「`[]()` 渲染成矩形卡…音频给时长、图片给缩略图、视频给封面」
+    /「用户消息中带的文件持久化显示（用自研内嵌文件）」；
+    [ui/text/markdown/embed_card.dart](ui/text/markdown/embed_card.dart)、
+    [ui/services/media_probe.dart](ui/services/media_probe.dart)、
+    [ui/services/file_meta_cache.dart](ui/services/file_meta_cache.dart)、
+    `test/markdown_embed_test.dart` / `test/media_probe_test.dart` /
+    `test/attachment_persist_test.dart` 钉住）：
+
+    ① **一个控件承担四种来源**：`[](路径)`（文件卡）、`![](路径)`（内嵌预览）、
+    对话页附件卡（元数据投影成卡）、未来的内嵌卡。**不许**为附件卡另画一张——
+    用户已经把两者当成同一件事。
+
+    ② **哪些写法出卡是纯函数判的**（[embed_path.dart](ui/text/markdown/embed_path.dart) 的
+    `embeddablePathOf`）：`[](p)` 看**方括号留空**、`![](p)` 看前缀；外部 URL / 锚点 /
+    以 `/` 结尾的目录**一律不出卡**（回到 P5 之前的形态）。判据里**不许**掺工作区状态——
+    解析结果要按原文记忆化（`parseMarkdownMemo`），掺了就缓存错。
+
+    ③ **档位是 `FileKind` 的纯函数，不是"元信息到没到"**：紧凑 2 行（未知种类）/
+    标准 3 行 / 媒体 4 行（`![]()` 且图片·视频·音频）。**卡的高度不许随异步信息变化**——
+    中栏是反向列表 + 补白模型，一行变高会把视界顶走（不变量 43⑤ 的同一条理由）。
+
+    ④ **渲染与标尺共用同一个拆分函数**：段落里有卡就走 `splitEmbedRuns`（文字段 / 卡交替），
+    间距只有 `MdStyles.embedGap` 一处；`MdMetrics` 的 `_flowHeight` 按**同一个函数**累加。
+    卡**不进 `WidgetSpan`**（它比一行高，塞进去会让行高、基线、跨行框选一起错）。
+    **结构指纹必须带上档位**（`_embedKeyOf`）：只记字符数时 `[](docs/a.md)` 与
+    `[](docs/README)` 指纹同为 `p0.` ⇒ 高度缓存碰撞、第二条拿到第一条的高度
+    （实测 43.4 vs 65.1，正是 `test/markdown_embed_test.dart` 抓出来的）。
+
+    ⑤ **媒体探测零依赖、只读头部有限字节，字节还原必须逐字节精确**：
+    `content` 端点对非图片扩展名回的是**文本**（`utf8.decode` 成功就文本、失败退
+    `latin1.decode`），所以 `mediaBytesOf` 按 `encoding` 分流：`base64` 直接解，
+    否则 `latin1.encode`（**逐字节精确的逆运算**）；含 >0xFF 的字符会抛 ⇒ 明确放弃
+    （那是文本文件，不是二进制容器）。**字节序别混用**：RIFF/WAV 是小端，
+    mp4 / FLAC 是大端（踩过一次）。
+
+    ⑥ **三级降级，每一级都不许"看着能点却没反应"**：路径解析不出 ⇒ 一行文本；
+    元信息拿不到 ⇒ 只显示文件名（**不显示假大小**）；媒体信息拿不到 ⇒ 大图标
+    （时长缺失就是不显示，不是 `00:00`）。附件没有 `path` 时卡片照样显示文件名，
+    但**不挂点击**。
+
+    ⑦ **对话页附件卡不为自己发请求**：附件的大小 / 名字消息里就有，走 `knownMeta`
+    注入；`attachments` 为 `null` 或 `[]` 时安静地不出卡（老数据形态）。
+
 
 ## 测试
 

@@ -30,6 +30,8 @@ import '../../widgets/context_menu.dart';
 import '../latex/latex_view.dart';
 import 'ast.dart';
 import 'block_parser.dart';
+import 'embed_card.dart';
+import 'registry.dart';
 import 'styles.dart';
 
 /// Markdown 正文（中栏消息 / 思考详情共用）。
@@ -242,6 +244,39 @@ List<Widget> buildMdBlocks(
   return out;
 }
 
+/// 围栏块的渲染上下文（注册表用的那一套）。
+///
+/// 只在**确实是围栏块**时才建：普通块仍走内建 switch，不为一棵树多建一个对象
+/// （消息流里每帧都会走这条路径，能省就省）。
+MdRenderContext _renderContextFor(
+  BuildContext context,
+  MdStyles styles,
+  int depth,
+  MdInlineDeps? deps,
+) {
+  return MdRenderContext(
+    styles: styles,
+    depth: depth,
+    deps: deps,
+    buildBlocks: (
+      List<MdBlock> children,
+      MdStyles childStyles, {
+      int depth = 0,
+      MdInlineDeps? deps,
+    }) =>
+        buildMdBlocks(
+      context,
+      children,
+      childStyles,
+      depth: depth,
+      deps: deps,
+    ),
+    // 降级落点：特殊化器画不出来 ⇒ 交回普通代码块（原文可见）
+    onFallbackToCode: (MdCodeBlock codeBlock) =>
+        MdCodeBlockView(block: codeBlock, styles: styles),
+  );
+}
+
 Widget _buildBlock(
   BuildContext context,
   MdBlock block,
@@ -249,6 +284,29 @@ Widget _buildBlock(
   int depth,
   MdInlineDeps? deps,
 ) {
+  // ① 注册表先查（新能力走这里，加文件 + 注册一行即可）
+  final MdBlockRenderer? registered =
+      MdRendererRegistry.instance.rendererFor(block);
+  if (registered != null) {
+    return registered.build(
+      _renderContextFor(context, styles, depth, deps),
+      block,
+    );
+  }
+
+  // ② 围栏块按语言标识分派（```html / ```mermaid）
+  if (block is MdCodeBlock) {
+    final MdFenceSpecializer? fence =
+        MdRendererRegistry.instance.fenceFor(block.info);
+    if (fence != null) {
+      final Widget? special =
+          fence.build(_renderContextFor(context, styles, depth, deps), block);
+      // 返回 null = 这个特殊化器不管这块（语法不认识）⇒ 落到下面的内建代码块
+      if (special != null) return special;
+    }
+  }
+
+  // ③ 内建分支（P6a 会把它们搬成独立 renderer；现在保持原样，回归风险为零）
   switch (block) {
     case MdParagraph(:final List<MdInline> inlines):
       // 块级公式：`block_parser` 把 `$$…$$` 解析成"只含一个 display 公式的段落"，
@@ -275,7 +333,15 @@ Widget _buildBlock(
       if (inlines.length == 1 && inlines.first is MdText) {
         return Text((inlines.first as MdText).text, style: styles.body);
       }
-      return Text.rich(_spans(inlines, styles.body, styles, deps));
+      // **P5：段落里有内嵌卡就按"文字段 / 卡"拆开铺**（理由见 `MdFlowRun` 的注释：
+      // 卡有 2~4 行高，塞进 `WidgetSpan` 会把行高与选区一起弄错）。
+      final List<MdFlowRun> runs = splitEmbedRuns(inlines);
+      if (runs.length == 1 && runs.single is MdTextRun) {
+        return Text.rich(
+          _spans((runs.single as MdTextRun).inlines, styles.body, styles, deps),
+        );
+      }
+      return _buildFlow(context, runs, styles.body, styles, deps);
 
     case MdHeading(:final int level, :final List<MdInline> inlines):
       final TextStyle style = styles.headings[(level - 1).clamp(0, 5)];
@@ -285,7 +351,7 @@ Widget _buildBlock(
       );
 
     case MdCodeBlock():
-      return _MdCodeBlockView(block: block, styles: styles);
+      return MdCodeBlockView(block: block, styles: styles);
 
     case MdQuote(:final List<MdBlock> blocks):
       return Container(
@@ -389,6 +455,73 @@ Widget _richOrText(
   return Text.rich(_spans(inlines, style, styles, deps));
 }
 
+/// 「文字段 / 内嵌卡」交替铺出来的一段内容（P5）。
+///
+/// 每条运行之间补 [MdStyles.embedGap]：这是**唯一的**间距来源，标尺按同一个函数
+/// 累加（`metrics.dart` 的 `_flowHeight`），所以不会出现"标尺说 90、实测 84"。
+Widget _buildFlow(
+  BuildContext context,
+  List<MdFlowRun> runs,
+  TextStyle style,
+  MdStyles styles,
+  MdInlineDeps? deps,
+) {
+  final List<Widget> children = <Widget>[];
+  for (int i = 0; i < runs.length; i++) {
+    final MdFlowRun run = runs[i];
+    if (i > 0) {
+      // 空文字段（段落首尾是卡时产生的）不占位置，也不能因此多出一个间距
+      if (!_isBlankRun(run)) children.add(SizedBox(height: styles.embedGap));
+    }
+    switch (run) {
+      case MdTextRun(:final List<MdInline> inlines):
+        if (inlines.isEmpty) continue;
+        children.add(_richOrText(inlines, style, styles, deps));
+      case MdEmbedRun(:final MdEmbed embed):
+        children.add(_embedOrText(embed, style, styles, deps));
+    }
+  }
+  if (children.isEmpty) return const SizedBox.shrink();
+  return Column(
+    crossAxisAlignment: CrossAxisAlignment.stretch,
+    mainAxisSize: MainAxisSize.min,
+    children: children,
+  );
+}
+
+bool _isBlankRun(MdFlowRun run) =>
+    run is MdTextRun && run.inlines.isEmpty;
+
+/// 一张内嵌卡；**路径解析不出就退化成一行可点文本**（与 P5 之前的 `[](p)` 完全一致）。
+///
+/// 两条降级路径（分册 E §2 的"三级降级"里的第 1 级）：
+/// - `FileOpenRequest.resolve` 说这个路径在当前工作区不成立（越界 / 目录 / 没有工作区）
+///   ⇒ 一行文本（带链接样式，但不挂识别器——挂上去点了也是失败，等于骗用户）；
+/// - `MdEmbedTier` 无论哪档都**不可能是零高**（最少 2 行），所以不会出现"看不见的块"。
+Widget _embedOrText(
+  MdEmbed embed,
+  TextStyle style,
+  MdStyles styles,
+  MdInlineDeps? deps,
+) {
+  final String? resolved = FileOpenRequest.instance.resolve(embed.href);
+  if (resolved == null) {
+    final String text = embed.label.trim().isNotEmpty
+        ? embed.label.trim()
+        : embed.href;
+    return Text(
+      text,
+      style: style.copyWith(color: styles.link.color),
+    );
+  }
+  return MdEmbedCard(
+    path: resolved,
+    label: embed.label,
+    image: embed.image,
+    styles: styles,
+  );
+}
+
 TextSpan _spans(
   List<MdInline> inlines,
   TextStyle style,
@@ -487,6 +620,18 @@ InlineSpan _inlineSpan(
             display: display,
           ),
         ),
+      );
+
+    case MdEmbed():
+      // 内嵌卡**不进 `WidgetSpan`**：它比一行高（2~4 行），塞进文字流里会让
+      // 「一个 span 内部高度 ≠ 行高」的假设失效（行高、补白、选区全跟着错）。
+      // 所以段落渲染时先把卡**提出来**单独铺（见 [_splitEmbeds]），
+      // 走到这里说明有人漏了那一步 —— 退化成一行的可点文本，绝不画半张卡。
+      return _spans(
+        <MdInline>[MdLink(<MdInline>[MdText(inline.label)], inline.href)],
+        style.copyWith(color: styles.link.color),
+        styles,
+        deps,
       );
   }
 }
@@ -630,17 +775,20 @@ class _MdTableViewState extends State<_MdTableView> {
 }
 
 /// 围栏代码块：浅底 + 等宽 + 语言标签，无复制键、无描边（R-D2）。
-class _MdCodeBlockView extends StatefulWidget {
-  const _MdCodeBlockView({required this.block, required this.styles});
+///
+/// **公开**（原 `_MdCodeBlockView`）：围栏特殊化器（HTML / 流程图）画不出来时要
+/// 退化成它，所以注册表那一层也得能引用——这是"降级成代码块"这条契约的落点。
+class MdCodeBlockView extends StatefulWidget {
+  const MdCodeBlockView({super.key, required this.block, required this.styles});
 
   final MdCodeBlock block;
   final MdStyles styles;
 
   @override
-  State<_MdCodeBlockView> createState() => _MdCodeBlockViewState();
+  State<MdCodeBlockView> createState() => MdCodeBlockViewState();
 }
 
-class _MdCodeBlockViewState extends State<_MdCodeBlockView> {
+class MdCodeBlockViewState extends State<MdCodeBlockView> {
   /// 代码块自己的横向滚动（不吃中栏纵向手势；不挂原生滚动条）。
   final ScrollController _hScroll = ScrollController();
 

@@ -12,6 +12,7 @@ class FileContentInfo {
     this.startLine = 1,
     this.totalLines = 0,
     this.binary = false,
+    this.encoding = 'utf-8',
   });
 
   /// 文件内容（二进制/图片按既有口径 base64；这里只用纯文本那条路）
@@ -37,6 +38,16 @@ class FileContentInfo {
   /// **前端不再自己重扫字节**：分块浏览时手上只有一段，扫一段没有 NUL 不代表整份没有
   /// （docs/tmarkdown/C-file-explorer.md §4 的判定顺序）。
   final bool binary;
+
+  /// [content] 的编码：`base64`（图片走的这条）/ `utf-8`（其余）。
+  ///
+  /// **为什么 P5 才补上这个字段**：文件面板一直只读 `content` 当文本，编码无所谓；
+  /// 但 `MediaProbe`（音频时长 / 封面）要拿**原始字节**去解析容器头，而
+  /// `content` 对非图片是"文本"形态——插件先试 `utf8.decode`、失败退 `latin1.decode`，
+  /// 两条分支的还原方式不同。插件一直在回这个字段（`local_files.dart` 的
+  /// `_contentJson`），只是前端把它丢了；这里补上，还原逻辑见
+  /// `ui/services/media_probe.dart` 的 `mediaBytesOf`（**不是**自己重解一遍文本）。
+  final String encoding;
 
   /// 内容是否完整（不截断时才好编辑）
   bool get complete => !truncated;

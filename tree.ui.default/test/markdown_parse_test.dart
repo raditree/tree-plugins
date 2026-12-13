@@ -97,6 +97,9 @@ void main() {
           return 'em(${children.map(describeOne).join()})';
         case MdDel(:final List<MdInline> children):
           return 'del(${children.map(describeOne).join()})';
+        case MdEmbed(:final String href, :final String label, :final bool image):
+          // P5：`[](p)` / `![](p)` 是独立节点（出内嵌卡）
+          return '${image ? "img" : "embed"}($label|$href)';
         case MdLink(
             :final List<MdInline> children,
             :final String href,
@@ -113,13 +116,16 @@ void main() {
         inlines.map(describeOne).join('|');
 
     test('行内：code / strong / em / del / 链接 / 图片 / 转义', () {
+      // **P5 行为变更**：`![图](a.png)` 曾经只显示 alt 文本（`MdLink(image: true)`），
+      // 现在是 `MdEmbed(image: true)` —— 工作区路径的图片会**内嵌预览缩略图**。
+      // 外部 URL（`![](https://…)`）仍是老形态，见 `markdown_embed_test.dart`。
       expect(
         describe(parseInlines(
           r'a `x+y` **粗** *斜* ~~删~~ [文](docs/a.md) ![图](a.png) \*星号\*',
         )),
         'text(a )|code(x+y)|text( )|strong(text(粗))|text( )|em(text(斜))|'
         'text( )|del(text(删))|text( )|link(text(文) -> docs/a.md)|text( )|'
-        'image(text(图) -> a.png)|text( *星号*)',
+        'img(图|a.png)|text( *星号*)',
       );
     });
 

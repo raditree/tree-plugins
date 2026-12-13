@@ -17,31 +17,37 @@ class FilePerfTrace {
 
   static Stopwatch? _watch;
   static String _tag = '';
+  static bool _finished = false;
 
   /// 开始一次追踪（打开文件时调）
   static void begin(String tag) {
     if (!_enabled) return;
     _tag = tag;
     _watch = Stopwatch()..start();
+    _finished = false;
     _log('▶ 开始 $tag');
   }
 
   /// 打一个阶段点（相对 begin 的毫秒数）
+  ///
+  /// **`end()` 之后仍然输出**：早先 `end()` 把 `_watch` 置 null，导致之后的
+  /// `mark()` 全部静默返回 —— 于是"后台继续拉块"那一段的埋点一条都没进日志，
+  /// 我还据此误判成"后台链没启动"（用户 2026-12-13）。计时器不清空，
+  /// 只标记 `_finished`，后续点带一个 `+` 前缀表示"打开完成之后"。
   static void mark(String stage) {
     if (!_enabled) return;
     final Stopwatch? w = _watch;
     if (w == null) return;
-    _log('  · $stage @${w.elapsedMilliseconds}ms');
+    _log('  ${_finished ? '+' : '·'} $stage @${w.elapsedMilliseconds}ms');
   }
 
-  /// 结束
+  /// 结束（**不清空计时器**，后续 mark 继续有效，见 [mark] 的注释）
   static void end() {
     if (!_enabled) return;
     final Stopwatch? w = _watch;
-    if (w == null) return;
-    _log('■ 结束 $_tag 总 ${w.elapsedMilliseconds}ms');
-    _watch = null;
-    _tag = '';
+    if (w == null || _finished) return;
+    _log('■ 打开完成 $_tag 总 ${w.elapsedMilliseconds}ms');
+    _finished = true;
   }
 
   static void _log(String message) {

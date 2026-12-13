@@ -53,6 +53,11 @@ final class MdStyles {
     required this.tableHeaderBackground,
     required this.tableBorder,
     required this.tableCellPadding,
+    required this.embedBackground,
+    required this.embedBorder,
+    required this.embedThumbBackground,
+    required this.embedTitle,
+    required this.embedMeta,
   });
 
   /// 正文
@@ -139,6 +144,45 @@ final class MdStyles {
   /// `min(内容固有宽度, 本值)`（列宽由最宽的那个格子决定），所以标尺按本值预排
   /// 出来的行高与实测一致（`test/markdown_table_test.dart` 有 ≤2px 断言）。
   static const double tableCellMaxWidth = 360;
+
+  // ── 内嵌卡（P5）：三档高度 + 相邻留白 ──────────────────────────────
+  //
+  // 用户 2026-12-07：「视情况行高二至五倍」。落地成**按文件种类**取档，而不是
+  // 按"元信息拿到了没有"取档 —— 后者是异步的，卡会在信息到达的瞬间变高
+  // （中栏是反向列表 + 补白模型，一行变高就会把视界顶走，见
+  // docs/scroll-jitter-fix-plan.md）。所以档位是 `FileKind` 的**纯函数**：
+  //
+  // | 档 | 行数 | 触发 |
+  // | --- | --- | --- |
+  // | 紧凑 | 2 | 种类未知（`FileKind.unknown`：无扩展名 / 点开头的隐藏文件） |
+  // | 标准 | 3 | 其余文件卡（`[](路径)`） |
+  // | 媒体 | 4 | `![](路径)` 且种类是图片 / 视频 / 音频（16:9 缩略图或封面） |
+  //
+  // 与分册 E §2 的口径唯一的偏差写在 `docs/tmarkdown/F-phasing.md` 的 P5 落地记录里。
+
+  /// 正文一行的像素高（字号 × 行距）：三档高度都以它为倍数。
+  double get embedLineHeight => (body.fontSize ?? 14) * (body.height ?? 1.55);
+
+  /// 相邻两块内容（文字运行 / 卡）之间的留白：渲染与标尺共用。
+  double get embedGap => compact ? 4 : 6;
+
+  /// 内嵌卡的圆角（与控件档统一）。
+  static BorderRadius get embedRadius => BorderRadius.circular(AppRadius.sm);
+
+  /// 内嵌卡的内边距（渲染与标尺共用；标尺算文字可用宽度时也要减它）。
+  EdgeInsets get embedPadding => const EdgeInsets.symmetric(horizontal: 10);
+
+  /// 缩略图 / 封面在卡内占据的关系（宽高比 16:9）：高度 = 卡高 − 上下内边距。
+  static const double embedThumbAspect = 16 / 9;
+
+  /// 内嵌卡的底色 / 描边 / 缩略图占位底色（**与主题走**，不写死色板）。
+  final Color embedBackground;
+  final Color embedBorder;
+  final Color embedThumbBackground;
+
+  /// 内嵌卡的文件名 / 元信息文字（元信息比正文压一档，与树里的行同样口径）。
+  final TextStyle embedTitle;
+  final TextStyle embedMeta;
 
   /// 表格一行的**文字部分**高度：纵向内边距 + 单元格文字折行后的高度。
   ///
@@ -230,6 +274,13 @@ final class MdStyles {
       tableHeaderBackground: tableHeaderBackground,
       tableBorder: tableBorder,
       tableCellPadding: tableCellPadding,
+      // 内嵌卡：底色 / 描边 / 占位底色都是中性表面色（引用内也照用），
+      // 文字跟着换色（引用里也要看得清）
+      embedBackground: embedBackground,
+      embedBorder: embedBorder,
+      embedThumbBackground: embedThumbBackground,
+      embedTitle: recolor(embedTitle),
+      embedMeta: recolor(embedMeta),
     );
   }
 
@@ -328,6 +379,14 @@ final class MdStyles {
       tableHeaderBackground: cs.surfaceContainerHighest.withValues(alpha: 0.55),
       tableBorder: cs.outlineVariant,
       tableCellPadding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
+      // 内嵌卡（P5）：与代码块 / 表格同一套"轻表面"口径（半透明 surface + 1px 描边），
+      // 三档高度见上方常量区的说明。标题字号比正文小一档（卡是**附带信息**，
+      // 不该压过正文），元信息再小一档并压色。
+      embedBackground: cs.surfaceContainerHighest.withValues(alpha: 0.45),
+      embedBorder: cs.outlineVariant,
+      embedThumbBackground: cs.surfaceContainerHighest.withValues(alpha: 0.7),
+      embedTitle: text(fontSize - 0.5, fontWeight: FontWeight.w600),
+      embedMeta: text(fontSize - 2, textColor: cs.onSurfaceVariant),
     );
   }
 

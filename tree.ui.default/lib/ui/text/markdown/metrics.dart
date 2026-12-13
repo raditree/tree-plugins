@@ -26,8 +26,10 @@ library;
 
 import 'package:flutter/painting.dart';
 
+import '../../services/file_kind.dart';
 import 'ast.dart';
 import 'block_parser.dart';
+import 'embed_card.dart';
 import 'styles.dart';
 
 /// 一段 Markdown 的结构度量（纯函数结果，可缓存）。
@@ -127,7 +129,14 @@ class _Tally {
       blocks++;
       switch (block) {
         case MdParagraph(:final List<MdInline> inlines):
-          key.write('p${_chars(inlines)}.');
+          // **P5：内嵌卡必须进结构指纹**。段落原本只记字符数，而
+          // `[](docs/a.md)`（3 行卡）与 `[](docs/README)`（2 行紧凑卡）的
+          // 字符数都是 0 ⇒ 指纹同为 `p0.` ⇒ 高度缓存碰撞，第二条拿到第一条的高度
+          // （实测 43.4 vs 65.1，正是这条用例抓出来的）。
+          // 卡的高度由**档位**决定，所以档位进键；href 不进（同档位的不同文件高度相同，
+          // 进键只会让缓存命中率白掉）。
+          final String embedKey = _embedKeyOf(inlines);
+          key.write('p${_chars(inlines)}$embedKey.');
           proseChars += _chars(inlines);
         case MdHeading(:final int level, :final List<MdInline> inlines):
           key.write('h$level-${_chars(inlines)}.');
@@ -166,6 +175,28 @@ class _Tally {
     }
   }
 
+  /// 段落的**内嵌卡指纹**：没有卡就是空串，有卡时按"每张卡的档位"拼。
+  ///
+  /// 为什么必须进结构指纹（而不是只进高度缓存键的宽度部分）：`structureKey` 是
+  /// **行高缓存的键**，两条内容不同、指纹相同的文本会拿到彼此的预排高度。
+  /// 卡的高度只由档位决定（2/3/4 行），所以档位足以表达差异。
+  static String _embedKeyOf(List<MdInline> inlines) {
+    if (!inlines.any((MdInline i) => i is MdEmbed)) return '';
+    final StringBuffer out = StringBuffer('[');
+    for (final MdInline inline in inlines) {
+      if (inline is! MdEmbed) continue;
+      out.write(
+        switch (embedTierOf(fileKindOf(inline.href), image: inline.image)) {
+          MdEmbedTier.compact => 'c',
+          MdEmbedTier.standard => 's',
+          MdEmbedTier.media => 'm',
+        },
+      );
+    }
+    out.write(']');
+    return out.toString();
+  }
+
   static int _chars(List<MdInline> inlines) {
     int n = 0;
     for (final MdInline inline in inlines) {
@@ -179,6 +210,11 @@ class _Tally {
         case MdDel(:final List<MdInline> children):
         case MdLink(:final List<MdInline> children):
           n += _chars(children);
+        case MdEmbed(:final String label):
+          // 嵌入卡显示的可见文字是 label（空 label 时卡片只显示文件名，
+          // 那个名字来自 href——但它是"文件名"不是"正文"，不计入折行字符数：
+          // 卡片本身是一块固定高度的东西，不参与正文折行估算）。
+          n += label.length;
         case MdLatex(:final String source):
           n += source.length;
       }
@@ -220,6 +256,12 @@ double _measureBlock(MdBlock block, MdStyles styles, double width,
           (inlines.first as MdLatex).display) {
         return styles.blockSpacing +
             _textHeight(_plain(inlines), styles.body, width);
+      }
+      // **P5：段落里有内嵌卡 ⇒ 按与渲染同一个拆分函数累加**
+      // （`splitEmbedRuns` 只有一份，见 embed_card.dart；这里是它的消费方）。
+      // 两边用同一份拆法与同一份间距常量，所以"标尺说多高"与"排出来多高"必然一致。
+      if (inlines.any((MdInline i) => i is MdEmbed)) {
+        return _flowHeight(inlines, styles, width);
       }
       return _textHeight(_plain(inlines), styles.body, width);
 
@@ -279,6 +321,43 @@ double _measureBlock(MdBlock block, MdStyles styles, double width,
   }
 }
 
+/// 段落里含内嵌卡时的高度（P5）：**与渲染同一条算式**。
+///
+/// 结构上等价于 `render.dart` 的 `_buildFlow`：
+/// - 文字段 ⇒ `TextPainter` 预排它自己的宽度（整宽）；
+/// - 卡 ⇒ [embedTierHeight]（档位由 `embedTierOf` 决定，纯函数，不依赖异步元信息）；
+/// - 相邻**非空**运行之间补一个 [MdStyles.embedGap]。
+///
+/// 卡的高度是**确定值**（档位 × 行高），不随后台元信息变化 —— 这一点是刻意的：
+/// 中栏是反向列表 + 补白模型，一行变高会把视界顶走（见 `docs/scroll-jitter-fix-plan.md`）。
+double _flowHeight(List<MdInline> inlines, MdStyles styles, double width) {
+  final List<MdFlowRun> runs = splitEmbedRuns(inlines);
+  double total = 0;
+  bool hasContent = false;
+  for (final MdFlowRun run in runs) {
+    switch (run) {
+      case MdTextRun(:final List<MdInline> inlines):
+        if (inlines.isEmpty) continue;
+        if (hasContent) total += styles.embedGap;
+        total += _textHeight(_plain(inlines), styles.body, width);
+        hasContent = true;
+      case MdEmbedRun(:final MdEmbed embed):
+        if (hasContent) total += styles.embedGap;
+        // 档位用的 `kind` 与渲染侧同一个来源：`fileKindOf(路径)`。
+        // 渲染侧在拿到元信息后会改用 `meta.kind`，但那只在**极端情形**下与
+        // `fileKindOf` 不同（同扩展名不同真实格式），差异也只是 2 行 vs 3 行，
+        // 而标尺本来就有"公式块近似"这一档已知误差（文件头）。为一致性优先，
+        // 这里只用纯函数口径。
+        total += embedTierHeight(
+          embedTierOf(fileKindOf(embed.href), image: embed.image),
+          styles,
+        );
+        hasContent = true;
+    }
+  }
+  return total;
+}
+
 /// 一行单元格的文字高度（取最高的那个，与 `Table` 的行高口径一致）。
 double _cellsHeight(List<MdTableCell> cells, TextStyle style) {
   double height = 0;
@@ -320,6 +399,10 @@ String _plain(List<MdInline> inlines) {
         case MdDel(:final List<MdInline> children):
         case MdLink(:final List<MdInline> children):
           walk(children);
+        case MdEmbed(:final String label):
+          // 纯文本化时只留 label（空 label 就什么都不留）：卡片不是文字，
+          // 折行估算只看它实际占的可见字数。
+          out.write(label);
         case MdLatex(:final String source):
           out.write(source);
       }

@@ -74,8 +74,47 @@ class FakeTreeCore {
   int contentSize = 5;
   bool contentTruncated = false;
 
+  /// P5（内嵌卡 / 媒体探测）用：图片扩展名走 base64，非图片走文本。
+  ///
+  /// 与真插件同口径（`local_files.dart` 的 `_contentJson`：`imageExtensions`
+  /// 命中 ⇒ `base64`；其余 ⇒ `utf8.decode` 失败退 `latin1.decode`）。**必须模拟
+  /// 这条分支**，否则"媒体探测能不能把字节还原回来"这件事根本没被测到。
+  String imageBase64 = '';
+
+  /// 二进制内容（非图片）：按**插件真实的 latin1 回退**编码，供 `MediaProbe` 还原。
+  ///
+  /// 只对 [binaryPath] 生效（其它路径仍回 [content]），免得一条用例的影响面扩散。
+  List<int>? contentBinary;
+
+  /// 哪个路径走 [contentBinary]（空 = 不走）。
+  String binaryPath = '';
+
   /// 脚本化"读文件失败"（详情页的变更块读不到文件时给可读原因）
   bool failContent = false;
+
+  /// 哪些路径按图片回包（扩展名 ∈ 插件那份图片表）。
+  ///
+  /// 与 `plugins/files/lib/src/local_files.dart` 的 `imageExtensions` 同集合：
+  /// 这是**插件行为**的一部分，假核心必须照抄，不然"图片走 base64"这条分支
+  /// 在 UI 侧永远测不到。
+  static const Set<String> _imageExtensions = <String>{
+    'png',
+    'jpg',
+    'jpeg',
+    'gif',
+    'webp',
+    'bmp',
+    'ico',
+    'tif',
+    'tiff',
+  };
+
+  /// 请求路径是不是图片（只看扩展名，与插件同口径）。
+  static bool _isImagePath(String path) {
+    final int dot = path.lastIndexOf('.');
+    if (dot < 0 || dot == path.length - 1) return false;
+    return _imageExtensions.contains(path.substring(dot + 1).toLowerCase());
+  }
 
   static Future<FakeTreeCore> start() async {
     final HttpServer http = await HttpServer.bind(
@@ -166,16 +205,35 @@ class FakeTreeCore {
           payload = gitStatus;
         }
       } else if (path.endsWith('/content')) {
+        final String askedPath = request.uri.queryParameters['path'] ?? '';
         if (failContent) {
           status = 500;
           payload = <String, dynamic>{'detail': '读文件失败（脚本化）'};
+        } else if (contentBinary != null &&
+            binaryPath.isNotEmpty &&
+            askedPath == binaryPath) {
+          // 非图片的二进制：按插件那套"utf8 失败 ⇒ latin1"的回包形态给，
+          // 让 `MediaProbe.mediaBytesOf` 真的把字节还原一遍（不是喂原始字节）。
+          payload = <String, dynamic>{
+            'content': latin1.decode(contentBinary!),
+            'path': askedPath,
+            'size': contentBinary!.length,
+            'encoding': 'utf-8',
+          };
+        } else if (_isImagePath(askedPath) && imageBase64.isNotEmpty) {
+          payload = <String, dynamic>{
+            'content': imageBase64,
+            'path': askedPath,
+            'size': base64Decode(imageBase64).length,
+            'encoding': 'base64',
+          };
         } else {
-        payload = <String, dynamic>{
-          'content': content,
-          'path': request.uri.queryParameters['path'] ?? '',
-          'size': contentSize,
-          if (contentTruncated) 'truncated': true,
-        };
+          payload = <String, dynamic>{
+            'content': content,
+            'path': askedPath,
+            'size': contentSize,
+            if (contentTruncated) 'truncated': true,
+          };
         }
       } else {
         final String dirPath = request.uri.queryParameters['path'] ?? '';

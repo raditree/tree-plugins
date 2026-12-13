@@ -170,9 +170,9 @@ class MemoryTextSource implements TextSource {
 
 Future<void> settleIo(WidgetTester tester, {int rounds = 12}) async {
   for (int i = 0; i < rounds; i++) {
-    // 后台懒加载用**真实定时器**让出（产品代码必须这样，见 _yieldToEventLoop 的注释）。
-    // flutter_test 的假时钟不会自己走那个定时器，所以这里两件事一起做：
-    // ① runAsync 推真实事件循环；② pump 显式推进假时钟（把 6ms 定时器放行）。
+    // 后台懒加载用**真实定时器 + endOfFrame** 让出（产品代码必须这样，
+    // 见 `_yieldToEventLoop` 的注释）。flutter_test 里两件事都要显式做：
+    // ① runAsync 推真实事件循环（放行 Timer）；② pump 真正画一帧（放行 endOfFrame）。
     await tester.runAsync(
       () => Future<void>.delayed(const Duration(milliseconds: 10)),
     );
@@ -258,8 +258,9 @@ void main() {
         101,
         reason: '每块 100 行：第二块从第 101 行起',
       );
-      // 用户 2026-12-13：「应后台继续加载文件」——不用滚也会一路拉到结尾
-      await settleIo(tester, rounds: 40);
+      // 用户 2026-12-13：「应后台继续加载文件」——不用滚也会一路拉到结尾。
+      // 每块之间产品代码让出**一整帧**（为了不冻住 UI），所以这里要给足轮次。
+      await settleIo(tester, rounds: 400);
       expect(
         source.requestedStarts.last,
         greaterThan(4900),
@@ -315,7 +316,8 @@ void main() {
       // 在假时钟里那个 await 永不返回（实测把用例挂到 10 分钟超时）。
       // 正确做法是发起后交给 settleIo 逐帧推进真实事件循环。
       unawaited(state.saveIfDirty());
-      await settleIo(tester, rounds: 40);
+      // 后台会一路拉完（每块之间让出一整帧，给足轮次）
+      await settleIo(tester, rounds: 400);
 
       expect(core.saves, isNotEmpty, reason: '确实写了盘');
       final String written = core.saves.last;
@@ -357,9 +359,8 @@ void main() {
       final MemoryTextSource source = MemoryTextSource(lines: 20000);
       await pump(tester, viewer(source: source), height: 620);
 
-      // 用户 2026-12-13：「应后台继续加载文件，用户可看到拇指长高」
-      // 后台链条用真实定时器让出（每块 6ms），这里给足轮次推完 200 块。
-      await settleIo(tester, rounds: 120);
+      // 后台继续拉（不用滚）。每块之间产品代码让出**一整帧**，所以这里要给足轮次。
+      await settleIo(tester, rounds: 200);
       expect(
         source.requestedStarts.first,
         1,

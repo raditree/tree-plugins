@@ -59,12 +59,20 @@ const Key codeGutterKey = ValueKey<String>('code-gutter');
 /// 留一屏的余量：用户滚到底时下一块通常已经到位，不会看到"到底了等一次网络"。
 const double kChunkPrefetchViewports = 1.0;
 
-/// 后台懒加载**攒多少字符才刷新一次界面**。
+/// 后台懒加载**每块刷一次界面**（不再攒大批）。
 ///
-/// `TextField` 每改一次文本就要全文重排（实测 2700 行 ≈ 700ms），逐块（100 行）刷
-/// 等于几十次全排、帧全卡住（用户 2026-12-13：「打开后整个 UI 一起卡」）。
-/// 攒到约 2000 行再刷，全排次数少一个数量级，而"一块块长出来"的观感几乎不变。
-const int kChunkFlushChars = 64 * 1024;
+/// 用户 2026-12-13 拍板：「不要求文件显示不卡，但要求不带整个 UI 卡」。
+///
+/// 这条要求直接否掉了"攒大批再刷"的方向：攒 64 KiB 再刷 = 把卡顿**攒成一次
+/// 3.5 秒的大卡**（真机埋点实测：`刷新一批（+68552 字符）@250ms` →
+/// `刷新一批（+30367 字符）@3821ms`，中间 3.5 秒就是上一次刷新的代价）。
+///
+/// 正确做法是**小步快跑**：每块（100 行）刷一次，单帧代价小（实测 100 行追加
+/// 25ms 量级），刷完立刻 `_yieldToEventLoop` 让出帧——内容是慢慢长出来的，
+/// 但 UI 全程能点、能滚、能切 tab。总时长可能还是几秒，**但不再冻住界面**。
+///
+/// 保留这个常量是为了让"攒批"这件事仍有单一出处：现在设为 0 表示"不攒，来一块刷一块"。
+const int kChunkFlushChars = 0;
 
 /// 文件查看器 - 支持多种文件格式的查看与预览
 ///
@@ -398,6 +406,12 @@ class FileViewerState extends State<FileViewer> {
     // 但视界不许被顶走）。驱动方式见 [_pumpChunks]。
     _startBackgroundChunks();
     FilePerfTrace.end();
+    // 首块 setState 之后那一帧：`TextField` 首次挂载 + 首次全文布局都发生在这里。
+    // 用户报「着色前会卡 5~10s」而首块 9ms 就回来了 ⇒ 这 5~10s 只可能在这一帧。
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      FilePerfTrace.mark('首帧画完（TextField 挂载 + 首次布局）');
+      FilePerfTrace.end();
+    });
   }
 
   /// 后台连续加载：把剩下的块一块块拉完，**每块之间真正让出事件循环**。
@@ -438,17 +452,26 @@ class FileViewerState extends State<FileViewer> {
           _chunkTotalLines = next.totalLines;
         }
         final bool atEnd = next.atEnd;
+        // 每块都刷（kChunkFlushChars = 0 ⇒ 条件恒真）：单帧轻，UI 全程可响应。
         if (_pendingChunkText.length >= kChunkFlushChars || atEnd) {
           _flushPendingChunks();
         }
         if (atEnd) break;
-        // **真正让出一帧**（不是微任务）：让这次刷新画到屏幕上。
+        // **真正让出一帧**：让这一块画出去，也让用户的点击 / 滚动插得进来。
+        // 这是"不带整个 UI 卡"的落实处——没有这个 await，整条链会占满一个 tick。
         await _yieldToEventLoop();
       }
       // 收尾：还有没刷出去的
       if (mounted && _isChunkedBrowse) _flushPendingChunks();
-    } on Exception {
-      // 补块失败不炸界面：已拿到的内容照常可编辑；保存前会再补齐
+    } on Exception catch (error, stack) {
+      // 补块失败不炸界面：已拿到的内容照常可编辑；保存前会再补齐。
+      //
+      // **必须留痕**：用户 2026-12-13「着色前卡 5~10s」，埋点显示首块 35ms 回来后
+      // **一条后续请求都没有**——正是这里把异常静默吞了，看上去像"卡住不动"。
+      // 静默吞异常在"不炸界面"上是对的，在"能不能定位"上是灾难。
+      FilePerfTrace.mark('后台链中断：$error');
+      // ignore: avoid_print
+      print('[FilePerf] 后台链中断 stack=$stack');
     } finally {
       _backgroundChunksRunning = false;
       // 拉完了：恢复着色并触发一次重绘（这一次全文着色只付一次，之后按键才重算）
@@ -460,23 +483,26 @@ class FileViewerState extends State<FileViewer> {
     }
   }
 
-  /// 让出事件循环一次，让这一批内容真的画到屏幕上。
+  /// 让出事件循环**一整帧**，确保 UI 有机会画出来、也有机会处理输入。
   ///
-  /// **必须是真实定时器**（`Future.delayed`），不能是：
-  /// - `Future.microtask`：微任务**不让出**事件循环（同一 tick 跑完，UI 一帧没画
-  ///   ——这正是「打开后整个 UI 一起卡」的直接原因，实测踩到）；
-  /// - `endOfFrame` / `addPostFrameCallback`：没人画帧时（窗口最小化 / 测试环境）
-  ///   永不完成，整条链悬住（实测：只拉到 101 就停）。
+  /// 用户 2026-12-13 拍板：「不要求文件显示不卡，但要求不带整个 UI 卡」。
+  /// 这条要求决定了这里必须"让得够"：只让 6ms 的话，单帧追加 25ms 就又把帧吃掉了，
+  /// 连续 31 块下来 UI 仍然是一顿一顿。
   ///
-  /// 定时器由**真实事件循环**推进，两种场景都成立；6ms ≈ 一个 60fps 帧预算。
-  /// 用 [_chunkTicker] 持有它，`dispose` 时取消并**把 future 完成掉**——
-  /// 否则插件卸载后它还挂着，`flutter_test` 会判"Timer is still pending"（实测），
-  /// 而取消后不完成 future 又会让后台链永远停在那个 await 上。
+  /// 做法：`Timer(0)` 让出当前 tick → 再等 `endOfFrame`（真正画完这一帧）。
+  /// - `Timer(0)` 保证一定回到事件循环（微任务不让出，实测踩过）；
+  /// - `endOfFrame` 保证这一帧画完才继续（不给它上限会悬住：没人画帧时永不完成）；
+  /// - 两者都成功时才继续；`endOfFrame` 超时 100ms 兜底（窗口最小化等场景）。
+  ///
+  /// 用 [_chunkTicker] / [_chunkYield] 持有，`dispose` 时取消并完成 future。
   Future<void> _yieldToEventLoop() {
     if (!mounted || !_isChunkedBrowse) return Future<void>.value();
     final Completer<void> done = Completer<void>();
     _chunkYield = done;
-    _chunkTicker = Timer(const Duration(milliseconds: 6), () {
+    _chunkTicker = Timer(Duration.zero, () async {
+      // 先让出 tick（上面这个 Timer 已经做到），再等这一帧真的画完
+      await WidgetsBinding.instance.endOfFrame
+          .timeout(const Duration(milliseconds: 100), onTimeout: () {});
       if (!done.isCompleted) done.complete();
     });
     return done.future;

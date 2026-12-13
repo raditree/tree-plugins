@@ -54,15 +54,47 @@ final class MdDel extends MdInline {
   final List<MdInline> children;
 }
 
-/// 链接 / 图片（M1 只显示文字，不响应点击；可点链接是 M4）。
+/// 链接（`[text](href)`；可点链接是 M4）。
 ///
-/// `[text](href)` → `MdLink(text, href)`；`![alt](src)` → `MdLink(alt, src)`，
-/// `image = true`（M1 不加载图片，只显示 alt 文本）。
+/// **图片（`![alt](src)`）不再落在这里**：P5 起它由 [MdEmbed] 承载（内嵌预览），
+/// 只有当 src 解析不成工作区文件时才**退化**成本节点的 `image: true` 形态
+/// （行为与 P5 之前完全一致：只显示 alt 文本、不加载图片）。
+///
+/// 保留 `image` 字段而不是删掉：退化路径要能表达"这是一个图片语法但我不认它"，
+/// 渲染侧据此决定"按文本显示"而不是"按链接显示"（链接有可点行为，图片退化没有）。
 final class MdLink extends MdInline {
   const MdLink(this.children, this.href, {this.image = false});
 
   final List<MdInline> children;
   final String href;
+  final bool image;
+}
+
+/// 内嵌文件 / 媒体（P5 的 T3-1：`[](路径)` 与 `![](路径)` 的 AST 侧）。
+///
+/// 两种来源合成一个节点，是因为它们在**渲染侧只差一个开关**（要不要出缩略图），
+/// 而解析、路径解析、元信息查询、降级路径四条**完全相同**。分成两个节点会让这四条
+/// 各写两遍 —— 本仓"三套扩展名表"的教训（见 `lib/README.md` 不变量 40）。
+///
+/// 口径：
+/// - `[](路径)` ⇒ [image] = false：**文件卡**（左类型图标 / 文件名 / 大小·种类）；
+/// - `![](路径)` ⇒ [image] = true：**内嵌预览**（图片缩略图 / 视频封面 / 音频时长），
+///   拿不到媒体信息就退化成文件卡（**同一个控件**，见 `render.dart` 的 `MdEmbedCard`）；
+/// - [label] 是语法里的方括号文字（`[这里](p)`），它同时是**文件名缺失时的兜底标题**；
+/// - **只有工作区内的相对路径才产本节点**：外部 URL / 锚点 / 空 href 在解析侧就退回
+///   [MdLink]（= 今天的行为），所以渲染侧不必再判一次"这是不是外链"。
+/// - 路径**不在这里解析**成绝对路径：AST 与主题、工作区都无关（见文件头口径），
+///   解析发生在渲染时（`FileOpenRequest.instance.resolve`），拿不到工作区时整卡退化成文本。
+final class MdEmbed extends MdInline {
+  const MdEmbed(this.href, {this.label = '', this.image = false});
+
+  /// 语法里的原始路径（工作区相对路径；未做 `.`/`..` 折叠，渲染时再解析）。
+  final String href;
+
+  /// 方括号里的文字（可能为空）。
+  final String label;
+
+  /// `![](p)` 为 true（想内嵌预览）；`[](p)` 为 false（要文件卡）。
   final bool image;
 }
 
