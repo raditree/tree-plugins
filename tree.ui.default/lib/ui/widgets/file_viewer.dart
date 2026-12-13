@@ -2486,14 +2486,27 @@ class _CodeGutterState extends State<_CodeGutter> {
   TextStyle? _mStyle;
 
   /// 取（必要时新建）增量测量器：键 = 文本 + 内容宽度 + 缩放 + 字体度量。
+  ///
+  /// **文本只是尾部增长时复用已有测量结果**（[CodeGutterMeasurer.extendTail]）：
+  /// 懒加载每追加一块就换新文本，早先这里直接新建测量器 ⇒ 每块都重切全文、重头量，
+  /// 越拉越慢（用户 2026-12-13「打开那一刻」卡，实测 O(n²)）。
+  /// 现在只量新增的那几行，成本与追加量成正比。
   CodeGutterMeasurer _measurerFor() {
     final CodeGutterMeasurer? cached = _measurer;
-    if (cached != null &&
-        _mText == widget.text &&
+    final bool sameShape =
+        cached != null &&
         _mWidth == widget.contentWidth &&
         _mScaler == widget.textScaler &&
-        _mStyle == widget.style) {
-      return cached;
+        _mStyle == widget.style;
+    if (sameShape) {
+      if (_mText == widget.text) return cached;
+      // 文本变了：**先试尾部追加**（懒加载的常见情形），失败再重建
+      final CodeGutterMeasurer? extended = cached.extendTail(widget.text);
+      if (extended != null) {
+        _measurer = extended;
+        _mText = widget.text;
+        return extended;
+      }
     }
     final CodeGutterMeasurer next = CodeGutterMeasurer(
       text: widget.text,

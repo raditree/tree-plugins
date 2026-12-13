@@ -128,6 +128,37 @@ class CodeGutterMeasurer {
   /// 全篇是否量完
   bool get complete => _measuredLines >= _lines.length;
 
+  /// **尾部追加**：文本只在末尾长了时，保留已量出的行，只接上新增的那几条。
+  ///
+  /// 为什么需要它（用户 2026-12-13：「打开那一刻」卡，实测越拉越慢）：
+  /// 懒加载每次追加一块就换一个新 `text`，而 [CodeGutterMeasurer] 的构造要做
+  /// `text.split('\n')`，且调用方按"文本变了就重建测量器"处理 —— 于是**每追加一块
+  /// 都要重切全文、重头量**。块数越多越贵，整体是 O(n²)。
+  ///
+  /// 这里返回一个新测量器（`text` 是不可变的，不能原地改），但把**已量出的行**
+  /// 与累计高度整体接过去：新实例只量"新增的那些行"，成本与**追加量**成正比、
+  /// 与已加载总量无关。
+  ///
+  /// 前提：`newText` 以 [text] 开头（纯尾部追加）。不是的话返回 null，调用方走
+  /// 原来的"重建"路径。
+  CodeGutterMeasurer? extendTail(String newText) {
+    if (newText == text) return this;
+    if (newText.length <= text.length) return null;
+    if (!newText.startsWith(text)) return null;
+    final CodeGutterMeasurer next = CodeGutterMeasurer(
+      text: newText,
+      style: style,
+      maxWidth: maxWidth,
+      textScaler: textScaler,
+    );
+    // 把已量好的部分整体接过去（rows 是追加型列表，前缀不变）
+    next.rows.addAll(rows);
+    next._measuredLines = _measuredLines;
+    next._height = _height;
+    next._lastHeight = _lastHeight;
+    return next;
+  }
+
   /// 第 [lineNumber] 行（1 基）**第一个视觉行**的顶边偏移（像素，相对文本块顶边）。
   ///
   /// 供「跳到某一行」用（工具行 / 详情页在右栏文件窗定位到这次改动的行）：只量到那

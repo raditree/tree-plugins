@@ -124,4 +124,45 @@ void main() {
       expect(incremental.rows[i].height, closeTo(full.rows[i].height, 0.01));
     }
   });
+
+  group('尾部追加：懒加载每次追加一块不该重头量', () {
+    test('extendTail 接住已量出的行，只量新增部分', () {
+      const TextStyle style = TextStyle(fontSize: 13, height: 1.45);
+      final String first =
+          List<String>.generate(50, (int i) => 'line-$i').join('\n');
+      final CodeGutterMeasurer m = CodeGutterMeasurer(
+        text: first,
+        style: style,
+        maxWidth: 800,
+      );
+      m.measureAll();
+      final int rowsBefore = m.rows.length;
+      final double heightBefore = m.height;
+
+      final String extended =
+          '$first\n${List<String>.generate(30, (int i) => 'new-$i').join('\n')}';
+      final CodeGutterMeasurer? next = m.extendTail(extended);
+      expect(next, isNotNull, reason: '纯尾部追加应当能复用');
+      expect(next!.rows.length, rowsBefore, reason: '接过来的行数不变（还没量新的）');
+      expect(next.height, heightBefore, reason: '累计高度原样接住');
+
+      next.measureAll();
+      expect(next.rows.length, greaterThan(rowsBefore));
+      expect(next.lineCount, 80, reason: '50 + 30 行');
+    });
+
+    test('不是纯尾部追加 ⇒ 返回 null（调用方走重建）', () {
+      const TextStyle style = TextStyle(fontSize: 13, height: 1.45);
+      final CodeGutterMeasurer m = CodeGutterMeasurer(
+        text: 'aaa\nbbb',
+        style: style,
+        maxWidth: 800,
+      );
+      m.measureAll();
+      expect(m.extendTail('xxx\naaa\nbbb'), isNull, reason: '前缀变了，不能复用');
+      expect(m.extendTail('aaa\nbbb\nccc'), isNotNull);
+      expect(m.extendTail('aaa\nbbb'), same(m), reason: '文本没变就是它自己');
+      expect(m.extendTail('aaa'), isNull, reason: '变短了，不能复用');
+    });
+  });
 }
