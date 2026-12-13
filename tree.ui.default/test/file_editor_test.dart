@@ -425,20 +425,27 @@ void main() {
       );
     });
 
-testWidgets('换文件（可编辑 → 只读）后行号槽仍在，滚动控制器不炸',
+    testWidgets('换文件（可编辑 → 二进制卡）后滚动控制器不炸',
         (WidgetTester tester) async {
       core.content = 'a\nb\n';
       core.size = 4;
       await pumpViewer(tester, path: 'a.txt');
       expect(gutterNumbers(tester), <int>[1, 2, 3]);
 
-      // 同一个窗格里换成含 NUL 的二进制文件：编辑分支整条换成只读分支，而两条分支
-      // 共用同一条滚动控制器（TextField → SingleChildScrollView，旧的要到帧尾才卸）。
+      // 同一个窗格里换成含 NUL 的二进制文件：编辑分支（TextField 挂 _codeScroll）
+      // 整条换成「二进制文件不支持查看」卡（P3 起不再铺只读正文）。这条用例守的是
+      // **滚动控制器在换分支时不炸**（旧的要到帧尾才卸，曾在这里崩过）。
       core.content = 'abc\u0000def';
       core.size = 7;
       await pumpViewer(tester, path: 'weird.txt');
       expect(find.byType(TextField), findsNothing);
-      expect(gutterNumbers(tester), <int>[1]);
+      expect(find.text('二进制文件不支持查看'), findsOneWidget);
+      expect(
+        find.byKey(codeGutterKey),
+        findsNothing,
+        reason: '卡上没有正文，也就没有行号槽',
+      );
+      expect(tester.takeException(), isNull);
     });
 
     testWidgets('图片 / Markdown 预览没有行号槽，切到源码才有',
@@ -561,13 +568,19 @@ testWidgets('换文件（可编辑 → 只读）后行号槽仍在，滚动控�
       expect(find.textContaining('截短'), findsOneWidget);
     });
 
-    testWidgets('含 NUL 的二进制只读', (WidgetTester tester) async {
+    testWidgets('含 NUL 的二进制给「二进制文件不支持查看」卡（P3 行为变更）', (
+      WidgetTester tester,
+    ) async {
+      // P3 之前这里是"只读正文 + 提示条"（把字节当文本渲染成一屏乱码）。
+      // 用户 2026-12-07 拍板 D1 之后改成一张明确的卡——**这是行为变更**，
+      // 断言随之更新（见 lib/README.md 不变量 42）。
       core.content = 'abc\u0000def';
       core.size = 7;
       await pumpViewer(tester, path: 'weird.txt');
 
       expect(find.byType(TextField), findsNothing);
-      expect(find.textContaining('二进制'), findsOneWidget);
+      expect(find.text('二进制文件不支持查看'), findsOneWidget);
+      expect(find.textContaining('abc'), findsNothing, reason: '正文不许出现乱码');
     });
 
     testWidgets('图片只读（复杂格式不在编辑范围内）', (WidgetTester tester) async {
@@ -595,15 +608,16 @@ testWidgets('换文件（可编辑 → 只读）后行号槽仍在，滚动控�
       expect(find.textContaining('外部调用方要求只读'), findsOneWidget);
     });
 
-    testWidgets('同文件双窗格里的真只读闸门不变：两边都不给文本域，理由一致',
-        (WidgetTester tester) async {
+    testWidgets('同文件双窗格里的二进制闸门不变：两边都是卡、都不建控制器', (
+        WidgetTester tester) async {
       core.content = 'abc\u0000def';
       core.size = 7;
       final EditorBuffer buffer =
           await pumpSharedPanes(tester, path: 'weird.txt');
 
       expect(find.byType(TextField), findsNothing);
-      expect(find.textContaining('二进制'), findsNWidgets(2));
+      // P3 起渲染的是「二进制文件不支持查看」卡（不再铺只读提示条），两个窗格各一张
+      expect(find.text('二进制文件不支持查看'), findsNWidgets(2));
       expect(buffer.controller, isNull, reason: '真只读的文档不建控制器');
     });
   });

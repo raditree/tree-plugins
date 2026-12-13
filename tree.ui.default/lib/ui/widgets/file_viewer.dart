@@ -15,10 +15,13 @@ import '../services/code_gutter_layout.dart';
 import '../services/code_highlight.dart';
 import '../services/download_center.dart';
 import '../services/editor_buffer.dart';
+import '../services/editor_commands.dart';
 import '../services/editor_settings.dart';
 import '../services/file_kind.dart';
 import '../services/workspace_paths.dart';
+import '../services/workspace_reveal.dart';
 import 'app_toast.dart';
+import 'find_bar.dart';
 import 'input_style.dart';
 import 'markdown_view.dart';
 import 'pdf_preview.dart';
@@ -210,12 +213,39 @@ class FileViewerState extends State<FileViewer> {
   /// 内容含 NUL ⇒ 二进制 ⇒ 只读
   bool _isBinary = false;
 
+  // ===== 查找 / 替换（插座⑦，见 lib/README.md 不变量 41） =====
+
+  /// 查找条是否开着
+  bool _findOpen = false;
+
+  /// 是否处于替换模式（查找条的第二行）
+  bool _replaceMode = false;
+
+  /// 查找词（空 = 没有在找）
+  String _query = '';
+
+  /// 区分大小写
+  bool _caseSensitive = false;
+
+  /// 命中区间（在**当前文本**里的 [start, end) 偏移，按出现顺序）
+  List<({int start, int end})> _matches = <({int start, int end})>[];
+
+  /// 当前停在第几条命中（0 基；-1 = 没有）
+  int _matchIndex = -1;
+
+  /// 查找框的焦点节点（打开查找条时抢焦点）
+  final FocusNode _findFocus = FocusNode(debugLabel: 'file_viewer_find');
+
+  /// 查找条的 key（**常量**：不能每次重建都换 key，否则 State 与已输入的词都丢）
+  final Key _findBarKey = UniqueKey();
+
   @override
   void initState() {
     super.initState();
     _bindBuffer();
     _editorFocus.addListener(_onEditorBlur);
     _startLoad();
+    _registerEditorCommands();
   }
 
   /// 绑定这份文档的共享缓冲：外部传入就用它（同一个文件的两个窗格就是同一个实例），
@@ -335,19 +365,297 @@ class FileViewerState extends State<FileViewer> {
       ));
     }
     _cleanupPdfTemp();
+    _unregisterEditorCommands();
     // 控制器归共享缓冲所有：外部传入的缓冲由持有者（文件面板）在没有窗格再引用它时
     // 释放，**不能**被先关掉的那个窗格 dispose 掉；只有自己 new 的那份跟着本 State 走。
     _buf.removeListener(_onBufferChanged);
     _ownBuf?.dispose();
     _editorFocus.dispose();
+    _findFocus.dispose();
     _codeScroll.dispose();
     _previewScroll.dispose();
     super.dispose();
   }
 
+  // ==================== 查找 / 替换（插座⑦） ====================
+
+  /// 往全局命令表登记本窗格能做的四件事（保存 / 查找 / 替换 / 刷新读盘）。
+  ///
+  /// 为什么由**查看器**注册而不是面板：只有它知道此刻在编辑哪份文档、内容在哪
+  /// （共享缓冲的控制器 / 只读正文的 `_content`）。面板那边只登记"面板级"的两件
+  /// （在资源管理器中显示 / 关闭 tab），见 file_panel。
+  ///
+  /// 可用性判据全部是**实时**的（`available:` 传闭包），菜单与键位读同一份答案。
+  void _registerEditorCommands() {
+    final EditorCommands commands = EditorCommands.instance;
+    commands.register(
+      EditorCommand.save,
+      _onEditorCommand,
+      available: () => _editableFile && _dirty,
+    );
+    commands.register(
+      EditorCommand.find,
+      _onEditorCommand,
+      available: () => !_isLoading && _error == null && !_blockedForFind,
+    );
+    commands.register(
+      EditorCommand.replace,
+      _onEditorCommand,
+      available: () => !_isLoading && _error == null && !_blockedForFind,
+    );
+  }
+
+  void _unregisterEditorCommands() {
+    final EditorCommands commands = EditorCommands.instance;
+    for (final EditorCommand command in <EditorCommand>[
+      EditorCommand.save,
+      EditorCommand.find,
+      EditorCommand.replace,
+    ]) {
+      commands.unregister(command, _onEditorCommand);
+    }
+  }
+
+  void _onEditorCommand(EditorCommand command) {
+    switch (command) {
+      case EditorCommand.save:
+        unawaited(_save());
+      case EditorCommand.find:
+        _openFindBar(replace: false);
+      case EditorCommand.replace:
+        _openFindBar(replace: true);
+      case EditorCommand.revealInExplorer:
+      case EditorCommand.closeTab:
+        break; // 面板级命令，注册在 file_panel
+    }
+  }
+
+  /// 没有可查找正文的形态（图片 / PDF / Office / 二进制卡 / Markdown 预览态）
+  ///
+  /// 判据与 [_buildBody] 的分支**同源**：那些分支根本不把文本摆出来，搜索就无从谈起。
+  bool get _blockedForFind {
+    if (_isBinary) return true;
+    switch (_kind) {
+      case FileKind.image:
+      case FileKind.imageOther:
+      case FileKind.pdf:
+      case FileKind.office:
+      case FileKind.archive:
+      case FileKind.audio:
+      case FileKind.video:
+      case FileKind.directory:
+        return true;
+      case FileKind.markdown:
+      case FileKind.svg:
+        // 预览态渲染的是排版结果，不是可选文本流：切到源码才可搜
+        return _showPreview;
+      case FileKind.text:
+      case FileKind.code:
+      case FileKind.unknown:
+        return false;
+    }
+  }
+
+  /// 打开查找条（[replace] = 顺带展开替换行）
+  void _openFindBar({required bool replace}) {
+    if (_blockedForFind) return;
+    setState(() {
+      _findOpen = true;
+      if (replace) _replaceMode = true;
+    });
+    // 重新算一遍命中：条子可能是关着的时候内容变了
+    _recomputeMatches();
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted || !_findOpen) return;
+      _findFocus.requestFocus();
+    });
+  }
+
+  /// 关掉查找条（不改文档、不清输入——下次打开还接着上次的词）
+  void _closeFindBar() {
+    if (!_findOpen) return;
+    setState(() {
+      _findOpen = false;
+      _replaceMode = false;
+    });
+  }
+
+  /// 查找词变化：重算命中并从第一条开始
+  void _onQueryChanged(String value) {
+    setState(() {
+      _query = value;
+      _matchIndex = -1;
+    });
+    _recomputeMatches();
+    if (_matches.isNotEmpty) _gotoMatch(0);
+  }
+
+  void _toggleCaseSensitive() {
+    setState(() => _caseSensitive = !_caseSensitive);
+    _recomputeMatches();
+    if (_matches.isNotEmpty) _gotoMatch(0);
+  }
+
+  /// 跳下一条 / 上一条（**循环**：最后一条的"下一条"回到第一条）
+  void _nextMatch() {
+    if (_matches.isEmpty) return;
+    _gotoMatch((_matchIndex + 1) % _matches.length);
+  }
+
+  void _previousMatch() {
+    if (_matches.isEmpty) return;
+    _gotoMatch((_matchIndex - 1 + _matches.length) % _matches.length);
+  }
+
+  /// 当前可见的文档文本（可编辑用控制器里的那份，只读用读回来的那份）
+  String get _searchableText {
+    final CodeEditingController? editor = _editor;
+    if (editor != null) return editor.text;
+    return _content;
+  }
+
+  /// 重算命中区间
+  void _recomputeMatches() {
+    final String query = _query;
+    final String text = _searchableText;
+    if (query.isEmpty || text.isEmpty) {
+      _matches = <({int start, int end})>[];
+      return;
+    }
+    final String haystack = _caseSensitive ? text : text.toLowerCase();
+    final String needle = _caseSensitive ? query : query.toLowerCase();
+    final List<({int start, int end})> found = <({int start, int end})>[];
+    int from = 0;
+    // **允许重叠推进**：不跳过匹配内容，避免 "aaa" 里搜 "aa" 只算一处
+    while (true) {
+      final int at = haystack.indexOf(needle, from);
+      if (at < 0) break;
+      found.add((start: at, end: at + needle.length));
+      from = at + 1;
+      // 防御：极长文本 + 单字符查找会炸出天文数字条命中，这里封顶
+      if (found.length >= 10000) break;
+    }
+    _matches = found;
+    if (_matchIndex >= _matches.length) _matchIndex = _matches.length - 1;
+  }
+
+  /// 跳到第 [index] 条命中：把那一行滚进视野（可编辑态另外选中它）
+  void _gotoMatch(int index) {
+    if (_matches.isEmpty || index < 0 || index >= _matches.length) return;
+    final ({int start, int end}) match = _matches[index];
+    setState(() => _matchIndex = index);
+
+    // 行号（命中偏移 ⇒ 第几行）：只读正文按行号跳，可编辑态把选区放到命中处
+    final String text = _searchableText;
+    int line = 1;
+    for (int i = 0; i < match.start && i < text.length; i++) {
+      if (text.codeUnitAt(i) == 0x0A) line++;
+    }
+    final CodeEditingController? editor = _editor;
+    if (editor != null) {
+      // **不抢焦点**：查找条开着时焦点该留在查找框里——按 Enter 跳下一条、接着
+      // 改关键词都是高频动作。抢到编辑器上，下一次 Enter 就到了正文（实测踩过：
+      // 第二条用例里 Enter 不再触发"下一条"）。选区仍然设好，用户点到正文时
+      // 就是那个命中处。
+      editor.selection = TextSelection(
+        baseOffset: match.start,
+        extentOffset: match.end,
+      );
+    }
+    unawaited(revealLine(line, select: editor == null));
+  }
+
+  /// 替换**当前**这一处命中
+  void _replaceCurrent(String replacement) {
+    final CodeEditingController? editor = _editor;
+    if (editor == null || _matches.isEmpty) return;
+    if (_matchIndex < 0 || _matchIndex >= _matches.length) return;
+    final ({int start, int end}) match = _matches[_matchIndex];
+    final String text = editor.text;
+    if (match.end > text.length) return;
+    final String next =
+        text.replaceRange(match.start, match.end, replacement);
+    // 走控制器 → onChanged 会把 dirty 点亮 → 保存仍是用户的事（不自动写盘）
+    editor.value = editor.value.copyWith(
+      text: next,
+      selection: TextSelection.collapsed(
+        offset: match.start + replacement.length,
+      ),
+      composing: TextRange.empty,
+    );
+    _recomputeMatches();
+    if (_matches.isNotEmpty) _gotoMatch(_matchIndex.clamp(0, _matches.length - 1));
+  }
+
+  /// 替换**全部**命中（从后往前改，偏移不会失效）
+  void _replaceAll(String replacement) {
+    final CodeEditingController? editor = _editor;
+    if (editor == null || _matches.isEmpty) return;
+    String text = editor.text;
+    final List<({int start, int end})> matches = _matches;
+    for (int i = matches.length - 1; i >= 0; i--) {
+      final ({int start, int end}) m = matches[i];
+      if (m.end > text.length) continue;
+      text = text.replaceRange(m.start, m.end, replacement);
+    }
+    editor.value = editor.value.copyWith(
+      text: text,
+      selection: const TextSelection.collapsed(offset: 0),
+      composing: TextRange.empty,
+    );
+    setState(() {
+      _matchIndex = -1;
+    });
+    _recomputeMatches();
+  }
+
+  /// 替换被禁的原因（空串 = 能替换）：写回去会把文件截短 / 打乱字节的那些形态
+  String get _replaceBlockedReason {
+    if (_kind.canEdit == false) return '${_kind.label}不支持编辑';
+    if (_truncated) {
+      return '文件较大，只预览了前一段：替换会把文件截短，因此只读（完整内容请下载）';
+    }
+    if (_isBinary) return '内容含二进制字节，不能替换';
+    return _readOnlyReason;
+  }
+
+  /// 查找条（插在正文上方：不覆盖内容、不改变行号槽的度量）
+  ///
+  /// **类型恒为 [FindBar]**（关着时 `visible: false` 让它自己不占位），不用
+  /// `if (open) FindBar() else SizedBox()`：那样列的子节点**类型**会在开 / 关之间变，
+  /// 元素无法复用 ⇒ 每次输入（setState 重建）都会把 [FindBar] 的 State 连同两个
+  /// `TextEditingController` 一起重建，焦点与已输入的词全丢（实测踩过：Enter 永远
+  /// 不触发"下一条"，因为焦点每帧都被打回原位）。
+  Widget _buildFindBarIfOpen() {
+    final String blocked = _replaceBlockedReason;
+    return FindBar(
+      key: _findBarKey,
+      visible: _findOpen,
+      focusNode: _findFocus,
+      currentCount: _matchIndex < 0 ? 0 : _matchIndex + 1,
+      totalCount: _matches.length,
+      hasQuery: _query.isNotEmpty,
+      onQueryChanged: _onQueryChanged,
+      onNext: _nextMatch,
+      onPrevious: _previousMatch,
+      onClose: _closeFindBar,
+      replaceMode: _replaceMode,
+      canReplace: blocked.isEmpty && _matches.isNotEmpty,
+      replaceDisabledReason: blocked.isNotEmpty ? blocked : '先找到要替换的内容',
+      onReplaceOne: _replaceCurrent,
+      onReplaceAll: _replaceAll,
+      onToggleReplaceMode: () {
+        setState(() {
+          _replaceMode = !_replaceMode;
+        });
+      },
+      caseSensitive: _caseSensitive,
+      onToggleCaseSensitive: _toggleCaseSensitive,
+    );
+  }
+
   /// 从文件路径提取文件名
-  String get _fileName {
-    if (widget.filePath.isEmpty) return '未知文件';
+  String get _fileName {    if (widget.filePath.isEmpty) return '未知文件';
     final int lastSlash = widget.filePath.lastIndexOf('/');
     if (lastSlash >= 0 && lastSlash < widget.filePath.length - 1) {
       return widget.filePath.substring(lastSlash + 1);
@@ -558,6 +866,8 @@ class FileViewerState extends State<FileViewer> {
         children: [
           // 非阻断的窗格提示（同文件双开：说明两侧共享同一份缓冲，不挡编辑）
           if (widget.paneNotice.isNotEmpty) _buildPaneNotice(),
+          // 查找 / 替换条（Ctrl+F / Ctrl+H）：插在正文**上方**，不覆盖内容
+          _buildFindBarIfOpen(),
           // 内容区域
           Expanded(child: _buildBody()),
         ],
@@ -656,14 +966,22 @@ class FileViewerState extends State<FileViewer> {
         return _buildPdfView();
       case FileKind.office:
         return _buildOfficeView();
-      case FileKind.directory:
-      case FileKind.text:
+      // 二进制（用户 2026-12-07 拍板 D1：树里不隐藏，点开显示「二进制文件不支持查看」）。
+      //
+      // 判定**不在这里重扫字节**：种类层面的（图片 / 压缩包 / 音视频 / Office …）
+      // 由 [FileKind.isBinaryKind] 说，落到"未知类型"的那些看内容（`_isBinary`，
+      // 前 4 KB 有 NUL ⇒ 二进制，扩展名骗人的文件也不会被渲染成乱码）。
+      // 两条都是"这一份内容不能当文本看待"，所以给同一张卡。
       case FileKind.imageOther:
       case FileKind.archive:
       case FileKind.audio:
       case FileKind.video:
+        return _buildBinaryView();
+      case FileKind.directory:
+      case FileKind.text:
       case FileKind.code:
       case FileKind.unknown:
+        if (_isBinary) return _buildBinaryView();
         return _buildCodeView();
     }
   }
@@ -1480,13 +1798,43 @@ class FileViewerState extends State<FileViewer> {
     );
   }
 
+  /// 二进制文件（用户 2026-12-07 拍板 D1）：**明确说不支持查看**，而不是把字节
+  /// 当文本渲染成一屏乱码。
+  ///
+  /// 三颗动作按分册 C §4 的表：下载 / 在文件资源管理器中显示 / 用默认程序打开。
+  Widget _buildBinaryView() {
+    return _buildUnsupportedView(
+      icon: Icons.data_array,
+      tip: '这是二进制文件（图片 / 压缩包 / 音视频 / 可执行体等），或内容里含 NUL 字节'
+          '——按文本打开只会是一屏乱码，所以这里不渲染正文',
+      typeLabel: _kind.label,
+      headline: '二进制文件不支持查看',
+      showReveal: true,
+      showOpenWith: true,
+    );
+  }
+
   /// 不支持直接查看的文件信息卡片
+  ///
+  /// [headline] 是卡片正文上方那句"为什么不能看"的大字（空 = 不显示，只有文件名，
+  /// 保持 Office 那一支的既有样子）；[showReveal] / [showOpenWith] 决定除「下载」
+  /// 之外的两颗动作要不要出现——它们都走 [WorkspacePathService]（插座②），
+  /// 算不出本机路径时**置灰并说明原因**，不是整颗消失。
   Widget _buildUnsupportedView({
     required IconData icon,
     required String tip,
     required String typeLabel,
+    String headline = '',
+    bool showReveal = false,
+    bool showOpenWith = false,
   }) {
     final cs = Theme.of(context).colorScheme;
+    final String? revealReason = showReveal || showOpenWith
+        ? WorkspacePathService.unavailableReasonSync(
+            teamId: widget.teamId ?? '',
+            relativePath: widget.filePath,
+          )
+        : null;
     return Center(
       child: Padding(
         padding: const EdgeInsets.all(24),
@@ -1504,6 +1852,18 @@ class FileViewerState extends State<FileViewer> {
               ),
               textAlign: TextAlign.center,
             ),
+            if (headline.isNotEmpty) ...<Widget>[
+              const SizedBox(height: 6),
+              Text(
+                headline,
+                style: TextStyle(
+                  fontSize: 13,
+                  fontWeight: FontWeight.w600,
+                  color: cs.onSurfaceVariant,
+                ),
+                textAlign: TextAlign.center,
+              ),
+            ],
             const SizedBox(height: 8),
             _buildInfoRow('类型', typeLabel),
             _buildInfoRow('路径', widget.filePath),
@@ -1537,19 +1897,80 @@ class FileViewerState extends State<FileViewer> {
               ),
             ),
             const SizedBox(height: 16),
-            OutlinedButton.icon(
-              onPressed: _downloadFile,
-              icon: const Icon(Icons.download, size: 16),
-              label: const Text('下载文件'),
-              style: OutlinedButton.styleFrom(
-                foregroundColor: cs.primary,
-                side: BorderSide(color: cs.primary),
-              ),
+            Wrap(
+              spacing: 8,
+              runSpacing: 8,
+              alignment: WrapAlignment.center,
+              children: <Widget>[
+                OutlinedButton.icon(
+                  onPressed: _downloadFile,
+                  icon: const Icon(Icons.download, size: 16),
+                  label: const Text('下载文件'),
+                  style: OutlinedButton.styleFrom(
+                    foregroundColor: cs.primary,
+                    side: BorderSide(color: cs.primary),
+                  ),
+                ),
+                if (showReveal)
+                  OutlinedButton.icon(
+                    onPressed: revealReason == null
+                        ? () => _revealInExplorer()
+                        : null,
+                    icon: const Icon(Icons.folder_open_outlined, size: 16),
+                    label: Tooltip(
+                      message: revealReason ?? '在文件资源管理器中显示',
+                      child: const Text('在资源管理器中显示'),
+                    ),
+                  ),
+                if (showOpenWith)
+                  OutlinedButton.icon(
+                    onPressed: revealReason == null
+                        ? () => _openWithSystem()
+                        : null,
+                    icon: const Icon(Icons.open_in_new, size: 16),
+                    label: Tooltip(
+                      message: revealReason ?? '用系统默认程序打开',
+                      child: const Text('用默认程序打开'),
+                    ),
+                  ),
+              ],
             ),
+            // 「置灰」必须连原因一起说，否则用户会以为按钮坏了（与菜单同口径）
+            if (revealReason != null && (showReveal || showOpenWith)) ...<Widget>[
+              const SizedBox(height: 8),
+              ConstrainedBox(
+                constraints: const BoxConstraints(maxWidth: 420),
+                child: Text(
+                  revealReason,
+                  style: TextStyle(fontSize: 11, color: cs.outline),
+                  textAlign: TextAlign.center,
+                ),
+              ),
+            ],
           ],
         ),
       ),
     );
+  }
+
+  /// 在系统文件管理器里打开所在文件夹并选中它（插座②，与菜单同一条能力）
+  Future<void> _revealInExplorer() async {
+    final String? error = await WorkspacePathService.revealInExplorer(
+      teamId: widget.teamId ?? '',
+      relativePath: widget.filePath,
+    );
+    if (!mounted || error == null) return;
+    AppToast.auto(context, error);
+  }
+
+  /// 用系统默认程序打开（与"在资源管理器中显示"是两件事）
+  Future<void> _openWithSystem() async {
+    final String? error = await WorkspacePathService.openWithSystem(
+      teamId: widget.teamId ?? '',
+      relativePath: widget.filePath,
+    );
+    if (!mounted || error == null) return;
+    AppToast.auto(context, error);
   }
 
   /// 信息行（标签 + 值）

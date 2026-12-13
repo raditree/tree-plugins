@@ -46,7 +46,9 @@ import 'io/core_attachment.dart';
 /// 统一 ⇒ 升 `1.0.39`。
 /// 2026-12-13：P2 文件树跟随 + 分类收口——打开文件时树自动展开并选中（插座⑥
 /// `FileTreeReveal`）、三张扩展名表合一（插座① `FileKind`）⇒ 升 `1.0.40`。
-const String kAppVersion = '1.0.40';
+/// 2026-12-13：P3 二进制与快捷键——「二进制文件不支持查看」卡（插座①）+ 查找/替换条
+/// 与 `Ctrl+F/H/O/W`（插座⑦ `EditorCommands`，键位表唯一真源）⇒ 升 `1.0.41`。
+const String kAppVersion = '1.0.41';
 
 /// 应用构建号（pubspec `version:` 的 `+` 后半段，同一处测试钉住）。
 ///

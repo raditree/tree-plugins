@@ -177,7 +177,9 @@ extension FileKindCapabilities on FileKind {
   /// 种类**本身是不是文本格式**（纯文本 / Markdown / SVG / 源码）。
   ///
   /// 与 [canEdit] 的分界：[unknown] 不是文本格式，但它今天按文本兜底打开
-  /// （所以 [canEdit] 为真）；[imageOther] / [archive] / [audio] / [video] 同理。
+  /// 与 [canEdit] 的分界：[unknown] 不是文本格式，但它按文本兜底打开
+  /// （所以 [canEdit] 为真）；[imageOther] / [archive] / [audio] / [video] 不是文本
+  /// 格式，P3 起也不再按文本打开。
   bool get isTextual => switch (this) {
     FileKind.text ||
     FileKind.markdown ||
@@ -186,20 +188,22 @@ extension FileKindCapabilities on FileKind {
     _ => false,
   };
 
-  /// 种类层面**能不能编辑**：与查看器今天的三道只读闸门逐条对齐
+  /// 种类层面**能不能编辑**：与查看器的只读闸门逐条对齐
   /// （图片 / PDF / Office 不可编辑，见 lib/README.md 不变量 12）。
   ///
-  /// 这条谓词的口径是**"今天的行为"**，不是"理论上的应然"——
-  /// [imageOther] / [archive] / [audio] / [video] 今天在查看器里走"未知类型"分支
-  /// （当文本兜底打开，含 NUL 时由内容闸门兜成只读），所以这里也是 `true`。
-  /// P3 给它们接上「二进制文件不支持查看」卡之后，这些取值改成 `false`，
-  /// 并同步改 `test/file_kind_test.dart` 里对应的断言（**那时是行为变更**，
-  /// 而 W-2 这一片是纯重构，行为逐字节不变）。
+  /// **P3 之后（2026-12-13）**：[imageOther] / [archive] / [audio] / [video] 也翻成
+  /// `false` —— 查看器对它们不再按文本兜底渲染，而是给「二进制文件不支持查看」卡
+  /// （不变量 42）。这是一次**行为变更**（它们以前会被渲染成一屏乱码文本），
+  /// 不是重构；`test/file_kind_test.dart` 的对应断言同步改了。
   bool get canEdit => switch (this) {
     FileKind.directory ||
     FileKind.image ||
+    FileKind.imageOther ||
     FileKind.pdf ||
-    FileKind.office => false,
+    FileKind.office ||
+    FileKind.archive ||
+    FileKind.audio ||
+    FileKind.video => false,
     _ => true,
   };
 

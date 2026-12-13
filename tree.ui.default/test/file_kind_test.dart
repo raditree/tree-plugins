@@ -207,19 +207,23 @@ void main() {
   group('能力谓词与查看器今天的闸门逐条对齐', () {
     // W-2 的判据：file_viewer 的 `_documentReadOnlyReason` 今天只对
     // image / pdf / office 三类固定只读，其余（含 unknown）都还能编辑。
-    test('canEdit=false 恰好是 image / pdf / office 三类', () {
+    test('canEdit=false 是 image / pdf / office（+ P3 起的三类二进制）', () {
       final List<FileKind> notEditable = FileKind.values
           .where((FileKind k) => !k.canEdit)
           .toList();
       expect(notEditable, <FileKind>[
         FileKind.directory,
         FileKind.image,
+        FileKind.imageOther,
         FileKind.pdf,
         FileKind.office,
+        FileKind.archive,
+        FileKind.audio,
+        FileKind.video,
       ]);
     });
 
-    test('文本类都能编辑；image / pdf / office 都不行', () {
+    test('文本类都能编辑；二进制类都不行（P3：不再按文本兜底）', () {
       for (final FileKind kind in <FileKind>[
         FileKind.text,
         FileKind.markdown,
@@ -231,20 +235,29 @@ void main() {
       }
       for (final FileKind kind in <FileKind>[
         FileKind.image,
+        FileKind.imageOther,
         FileKind.pdf,
         FileKind.office,
+        FileKind.archive,
+        FileKind.audio,
+        FileKind.video,
       ]) {
         expect(kind.canEdit, isFalse, reason: '$kind');
       }
     });
 
-    test('imageOther 今天仍可编辑（走未知类型的文本兜底，P3 才收口）', () {
-      expect(
-        FileKind.imageOther.canEdit,
-        isTrue,
-        reason: '查看器今天对 .ico/.psd 之类没有专门分支，落到 unknown 分支当文本打开；'
-            'W-2 是纯重构，canEdit 必须写"今天的行为"。P3 接二进制卡时这里翻成 false',
-      );
+    test('已知的行为变更（P3）：imageOther / archive / audio / video 不再可编辑', () {
+      // P2（W-2）时这条是反的：它们当时走"未知类型"的文本兜底，所以 canEdit 为真。
+      // P3 给它们接上「二进制文件不支持查看」卡之后翻成 false——这是行为变更。
+      for (final FileKind kind in <FileKind>[
+        FileKind.imageOther,
+        FileKind.archive,
+        FileKind.audio,
+        FileKind.video,
+      ]) {
+        expect(kind.canEdit, isFalse, reason: '$kind');
+        expect(kind.isBinaryKind, isTrue, reason: '$kind');
+      }
     });
 
     test('isTextual：只有 text / markdown / svg / code 是"文本格式"', () {

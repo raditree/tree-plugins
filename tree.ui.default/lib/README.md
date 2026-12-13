@@ -987,11 +987,46 @@
     Windows 反斜杠也认；无扩展名与 `.` 开头的隐藏文件一律 `unknown`（**不猜**）；
     ③ **降级契约**：解析不出就是 `unknown`，调用方走"当文本看"的既有分支——**不返回 null 让调用方崩**，
     也不画"看着能点却没反应"的东西；
-    ④ **能力谓词的口径是"今天的行为"**：`canEdit` 为假的恰好是 image / pdf / office 三类（与不变量 12 的四道闸门里的
-    类型那两道逐条对齐）；`imageOther` / `archive` / `audio` / `video` 今天仍走未知类型的文本兜底，所以 `canEdit` 为真
-    ——P3 给它们接上「二进制文件不支持查看」卡时，这些取值才翻成 false（**那时是行为变更**，要同步改测试与本条）；
+    ④ **能力谓词的口径跟着行为走**：`canEdit` 为假的恰好是 image / pdf / office 三类（与不变量 12 的四道闸门里的
+    类型那两道逐条对齐）；`imageOther` / `archive` / `audio` / `video` 今天**不再**按文本兜底
+    （P3 给它们接上了「二进制文件不支持查看」卡，见不变量 42），所以 `canEdit` 的取值随之翻成 false——**这是一次
+    行为变更**（它们以前会被渲染成一屏乱码文本），测试与本条同步改了；
     ⑤ **`.mdx` 的统一是一次行为变更**（旧：树认 Markdown / 查看器认未知文本；新：两处都认 Markdown，
     查看器里因此多出"预览 / 源码"切换），已记进 CHANGELOG。
+
+41. **编辑器命令共用一个键位表与一个派发点，菜单与快捷键读同一份可用性**
+    （[ui/services/editor_commands.dart](ui/services/editor_commands.dart)、
+    [ui/widgets/find_bar.dart](ui/widgets/find_bar.dart)、
+    [ui/widgets/file_viewer.dart](ui/widgets/file_viewer.dart)、
+    [ui/widgets/file_panel.dart](ui/widgets/file_panel.dart)，
+    `test/editor_commands_test.dart` / `test/find_bar_test.dart` /
+    `test/file_editor_commands_test.dart` 钉住）：
+    ① **键位表唯一真源**是 `kEditorShortcuts`（`Ctrl/Cmd + S/F/H/O/W`，各两条；
+    `Ctrl+P` 打印 **v1 不做、键位不占**）；菜单项写 `EditorCommand.x.hint`，于是
+    "菜单写着 Ctrl+F、实际绑 Ctrl+G"这类漂移不可能发生（有测试直接比对表与文案）；
+    ② **一个派发点**：`FilePanel` 的 `CallbackShortcuts` 统一挂这张表，查看器与面板各自
+    `register` 自己能做的命令（查看器：save / find / replace；面板：revealInExplorer / closeTab）。
+    **不许**在 6 个动作各自的 widget 上各挂一份快捷键；
+    ③ **`dispatch` 只给可用的那一份**（不广播）：分屏时两个窗格都注册了命令，广播会把两个 tab
+    一起关掉；`available` 是**实时闭包**，菜单置灰与键位响应由同一个判据给出；
+    ④ **查找 / 替换条是纯受控控件**：匹配与替换都归查看器（只有它持有共享缓冲的控制器；
+    在条子里再拿一份文本就成两处真源，双开时互相覆盖）；
+    ⑤ 三条**接线踩过的坑**（写下来免得再绕）：**控件类型必须恒定**——关着时用
+    `FindBar(visible: false)` 而不是 `SizedBox()`，否则每次输入 `setState` 都会重建 State、
+    焦点与已输入词全丢；**Enter 走 `onSubmitted`**，`TextField` 要
+    `maxLines: 1 + textInputAction`；**跳转不抢焦点**（`_gotoMatch` 只设选区），
+    抢到编辑器后下一次 Enter 就到不了查找框。
+
+42. **二进制文件不许当文本渲染：给一张「二进制文件不支持查看」卡**
+    （用户 2026-12-07 拍板 D1；[ui/widgets/file_viewer.dart](ui/widgets/file_viewer.dart)
+    的 `_buildBinaryView` / `_buildUnsupportedView`）：
+    ① **判定两路**：种类层面由 [FileKind.isBinaryKind](ui/services/file_kind.dart)
+    （图片 / 图片其它 / PDF / Office / 压缩包 / 音视频）说，落到"未知类型"的看内容
+    （前 4 KB 有 NUL ⇒ 二进制）——前端**不**为将来的分块浏览重扫字节；
+    ② 卡片正文写「二进制文件不支持查看」+ 三颗动作（下载 / 在资源管理器中显示 /
+    用默认程序打开），后两颗走插座② 并在算不出本机路径时**置灰 + 把原因写在卡上**；
+    ③ 树里**不隐藏**二进制文件（树陈述"这里有什么"，能不能看是查看器的事）。
+
 
 ## 测试
 

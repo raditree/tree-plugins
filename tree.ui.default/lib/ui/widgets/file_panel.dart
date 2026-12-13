@@ -12,6 +12,7 @@ import '../../io/platform_support.dart';
 import '../app_radius.dart';
 import '../services/download_center.dart';
 import '../services/editor_buffer.dart';
+import '../services/editor_commands.dart';
 import '../services/file_open_request.dart';
 import '../services/file_tree_reveal.dart';
 import '../services/workspace_paths.dart';
@@ -211,6 +212,24 @@ class _FilePanelState extends State<FilePanel> {
     LocalExecutorService.instance.addListener(_onLocalModeChanged);
     // 中栏 Markdown 里点到工作区路径 → 在本窗的 tab 条里打开它
     FileOpenRequest.instance.addListener(_onFileOpenRequested);
+    // 面板级命令（插座⑦）：在资源管理器中显示 / 关闭 tab。
+    // 查看器自己注册 save/find/replace（只有它知道文档在哪）。
+    EditorCommands.instance.register(
+      EditorCommand.revealInExplorer,
+      _onPanelCommand,
+      available: () =>
+          _activeFile != null &&
+          WorkspacePathService.unavailableReasonSync(
+                teamId: widget.teamId ?? '',
+                relativePath: _activeFile!,
+              ) ==
+              null,
+    );
+    EditorCommands.instance.register(
+      EditorCommand.closeTab,
+      _onPanelCommand,
+      available: () => _activeFile != null,
+    );
     // 本窗可能是**因为这次请求才被打开**的（右栏此前没开文件窗）：监听器加得比
     // 广播晚，所以补一次"挂载后认领当前请求"。
     WidgetsBinding.instance.addPostFrameCallback((_) {
@@ -220,6 +239,14 @@ class _FilePanelState extends State<FilePanel> {
 
   @override
   void dispose() {
+    EditorCommands.instance.unregister(
+      EditorCommand.revealInExplorer,
+      _onPanelCommand,
+    );
+    EditorCommands.instance.unregister(
+      EditorCommand.closeTab,
+      _onPanelCommand,
+    );
     FileOpenRequest.instance.removeListener(_onFileOpenRequested);
     LocalExecutorService.instance.removeListener(_onLocalModeChanged);
     // 面板没了，手里那些共享缓冲（及其控制器）一起收掉；
@@ -295,6 +322,27 @@ class _FilePanelState extends State<FilePanel> {
       _releaseBuffer(buffer);
     }
     _toast('文件已删除，查看器已关闭：$path');
+  }
+
+  /// 面板级命令的处理（插座⑦）：作用在**当前活动的那个文件**上。
+  ///
+  /// 无活动文件时两条命令的 `available` 都为假，派发根本到不了这里（见
+  /// [EditorCommands.dispatch]）——所以这里不需要再判空，但保留判空是为了**无 tab 时
+  /// 按 Ctrl+W 不报错**这条验收要求（分册 C §5）。
+  void _onPanelCommand(EditorCommand command) {
+    final String? path = _activeFile;
+    switch (command) {
+      case EditorCommand.revealInExplorer:
+        if (path == null) return;
+        unawaited(_revealInExplorer(path));
+      case EditorCommand.closeTab:
+        if (path == null) return;
+        unawaited(_closeFile(path));
+      case EditorCommand.save:
+      case EditorCommand.find:
+      case EditorCommand.replace:
+        break; // 查看器级命令，注册在 FileViewer
+    }
   }
 
   /// 全局「打开工作区文件」请求到达（中栏 Markdown 里点了路径）。
@@ -573,9 +621,22 @@ class _FilePanelState extends State<FilePanel> {
     // 本控件就是「文件」窗口的身体：只有一块文件区（文件树 + 多文件查看器）。
     // 顶层没有 Tab 栏——窗口 chip、关闭、折叠都在宿主 [RightPanelHost] 的顶栏里；
     // Git 历史 / Todo 已于 2026-10-19 移出本窗，各归独立窗口。
-    return Container(
-      color: Theme.of(context).scaffoldBackgroundColor,
-      child: _buildFileSection(),
+    //
+    // 键位挂在这一层（插座⑦）：面板里所有编辑器命令只有一个派发点，
+    // 键位表在 `services/editor_commands.dart`（改键位改那一处）。
+    // 为什么不是每个 widget 各挂一份 `CallbackShortcuts`：那样"菜单能点、快捷键没
+    // 反应"迟早出现（本仓已经吃过一次，见不变量 41）。
+    return CallbackShortcuts(
+      bindings: editorShortcutBindings(),
+      child: Focus(
+        canRequestFocus: false,
+        skipTraversal: true,
+        includeSemantics: false,
+        child: Container(
+          color: Theme.of(context).scaffoldBackgroundColor,
+          child: _buildFileSection(),
+        ),
+      ),
     );
   }
 
