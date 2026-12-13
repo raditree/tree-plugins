@@ -271,12 +271,19 @@ class ApiService {
     String workspaceId,
     String path, {
     String teamId = '',
+    int? startLine,
+    int? lineCount,
+    int? maxBytes,
   }) async {
     final Map<String, dynamic> data = await _getJson(
       '/api/files/$workspaceId/content',
       query: <String, String>{
         'path': path,
         if (teamId.isNotEmpty) 'team_id': teamId,
+        // 分段读（P4）：三个参数**都可选**，都不给就是老口径（整份 / 截前 8 MiB）。
+        if (startLine != null) 'start_line': '$startLine',
+        if (lineCount != null) 'line_count': '$lineCount',
+        if (maxBytes != null) 'max_bytes': '$maxBytes',
       },
     );
     return FileContentInfo(
@@ -284,6 +291,9 @@ class ApiService {
       size: (data['size'] as num?)?.toInt() ?? 0,
       truncated: data['truncated'] == true,
       path: data['path'] as String? ?? path,
+      startLine: (data['start_line'] as num?)?.toInt() ?? 1,
+      totalLines: (data['total_lines'] as num?)?.toInt() ?? 0,
+      binary: data['binary'] == true,
     );
   }
 

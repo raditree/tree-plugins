@@ -1027,6 +1027,22 @@
     用默认程序打开），后两颗走插座② 并在算不出本机路径时**置灰 + 把原因写在卡上**；
     ③ 树里**不隐藏**二进制文件（树陈述"这里有什么"，能不能看是查看器的事）。
 
+43. **大文件按需加载：只看一段、编辑前必须拉全文并校验**
+    （[ui/services/chunked_text_source.dart](ui/services/chunked_text_source.dart)、
+    [ui/widgets/file_viewer.dart](ui/widgets/file_viewer.dart)、
+    `test/chunked_text_source_test.dart` / `test/file_viewer_chunked_test.dart` 钉住）：
+    ① **阈值与分块只在一处判**：`ChunkedTextSource.shouldChunk`（512 KiB）/
+    `kFirstWindowLines`（400 行）/ `kNextWindowLines`，查看器只认 `TextSource` 接口。
+    小文件走 `WholeTextSource`（就是 P4 之前的老路，**零行为变化**）；
+    ② **浏览态是只读的**：不建控制器（`TextField` 都不出现），
+    正文上方一条提示条写「已加载 N / M 行（共 X MB）」+「加载全文并编辑」；
+    滚到离底部还有一屏就补拉下一块（`kChunkPrefetchViewports = 1.0`）；
+    ③ **编辑闸门**：点「加载全文并编辑」= 一次**带失败路径的加载**——
+    `loadAll()` 拉整份并校验 `truncated` / `binary`，任一条不满足就**保持只读**
+    并把原因说出来（拿分块内容写回去会把文件截短，这正是老 `truncated` 只读的理由）；
+    ④ **降级契约**：分段读失败（插件没升级 / 端点不认参数 / 网络抖）⇒ 退回整份读；
+    整份也失败才把异常抛给查看器显示可读错误。**绝不画"看着能滚却没内容"的东西**。
+
 
 ## 测试
 

@@ -13,6 +13,7 @@ import '../app_radius.dart';
 import '../models/file_content.dart';
 import '../services/code_gutter_layout.dart';
 import '../services/code_highlight.dart';
+import '../services/chunked_text_source.dart';
 import '../services/download_center.dart';
 import '../services/editor_buffer.dart';
 import '../services/editor_commands.dart';
@@ -51,6 +52,11 @@ const double kCodeGutterPadding = 8;
 
 /// 行号槽的 key：测试靠它找到「真正画出来的那几个数字」。
 const Key codeGutterKey = ValueKey<String>('code-gutter');
+
+/// 分块浏览态在离底部还剩几个视口时就开始补拉下一块。
+///
+/// 留一屏的余量：用户滚到底时下一块通常已经到位，不会看到"到底了等一次网络"。
+const double kChunkPrefetchViewports = 1.0;
 
 /// 文件查看器 - 支持多种文件格式的查看与预览
 ///
@@ -238,6 +244,138 @@ class FileViewerState extends State<FileViewer> {
 
   /// 查找条的 key（**常量**：不能每次重建都换 key，否则 State 与已输入的词都丢）
   final Key _findBarKey = UniqueKey();
+
+  // ===== 大文件分块浏览（P4 T2-3/T2-4，见 lib/README.md 不变量 43） =====
+
+  /// 现在是不是**分块浏览态**（只按行窗口拉过、手上没有全文 ⇒ 只读）
+  bool _isChunkedBrowse = false;
+
+  /// 当前分块源（浏览态用；null = 走老路）
+  TextSource? _textSource;
+
+  /// 正在补拉下一块（防滚动到底时连发几次）
+  bool _loadingMoreChunks = false;
+
+  /// 已拉到第几行 / 文件总共几行（浏览态的状态栏与"还差多少"都看它）
+  int _loadedThroughLine = 0;
+  int _chunkTotalLines = 0;
+
+  /// 分块浏览态下"用户明确要求编辑"（T2-4 的闸门状态）
+  bool _requestingFullText = false;
+
+  /// 这个文件该不该按分块浏览（T2-3 的**唯一**判定入口）
+  ///
+  /// 三个条件缺一不可：
+  /// - 是文本类（图片 / PDF / Office / 二进制卡根本走不到这条分支）；
+  /// - 插件报的字节数超过 [ChunkedTextSource.shouldChunk]；
+  /// - **没有**已经在别的窗格编辑中的控制器（那是同一份文档的第二个视图，
+  ///   必须看到同一份内容，不能切成一段）。
+  bool _shouldBrowseInChunks(
+    FileContentInfo info, {
+    CodeEditingController? open,
+    required bool reload,
+  }) {
+    if (open != null && !reload) return false;
+    if (info.binary) return false;
+    if (!_kind.isTextual && _kind != FileKind.unknown) return false;
+    return ChunkedTextSource.shouldChunk(info.size);
+  }
+
+  /// 加载首屏窗口（浏览态）
+  Future<void> _loadChunkedFirstWindow(FileContentInfo info) async {
+    final TextSource source = ChunkedTextSource(
+      workspaceId: widget.workspaceId,
+      path: widget.filePath,
+      teamId: widget.teamId ?? '',
+    );
+    final TextWindow window = await source.loadFirst();
+    if (!mounted) return;
+    setState(() {
+      _textSource = source;
+      _isChunkedBrowse = true;
+      _content = window.text;
+      _loadedThroughLine = _countWindowLines(window.text) + window.startLine - 1;
+      _chunkTotalLines = window.totalLines;
+      _loadedSize = info.size;
+      // 浏览态不是"读失败截断"，是**按需**只拿了这一段 ⇒ 不靠 _truncated 表达
+      _truncated = false;
+      _isBinary = window.binary;
+      _isLoading = false;
+    });
+    _publishBufferReason();
+    // 浏览态**不建控制器**（只读），所以不走 _prepareEditor
+  }
+
+  /// 补拉下一块（滚到底时调；已经在拉 / 已经到底就什么都不做）
+  Future<void> _loadMoreChunks() async {
+    if (!_isChunkedBrowse || _loadingMoreChunks) return;
+    final TextSource? source = _textSource;
+    if (source == null) return;
+    _loadingMoreChunks = true;
+    try {
+      final TextWindow? next = await source.loadNext();
+      if (!mounted || next == null) return;
+      setState(() {
+        // 拼接：上一块末尾已带 `\n`，下一块从下一行起，直接加
+        _content = _content.endsWith('\n') || _content.isEmpty
+            ? '$_content${next.text}'
+            : '$_content\n${next.text}';
+        _loadedThroughLine = _countWindowLines(next.text) + next.startLine - 1;
+        if (next.totalLines > _chunkTotalLines) {
+          _chunkTotalLines = next.totalLines;
+        }
+      });
+    } catch (_) {
+      // 补块失败不炸界面：已经拿到的内容照常看，滚动时再试
+    } finally {
+      _loadingMoreChunks = false;
+    }
+  }
+
+  static int _countWindowLines(String text) {
+    if (text.isEmpty) return 0;
+    int count = '\n'.allMatches(text).length + 1;
+    if (text.endsWith('\n')) count--;
+    return count;
+  }
+
+  /// **编辑闸门**（T2-4）：浏览态下用户要求编辑 ⇒ 先拉全文 → 校验未截断 → 再放开。
+  ///
+  /// 为什么必须有这道闸：手上只有一段内容，直接用控制器改再写回去，等于把文件
+  /// **截短**（老 `truncated` 只读的理由）。所以"点编辑"不是一个开关，而是一次
+  /// 带失败路径的加载：拿不到全文就如实说原因、保持只读。
+  Future<void> _requestEditFromBrowse() async {
+    if (!_isChunkedBrowse || _requestingFullText) return;
+    final TextSource? source = _textSource;
+    if (source == null) return;
+    setState(() {
+      _requestingFullText = true;
+    });
+    try {
+      final String full = await source.loadAll();
+      if (!mounted) return;
+      setState(() {
+        _content = full;
+        _isChunkedBrowse = false;
+        _requestingFullText = false;
+        _chunkTotalLines = _countWindowLines(full);
+        _loadedThroughLine = _chunkTotalLines;
+      });
+      _prepareEditor();
+      _toast('已加载全文（${_mb(_loadedSize)}），现在可以编辑');
+    } on TextSourceException catch (e) {
+      if (!mounted) return;
+      setState(() => _requestingFullText = false);
+      _toast(e.message);
+    } on Exception catch (e) {
+      if (!mounted) return;
+      setState(() => _requestingFullText = false);
+      _toast('加载全文失败：${e.toString().replaceFirst('Exception: ', '')}');
+    }
+  }
+
+  static String _mb(int bytes) =>
+      '${(bytes / (1024 * 1024)).toStringAsFixed(1)} MB';
 
   @override
   void initState() {
@@ -731,6 +869,12 @@ class FileViewerState extends State<FileViewer> {
           _isLoading = false;
         });
         _publishBufferReason();
+      } else if (_shouldBrowseInChunks(info, open: _buf.controller, reload: reload)) {
+        // **大文件浏览态**（P4 T2-3）：整份不读，按行窗口来。
+        //
+        // 为什么要在这里分叉而不是"读完整份再决定"：那正是"3 MB 日志打开卡几秒"
+        // 的成因（一次 HTTP 拉 8 MiB + 解成几万个行对象 + 全篇 TextPainter）。
+        await _loadChunkedFirstWindow(info);
       } else {
         final CodeEditingController? open = _buf.controller;
         setState(() {
@@ -739,7 +883,9 @@ class FileViewerState extends State<FileViewer> {
           _content = (open != null && !reload) ? open.text : info.content;
           _loadedSize = info.size;
           _truncated = info.truncated;
-          _isBinary = info.content.contains('\u0000');
+          _isBinary = info.binary || info.content.contains('\u0000');
+          _isChunkedBrowse = false;
+          _textSource = null;
           _isLoading = false;
         });
         _publishBufferReason();
@@ -1483,13 +1629,29 @@ class FileViewerState extends State<FileViewer> {
               color: cs.onSurfaceVariant,
             ),
             Expanded(
-              child: editable
-                  ? _buildEditorField(cs, baseStyle, editor!)
-                  : _buildReadOnlyText(baseStyle),
+              child: NotificationListener<ScrollNotification>(
+                onNotification: _onCodeScroll,
+                child: editable
+                    ? _buildEditorField(cs, baseStyle, editor!)
+                    : _buildReadOnlyText(baseStyle),
+              ),
             ),
           ],
         );
-        if (editable || reason.isEmpty) return area;
+        if (editable || reason.isEmpty) {
+          // 浏览态插在正文上方（不覆盖内容），滚动补拉由 _buildCodeArea 的
+          // 滚动通知驱动（见 [_onCodeScroll]）
+          if (_isChunkedBrowse) {
+            return Column(
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: <Widget>[
+                _buildChunkedBrowseBanner(cs),
+                Expanded(child: area),
+              ],
+            );
+          }
+          return area;
+        }
         // 只读时上面还有一条「为什么不能编辑」的提示条（行号槽跟着正文一起缩进到它下面）
         return Column(
           crossAxisAlignment: CrossAxisAlignment.stretch,
@@ -1589,6 +1751,24 @@ class FileViewerState extends State<FileViewer> {
     );
   }
 
+  /// 滚动位置变化：浏览态滚到接近底部就补拉下一块（T2-3）。
+  ///
+  /// 为什么挂 `NotificationListener` 而不是给控制器加监听：正文由
+  /// `SingleChildScrollView` 自己管位置，`NotificationListener` 顺带能拿到
+  /// "用户真的在滚"这个事实；阈值留一屏（[kChunkPrefetchViewports]）是为了让
+  /// 补块在用户滚到底之前就到位，避免"滚到底了还要等一次网络"。
+  bool _onCodeScroll(ScrollNotification notification) {
+    if (!_isChunkedBrowse) return false;
+    if (notification.metrics.axis != Axis.vertical) return false;
+    final double remaining =
+        notification.metrics.maxScrollExtent - notification.metrics.pixels;
+    if (remaining <=
+        notification.metrics.viewportDimension * kChunkPrefetchViewports) {
+      unawaited(_loadMoreChunks());
+    }
+    return false;
+  }
+
   /// 只读正文的 span：按语言着色；有**框住的行**时把那一行垫上底色。
   ///
   /// 为什么用底色而不是"选中它"：[SelectableText] 没有可编程选区，只读正文里的
@@ -1646,6 +1826,54 @@ class FileViewerState extends State<FileViewer> {
               style: TextStyle(fontSize: 11, color: cs.onSurfaceVariant),
             ),
           ),
+        ],
+      ),
+    );
+  }
+
+  /// 分块浏览态的提示条（T2-3/T2-4）：说明"只加载了一部分"并给两颗动作。
+  ///
+  /// 为什么必须有一条而不是静默只读：用户滚到底会以为文件就这么长。这条同时承担
+  /// 三件事——说清现状（已到第几行 / 共几行）、给「加载全文」的入口（编辑闸门）、
+  /// 并在加载中如实显示"正在加载全文…"（不许点了一下没反应）。
+  Widget _buildChunkedBrowseBanner(ColorScheme cs) {
+    final bool known = _chunkTotalLines > 0;
+    final String progress = known
+        ? '已加载 $_loadedThroughLine / $_chunkTotalLines 行'
+        : '已加载到第 $_loadedThroughLine 行';
+    return Container(
+      width: double.infinity,
+      padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
+      color: cs.primary.withValues(alpha: 0.06),
+      child: Row(
+        children: <Widget>[
+          Icon(Icons.unfold_more, size: 13, color: cs.primary),
+          const SizedBox(width: 6),
+          Expanded(
+            child: Text(
+              '大文件按需加载：$progress（共 ${_mb(_loadedSize)}）'
+              '${_requestingFullText ? ' · 正在加载全文…' : ''}',
+              style: TextStyle(fontSize: 11, color: cs.primary),
+            ),
+          ),
+          if (_requestingFullText)
+            const SizedBox(
+              width: 12,
+              height: 12,
+              child: CircularProgressIndicator(strokeWidth: 1.6),
+            )
+          else
+            TextButton(
+              key: const ValueKey<String>('chunked-load-all'),
+              onPressed: _requestEditFromBrowse,
+              style: TextButton.styleFrom(
+                minimumSize: const Size(0, 22),
+                padding: const EdgeInsets.symmetric(horizontal: 8),
+                tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                textStyle: const TextStyle(fontSize: 11),
+              ),
+              child: const Text('加载全文并编辑'),
+            ),
         ],
       ),
     );
