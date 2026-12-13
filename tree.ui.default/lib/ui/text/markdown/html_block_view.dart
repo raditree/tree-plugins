@@ -5,9 +5,10 @@
 /// 富文本嵌套）——而那正是人要看 HTML 的原因。
 ///
 /// ## 安全边界（**必须与文档一致，不得夸大**）
-/// 本包（`webview_windows` 0.4.0）**没有** JavaScript 开关、**没有**导航拦截钩子：
-/// 它的 Dart API 只到 `loadStringContent` / `executeScript` / 权限回调 / 弹窗策略。
-/// 所以"关 JS"**不能靠 webview**，只能靠下面四层，缺一层都可能被穿透：
+/// 本包（`webview_flutter_windows` 1.3.2，`webview_windows` 的维护分支）**没有**
+/// JavaScript 开关、**没有**导航拦截钩子：它的 Dart API 只到 `loadStringContent` /
+/// `executeScript` / 权限回调 / 弹窗策略。所以"关 JS"**不能靠 webview**，只能靠下面
+/// 四层，缺一层都可能被穿透：
 ///
 /// 1. **白名单净化**（`html_sanitize.dart`）：`<script>` / `<style>` / `<iframe>` 等
 ///    直接判整块不渲染；白名单外标签也整块不渲染；属性按标签白名单剥掉；
@@ -28,7 +29,7 @@ import 'dart:async';
 import 'dart:io';
 
 import 'package:flutter/material.dart';
-import 'package:webview_windows/webview_windows.dart';
+import 'package:webview_flutter_windows/webview_flutter_windows.dart';
 
 import '../../app_radius.dart';
 import 'ast.dart';
