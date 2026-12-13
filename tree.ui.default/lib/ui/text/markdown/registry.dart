@@ -253,8 +253,6 @@ class HtmlFenceSpecializer extends MdFenceSpecializer {
     return HtmlBlockView(
       source: block.code,
       styles: context.styles,
-      // 退化：把这一块换成代码块（原文可见），而不是留一个空白框
-      fallbackBuilder: context.onFallbackToCode,
       // 图片解析暂不接线（P5 的 `MdEmbed` 解析器在并发改动里）：传 null 时
       // `sanitizeHtml` 会剥掉所有 `<img src>`、只留 alt 文字——安全默认值。
       imageResolver: null,
@@ -287,7 +285,15 @@ class MermaidFenceSpecializer extends MdFenceSpecializer {
       // 当前留在解析结果里（退化后的代码块本身就说明了"没被当图处理"）。
       return context.onFallbackToCode?.call(block);
     }
-    return GraphView(diagram: diagram, styles: context.styles);
+    return GraphView(
+      // key 用源码：源码一变就是"另一个块"，State 必须重建（否则切换态会被沿用，
+      // 与"切换状态不跨渲染保留"的口径冲突）。同源码重滚动则不重建，省一次布局。
+      key: ValueKey<String>('md-graph-${block.code}'),
+      diagram: diagram,
+      styles: context.styles,
+      // 源码态要显示 mermaid 原文（用户 2026-12-13 要「源码」切换）
+      source: block.code,
+    );
   }
 
   @override

@@ -14,6 +14,7 @@ import 'dart:math' as math;
 
 import 'package:flutter/material.dart';
 
+import 'block_view_bar.dart';
 import 'graph_parse.dart';
 import 'styles.dart';
 
@@ -296,28 +297,93 @@ class GraphPaintStyle {
   final TextStyle labelStyle;
 }
 
-/// 流程图块：布局 + 滚动 + 绘制。
+/// 流程图块：工具条 + 布局 + 滚动 + 绘制。
 ///
 /// 为什么外面套横向滚动而不是缩放：流程图宽了就横向滚（与表格同口径），
 /// 缩放会让小字号进一步糊掉。
-class GraphView extends StatelessWidget {
-  const GraphView({super.key, required this.diagram, required this.styles});
+class GraphView extends StatefulWidget {
+  const GraphView({
+    super.key,
+    required this.diagram,
+    required this.styles,
+    this.source = '',
+  });
 
   final GraphDiagram diagram;
   final MdStyles styles;
 
+  /// mermaid 原文（「源码」态显示它；空串则源码按钮无意义，但仍可全屏看图）。
+  final String source;
+
+  @override
+  State<GraphView> createState() => _GraphViewState();
+}
+
+class _GraphViewState extends State<GraphView> {
+  /// 当前呈现方式（组件内状态，不跨渲染保留）。
+  BlockViewMode _mode = BlockViewMode.preview;
+
   @override
   Widget build(BuildContext context) {
+    final MdStyles styles = widget.styles;
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      mainAxisSize: MainAxisSize.min,
+      children: <Widget>[
+        // 工具条常驻：切到源码后必须还有入口切回来（否则是死路）
+        Padding(
+          padding: EdgeInsets.fromLTRB(2, styles.codeLabelTop, 6, 0),
+          child: BlockViewBar(
+            styles: styles,
+            mode: _mode,
+            showModeSwitch: widget.source.trim().isNotEmpty,
+            onModeChanged: (BlockViewMode next) =>
+                setState(() => _mode = next),
+            onFullscreen: () => BlockFullscreenViewer.open(
+              context,
+              title: '流程图',
+              styles: styles,
+              initialMode: _mode,
+              showModeSwitch: widget.source.trim().isNotEmpty,
+              builder: (BuildContext ctx, BlockViewMode mode) =>
+                  _contentFor(ctx, mode, fullscreen: true),
+            ),
+          ),
+        ),
+        const SizedBox(height: 2),
+        _contentFor(context, _mode),
+      ],
+    );
+  }
+
+  /// 按模式画内容（行内与全屏共用；[fullscreen] 只影响高度上限）。
+  Widget _contentFor(
+    BuildContext context,
+    BlockViewMode mode, {
+    bool fullscreen = false,
+  }) {
+    if (mode == BlockViewMode.source) {
+      return BlockSourceView(
+        code: widget.source,
+        styles: widget.styles,
+        background: widget.styles.codeBackground,
+        maxHeight: fullscreen ? null : kGraphMaxHeight,
+      );
+    }
     return LayoutBuilder(
       builder: (BuildContext context, BoxConstraints constraints) {
+        final MdStyles styles = widget.styles;
         final double available =
             constraints.maxWidth.isFinite ? constraints.maxWidth : 520;
         final GraphLayout layout = GraphLayout.compute(
-          diagram,
+          widget.diagram,
           maxWidth: available,
           style: GraphPaintStyle.of(styles),
         );
-        final double height = math.min(layout.size.height, kGraphMaxHeight);
+        // 全屏不吃上限（那是行内为了不把消息撑爆设的）。
+        final double height = fullscreen
+            ? layout.size.height
+            : math.min(layout.size.height, kGraphMaxHeight);
 
         final Widget canvas = CustomPaint(
           size: layout.size,
@@ -336,7 +402,7 @@ class GraphView extends StatelessWidget {
         return SizedBox(
           height: height,
           width: double.infinity,
-          child: layout.size.height > kGraphMaxHeight
+          child: layout.size.height > height
               ? SingleChildScrollView(child: scrollable)
               : SingleChildScrollView(
                   scrollDirection: Axis.horizontal,

@@ -21,8 +21,8 @@
 /// （`<img src=http…>` 在净化阶段剥掉；`<a href>` 不保留）。
 ///
 /// ## 降级契约
-/// 起不来（运行时缺失 / 初始化抛错 / 超时）⇒ 用 [fallbackBuilder] 就地换成代码块
-/// （原文可见）。**绝不画空白框**——那看起来像渲染 bug。
+/// 起不来（运行时缺失 / 初始化抛错 / 超时）⇒ 显示**源码 + 一句原因**
+/// （原文可见，绝不画空白框），工具条仍在（可切源码 / 全屏）。
 library;
 
 import 'dart:async';
@@ -32,7 +32,7 @@ import 'package:flutter/material.dart';
 import 'package:webview_flutter_windows/webview_flutter_windows.dart';
 
 import '../../app_radius.dart';
-import 'ast.dart';
+import 'block_view_bar.dart';
 import 'html_sanitize.dart';
 import 'styles.dart';
 
@@ -116,13 +116,12 @@ Future<String?> _probeVersionWithDeadline() async {
 
 /// HTML 块视图。
 ///
-/// 三态：加载中（骨架）/ 渲染成功 / 不可用 ⇒ [fallbackBuilder] 给的代码块。
+/// 三态：加载中（骨架）/ 渲染成功 / 不可用（退化成源码 + 一句原因）。
 class HtmlBlockView extends StatefulWidget {
   const HtmlBlockView({
     super.key,
     required this.source,
     required this.styles,
-    this.fallbackBuilder,
     this.imageResolver,
   });
 
@@ -130,9 +129,6 @@ class HtmlBlockView extends StatefulWidget {
   final String source;
 
   final MdStyles styles;
-
-  /// 不可用时的替身：画成普通代码块（原文可见）。null = 显示一句说明文字。
-  final Widget Function(MdCodeBlock block)? fallbackBuilder;
 
   /// `<img src>` 解析器（工作区相对路径 → 可加载的 src）；返回 null = 不放这张图。
   final String? Function(String raw)? imageResolver;
@@ -143,6 +139,9 @@ class HtmlBlockView extends StatefulWidget {
 
 class _HtmlBlockViewState extends State<HtmlBlockView> {
   WebviewController? _controller;
+
+  /// 当前呈现方式（**组件内状态，不跨渲染保留**——用户 2026-12-13 选的口径）。
+  BlockViewMode _mode = BlockViewMode.preview;
 
   /// 已退化的原因（非 null ⇒ 不再重试，直接画替身）。
   String? _fallbackReason;
@@ -271,20 +270,89 @@ class _HtmlBlockViewState extends State<HtmlBlockView> {
   @override
   Widget build(BuildContext context) {
     final String? reason = _fallbackReason;
-    if (reason != null) {
-      final Widget Function(MdCodeBlock)? builder = widget.fallbackBuilder;
-      if (builder != null) {
-        // 退化成代码块：原文可见 + 一句话说明为什么没渲染
-        return _HtmlFallbackNotice(
-          reason: reason,
-          child: builder(MdCodeBlock(widget.source, 'html')),
-        );
-      }
-      return _HtmlFallbackNotice(reason: reason);
-    }
+    // 工具条常驻（含退化态）：用户要的是"HTML 块能切预览/源码、能全屏"，这条
+    // 不该因为"webview 起不来"就消失——退化只是预览不了，源码仍然可看、可全屏。
+    // **只保留我们这一条工具条**：退化正文用纯文本源码（不套 `MdCodeBlockView`），
+    // 于是不会出现第二个「全屏」按钮。
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      mainAxisSize: MainAxisSize.min,
+      children: <Widget>[
+        Padding(
+          padding: EdgeInsets.fromLTRB(2, widget.styles.codeLabelTop, 6, 0),
+          child: BlockViewBar(
+            styles: widget.styles,
+            mode: _mode,
+            showModeSwitch: true,
+            onModeChanged: (BlockViewMode next) =>
+                setState(() => _mode = next),
+            onFullscreen: () => BlockFullscreenViewer.open(
+              context,
+              title: 'HTML',
+              styles: widget.styles,
+              initialMode: _mode,
+              showModeSwitch: true,
+              builder: (BuildContext ctx, BlockViewMode mode) =>
+                  _contentFor(ctx, mode, fullscreen: true),
+            ),
+          ),
+        ),
+        const SizedBox(height: 2),
+        if (reason != null) _fallbackContent(context, reason) else _contentFor(context, _mode),
+      ],
+    );
+  }
 
+  /// 退化态的内容。
+  ///
+  /// 两种模式都给**可读的东西**，且不套 `MdCodeBlockView`（那会带出第二个「全屏」）：
+  /// - 源码态：原文；
+  /// - 预览态：原文 + 一句"为什么没渲染"（用户看到的是源码，但知道原因）。
+  Widget _fallbackContent(BuildContext context, String reason) {
+    final Widget source = BlockSourceView(
+      code: widget.source,
+      styles: widget.styles,
+      background: widget.styles.codeBackground,
+      maxHeight: kHtmlMaxHeight,
+    );
+    if (_mode == BlockViewMode.source) return source;
+    return _HtmlFallbackNotice(reason: reason, child: source);
+  }
+
+  /// 按模式画内容。**行内与全屏共用这一个函数**——两处长得不一样就是缺陷。
+  ///
+  /// [fullscreen] 只影响"有没有高度上限"：行内要限（别把消息撑爆），全屏不限。
+  Widget _contentFor(
+    BuildContext context,
+    BlockViewMode mode, {
+    bool fullscreen = false,
+  }) {
+    final String? reason = _fallbackReason;
+    if (reason != null) {
+      return _fallbackContent(context, reason);
+    }
+    if (mode == BlockViewMode.source) {
+      return BlockSourceView(
+        code: widget.source,
+        styles: widget.styles,
+        background: widget.styles.codeBackground,
+        maxHeight: fullscreen ? null : kHtmlMaxHeight,
+      );
+    }
     final WebviewController? controller = _controller;
     if (controller == null) return const _HtmlSkeleton();
+    final Widget web = Webview(
+      controller,
+      // 权限一律拒绝（摄像头 / 麦克风 / 通知 … 一个都不给）
+      permissionRequested: (
+        String url,
+        WebviewPermissionKind kind,
+        bool isUserInitiated,
+      ) async =>
+          WebviewPermissionDecision.deny,
+    );
+    // 全屏里给足高度（webview 需要确定的盒约束才能铺满）；行内夹一个上限。
+    if (fullscreen) return web;
     return Container(
       constraints: const BoxConstraints(maxHeight: kHtmlMaxHeight),
       decoration: BoxDecoration(
@@ -293,16 +361,7 @@ class _HtmlBlockViewState extends State<HtmlBlockView> {
       ),
       child: ClipRRect(
         borderRadius: BorderRadius.circular(AppRadius.sm),
-        child: Webview(
-          controller,
-          // 权限一律拒绝（摄像头 / 麦克风 / 通知 … 一个都不给）
-          permissionRequested: (
-            String url,
-            WebviewPermissionKind kind,
-            bool isUserInitiated,
-          ) async =>
-              WebviewPermissionDecision.deny,
-        ),
+        child: web,
       ),
     );
   }

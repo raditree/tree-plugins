@@ -69,7 +69,7 @@ import 'io/core_attachment.dart';
 /// 每块之间让出**一整帧**（`Timer(0)` + `endOfFrame`）⇒ 升 `1.0.52`。
 /// 2026-12-13：**内嵌文件卡**（P5）：`[](路径)` / `![](路径)` 出卡、三档高度、
 /// 媒体时长与封面、对话页附件卡共用同一个控件 ⇒ 升 `1.0.53`。
-const String kAppVersion = '1.0.53';
+const String kAppVersion = '1.0.55';
 
 /// 应用构建号（pubspec `version:` 的 `+` 后半段，同一处测试钉住）。
 ///

@@ -30,6 +30,7 @@ import '../../widgets/context_menu.dart';
 import '../latex/latex_view.dart';
 import 'ast.dart';
 import 'block_parser.dart';
+import 'block_view_bar.dart';
 import 'embed_card.dart';
 import 'registry.dart';
 import 'styles.dart';
@@ -93,8 +94,7 @@ class MarkdownText extends StatelessWidget {
     final MdDocument doc = parseMarkdownMemo(data);
     // 块树交给一个 StatefulWidget：链接的点击识别器、hover 状态都要跨帧活着
     // （见 MdInlineDeps）；MarkdownText 本身保持无状态，重建只换数据。
-    final Widget body = _MdBody(blocks: doc.blocks, styles: styles);
-    // 选区右键统一成 TREE 风格（与右键菜单同一套长相与中文文案）：
+    final Widget body = _MdBody(blocks: doc.blocks, styles: styles);    // 选区右键统一成 TREE 风格（与右键菜单同一套长相与中文文案）：
     // 默认的 Material 桌面工具栏是 150ms 淡入 + 左右各 20 内边距 + 48×48 按钮，
     // 在文件里是一种、在消息里又是另一种，用户会当成 bug。见 context_menu.dart。
     return selectable
@@ -845,42 +845,52 @@ class MdCodeBlockViewState extends State<MdCodeBlockView> {
             child: SizedBox(
               height: styles.codeLabelRowHeight,
               child: Row(
-              children: <Widget>[
-                Expanded(
-                  child: Text(
-                    label,
-                    maxLines: 1,
-                    overflow: TextOverflow.ellipsis,
-                    style: styles.codeLabel,
-                  ),
-                ),
-                // 「复制」键（用户 2026-11-28 要求加回）：点完就地翻「已复制」，
-                // 不弹 AppToast；代码块本身仍可框选，两条路并存。
-                InkWell(
-                  borderRadius: BorderRadius.circular(4),
-                  onTap: _copy,
-                  child: Padding(
-                    padding: const EdgeInsets.symmetric(
-                      horizontal: 6,
-                      vertical: 2,
-                    ),
-                    child: Row(
-                      mainAxisSize: MainAxisSize.min,
-                      children: <Widget>[
-                        Icon(
-                          _copied ? Icons.check : Icons.copy,
-                          size: 12,
-                          color: styles.codeLabel.color,
-                        ),
-                        const SizedBox(width: 4),
-                        Text(
-                          _copied ? '已复制' : '复制',
-                          style: styles.codeLabel,
-                        ),
-                      ],
+                children: <Widget>[
+                  Expanded(
+                    child: Text(
+                      label,
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: styles.codeLabel,
                     ),
                   ),
-                ),
+                  // 「复制」键（用户 2026-11-28 要求加回）：点完就地翻「已复制」，
+                  // 不弹 AppToast；代码块本身仍可框选，两条路并存。
+                  InkWell(
+                    borderRadius: BorderRadius.circular(4),
+                    onTap: _copy,
+                    child: Padding(
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: 6,
+                        vertical: 2,
+                      ),
+                      child: Row(
+                        mainAxisSize: MainAxisSize.min,
+                        children: <Widget>[
+                          Icon(
+                            _copied ? Icons.check : Icons.copy,
+                            size: 12,
+                            color: styles.codeLabel.color,
+                          ),
+                          const SizedBox(width: 4),
+                          Text(
+                            _copied ? '已复制' : '复制',
+                            style: styles.codeLabel,
+                          ),
+                        ],
+                      ),
+                    ),
+                  ),
+                  // 「全屏」（用户 2026-12-13）：长代码在窄栏里读不动，铺满看。
+                  // 代码块**没有**「预览 / 源码」切换——代码本来就只有一种呈现方式，
+                  // 给个切换按钮只会让人以为点错了。
+                  BlockFullscreenButton(
+                    title: label,
+                    styles: styles,
+                    // 代码块没有两种模式：忽略 mode，永远给同一份高亮正文。
+                    builder: (BuildContext ctx, BlockViewMode _) =>
+                        _fullscreenBody(ctx, span),
+                  ),
                 ],
               ),
             ),
@@ -895,6 +905,18 @@ class MdCodeBlockViewState extends State<MdCodeBlockView> {
             ),
           ),
         ],
+      ),
+    );
+  }
+
+  /// 全屏里的正文：同一份高亮 span，只是不再限宽（横着滚）。
+  Widget _fullscreenBody(BuildContext context, TextSpan span) {
+    return Scrollbar(
+      child: SingleChildScrollView(
+        scrollDirection: Axis.horizontal,
+        child: SingleChildScrollView(
+          child: Text.rich(span, style: widget.styles.mono),
+        ),
       ),
     );
   }
