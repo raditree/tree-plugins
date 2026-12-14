@@ -240,4 +240,189 @@ void main() {
       expect(p.join(paths.root, 'config', 'model_meta.json'), modelMetaFile(paths));
     });
   });
+
+  group('端点规则表：各家「OpenAI 兼容」并不同构（2026-12-14 实测）', () {
+    test('标准 /v1 端点：通用拼接，不补前缀', () {
+      expect(
+        modelsEndpointFor('https://openrouter.ai/api/v1'),
+        'https://openrouter.ai/api/v1/models',
+      );
+      expect(
+        modelsEndpointFor('https://api.deepseek.com'),
+        'https://api.deepseek.com/models',
+      );
+      expect(
+        modelsEndpointFor('https://opencode.ai/zen/go/v1'),
+        'https://opencode.ai/zen/go/v1/models',
+      );
+    });
+
+    test('智谱 /api 只是前缀：必须换成 /api/paas/v4，否则静默 404', () {
+      // 用户按"OpenAI 兼容"习惯填 /api —— 朴素拼接会得到 /api/models（实测 404）
+      expect(
+        modelsEndpointFor('https://open.bigmodel.cn/api'),
+        'https://open.bigmodel.cn/api/paas/v4/models',
+      );
+      // 已经填对的不重复补
+      expect(
+        modelsEndpointFor('https://open.bigmodel.cn/api/paas/v4'),
+        'https://open.bigmodel.cn/api/paas/v4/models',
+      );
+      expect(
+        modelsEndpointFor('https://open.bigmodel.cn/api/paas/v4/chat/completions'),
+        'https://open.bigmodel.cn/api/paas/v4/models',
+      );
+    });
+
+    test('月之暗面 / 中转站：补 /v1（根路径直接 /models 是 404）', () {
+      expect(
+        modelsEndpointFor('https://api.moonshot.cn'),
+        'https://api.moonshot.cn/v1/models',
+      );
+      expect(
+        modelsEndpointFor('https://api.moonshot.cn/v1'),
+        'https://api.moonshot.cn/v1/models',
+      );
+      expect(
+        modelsEndpointFor('https://token.ai-galaxy.com'),
+        'https://token.ai-galaxy.com/v1/models',
+      );
+    });
+
+    test('阿里百炼：compatible-mode/v1，含带工作空间的 maas 域名', () {
+      expect(
+        modelsEndpointFor('https://dashscope.aliyuncs.com'),
+        'https://dashscope.aliyuncs.com/compatible-mode/v1/models',
+      );
+      expect(
+        modelsEndpointFor('https://ws1.cn-beijing.maas.aliyuncs.com'),
+        'https://ws1.cn-beijing.maas.aliyuncs.com/compatible-mode/v1/models',
+      );
+      expect(
+        modelsEndpointFor('https://maas.qianwenaiapi.com'),
+        'https://maas.qianwenaiapi.com/compatible-mode/v1/models',
+      );
+    });
+
+    test('其它非 /v1 网关：Groq / 方舟 / 千帆 / 阶跃', () {
+      expect(
+        modelsEndpointFor('https://api.groq.com'),
+        'https://api.groq.com/openai/v1/models',
+      );
+      expect(
+        modelsEndpointFor('https://ark.cn-beijing.volces.com'),
+        'https://ark.cn-beijing.volces.com/api/v3/models',
+      );
+      expect(
+        modelsEndpointFor('https://qianfan.baidubce.com'),
+        'https://qianfan.baidubce.com/v2/models',
+      );
+      expect(
+        modelsEndpointFor('https://api.stepfun.com'),
+        'https://api.stepfun.com/v1/models',
+      );
+    });
+
+    test('带端口/自定义子路径：已含前缀则不覆盖', () {
+      expect(
+        modelsEndpointFor('http://192.168.0.208:8080/v1'),
+        'http://192.168.0.208:8080/v1/models',
+      );
+      expect(
+        modelsEndpointFor('https://api.example.com/proxy/v1'),
+        'https://api.example.com/proxy/v1/models',
+      );
+    });
+  });
+
+  group('思考档位：认形状不认路径（三家真实回包）', () {
+    test('DeepSeek 官方：effort.supported_levels + context_window', () {
+      final Map<String, Object?> entry = <String, Object?>{
+        'id': 'deepseek-flash',
+        'context_window': 1048576,
+        'input_modalities': <String>['text', 'image'],
+        'output_modalities': <String>['text'],
+        'effort': <String, Object?>{
+          'supported_levels': <String>['low', 'high', 'max'],
+          'default_level': 'high',
+        },
+      };
+      final ModelMeta meta =
+          parseModelMetaEntry(entry, modelId: 'deepseek-flash', fetchedAt: 'now');
+      expect(meta.reasoningEffortOptions, <String>['low', 'high', 'max']);
+      expect(meta.reasoningSupported, isTrue);
+      expect(meta.contextLength, 1048576);
+    });
+
+    test('opencode zen：capabilities.reasoning.effort + limit.context', () {
+      final Map<String, Object?> entry = <String, Object?>{
+        'id': 'deepseek-v4.1-flash',
+        'capabilities': <String, Object?>{
+          'tools': <String, Object?>{'supported': true},
+          'reasoning': <String, Object?>{
+            'supported': true,
+            'effort': <String>['low', 'high', 'max'],
+          },
+        },
+        'limit': <String, Object?>{'context': 1000000, 'output': 384000},
+      };
+      final ModelMeta meta = parseModelMetaEntry(
+        entry,
+        modelId: 'deepseek-v4.1-flash',
+        fetchedAt: 'now',
+      );
+      expect(meta.reasoningEffortOptions, <String>['low', 'high', 'max']);
+      expect(meta.reasoningSupported, isTrue);
+      expect(meta.contextLength, 1000000);
+    });
+
+    test('未知新形态：键名沾边就在任意层级认出来', () {
+      final Map<String, Object?> entry = <String, Object?>{
+        'id': 'future-model',
+        'vendor_ext': <String, Object?>{
+          'deep': <String, Object?>{
+            'thinking_strength_levels': <String>['minimal', 'medium', 'ultra'],
+          },
+        },
+      };
+      final ModelMeta meta =
+          parseModelMetaEntry(entry, modelId: 'future', fetchedAt: 'now');
+      expect(meta.reasoningEffortOptions, <String>['minimal', 'medium', 'ultra']);
+    });
+
+    test('不误判：模态表 / 工具 choice / 布尔 reasoning 都不算档位', () {
+      final Map<String, Object?> entry = <String, Object?>{
+        'id': 'x',
+        'reasoning': true,
+        'modalities': <String, Object?>{
+          'input': <String>['text', 'image'],
+          'output': <String>['text'],
+        },
+        'api': <String, Object?>{
+          'chat-completions': <String, Object?>{
+            'capabilities': <String, Object?>{
+              'tools': <String, Object?>{
+                'choice': <String>['auto', 'none', 'required', 'tool'],
+              },
+            },
+          },
+        },
+      };
+      final ModelMeta meta =
+          parseModelMetaEntry(entry, modelId: 'x', fetchedAt: 'now');
+      expect(meta.reasoningEffortOptions, isEmpty);
+      // 但 `reasoning: true` 仍要认成"支持思考"
+      expect(meta.reasoningSupported, isTrue);
+    });
+
+    test('档位词表覆盖各家见过的值', () {
+      // 这张表是启发式判定的唯一依据：缺词就会漏判
+      expect(
+        kKnownEffortLevels,
+        containsAll(<String>[
+          'none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max', 'ultra',
+        ]),
+      );
+    });
+  });
 }

@@ -263,7 +263,12 @@ ModelMeta parseModelMetaEntry(
             item == 'include_reasoning',
       ) ||
       entry['reasoning'] is Map ||
-      entry['reasoning'] == true;
+      entry['reasoning'] == true ||
+      // DeepSeek 官方：`effort` 对象存在即表示"开启思考模式时有档位"
+      (entry['effort'] is Map &&
+          _stringList((entry['effort'] as Map)['supported_levels']).isNotEmpty) ||
+      // opencode zen：`capabilities.reasoning.supported == true`
+      _declaresReasoningSupported(entry);
   return ModelMeta(
     modelId: modelId,
     pricing: ModelPricing.parse(entry['pricing']),
@@ -275,7 +280,124 @@ ModelMeta parseModelMetaEntry(
   );
 }
 
+/// 已知的思考强度档位词（小写比较）。
+///
+/// 口径：**只认单词形态**，不认"带数值的前缀"（`high_1024` 这类不是档位）。
+/// 覆盖 OpenAI（none/minimal/low/medium/high/xhigh/max）、DeepSeek
+/// （low/high/max）、Groq（default/low/medium/high、qwen 的 none）、部分网关的
+/// `ultra` / `extreme` / `adaptive`。新增厂商词只在这里加一行。
+const Set<String> kKnownEffortLevels = <String>{
+  'none',
+  'off',
+  'disabled',
+  'default',
+  'minimal',
+  'low',
+  'medium',
+  'med',
+  'high',
+  'xhigh',
+  'max',
+  'ultra',
+  'extreme',
+  'adaptive',
+  'auto',
+};
+
+/// 明显**不是**档位表的键：值常是字符串数组，但语义与思考强度无关。
+///
+/// 这层遮蔽只作用于启发式扫描；显式路径（见 [effortOptionPaths]）不受它影响。
+const Set<String> _effortScanBlockedKeys = <String>{
+  'input',
+  'output',
+  'input_modalities',
+  'output_modalities',
+  'modalities',
+  'supported_parameters',
+  'tags',
+  'stop',
+  'endpoints',
+  'system_prompt_update',
+  'tool_update',
+  'languages',
+  'voices',
+  'roles',
+};
+
+/// 键名沾边这些词，才值得判定"它是不是档位表"。
+bool _looksEffortRelated(String key) {
+  final String k = key.toLowerCase();
+  return k.contains('effort') ||
+      k.contains('reasoning') ||
+      k.contains('thinking') ||
+      k.contains('level') ||
+      k.contains('strength') ||
+      k.contains('verbos') ||
+      k.contains('budget');
+}
+
+/// 值是档位表时返回它，否则空列表。
+///
+/// 判据（**严格**，宁漏不误）：
+/// - 必须是**纯字符串列表**（混入非字符串 ⇒ 不是）；
+/// - 至少命中一个 [kKnownEffortLevels]；
+/// - **命中率过半**（防 `["text","image"]` 里恰好有 `auto` 这种巧合）。
+List<String> _effortLevelsOfValue(Object? value) {
+  if (value is! List || value.isEmpty) return const <String>[];
+  final List<String> out = <String>[];
+  for (final Object? item in value) {
+    if (item is! String) return const <String>[];
+    final String v = item.trim();
+    if (v.isEmpty) return const <String>[];
+    out.add(v);
+  }
+  final int hits = out
+      .where((String s) => kKnownEffortLevels.contains(s.toLowerCase()))
+      .length;
+  return (hits > 0 && hits * 2 >= out.length) ? out : const <String>[];
+}
+
+/// 启发式扫描：全树找"长得像档位表"的字符串列表。
+///
+/// 为什么不能只靠显式路径（2026-12-14 实测）：三家端点的路径**互不相同**，
+/// 而每一家都可能是用户正在用的那一家——
+/// - `api.deepseek.com/models` → `effort.supported_levels`
+/// - `opencode.ai/zen/go/v1/models` → `capabilities.reasoning.effort`
+/// - OpenRouter → `reasoning.supported_efforts` / `supported_parameters`
+/// 只列路径就要为每家加一行、且新网关必然先漏一轮。这里改成按"值的形状"识别：
+/// 键名沾边 effort/reasoning/thinking/level/… 且值是档位词列表 ⇒ 就是它。
+///
+/// [depth] 上限 8：模型条目本身很浅，再深只可能是嵌套的错误包。
+List<List<String>> _scanEffortLevels(Object? node, {int depth = 0}) {
+  if (depth > 8 || node == null) return const <List<String>>[];
+  final List<List<String>> found = <List<String>>[];
+  if (node is Map) {
+    for (final MapEntry<Object?, Object?> e in node.entries) {
+      final String key = e.key.toString();
+      if (_effortScanBlockedKeys.contains(key.toLowerCase())) continue;
+      if (_looksEffortRelated(key)) {
+        final List<String> levels = _effortLevelsOfValue(e.value);
+        if (levels.isNotEmpty) found.add(levels);
+      }
+      found.addAll(_scanEffortLevels(e.value, depth: depth + 1));
+    }
+  } else if (node is List) {
+    for (final Object? item in node) {
+      found.addAll(_scanEffortLevels(item, depth: depth + 1));
+    }
+  }
+  return found;
+}
+
 List<String> _reasoningOptionsOf(Map<String, Object?> entry) {
+  final List<String> options = <String>[];
+  void absorb(Iterable<String> values) {
+    for (final String item in values) {
+      if (item.isNotEmpty && !options.contains(item)) options.add(item);
+    }
+  }
+
+  // ① 显式路径（原口径，逐字保留）：命中就用它，行为与改动前完全一致。
   final List<Object?> sources = <Object?>[
     entry['reasoning_effort_options'],
     entry['reasoning_efforts'],
@@ -291,11 +413,22 @@ List<String> _reasoningOptionsOf(Map<String, Object?> entry) {
       reasoning['values'],
     ]);
   }
-  final List<String> options = <String>[];
+  final Object? effort = entry['effort'];
+  if (effort is Map) {
+    // DeepSeek 官方 `/models`：`effort: {supported_levels, default_level}`
+    sources.add(effort['supported_levels']);
+  }
   for (final Object? source in sources) {
-    for (final String item in _stringList(source)) {
-      if (!options.contains(item)) options.add(item);
-    }
+    absorb(_stringList(source));
+  }
+  if (options.isNotEmpty) return options;
+
+  // ② 显式路径全空 ⇒ 启发式扫描（认形状，不认路径）。
+  for (final List<String> levels in _scanEffortLevels(entry)) {
+    absorb(levels);
+    // 找到第一份就用：同一条目里通常只有一处是真档位表，
+    // 继续合并会把 `tools.choice: ["auto","none","required","tool"]` 这类混进来。
+    break;
   }
   return options;
 }
@@ -305,13 +438,34 @@ int _contextLengthOf(Map<String, Object?> entry) {
     'context_length',
     'max_context_length',
     'max_seqlen',
+    // DeepSeek 官方 `/models`：`context_window`（输入+输出的总容量）
+    'context_window',
   ]) {
     final int value = _intOf(entry[key]);
     if (value > 0) return value;
   }
   final Object? top = entry['top_provider'];
   if (top is Map) return _intOf(top['context_length']);
+  // opencode zen：`limit: {context, output}`
+  final Object? limit = entry['limit'];
+  if (limit is Map) {
+    final int value = _intOf(limit['context']);
+    if (value > 0) return value;
+  }
   return 0;
+}
+
+/// 条目里是否有 `*.reasoning.supported == true` 这类声明（不限层级）。
+bool _declaresReasoningSupported(Object? node, {int depth = 0}) {
+  if (depth > 6 || node is! Map) return false;
+  for (final MapEntry<Object?, Object?> e in node.entries) {
+    if (e.key.toString().toLowerCase() == 'reasoning' && e.value is Map) {
+      final Object? supported = (e.value as Map)['supported'];
+      if (supported == true) return true;
+    }
+    if (_declaresReasoningSupported(e.value, depth: depth + 1)) return true;
+  }
+  return false;
 }
 
 /// 模型条目的 id（依次尝试 `id` / `model_id` / `name`；都没有返回空串）。
