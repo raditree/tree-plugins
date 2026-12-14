@@ -7,3 +7,7 @@ build/
 **/windows/flutter/ephemeral/
 .output/
 *.pdb
+
+# 一次性核对脚本（硬编码了本机数据根路径，只用于临时排查，不属于仓库源码）
+tree.agent/tool/_check_*.dart
+tree.agent/tool/_q*.dart
