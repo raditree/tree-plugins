@@ -232,6 +232,79 @@ final class LatexBinom extends LatexNode {
   String toString() => 'LatexBinom';
 }
 
+/// 环境外层的定界符样式（`\begin{pmatrix}` / `bmatrix` / `cases` …）。
+///
+/// 为什么用枚举而不是"左右各存一个字符串"：`cases` 的左侧是**单边**花括号
+/// （右边不画），`aligned` 两边都不画 —— 这些差异是"样式"而不是"两个字符"，
+/// 用枚举让渲染层一处 switch 讲清，也让"哪几种环境看起来一样"一眼可见。
+enum LatexEnvFence {
+  /// 不画定界符（`matrix` / `aligned` / `array`）。
+  none,
+
+  /// 圆括号（`pmatrix` → `( … )`）。
+  paren,
+
+  /// 方括号（`bmatrix` → `[ … ]`）。
+  bracket,
+
+  /// 竖线（`vmatrix` → `| … |`）。
+  bar,
+
+  /// 双竖线（`Vmatrix` → `‖ … ‖`）。
+  doubleBar,
+
+  /// 左花括号单边（`cases` / `dcases` → `{ …`，右侧不画）。
+  leftBrace,
+}
+
+/// 多行环境：矩阵 / 分段函数 / 对齐（`\begin{pmatrix} … \end{pmatrix}` 等）。
+///
+/// 一个节点覆盖所有"按行按列排一片格子"的环境：
+///
+/// | 环境 | 行列 | [fence] | 备注 |
+/// | --- | --- | --- | --- |
+/// | `matrix` `array` | m×n | none | |
+/// | `pmatrix` `bmatrix` `vmatrix` `Vmatrix` | m×n | paren/bracket/bar/doubleBar | |
+/// | `cases` `dcases` | m×2 | leftBrace | 右侧不画 |
+/// | `aligned` `align` `split` | m×n | none | `&` 是**对齐点**，见 [alignAtAmpersand] |
+///
+/// [rows] 是"行 → 该行的单元格"，每格是一个已解析好的节点列表 ——
+/// 格子边界由 `&` 决定，行边界由 `\\` 决定。
+///
+/// **不做**：`\hline` 这类画线命令、单元格合并（`\multicolumn`）。
+/// 它们在真实模型输出里极罕见，做了会让这张 AST 立刻复杂一倍。
+final class LatexEnvironment extends LatexNode {
+  const LatexEnvironment({
+    required this.name,
+    required this.rows,
+    this.fence = LatexEnvFence.none,
+    this.alignAtAmpersand = false,
+  });
+
+  /// 环境名（`pmatrix` / `cases` / `aligned` …），保留原样便于调试。
+  final String name;
+
+  /// 行 × 列 × 该格内容。空环境是空列表（渲染层画不出来就什么都不画）。
+  ///
+  /// 为什么每格是**节点列表**而不是单个节点：空白格必须能被表达
+  /// （`\begin{pmatrix} a & \\ c & d \end{pmatrix}` 的右上角是空的），
+  /// 而单个节点表达不了"什么都没有"；用空列表最直接。
+  final List<List<List<LatexNode>>> rows;
+
+  /// 外层定界符样式。
+  final LatexEnvFence fence;
+
+  /// `&` 是否表示"**对齐点**"而不是单纯的列分隔。
+  ///
+  /// `aligned` / `align` 的语义是"按 `&` 把每行劈成两半、右半段左对齐排成一列"，
+  /// 与矩阵的"每格独立居中"不同。渲染层据此决定列宽怎么算。
+  final bool alignAtAmpersand;
+
+  @override
+  String toString() =>
+      'LatexEnvironment($name, $fence, ${rows.length} 行)';
+}
+
 /// 未知命令（`\foo`）：**按原文显示**，绝不吞字、绝不抛异常。
 ///
 /// 未知命令后面的 `{…}` 仍按正常分组解析并接在它后面 —— 于是 `\foo{x}` 显示成

@@ -30,6 +30,10 @@ bool containsUnknown(LatexNode node) => switch (node) {
         (upper != null && containsUnknown(upper)),
   LatexBinom(:final LatexNode upper, :final LatexNode lower) =>
     containsUnknown(upper) || containsUnknown(lower),
+  LatexEnvironment(:final List<List<List<LatexNode>>> rows) => rows.any(
+    (List<List<LatexNode>> r) =>
+        r.any((List<LatexNode> cell) => cell.any(containsUnknown)),
+  ),
   LatexStyled(:final LatexNode child) => containsUnknown(child),
   LatexAccent(:final LatexNode child) => containsUnknown(child),
   LatexText() || LatexSpace() => false,
@@ -322,6 +326,95 @@ void main() {
     });
   });
 
+  // ── 2026-12-14：环境（矩阵 / cases / aligned）────────────────────────
+  //
+  // 之前 `parseLatex` 见到 `\begin` 就整段返回 null。现在按环境名解析成
+  // `LatexEnvironment`：`&` 分列、`\\` 分行，`\\[2pt]` 的可选行距被吃掉。
+  group('环境：矩阵 / cases / aligned', () {
+    LatexEnvironment envOf(String src) {
+      final LatexNode? node = parseLatex(src);
+      expect(node, isNotNull, reason: '$src 应当能解析成环境');
+      return node! as LatexEnvironment;
+    }
+
+    test(r'pmatrix 2×2：`&` 分列、`\\` 分行', () {
+      final LatexEnvironment env =
+          envOf(r'\begin{pmatrix} a & b \\ c & d \end{pmatrix}');
+      expect(env.name, 'pmatrix');
+      expect(env.fence, LatexEnvFence.paren);
+      expect(env.rows, hasLength(2));
+      expect(env.rows[0], hasLength(2));
+      expect(env.rows[1], hasLength(2));
+    });
+
+    test('定界符按环境名走：bmatrix / vmatrix / Vmatrix / matrix', () {
+      expect(envOf(r'\begin{bmatrix} a \end{bmatrix}').fence,
+          LatexEnvFence.bracket);
+      expect(envOf(r'\begin{vmatrix} a \end{vmatrix}').fence,
+          LatexEnvFence.bar);
+      expect(envOf(r'\begin{Vmatrix} a \end{Vmatrix}').fence,
+          LatexEnvFence.doubleBar);
+      expect(envOf(r'\begin{matrix} a \end{matrix}').fence,
+          LatexEnvFence.none);
+    });
+
+    test('cases 是左花括号单边', () {
+      final LatexEnvironment env =
+          envOf(r'\begin{cases} 1 & x>0 \\ 0 & x\leq 0 \end{cases}');
+      expect(env.fence, LatexEnvFence.leftBrace);
+      expect(env.rows, hasLength(2));
+    });
+
+    test(r'aligned 的 `&` 是对齐点', () {
+      final LatexEnvironment env =
+          envOf(r'\begin{aligned} x &= 1 \\ y &= 2 \end{aligned}');
+      expect(env.alignAtAmpersand, isTrue);
+      expect(env.fence, LatexEnvFence.none);
+    });
+
+    test('单行 / 单列矩阵', () {
+      expect(envOf(r'\begin{pmatrix} a & b \end{pmatrix}').rows, hasLength(1));
+      final LatexEnvironment col =
+          envOf(r'\begin{pmatrix} a \\ b \end{pmatrix}');
+      expect(col.rows, hasLength(2));
+    });
+
+    test('格子里的结构照常解析（分式 / 角标 / 根号）', () {
+      final LatexEnvironment env =
+          envOf(r'\begin{pmatrix} \frac{1}{2} & x^2 \\ 0 & \sqrt{y} \end{pmatrix}');
+      expect(containsUnknown(env), isFalse);
+    });
+
+    test('空白格不吞掉行列结构', () {
+      final LatexEnvironment env =
+          envOf(r'\begin{pmatrix} a & \\ c & d \end{pmatrix}');
+      expect(env.rows[0], hasLength(2));
+      expect(env.rows[0][1], isEmpty, reason: '右上角是空的');
+    });
+
+    test(r'行尾多写一个 `\\` 不产生空行', () {
+      final LatexEnvironment env =
+          envOf(r'\begin{pmatrix} a & b \\ c & d \\ \end{pmatrix}');
+      expect(env.rows, hasLength(2), reason: '尾部的空行要丢掉');
+    });
+
+    test(r'`\\[2pt]` 的可选行距被吃掉（不参与排版）', () {
+      final LatexEnvironment env =
+          envOf(r'\begin{pmatrix} a \\[2pt] b \end{pmatrix}');
+      expect(env.rows, hasLength(2));
+    });
+
+    test(r'缺 `\end` ⇒ 整段判失败（不画半个矩阵）', () {
+      expect(parseLatex(r'\begin{pmatrix} a & b'), isNull);
+    });
+
+    test('矩阵可以和别的内容并排', () {
+      final LatexNode node =
+          parseLatex(r'A = \begin{pmatrix} 1 & 0 \\ 0 & 1 \end{pmatrix} + B')!;
+      expect(node, isA<LatexRow>());
+    });
+  });
+
   group('容错：解析不了就返回 null（调用方按原文显示）', () {
     test('空串 / 全空白', () {
       expect(parseLatex(''), isNull);
@@ -335,8 +428,14 @@ void main() {
     });
 
     test('不支持的写法整体回退', () {
-      expect(parseLatex(r'\begin{matrix} a \end{matrix}'), isNull, reason: '环境');
-      expect(parseLatex(r'a \\ b'), isNull, reason: '换行（矩阵/多行）');
+      // 2026-12-14：**成对的环境已经支持**（见上面「环境」组），这里只剩
+      // "环境缺收尾"与"不在环境里的裸 `\\`"两种。
+      expect(
+        parseLatex(r'\begin{matrix} a & b'),
+        isNull,
+        reason: '缺 `\\end` 的环境：不画半个矩阵',
+      );
+      expect(parseLatex(r'a \\ b'), isNull, reason: '裸换行（不在环境里）');
     });
 
     test('重复角标 x^1^2 ⇒ null', () {

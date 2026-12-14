@@ -27,8 +27,6 @@ import 'latex_fallback.dart';
 /// 纯函数：同一份源码永远得到同一棵树（调用方可以放心缓存）。
 LatexNode? parseLatex(String source) {
   if (source.trim().isEmpty) return null;
-  // 环境（矩阵 / 对齐）没有实现：整段回退成原文，比画出一堆 `\begin` 更像话。
-  if (source.contains(r'\begin')) return null;
   final _LatexParser parser = _LatexParser(source);
   try {
     final List<LatexNode> nodes = parser.parseRow(group: false);
@@ -73,6 +71,17 @@ final class _Scripts {
 
   final LatexNode? sup;
   final LatexNode? sub;
+}
+
+/// 一个环境名的解析口径（定界符样式 + `&` 的含义）。
+///
+/// 单独一个值类而不是直接返回 `(LatexEnvFence, bool)` 记录：
+/// [parseEnvironment] 里要用两次，具名字段读起来比 `.` `$1` `$2` 清楚。
+final class _LatexEnvironmentSpec {
+  const _LatexEnvironmentSpec(this.fence, {this.alignAtAmpersand = false});
+
+  final LatexEnvFence fence;
+  final bool alignAtAmpersand;
 }
 
 /// 递归下降解析器：`pos` 单调前进，全程只扫一遍源码。
@@ -326,7 +335,15 @@ final class _LatexParser {
       case 'text' || 'mathrm' || 'operatorname' || 'textrm':
         return LatexText(readRawGroup());
 
-      // 5) 选纸 / 组合数：复用分式的上下两块排版，但不画横线。
+      // 5) 环境（矩阵 / 分段函数 / 对齐）：`\begin{pmatrix} … \end{pmatrix}`。
+      case 'begin':
+        return parseEnvironment();
+
+      case 'end':
+        // 孤立的 `\end{…}`：没有对应的 `\begin`，按不支持处理。
+        throw const _LatexError();
+
+      // 5b) 选纸 / 组合数：复用分式的上下两块排版，但不画横线。
       case 'binom' || 'dbinom' || 'tbinom' || 'choose':
         final LatexNode upper = parseArgument();
         final LatexNode lower = parseArgument();
@@ -359,8 +376,7 @@ final class _LatexParser {
   }
 
   /// 用 [kLatexGlyphAliases] / [kLatexAlphabetCommands] / [kLatexAccentCommands] /
-  /// [kLatexSpaceCommands] 修一个"本仓没专门实现、但其实很好修"的命令。
-  ///
+  /// [kLatexSpaceCommands] 修一个"本仓没专门实现、但其实很好修"的命令。  ///
   /// 返回 null = 这张表也救不了，交给调用方产出 `LatexUnknown`。
   ///
   /// **顺序有讲究**：
@@ -421,6 +437,198 @@ final class _LatexParser {
     }
 
     return null;
+  }
+
+  // ─────────────────── 环境（矩阵 / cases / aligned）───────────────────
+
+  /// `\begin{name} 行1 \\ 行2 \end{name}`。
+  ///
+  /// 与其它命令的最大不同：环境体内的 `&` 是**列分隔**、`\\` 是**行分隔**，
+  /// 而这两个记号在普通公式里没有词法地位（`&` 不是数学字符，`\\` 原本直接判错）。
+  /// 所以这里不能复用 `parseRow` —— 它会把整段当一个水平序列读，`&` 只会变成
+  /// 普通文本、`\\` 直接抛错。做法是**先按这两个记号把源码切片**，
+  /// 每一片再交给 `parseLatex` 走正常公式解析。
+  ///
+  /// 切片的难点只有一个：`&` / `\\` 出现在**嵌套结构里**时不是分隔符。
+  /// 例如单元格里的分式 `\frac{a&b}{c}` 或子环境。所以扫描时维护花括号深度
+  /// `brace` 与子环境计数 `env`，只有**两者都为 0** 时看到的 `&` / `\\` 才算分隔符。
+  LatexNode parseEnvironment() {
+    final String name = _readRawEnvironmentName();
+    final _LatexEnvironmentSpec spec = _specOf(name);
+
+    // 行 → 该行各格（每格是节点列表）。
+    final List<List<List<LatexNode>>> cells = <List<List<LatexNode>>>[];
+    List<List<LatexNode>> row = <List<LatexNode>>[];
+    final StringBuffer cell = StringBuffer();
+    int brace = 0;
+    int env = 0;
+
+    void endCell() {
+      row.add(_parseCell(cell.toString()));
+      cell.clear();
+    }
+
+    void endRow() {
+      endCell();
+      cells.add(row);
+      row = <List<LatexNode>>[];
+    }
+
+    while (!atEnd) {
+      final String c = current;
+
+      // 子环境的开始 / 结束：进出都算"还在嵌套里"，其中的 `&` `\\` 不切。
+      if (source.startsWith(r'\begin', pos) && _afterCommandIs(pos + 6, '{')) {
+        env++;
+        cell.write(r'\begin');
+        pos += 6;
+        continue;
+      }
+      if (source.startsWith(r'\end', pos)) {
+        // 是本环境的结束符吗？是就收尾返回。
+        final StringBuffer probe = StringBuffer();
+        int k = pos + 4;
+        if (k < source.length && source.codeUnitAt(k) == 0x7B) {
+          k++;
+          while (k < source.length && source.codeUnitAt(k) != 0x7D) {
+            probe.writeCharCode(source.codeUnitAt(k));
+            k++;
+          }
+          if (k < source.length && probe.toString().trim() == name && env == 0) {
+            pos = k + 1; // 吃掉 `}`
+            if (cell.isNotEmpty || row.isNotEmpty) endRow();
+            // 行尾多写一个 `\\` 是常见手误（`a & b \\ \end`）：`endRow()` 已经收走了
+            // 真正的最后一行，剩下一个"一格空内容"的全空行 —— 丢掉它，
+            // 免得矩阵底部多出一条空白（空白行会让居中算法把整体推偏）。
+            while (cells.isNotEmpty &&
+                cells.last.length == 1 &&
+                cells.last.single.isEmpty) {
+              cells.removeLast();
+            }
+            return LatexEnvironment(
+              name: name,
+              rows: cells,
+              fence: spec.fence,
+              alignAtAmpersand: spec.alignAtAmpersand,
+            );
+          }
+        }
+        if (env > 0) env--;
+        cell.write(r'\end');
+        pos += 4;
+        continue;
+      }
+
+      if (c == '{' || c == '}') {
+        if (c == '{') {
+          brace++;
+        } else if (brace > 0) {
+          brace--;
+        }
+        cell.write(c);
+        pos++;
+        continue;
+      }
+
+      // `&`：列分隔（只在最外层环境体里生效）。
+      if (c == '&' && brace == 0 && env == 0) {
+        endCell();
+        pos++;
+        continue;
+      }
+
+      // `\\`：行分隔（只在最外层环境体里生效）。
+      if (c == r'\' &&
+          pos + 1 < source.length &&
+          source.codeUnitAt(pos + 1) == 0x5C &&
+          brace == 0 &&
+          env == 0) {
+        pos += 2;
+        // `\\[2pt]` 的可选行距：吃掉，不参与排版。
+        if (!atEnd && current == '[') {
+          final int close = source.indexOf(']', pos + 1);
+          if (close > 0) pos = close + 1;
+        }
+        endRow();
+        continue;
+      }
+
+      cell.write(c);
+      pos++;
+    }
+
+    // `\end{…}` 缺失：整段判失败（宁可回退原文，也不画半个矩阵）。
+    throw const _LatexError();
+  }
+
+  /// 解析环境名（`\begin` 之后紧跟的 `{…}`）。
+  String _readRawEnvironmentName() {
+    skipSpaces();
+    if (atEnd || current != '{') throw const _LatexError();
+    final int close = source.indexOf('}', pos + 1);
+    if (close < 0) throw const _LatexError();
+    final String name = source.substring(pos + 1, close).trim();
+    pos = close + 1;
+    if (name.isEmpty) throw const _LatexError();
+    return name;
+  }
+
+  /// [from] 处跳过空白后是否紧跟字符 [ch]。
+  bool _afterCommandIs(int from, String ch) {
+    int k = from;
+    while (k < source.length) {
+      final int c = source.codeUnitAt(k);
+      if (c == 0x20 || c == 0x09 || c == 0x0A || c == 0x0D) {
+        k++;
+        continue;
+      }
+      return source.substring(k, k + 1) == ch;
+    }
+    return false;
+  }
+
+  /// 把一格源码解析成节点列表。
+  ///
+  /// 用**同一个纯函数**递归：格子里完全可以再有分式、角标、甚至嵌套环境。
+  /// 解析失败时**不抛**，而是把那格按原文当文本 —— 一格坏了不该让整个矩阵消失。
+  List<LatexNode> _parseCell(String raw) {
+    final String text = raw.trim();
+    if (text.isEmpty) return const <LatexNode>[];
+    final LatexNode? node = parseLatex(text);
+    if (node == null) return <LatexNode>[LatexText(text)];
+    return <LatexNode>[node];
+  }
+
+  /// 环境名 → 定界符样式与"`&` 是否是对齐点"。
+  ///
+  /// 认不出的环境名**不当错误**：按 `matrix` 的样式排版（无定界符、逐格居中）。
+  /// 理由与修复表一致 —— 少画一对括号比让整条公式回退成源码更接近阅读意图。
+  static _LatexEnvironmentSpec _specOf(String name) {
+    switch (name) {
+      case 'pmatrix':
+        return const _LatexEnvironmentSpec(LatexEnvFence.paren);
+      case 'bmatrix':
+        return const _LatexEnvironmentSpec(LatexEnvFence.bracket);
+      case 'vmatrix':
+        return const _LatexEnvironmentSpec(LatexEnvFence.bar);
+      case 'Vmatrix':
+        return const _LatexEnvironmentSpec(LatexEnvFence.doubleBar);
+      case 'cases' || 'dcases':
+        return const _LatexEnvironmentSpec(LatexEnvFence.leftBrace);
+      case 'aligned' ||
+            'align' ||
+            'align*' ||
+            'split' ||
+            'eqnarray' ||
+            'gathered':
+        return const _LatexEnvironmentSpec(
+          LatexEnvFence.none,
+          alignAtAmpersand: true,
+        );
+      case 'matrix' || 'smallmatrix' || 'array' || 'subarray' || 'alignedat':
+      default:
+        return const _LatexEnvironmentSpec(LatexEnvFence.none);
+    }
   }
 
   /// `\sqrt{x}` / `\sqrt[3]{x}`。

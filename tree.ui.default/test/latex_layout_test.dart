@@ -130,6 +130,115 @@ void main() {
     }
   });
 
+  testWidgets('矩阵能排出来，且行列结构真的画成了网格', (WidgetTester tester) async {
+    await pumpLatex(
+      tester,
+      const Column(
+        mainAxisSize: MainAxisSize.min,
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: <Widget>[
+          LatexView(
+            source: r'\begin{pmatrix} a & b \\ c & d \end{pmatrix}',
+            style: kBody,
+            display: true,
+          ),
+          LatexView(
+            source: r'\begin{cases} 1 & x>0 \\ 0 & x\leq 0 \end{cases}',
+            style: kBody,
+            display: true,
+          ),
+          LatexView(
+            source: r'\begin{aligned} x &= 1 \\ y &= 2 \end{aligned}',
+            style: kBody,
+            display: true,
+          ),
+        ],
+      ),
+    );
+
+    expect(tester.takeException(), isNull);
+    // 三个环境都必须铺成 `Table`（列宽按全表算，手拼 Row 会歪列）。
+    expect(find.byType(Table), findsNWidgets(3));
+    for (final Element element in find.byType(LatexView).evaluate()) {
+      final Size size = element.size!;
+      expect(size.width, greaterThan(0));
+      expect(size.height, greaterThan(0));
+    }
+  });
+
+  testWidgets('矩阵两行比一行高（行数真的影响高度）', (WidgetTester tester) async {
+    await pumpLatex(
+      tester,
+      const Row(
+        mainAxisSize: MainAxisSize.min,
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: <Widget>[
+          LatexView(
+            key: ValueKey<String>('one'),
+            source: r'\begin{pmatrix} a & b \end{pmatrix}',
+            style: kBody,
+            display: true,
+          ),
+          LatexView(
+            key: ValueKey<String>('three'),
+            source: r'\begin{pmatrix} a & b \\ c & d \\ e & f \end{pmatrix}',
+            style: kBody,
+            display: true,
+          ),
+        ],
+      ),
+    );
+
+    expect(tester.takeException(), isNull);
+    // 高度同理量里面的 Table（外层 Align 只影响宽度，但保持一致更省心）。
+    final List<Size> tables = <Size>[
+      for (final Element e in find.byType(Table).evaluate()) e.size!,
+    ];
+    expect(tables, hasLength(2));
+    expect(
+      tables[1].height,
+      greaterThan(tables[0].height),
+      reason: '三行矩阵必须比单行高',
+    );
+  });
+
+  testWidgets('行列越多越宽（列数真的影响宽度）', (WidgetTester tester) async {
+    await pumpLatex(
+      tester,
+      const Row(
+        mainAxisSize: MainAxisSize.min,
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: <Widget>[
+          LatexView(
+            key: ValueKey<String>('narrow'),
+            source: r'\begin{pmatrix} a \end{pmatrix}',
+            style: kBody,
+            display: true,
+          ),
+          LatexView(
+            key: ValueKey<String>('wide'),
+            source: r'\begin{pmatrix} a & b & c & d \end{pmatrix}',
+            style: kBody,
+            display: true,
+          ),
+        ],
+      ),
+    );
+
+    expect(tester.takeException(), isNull);
+    // `LatexView(display: true)` 外面包了 `Align`，宽度会被拉到可用宽度，
+    // 所以宽度要量**里面的 Table**（真正承载内容的那一层）。
+    final List<Size> tables = <Size>[
+      for (final Element e in find.byType(Table).evaluate()) e.size!,
+    ];
+    expect(tables, hasLength(2));
+    expect(
+      tables[1].width,
+      greaterThan(tables[0].width),
+      reason: '四列必须比一列宽',
+    );
+  });
+
   testWidgets('上下标更小，且只挪绘制、不加布局高度', (WidgetTester tester) async {
     await pumpLatex(
       tester,

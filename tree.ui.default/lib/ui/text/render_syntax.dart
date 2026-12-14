@@ -220,6 +220,7 @@ List<RenderSyntaxItem> _latexItems() {
       case LatexStyled():
       case LatexAccent():
       case LatexBinom():
+      case LatexEnvironment():
       case LatexUnknown():
         return;
     }
@@ -242,6 +243,11 @@ List<RenderSyntaxItem> _latexItems() {
     ..add(const RenderSyntaxItem(r'\hat{x} / \vec{v} / \overline{AB}',
         r'重音与上划线：`\hat` `\bar` `\vec` `\dot` `\tilde` `\overline` `\underbrace` 等'))
     ..add(const RenderSyntaxItem(r'\quad / \qquad', '显式留白（数学模式里的普通空格不占宽度）'))
+    ..add(const RenderSyntaxItem(
+        r'\begin{pmatrix} a & b \\ c & d \end{pmatrix}',
+        '矩阵 / 分段函数 / 对齐：`pmatrix` `bmatrix` `vmatrix` `Vmatrix` `matrix` '
+        '（`&` 分列、`\\\\` 分行）；`cases` 左花括号、`aligned` 按 `&` 对齐；'
+        '没有 `\\end` 会整段回退成源码'))
     ..add(const RenderSyntaxItem(r'\alpha \beta \pi \Omega …', '希腊字母'))
     ..add(const RenderSyntaxItem(r'\leq \geq \neq \approx \to \in \cup \infty …',
         r'常用运算 / 关系 / 箭头 / 集合符号（含 `\cong` `\perp` `\parallel` `\mapsto` '
@@ -269,8 +275,8 @@ UiRenderSyntax currentRenderSyntax({
     latex: _latexItems(),
     latexUnsupported: const <String>[
       // 硬失败：整段回退成源码（`parseLatex` 返回 null）。
-      r'\begin{…} 环境（矩阵 / 对齐 / 分段函数）——整段回退成源码',
-      r'\\ 换行——整段回退成源码',
+      r'\begin{…} 缺 \end{…}——整段回退成源码（成对的环境已支持，见上方矩阵条目）',
+      r'环境里画线（\hline）与单元格合并（\multicolumn）——不生效，命令名按原文显示',
       // 认识但**不生效**：参数照常排版，只是效果没做（命令名不会裸露）。
       //
       // 为什么必须写准：2026-12-13 之前这里写的是"按原文显示"，而实际行为是

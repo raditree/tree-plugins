@@ -23,6 +23,13 @@ import 'package:tree_ui_default/ui/text/markdown/block_parser.dart';
 import 'package:tree_ui_default/ui/text/markdown/inline_parser.dart';
 import 'package:tree_ui_default/ui/text/render_syntax.dart';
 
+/// 环境的可读化：`[a|b; c|d]`（便于断言"格子里到底是什么"）。
+String _plainTextEnvironment(List<List<List<LatexNode>>> rows) =>
+    '[${rows.map(
+      (List<List<LatexNode>> r) =>
+          r.map((List<LatexNode> c) => c.map(_plainText).join()).join('|'),
+    ).join(';')}]';
+
 /// 语法树里是否还有"未知命令"节点（= 那一段会按命令名原文显示）。
 ///
 /// 从 2026-12-13 起这是**断言"没有裸露"**的工具：认识的命令都进修复表了，
@@ -49,6 +56,10 @@ bool _hasUnknown(LatexNode node) => switch (node) {
         (upper != null && _hasUnknown(upper)),
   LatexBinom(:final LatexNode upper, :final LatexNode lower) =>
     _hasUnknown(upper) || _hasUnknown(lower),
+  LatexEnvironment(:final List<List<List<LatexNode>>> rows) => rows.any(
+    (List<List<LatexNode>> r) =>
+        r.any((List<LatexNode> cell) => cell.any(_hasUnknown)),
+  ),
   LatexStyled(:final LatexNode child) => _hasUnknown(child),
   LatexAccent(:final LatexNode child) => _hasUnknown(child),
   LatexText() || LatexSpace() => false,
@@ -85,6 +96,8 @@ String _plainText(LatexNode node) => switch (node) {
         (lower == null ? '' : '_${_plainText(lower)}'),
   LatexBinom(:final LatexNode upper, :final LatexNode lower) =>
     '(${_plainText(upper)},${_plainText(lower)})',
+  LatexEnvironment(:final List<List<List<LatexNode>>> rows) =>
+    _plainTextEnvironment(rows),
   LatexStyled(:final LatexNode child) => _plainText(child),
   LatexAccent(:final LatexNode child) => _plainText(child),
 };
@@ -204,10 +217,12 @@ void main() {
   });
 
   group('负面清单必须真的排不出来', () {
-    test(r'硬失败：`\begin{…}` 环境与 `\\` 换行都判 null（整段回退成源码）', () {
+    test(r'硬失败：缺 `\end` 的环境与裸 `\\` 换行都判 null（整段回退成源码）', () {
+      // 2026-12-14 改了口径：**成对的环境已经支持**（见清单里的矩阵条目），
+      // 所以"整段回退"的只剩两种情况 —— 环境缺收尾、以及不在环境里的裸 `\\`。
       const List<String> hardFail = <String>[
-        r'\begin{matrix} a \end{matrix}',
-        r'a \\ b',
+        r'\begin{matrix} a & b', // 缺 `\end`
+        r'a \\ b', // 裸换行：不在环境里没有行可分
       ];
       for (final String source in hardFail) {
         expect(
@@ -215,6 +230,25 @@ void main() {
           isNull,
           reason: '清单把 `$source` 列进"整段回退成源码"，但它其实能解析——'
               '那这条建议就是错的（会让模型白绕路）',
+        );
+      }
+    });
+
+    test(r'成对的环境**必须**能排（清单说支持就不能判 null）', () {
+      const List<String> mustParse = <String>[
+        r'\begin{pmatrix} a & b \\ c & d \end{pmatrix}',
+        r'\begin{bmatrix} 1 & 0 \\ 0 & 1 \end{bmatrix}',
+        r'\begin{vmatrix} a \end{vmatrix}',
+        r'\begin{Vmatrix} a \end{Vmatrix}',
+        r'\begin{matrix} a & b \end{matrix}',
+        r'\begin{cases} 1 & x>0 \\ 0 & x\leq 0 \end{cases}',
+        r'\begin{aligned} x &= 1 \\ y &= 2 \end{aligned}',
+      ];
+      for (final String source in mustParse) {
+        expect(
+          parseLatex(source),
+          isNotNull,
+          reason: '清单说支持环境，但 `$source` 排不出来（清单在骗模型）',
         );
       }
     });

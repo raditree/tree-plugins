@@ -165,10 +165,117 @@ final class _LatexComposer {
       case LatexBinom():
         return _binom(node, style);
 
+      case LatexEnvironment():
+        return _environment(node, style);
+
       case LatexUnknown(:final String command):
         // 未知命令按原样显示（`\foo`），后面的内容照常排在它右边。
         return _text(command, style);
     }
+  }
+
+  // ────────────────────── 环境（矩阵 / cases / aligned）──────────────────────
+
+  /// 多行环境：按行 × 列铺成网格，外面按 [LatexEnvironment.fence] 画定界符。
+  ///
+  /// ## 为什么用 `Table` 而不是 `Row/Column` 手拼
+  ///
+  /// 矩阵的列宽必须**整列统一**（`pmatrix{a & bcd \\ e & f}` 的 `a` 与 `e` 要对齐），
+  /// 手拼 `Row` 时每行各自算宽，列就会歪。`Table` 的列宽是按全表算的，
+  /// 这正是矩阵需要的语义（`MdTable` 的渲染当初也是这个理由）。
+  ///
+  /// 但它有个副作用：`Table` 默认会把自己的宽度撑到可用宽度，导致矩阵被拉宽、
+  /// 定界符跑到很远的两侧。所以外面套 `IntrinsicWidth` 收成内容宽度
+  /// （与 [_fraction] 同一个理由：公式都很短，固有尺寸计算可以忽略）。
+  ///
+  /// ## 对齐口径
+  ///
+  /// - 矩阵 / cases：**每格居中**（数学排版惯例）；
+  /// - `aligned`（[LatexEnvironment.alignAtAmpersand]）：第 0 列右对齐、
+  ///   其后各列左对齐 —— 这样 `x &= 1` 与 `y+z &= 2` 的 `=` 会落在一起，
+  ///   正是 `&` 作为"对齐点"的本意。
+  Widget _environment(LatexEnvironment node, TextStyle style) {
+    if (node.rows.isEmpty) return const SizedBox.shrink();
+
+    // 单元格字号：与分式同档（块级 0.95、行内 0.68），矩阵里一格里塞一整条式子
+    // 还能保持"整块和正文差不多高"。
+    final TextStyle cellStyle = style.copyWith(
+      fontSize: _fontSize(style) * (display ? 0.95 : 0.72),
+      height: kLatexLineHeight,
+    );
+
+    final int columns = node.rows.fold<int>(
+      0,
+      (int widest, List<List<LatexNode>> row) =>
+          row.length > widest ? row.length : widest,
+    );
+
+    final List<TableRow> tableRows = <TableRow>[
+      for (final List<List<LatexNode>> row in node.rows)
+        TableRow(
+          children: <Widget>[
+            for (int c = 0; c < columns; c++)
+              Padding(
+                padding: const EdgeInsets.symmetric(horizontal: 3, vertical: 1),
+                child: Align(
+                  // `aligned`：首列右对齐（贴住 `&`），后续列左对齐；
+                  // 其余环境：整格居中。
+                  alignment: node.alignAtAmpersand
+                      ? (c == 0 ? Alignment.centerRight : Alignment.centerLeft)
+                      : Alignment.center,
+                  child: c < row.length
+                      ? _sequence(<Widget>[
+                          for (final LatexNode n in row[c]) build(n, cellStyle),
+                        ])
+                      : const SizedBox.shrink(),
+                ),
+              ),
+          ],
+        ),
+    ];
+
+    final Widget grid = IntrinsicWidth(
+      child: Table(
+        defaultColumnWidth: const IntrinsicColumnWidth(),
+        defaultVerticalAlignment: TableCellVerticalAlignment.middle,
+        children: tableRows,
+      ),
+    );
+
+    return _fenced(node.fence, grid, style);
+  }
+
+  /// 给网格套上定界符。
+  ///
+  /// 定界符**不拉伸**（与 `_delimited` 同一档：本仓没有"随内容高度画括号"的能力），
+  /// 所以括号字号按行数放大一点点，让两三行的矩阵看起来像被"框住"——
+  /// 但绝不按真实高度拉伸，那需要 `CustomPaint` 量高度，属于另一期的事。
+  Widget _fenced(LatexEnvFence fence, Widget grid, TextStyle style) {
+    if (fence == LatexEnvFence.none) return grid;
+
+    final (String open, String close) = switch (fence) {
+      LatexEnvFence.paren => ('(', ')'),
+      LatexEnvFence.bracket => ('[', ']'),
+      LatexEnvFence.bar => ('|', '|'),
+      LatexEnvFence.doubleBar => ('‖', '‖'),
+      // cases 的右侧**不画**：真实排版里它就是"左花括号 + 一列条件"。
+      LatexEnvFence.leftBrace => ('{', ''),
+      LatexEnvFence.none => ('', ''),
+    };
+
+    final TextStyle delimiter = style.copyWith(
+      fontSize: _fontSize(style) * 1.05,
+      height: kLatexLineHeight,
+    );
+    return Row(
+      mainAxisSize: MainAxisSize.min,
+      crossAxisAlignment: CrossAxisAlignment.center,
+      children: <Widget>[
+        if (open.isNotEmpty) _text(open, delimiter),
+        grid,
+        if (close.isNotEmpty) _text(close, delimiter),
+      ],
+    );
   }
 
   // ─────────────────────── 字体样式 / 重音 / 选纸 ───────────────────────
@@ -551,6 +658,14 @@ final class _LatexComposer {
         return _tall(child);
       case LatexText() || LatexUnknown() || LatexSpace():
         return false;
+      case LatexEnvironment(:final List<List<List<LatexNode>>> rows):
+        // 矩阵天然是多行高：塞进角标区必然要放宽。
+        return rows.length > 1 ||
+            rows.any(
+              (List<List<LatexNode>> r) => r.any(
+                (List<LatexNode> cell) => cell.any(_tall),
+              ),
+            );
     }
   }
 
