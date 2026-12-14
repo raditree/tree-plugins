@@ -1155,6 +1155,65 @@
     时不覆盖用户当时的折叠态；折起来记在 `_rightAutoCollapsed` 上，窗口变宽时它自己会回来。
 
 
+46. **块渲染只有一个入口、一张表；折叠默认收起；懒渲染只在"每块都量得准"时开**
+    （P6a / W-9 + W-10 + T4；用户 2026-12-12：「先分期，然后量好每期的改动文件规模」、
+    2026-12-14：「折叠改成默认收纳（全部默认收起，点了才展开）」；
+    [ui/text/markdown/registry.dart](ui/text/markdown/registry.dart)、
+    [ui/text/markdown/block_build.dart](ui/text/markdown/block_build.dart)、
+    [ui/text/markdown/lazy.dart](ui/text/markdown/lazy.dart)、
+    [ui/metrics/expand_store.dart](ui/metrics/expand_store.dart)、
+    `test/markdown_fold_test.dart` / `test/markdown_lazy_test.dart` /
+    `test/markdown_registry_test.dart` 钉住）：
+
+    ① **加一种块 = 加一个文件 + 注册一行**：每种块的"画"（`build`）与"量"（`measure`）
+    写在**同一个** renderer 里（`block_*.dart`），由 `registerBuiltinMdRenderers` 各登记一行。
+    改之前 `render.dart` 是一个 8 分支 `switch`、`metrics.dart` 里另有一份**同样分支**
+    的 switch，两边靠"人记得同步"维持；一漂就是"标尺说 90、实测 84"，界面上表现成滚动条抖动。
+
+    ② **围栏的优先级高于按类型查表**：同一个 `MdCodeBlock` 里，```` ```html ```` /
+    ```` ```mermaid ```` 由 `MdFenceSpecializer` 按 info 接管，**代码块 renderer 是它的降级形态**。
+    顺序写反会让 mermaid 永远被当普通代码块画出来（`test/markdown_registry_test.dart` 直接红）。
+
+    ③ **兜底永不空白**：查不到 renderer 时画**纯文本**（`mdBlockPlain`）。这条路径只该在
+    "AST 多了一种块却忘了注册"时走到，但它必须存在——分册 E 的降级契约要求任何时候都有可见内容。
+
+    ④ **折叠语法 `<|TreeFoldStart|> 标题 … <|/TreeFoldEnd|>`**：标题取标记后的**同行文本**
+    （空则显示「展开详情」）；标记必须行首（前导空白允许）、**大小写敏感**；
+    内容可含任意块且可嵌套（`MdFold.depth` 递增，只缩进前三层）。
+    **默认收起**（用户 2026-12-14 拍板，推翻分册 E 的 D12「默认展开」）：折叠的意义就是
+    "先别摊开"。标题右侧永远显示「N 块」——收起时这是用户唯一的判断线索。
+
+    ⑤ **不吞内容**：尾标记同行的残留文字**原样保留**成后面的段落；未配对 / 顺序错误时
+    标记**原样当文字显示** + 紧跟一行灰字「折标记未配对」。嵌套靠数层数配对
+    （遇到内层 End 不算本层结束），第一版没数层数导致整个嵌套塌成一层。
+
+    ⑥ **展开态与标尺共用一份 store**（`RowExpandStore`，从 `row_metrics.dart` 提取到
+    `expand_store.dart` 成为叶子文件——否则 `markdown/metrics.dart` 反向 import
+    `row_metrics.dart` 就是环）。key = `md-fold:<标题>:<块数>:<层>`，**不带正文**：
+    正文一变就换键的话，流式追加时用户点开的折叠块会自己收回去。
+    高度缓存的键里**必须带展开态**，否则收起后命中展开时算的高度（补白偏大、被顶出视口）。
+
+    ⑦ **标尺与渲染同源，头行高度是"定值"**：折叠头行的行高由 `MdStyles` 派生并让渲染
+    用 `SizedBox` 服从它。反过来（标尺去猜 `Text` 实际占多高）会差 1~2.5px，
+    两个折叠块叠加就把"标尺 vs 实测"顶到 2.3px（`test/markdown_fold_test.dart` 抓到）。
+    展开时的 `foldBodyTop` 与 `foldBodyIndent` 也必须一起进算式与可用宽度。
+
+    ⑧ **懒渲染是"选一个实现"，不是加 if**：`MdLayoutMode` 三档（`auto` / `column` /
+    `windowed`），`MdBlockLayoutView` 按 `MdBlockWindow.compute`（**纯函数**，可单测）
+    只建"可见窗口 + 上下各一个视口"的块，窗口外用**预排高度**占位。
+    `auto` 三条**全部**满足才窗口化：顶层块数 ≥ 60 / **每一块都量得准** /
+    在带视口的 `Scrollable` 里。**宁可不懒，不许跳**——量不准的块（流程图 / HTML /
+    媒体卡）用占位高度会在进入窗口时位移，用户看到"滚动时跳一下"。
+
+    ⑨ **视口尺寸是布局产物，首帧拿不到**：`hasViewportDimension` 在首帧 `build` 时为 false，
+    那时只能铺全部；布局完成后**没有任何东西会触发重建** ⇒ 必须自己补一帧
+    （`_scheduleViewportCheck` 的 post-frame 回调）。漏了这一脚就"永远停在铺全部"
+    （实测 built=200/200，窗口化看似生效其实从未生效）。
+
+    ⑩ **不动消息流的账**：只替换 Markdown **内部**的铺块方式；`MessageFeed` / 补页 / 锚点 /
+    行高账一字未改（它们的输入仍是 `MdMetrics.measureHeight`，口径不变）。
+
+
 ## 测试
 
 ```bash

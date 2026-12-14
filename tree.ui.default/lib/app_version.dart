@@ -74,7 +74,10 @@ import 'io/core_attachment.dart';
 /// 2026-12-13：设置页新增 **「个性化」分类**（五个开关：文件查看自动拉大右栏 /
 /// 中栏自动拉大 / 闲时自动折叠左栏 / 开机自启动 / 启动默认折叠右栏，
 /// 两个比值可调）⇒ 升 `1.0.57`。
-const String kAppVersion = '1.0.57';
+/// 2026-12-14：TMarkDown **P6a**——块渲染拆表收尾（`render.dart` 的 8 分支 switch
+/// 搬成独立 renderer + 注册表）、**块级懒渲染**、**折叠块**（`<|TreeFoldStart|>` …，
+/// 默认收起）⇒ 升 `1.0.58`。
+const String kAppVersion = '1.0.58';
 
 /// 应用构建号（pubspec `version:` 的 `+` 后半段，同一处测试钉住）。
 ///
