@@ -14,6 +14,7 @@
 library;
 
 import 'latex_ast.dart';
+import 'latex_fallback.dart';
 
 /// 解析一段公式源码（**不含** `$` 定界符）。
 ///
@@ -260,6 +261,10 @@ final class _LatexParser {
       pos++;
       if (_kEscapedChars.contains(symbol)) return LatexText(symbol);
       if (_kThinSpaceCmds.contains(symbol)) return const LatexText('\u2009');
+      // `\|` 是**范数双竖线**（`\|x\|` → `‖x‖`），不是转义字符。
+      // 放在这里而不是 `_kEscapedChars` 里：那张表是"原样输出这个符号"，
+      // 而 `\|` 输出的是另一个字形（双竖线），语义不同。
+      if (symbol == '|') return const LatexText('‖');
       if (symbol == '!') return const LatexText('');
       // `\\` 是换行 / 矩阵分隔：不支持（宁可整段回退成原文，也不吃掉换行）。
       throw const _LatexError();
@@ -300,17 +305,122 @@ final class _LatexParser {
       case 'log' || 'ln' || 'lg' || 'exp' || 'sin' || 'cos' || 'tan' || 'cot' ||
             'sec' || 'csc' || 'arcsin' || 'arccos' || 'arctan' || 'sinh' ||
             'cosh' || 'tanh' || 'lim' || 'max' || 'min' || 'sup' || 'inf' ||
-            'det' || 'gcd' || 'mod':
+            'det' || 'gcd' || 'mod' || 'bmod' || 'pmod':
         return LatexText(command);
+
+      // 4b) `\color{red}`：颜色体系在本仓公式里没有接线（`LatexView` 的样式
+      //     由调用方的正文样式决定，公式内部不另开一套配色）。**吃掉它的参数、
+      //     保留后面的内容**：`\color{red}{x}` 应当显示成 `x`，而不是
+      //     `\colorredx` —— 颜色没生效是小事，命令名裸露在公式里才是乱的。
+      case 'color' || 'textcolor' || 'colorbox':
+        readRawGroup(); // 丢掉颜色名
+        return const LatexText('');
+
+      // 4c) `\phantom` / `\hphantom` / `\vphantom`：占位但不显示。
+      //     最接近意图的实现是"留空但占宽度"，这里退化成透明文本占位。
+      case 'phantom' || 'hphantom' || 'vphantom':
+        readRawGroup();
+        return const LatexText('');
 
       // 4) 原样正文：花括号里按字面量收（保留空格，也不再解析上下标）。
       case 'text' || 'mathrm' || 'operatorname' || 'textrm':
         return LatexText(readRawGroup());
 
+      // 5) 选纸 / 组合数：复用分式的上下两块排版，但不画横线。
+      case 'binom' || 'dbinom' || 'tbinom' || 'choose':
+        final LatexNode upper = parseArgument();
+        final LatexNode lower = parseArgument();
+        return LatexBinom(upper: upper, lower: lower);
+
+      // 6) 连续分式：与 `\frac` 同构（本仓分式本来就是"上下两块 + 一条横线"，
+      //    没有"只在块级才放大"的口径，所以 cfrac 与 frac 排出来一样）。
+      case 'cfrac':
+        final LatexNode numerator = parseArgument();
+        final LatexNode denominator = parseArgument();
+        return LatexFraction(numerator: numerator, denominator: denominator);
+
+      // 7) `\not`：否定前缀，直接吞掉（`\not\equiv` 的 `\equiv` 已能自己排）。
+      //
+      //    为什么不尝试画组合斜线：`\not` 需要一个"叠在下一个字形上的斜线"，
+      //    那是新的排版能力；而它绝大多数时候只是让作者以为自己在写 ≠。
+      //    吞掉比让 `\not` 三个字符裸露在公式里更接近阅读意图。
+      case 'not':
+        return const LatexText('');
+
       default:
-        // 未知命令：原样显示，绝不吞字。
+        // 8) **主动修复**：常见但本仓没有专门排版命令，先在
+        //    `latex_fallback.dart` 里找一遍（字形别名 / 字体样式 / 重音 / 间距）。
+        //    查到 → 按认识的方式排版；查不到 → 才落到下面的未知命令。
+        final LatexNode? repaired = _tryFallbackCommand(command);
+        if (repaired != null) return repaired;
+        // 9) 未知命令：原样显示，绝不吞字。
         return LatexUnknown('\\$command');
     }
+  }
+
+  /// 用 [kLatexGlyphAliases] / [kLatexAlphabetCommands] / [kLatexAccentCommands] /
+  /// [kLatexSpaceCommands] 修一个"本仓没专门实现、但其实很好修"的命令。
+  ///
+  /// 返回 null = 这张表也救不了，交给调用方产出 `LatexUnknown`。
+  ///
+  /// **顺序有讲究**：
+  /// 1. 间距最先判 —— 它**不吃参数**，若放在字体样式之后，`\quad` 之后的内容
+  ///    会被当成它的参数吃掉一半；
+  /// 2. 字体样式在重音之前 —— 两者都吃一个参数，但 `\mathbf` 包裹的通常是整体，
+  ///    而重音包裹的是单个基底；判反了 `\hat{\mathbf{x}}` 会少一层样式（不影响
+  ///    正确性，所以这条只是让嵌套的写法更符合直觉）。
+  LatexNode? _tryFallbackCommand(String command) {
+    // ① 间距：不吃参数，只占宽度。
+    final double? spaceEm = kLatexSpaceCommands[command];
+    if (spaceEm != null) return LatexSpace(spaceEm);
+
+    // ② 字形别名：不吃参数，只换字形。
+    final String? glyph = kLatexGlyphAliases[command];
+    if (glyph != null) return LatexText(glyph);
+
+    // ③ 中缀关系符：字形 + 两侧数学间距。
+    final String? relation = latexRelationGlyph(command);
+    if (relation != null) {
+      return LatexRow(<LatexNode>[
+        const LatexSpace(0.28),
+        LatexText(relation),
+        const LatexSpace(0.28),
+      ]);
+    }
+
+    // ④ 字体样式：吃一个参数，换字母表/字重。
+    final LatexAlphabetCommand? alphabet = kLatexAlphabetCommands[command];
+    if (alphabet != null) {
+      // `\text` / `\mathrm` 这类走的是"原样正文"语义（保留空格、不再解析），
+      // 与上面 switch 里的 `case 'text' ...` 保持同一口径。
+      if (alphabet == LatexAlphabetCommand.roman) {
+        return LatexText(readRawGroup());
+      }
+      final LatexNode child = parseArgument();
+      return LatexStyled(
+        alphabet: switch (alphabet) {
+          LatexAlphabetCommand.bold => LatexAlphabet.bold,
+          LatexAlphabetCommand.blackboard => LatexAlphabet.blackboard,
+          LatexAlphabetCommand.script => LatexAlphabet.script,
+          LatexAlphabetCommand.roman => LatexAlphabet.roman,
+          LatexAlphabetCommand.plain => LatexAlphabet.plain,
+        },
+        child: child,
+      );
+    }
+
+    // ⑤ 重音 / 上划线：吃一个参数，标记画在基底上方。
+    final LatexAccentCommand? accent = kLatexAccentCommands[command];
+    if (accent != null) {
+      final LatexNode child = parseArgument();
+      return LatexAccent(
+        mark: accent.mark,
+        child: child,
+        stretch: accent.stretch,
+      );
+    }
+
+    return null;
   }
 
   /// `\sqrt{x}` / `\sqrt[3]{x}`。

@@ -3,6 +3,38 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:tree_ui_default/ui/text/latex/latex_ast.dart';
 import 'package:tree_ui_default/ui/text/latex/latex_parser.dart';
 
+/// 语法树里是否还含"未知命令"节点。
+///
+/// 2026-12-13 起这个断言的方向变了：常见命令（字体 / 重音 / 选纸 / 符号 / 间距）
+/// 都进了 `latex_fallback.dart` 的修复表，**认识的命令永不裸露命令名** ——
+/// 所以"结果里还有 LatexUnknown"就是"屏幕上会出现半渲染乱码"。
+bool containsUnknown(LatexNode node) => switch (node) {
+  LatexUnknown() => true,
+  LatexRow(:final List<LatexNode> children) ||
+  LatexGroup(:final List<LatexNode> children) ||
+  LatexDelimited(:final List<LatexNode> children) => children.any(containsUnknown),
+  LatexScript(
+    :final LatexNode base,
+    :final LatexNode? sup,
+    :final LatexNode? sub,
+  ) =>
+    containsUnknown(base) ||
+        (sup != null && containsUnknown(sup)) ||
+        (sub != null && containsUnknown(sub)),
+  LatexFraction(:final LatexNode numerator, :final LatexNode denominator) =>
+    containsUnknown(numerator) || containsUnknown(denominator),
+  LatexSqrt(:final LatexNode radicand, :final LatexNode? index) =>
+    containsUnknown(radicand) || (index != null && containsUnknown(index)),
+  LatexBigOperator(:final LatexNode? lower, :final LatexNode? upper) =>
+    (lower != null && containsUnknown(lower)) ||
+        (upper != null && containsUnknown(upper)),
+  LatexBinom(:final LatexNode upper, :final LatexNode lower) =>
+    containsUnknown(upper) || containsUnknown(lower),
+  LatexStyled(:final LatexNode child) => containsUnknown(child),
+  LatexAccent(:final LatexNode child) => containsUnknown(child),
+  LatexText() || LatexSpace() => false,
+};
+
 /// 自研公式解析的口径（RENDER M3，用户拍板 R-D4 的首批语法）。
 ///
 /// 这里只测**纯函数**：AST 结构与"解析不了就返回 null"。
@@ -236,7 +268,7 @@ void main() {
       expect(parseLatex(r'\left( a+b'), isNull);
     });
 
-    test(r'未知命令 \foo 按原文显示', () {
+    test(r'真的不认识的命令 \foo 仍按原文显示（修复表也救不了它）', () {
       final LatexNode node = parseLatex(r'\foo')!;
       expect(node, isA<LatexUnknown>());
       expect((node as LatexUnknown).command, r'\foo');
@@ -248,6 +280,40 @@ void main() {
       expect(childOf(node, 0), isA<LatexUnknown>());
       expect(childOf(node, 1), isA<LatexGroup>());
     });
+
+    // ── 2026-12-13：常见命令进修复表，**不再裸露命令名** ──────────────
+    //
+    // 之前这些命令全部落进 `LatexUnknown`，而渲染层把 LatexUnknown 当普通文本画、
+    // 花括号分组又不画符号 ⇒ 屏幕上出现 `\mathbfR^{n}` 这种半渲染乱码。
+    // 现在它们必须被修成真排版节点，一个 `LatexUnknown` 都不许留。
+    for (final (String label, String src) in <(String, String)>[
+      ('粗体', r'\mathbf{x}'),
+      ('黑板体', r'\mathbb{R}'),
+      ('花体', r'\mathcal{L}'),
+      ('重音', r'\hat{x}'),
+      ('向量', r'\vec{v}'),
+      ('上划线', r'\overline{AB}'),
+      ('选纸', r'\binom{n}{k}'),
+      ('连分式', r'\cfrac{1}{2}'),
+      ('范数', r'\lVert x \rVert'),
+      ('尖括号', r'\langle x \rangle'),
+      ('同构', r'A \cong B'),
+      ('垂直', r'a \perp b'),
+      ('映射', r'f\colon A \mapsto B'),
+      ('集合减', r'A \setminus B'),
+      ('四元空格', r'a \quad b'),
+      ('颜色', r'\color{red}{x}'),
+    ]) {
+      test('$label 不再产出未知命令（$src）', () {
+        final LatexNode? node = parseLatex(src);
+        expect(node, isNotNull, reason: '$src 应当能解析');
+        expect(
+          containsUnknown(node!),
+          isFalse,
+          reason: '$src 含未修复命令 ⇒ 屏幕上会出现命令名裸露的半渲染乱码',
+        );
+      });
+    }
 
     test(r'希腊字母前缀不能被误判：\rightarrow 是箭头，不是 \right', () {
       final LatexNode node = parseLatex(r'a \rightarrow b')!;

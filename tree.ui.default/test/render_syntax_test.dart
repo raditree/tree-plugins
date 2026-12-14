@@ -23,6 +23,72 @@ import 'package:tree_ui_default/ui/text/markdown/block_parser.dart';
 import 'package:tree_ui_default/ui/text/markdown/inline_parser.dart';
 import 'package:tree_ui_default/ui/text/render_syntax.dart';
 
+/// 语法树里是否还有"未知命令"节点（= 那一段会按命令名原文显示）。
+///
+/// 从 2026-12-13 起这是**断言"没有裸露"**的工具：认识的命令都进修复表了，
+/// 只有真的不认识的写法才会是 `LatexUnknown`。
+bool _hasUnknown(LatexNode node) => switch (node) {
+  LatexUnknown() => true,
+  LatexRow(:final List<LatexNode> children) ||
+  LatexGroup(:final List<LatexNode> children) ||
+  LatexDelimited(:final List<LatexNode> children) => children.any(_hasUnknown),
+  LatexScript(
+    :final LatexNode base,
+    :final LatexNode? sup,
+    :final LatexNode? sub,
+  ) =>
+    _hasUnknown(base) ||
+        (sup != null && _hasUnknown(sup)) ||
+        (sub != null && _hasUnknown(sub)),
+  LatexFraction(:final LatexNode numerator, :final LatexNode denominator) =>
+    _hasUnknown(numerator) || _hasUnknown(denominator),
+  LatexSqrt(:final LatexNode radicand, :final LatexNode? index) =>
+    _hasUnknown(radicand) || (index != null && _hasUnknown(index)),
+  LatexBigOperator(:final LatexNode? lower, :final LatexNode? upper) =>
+    (lower != null && _hasUnknown(lower)) ||
+        (upper != null && _hasUnknown(upper)),
+  LatexBinom(:final LatexNode upper, :final LatexNode lower) =>
+    _hasUnknown(upper) || _hasUnknown(lower),
+  LatexStyled(:final LatexNode child) => _hasUnknown(child),
+  LatexAccent(:final LatexNode child) => _hasUnknown(child),
+  LatexText() || LatexSpace() => false,
+};
+
+/// 把语法树拍平成"用户能看到的字面"（近似：忽略字号与位置）。
+String _plainText(LatexNode node) => switch (node) {
+  LatexText(:final String text) => text,
+  LatexUnknown(:final String command) => command,
+  LatexSpace() => ' ',
+  LatexRow(:final List<LatexNode> children) ||
+  LatexGroup(:final List<LatexNode> children) => children.map(_plainText).join(),
+  LatexDelimited(
+    :final String open,
+    :final String close,
+    :final List<LatexNode> children,
+  ) =>
+    '$open${children.map(_plainText).join()}$close',
+  LatexScript(:final LatexNode base, :final LatexNode? sup, :final LatexNode? sub) =>
+    _plainText(base) +
+        (sup == null ? '' : '^${_plainText(sup)}') +
+        (sub == null ? '' : '_${_plainText(sub)}'),
+  LatexFraction(:final LatexNode numerator, :final LatexNode denominator) =>
+    '${_plainText(numerator)}/${_plainText(denominator)}',
+  LatexSqrt(:final LatexNode radicand, :final LatexNode? index) =>
+    '√${_plainText(radicand)}',
+  LatexBigOperator(
+    :final String symbol,
+    :final LatexNode? lower,
+    :final LatexNode? upper,
+  ) =>
+    symbol +
+        (upper == null ? '' : '^${_plainText(upper)}') +
+        (lower == null ? '' : '_${_plainText(lower)}'),
+  LatexBinom(:final LatexNode upper, :final LatexNode lower) =>
+    '(${_plainText(upper)},${_plainText(lower)})',
+  LatexStyled(:final LatexNode child) => _plainText(child),
+  LatexAccent(:final LatexNode child) => _plainText(child),
+};
+
 void main() {
   UiRenderSyntax syntax() => currentRenderSyntax(
         pluginId: 'tree.ui.default',
@@ -153,33 +219,20 @@ void main() {
       }
     });
 
-    test(r'软失败：`\color` 能解析但只是按原文显示（LatexUnknown，不生效）', () {
-      // 这条口径必须写准：它**不报错**（不会把消息搞没），只是不产生颜色效果。
+    test(r'软失败：`\color` 不生效，但**不留命令名**（参数被吃掉、字形照常排）', () {
+      // 2026-12-13 改了口径。之前这里断言"树里含 LatexUnknown"，而渲染层把
+      // LatexUnknown 当普通文本画、花括号分组又不画符号 ⇒ 屏幕上是 `\colorred x`
+      // 这种半渲染乱码。现在的约定是：**认识的命令永不裸露命令名**，
+      // 做不到效果就干脆不产生节点。
       final LatexNode? parsed = parseLatex(r'\color{red} x');
-      expect(parsed, isNotNull, reason: '未知命令按"原文显示"处理，不是解析失败');
-      // 树里必须含未知节点（= 那一段原样显示），而不是悄悄丢掉。
-      bool hasUnknown(LatexNode node) => switch (node) {
-            LatexUnknown() => true,
-            LatexRow(:final List<LatexNode> children) => children.any(hasUnknown),
-            LatexGroup(:final List<LatexNode> children) =>
-              children.any(hasUnknown),
-            LatexScript(:final LatexNode base, :final LatexNode? sup, :final LatexNode? sub) =>
-              hasUnknown(base) ||
-                  (sup != null && hasUnknown(sup)) ||
-                  (sub != null && hasUnknown(sub)),
-            LatexFraction(:final LatexNode numerator, :final LatexNode denominator) =>
-              hasUnknown(numerator) || hasUnknown(denominator),
-            LatexSqrt(:final LatexNode radicand, :final LatexNode? index) =>
-              hasUnknown(radicand) || (index != null && hasUnknown(index)),
-            LatexDelimited(:final List<LatexNode> children) =>
-              children.any(hasUnknown),
-            LatexBigOperator(:final LatexNode? lower, :final LatexNode? upper) =>
-              (lower != null && hasUnknown(lower)) ||
-                  (upper != null && hasUnknown(upper)),
-            LatexText() => false,
-          };
-
-      expect(hasUnknown(parsed!), isTrue, reason: r'\color 应原样保留为未知命令');
+      expect(parsed, isNotNull, reason: '不生效 ≠ 解析失败（后面的 x 还要照常排）');
+      expect(
+        _hasUnknown(parsed!),
+        isFalse,
+        reason: r'`\color` 已进修复表，不应再产出 LatexUnknown',
+      );
+      // 参数 `red` 被吃掉、`x` 保留。
+      expect(_plainText(parsed).trim(), 'x');
     });
 
     test('负面清单不为空（写清"别用哪些"能省模型试错）', () {

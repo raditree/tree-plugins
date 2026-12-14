@@ -216,6 +216,10 @@ List<RenderSyntaxItem> _latexItems() {
       case LatexSqrt():
       case LatexBigOperator():
       case LatexDelimited():
+      case LatexSpace():
+      case LatexStyled():
+      case LatexAccent():
+      case LatexBinom():
       case LatexUnknown():
         return;
     }
@@ -226,14 +230,22 @@ List<RenderSyntaxItem> _latexItems() {
   out
     ..add(const RenderSyntaxItem(r'x^2 / a_1', '上下标（只吃一个原子：`x^2n` = x²·n，'
         r'要整体请写花括号 `x^{2n}`）'))
-    ..add(const RenderSyntaxItem(r'\frac{a}{b}', r'分式（`\dfrac` / `\tfrac` 同效）'))
+    ..add(const RenderSyntaxItem(r'\frac{a}{b}', r'分式（`\dfrac` / `\tfrac` / `\cfrac` 同效）'))
+    ..add(const RenderSyntaxItem(r'\binom{n}{k}', '选纸 / 组合数（上下两个参数，外面一对圆括号）'))
     ..add(const RenderSyntaxItem(r'\sqrt{x} / \sqrt[3]{x}', '根号（可带根指数）'))
     ..add(const RenderSyntaxItem(r'\left( … \right)', '自动适配高度的括号（必须成对）'))
     ..add(const RenderSyntaxItem(r'\sum_{i=1}^{n} / \int_a^b', r'大算子：`\sum` `\prod` `\int` '
         r'`\oint` 等，上下限自动排布'))
+    ..add(const RenderSyntaxItem(r'\mathbf{x} / \mathbb{R} / \mathcal{L}',
+        r'字体样式：**粗体** / 黑板体（`R`→`ℝ`）/ 花体（`L`→`ℒ`）；'
+        r'`\mathit` / `\mathfrak` 这类没有专门字形的按普通字重排版'))
+    ..add(const RenderSyntaxItem(r'\hat{x} / \vec{v} / \overline{AB}',
+        r'重音与上划线：`\hat` `\bar` `\vec` `\dot` `\tilde` `\overline` `\underbrace` 等'))
+    ..add(const RenderSyntaxItem(r'\quad / \qquad', '显式留白（数学模式里的普通空格不占宽度）'))
     ..add(const RenderSyntaxItem(r'\alpha \beta \pi \Omega …', '希腊字母'))
     ..add(const RenderSyntaxItem(r'\leq \geq \neq \approx \to \in \cup \infty …',
-        '常用运算 / 关系 / 箭头 / 集合符号'))
+        r'常用运算 / 关系 / 箭头 / 集合符号（含 `\cong` `\perp` `\parallel` `\mapsto` '
+        r'`\lVert` `\langle` `\lfloor` 等）'))
     ..add(const RenderSyntaxItem(r'\text{中文}', '公式里的正体文字（保留空格）'))
     ..add(const RenderSyntaxItem(r'\log \sin \lim \max …', '直立函数名'));
   return out;
@@ -257,10 +269,14 @@ UiRenderSyntax currentRenderSyntax({
     latex: _latexItems(),
     latexUnsupported: const <String>[
       // 硬失败：整段回退成源码（`parseLatex` 返回 null）。
-      r'\begin{…} 环境（矩阵 / 对齐）——整段回退成源码',
+      r'\begin{…} 环境（矩阵 / 对齐 / 分段函数）——整段回退成源码',
       r'\\ 换行——整段回退成源码',
-      // 软失败：能解析但**不生效**（未知命令按原文显示）。
-      r'\color / \overbrace / \underbrace——不生效，按原文显示',
+      // 认识但**不生效**：参数照常排版，只是效果没做（命令名不会裸露）。
+      //
+      // 为什么必须写准：2026-12-13 之前这里写的是"按原文显示"，而实际行为是
+      // `\color` 之类让屏幕出现 `\colorredx` 这种半渲染乱码。现在这些命令要么
+      // 进了修复表、要么明确吞掉参数，**不会再出现命令名裸露**。
+      r'\color / \textcolor——颜色不生效（参数被吃掉，字形照常排）',
       // 2026-12-13 起 HTML 有了白名单渲染（见 blocks 里的 ```html 条目），这句改准：
       // 能渲染的是"白名单内的标签"，白名单外仍然按原文显示。
       '白名单外的 HTML 标签——整块按原文显示，不渲染',

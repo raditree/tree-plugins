@@ -140,10 +140,106 @@ final class LatexDelimited extends LatexNode {
   String toString() => 'LatexDelimited($open…$close)';
 }
 
+/// 一段横向留白（`\quad` / `\qquad` / `\,` / `\;` 等间距命令）。
+///
+/// 为什么单独一类而不是"输出一个空格字符"：数学模式里的普通空格**不占宽度**
+/// （见 `latex_parser.dart` 的 `skipSpaces`），所以间距命令必须给出**显式的**逻辑
+/// 宽度，否则 `a \quad b` 会排成 `ab` —— 用户看到的字面直接黏在一起。
+///
+/// [widthEm] 以"当前字号"为单位（1.0 = 一个全角 em），渲染时乘上实际字号，
+/// 保证行内 / 行间、大字号 / 小字号下的观感一致。与主题无关，可以进记忆化缓存。
+final class LatexSpace extends LatexNode {
+  const LatexSpace(this.widthEm);
+
+  /// 以 em 为单位的宽度（`\quad` = 1.0，`\qquad` = 2.0，`\,` ≈ 0.167）。
+  final double widthEm;
+
+  @override
+  String toString() => 'LatexSpace(${widthEm}em)';
+}
+
+/// 数学字母表的样式（`\mathbf` / `\mathbb` / `\mathcal` 等）。
+///
+/// 排版层只区分"能不能真画出想要的字形"：能就画对应字形，不能就退回普通字重 ——
+/// 但**永远保留参数的文字本身**，绝不把命令名画给用户看。
+enum LatexAlphabet {
+  /// `\mathbf`：粗体。
+  bold,
+
+  /// `\mathrm` / `\text`：直立体（数学模式默认是斜体，这里显式直立）。
+  roman,
+
+  /// `\mathbb`：黑板体（`R` → `ℝ`）。
+  blackboard,
+
+  /// `\mathcal` / `\mathscr`：花体（`L` → `ℒ`）。
+  script,
+
+  /// `\mathit` / `\mathfrak` 这类"本仓没有专门字体、按普通字形画"的样式。
+  ///
+  /// 单独留一个值而不是塞进 [bold]：AST 要如实记录作者写的是什么，
+  /// 将来接了真字体只需改渲染层，不必回头重新解析。
+  plain,
+}
+
+/// 字体样式包裹（`\mathbf{x}` / `\mathbb{R}` / `\mathcal{L}` …）。
+///
+/// 与 [LatexUnknown] 的关键区别：这里的命令是**认识的**，参数照常解析与排版，
+/// 用户看到的是 `x` / `ℝ` / `ℒ`，而不是 `\mathbf` 这样的命令名。
+final class LatexStyled extends LatexNode {
+  const LatexStyled({required this.alphabet, required this.child});
+
+  final LatexAlphabet alphabet;
+  final LatexNode child;
+
+  @override
+  String toString() => 'LatexStyled($alphabet)';
+}
+
+/// 加在基底上的重音 / 上划线（`\hat{x}` / `\bar{x}` / `\vec{v}` / `\overline{AB}`）。
+///
+/// 排版方式：基底照常排，标记画在它的**上方**（不占额外布局高度时用 `Stack`，
+/// 需要真占高度时（上划线）用上边框）。所以这里只记"什么标记"，
+/// 具体排法由渲染层决定。
+final class LatexAccent extends LatexNode {
+  const LatexAccent({required this.mark, required this.child, this.stretch = false});
+
+  /// 标记字形（`^` / `‾` / `→` / `~` / `˙` …）。
+  final String mark;
+
+  /// 被加标记的内容。
+  final LatexNode child;
+
+  /// true = 标记要**横跨整个基底宽度**（上划线 `\overline` / 下划线）；
+  /// false = 标记只是基底上方居中的一个小字形（`\hat` / `\vec`）。
+  final bool stretch;
+
+  @override
+  String toString() => 'LatexAccent($mark)';
+}
+
+/// 选纸 / 组合数（`\binom{n}{k}`）：上下两个参数，外面一对括号，**中间没有横线**。
+///
+/// 不复用 [LatexFraction]：分式要画横线、`\binom` 不画；拿 `display=false` 之类的
+/// 开关去区分只会让两类各自的排版都被迫迁就对方。
+final class LatexBinom extends LatexNode {
+  const LatexBinom({required this.upper, required this.lower});
+
+  final LatexNode upper;
+  final LatexNode lower;
+
+  @override
+  String toString() => 'LatexBinom';
+}
+
 /// 未知命令（`\foo`）：**按原文显示**，绝不吞字、绝不抛异常。
 ///
 /// 未知命令后面的 `{…}` 仍按正常分组解析并接在它后面 —— 于是 `\foo{x}` 显示成
 /// `\foo` 与 `x`，比整段回退成原文更接近作者意图。
+///
+/// **注意**：能走到这里说明 `latex_fallback.dart` 也没认出这个命令。常见的
+/// `\mathbf` / `\mathbb` / `\hat` / `\binom` 之类都已被 fallback 修掉，
+/// 所以这个节点现在只承载真的不认识的写法。
 final class LatexUnknown extends LatexNode {
   const LatexUnknown(this.command);
 

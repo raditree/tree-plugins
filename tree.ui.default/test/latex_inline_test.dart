@@ -129,6 +129,63 @@ void main() {
       );
       expect(doc.blocks[2], isA<MdParagraph>());
     });
+
+    // ── 2026-12-13 回归：未闭合的 `$$` 绝不许吞掉后续正文 ──────────────
+    //
+    // 旧实现"没闭合就吃到文末"（与未闭合代码块同口径）。后果不是"多认一个公式"，
+    // 而是**后面的正文被塞进公式体**，再按"公式源码"绘制 —— 那些正文既不再解析
+    // Markdown，也不能点链接，等于被吞掉。流式输出被截断时这是常态。
+    test(r'未闭合的 $$ 不吞正文：后面每一行仍按正文解析', () {
+      final MdDocument doc = parseMarkdown(<String>[
+        '一段说明。',
+        '',
+        r'$$',
+        r'x = 1',
+        '',
+        '这段正文本来应该正常显示。',
+        '- 而且这一条还应当是个列表',
+      ].join('\n'));
+
+      final Iterable<MdLatex> displays = doc.blocks
+          .whereType<MdParagraph>()
+          .expand((MdParagraph p) => p.inlines)
+          .whereType<MdLatex>()
+          .where((MdLatex l) => l.display);
+      expect(displays, isEmpty, reason: '未闭合 ⇒ 不是块级公式');
+
+      // 关键断言：正文与列表都还在（没有被塞进公式体）。
+      expect(
+        doc.blocks.any(
+          (MdBlock b) =>
+              b is MdParagraph &&
+              plain(b.inlines).contains('这段正文本来应该正常显示。'),
+        ),
+        isTrue,
+        reason: '正文必须仍然是正文',
+      );
+      expect(
+        doc.blocks.whereType<MdList>(),
+        isNotEmpty,
+        reason: '列表必须仍然被解析成列表（进了公式体就不再是列表了）',
+      );
+    });
+
+    test(r'未闭合的 $$ 出现在文末（没有后续正文）也不抛异常', () {
+      final MdDocument doc = parseMarkdown(<String>[
+        '说明。',
+        '',
+        r'$$',
+        r'x = 1',
+      ].join('\n'));
+      expect(doc.blocks, isNotEmpty);
+      expect(
+        doc.blocks
+            .whereType<MdParagraph>()
+            .expand((MdParagraph p) => p.inlines)
+            .whereType<MdLatex>(),
+        isEmpty,
+      );
+    });
   });
 
   group(r'代码里的 $ 不解析', () {

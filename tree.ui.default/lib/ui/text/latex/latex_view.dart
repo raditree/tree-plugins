@@ -148,10 +148,156 @@ final class _LatexComposer {
       case LatexDelimited():
         return _delimited(node, style);
 
+      case LatexSpace(:final double widthEm):
+        // 显式留白：宽度 = em × 当前字号。用 `SizedBox` 而不是空格字符，
+        // 因为宽度的来源是"命令的语义"，不是某个字体的空格宽度。
+        final double width = _fontSize(style) * widthEm;
+        // 负间距（`\!` / `\negthinspace`）在 `SizedBox` 里无意义且会触发断言，
+        // 夹到 0 —— 少一点间距比抛异常好。
+        return SizedBox(width: width > 0 ? width : 0);
+
+      case LatexStyled():
+        return _styled(node, style);
+
+      case LatexAccent():
+        return _accent(node, style);
+
+      case LatexBinom():
+        return _binom(node, style);
+
       case LatexUnknown(:final String command):
         // 未知命令按原样显示（`\foo`），后面的内容照常排在它右边。
         return _text(command, style);
     }
+  }
+
+  // ─────────────────────── 字体样式 / 重音 / 选纸 ───────────────────────
+
+  /// 字体样式（`\mathbf` / `\mathbb` / `\mathcal` …）。
+  ///
+  /// 三级降级，**永远不把命令名画给用户看**：
+  /// 1. 能换成"数学字母表 Unicode 字形"就换（`R` → `ℝ`、`L` → `ℒ`）；
+  /// 2. 换不了就换字重（`\mathbf` → `FontWeight.w700`）；
+  /// 3. 都不行就保持原样排版（`\mathit` / `\mathfrak`：参数的文字还在）。
+  Widget _styled(LatexStyled node, TextStyle style) {
+    switch (node.alphabet) {
+      case LatexAlphabet.bold:
+        // 粗体：数学粗体字母（U+1D400 区）字体覆盖不全，用字重更稳。
+        return build(node.child, style.copyWith(fontWeight: FontWeight.w700));
+      case LatexAlphabet.roman:
+        return build(
+          node.child,
+          style.copyWith(fontStyle: FontStyle.normal),
+        );
+      case LatexAlphabet.blackboard:
+        return _glyphRemap(node.child, style, _blackboardOf);
+      case LatexAlphabet.script:
+        return _glyphRemap(node.child, style, _scriptOf);
+      case LatexAlphabet.plain:
+        return build(node.child, style);
+    }
+  }
+
+  /// 把基底里的**纯文本字符**逐个换成目标字母表字形，然后按原样排版。
+  ///
+  /// 为什么不去改 AST：换字形是**渲染**决定（取决于字体有没有那个字形），
+  /// AST 要保持"作者写的是什么"，这样将来接了真数学字体只改这里。
+  ///
+  /// 遇到非 [LatexText] 的子节点（分式 / 角标 / 嵌套样式）时**原样递归** ——
+  /// 它们不是"一个字母"，没有对应字形，硬换只会破坏结构。
+  Widget _glyphRemap(
+    LatexNode child,
+    TextStyle style,
+    String? Function(String) mapper,
+  ) {
+    switch (child) {
+      case LatexText(:final String text):
+        final StringBuffer out = StringBuffer();
+        for (final int rune in text.runes) {
+          final String ch = String.fromCharCode(rune);
+          out.write(mapper(ch) ?? ch);
+        }
+        final String mapped = out.toString();
+        return mapped.isEmpty ? const SizedBox.shrink() : _text(mapped, style);
+      case LatexRow(:final List<LatexNode> children) ||
+            LatexGroup(:final List<LatexNode> children):
+        return _sequence(<Widget>[
+          for (final LatexNode c in children) _glyphRemap(c, style, mapper),
+        ]);
+      default:
+        // 结构性子节点（角标 / 分式…）：不换字形，照常排版。
+        return build(child, style);
+    }
+  }
+
+  /// 重音 / 上划线（`\hat` / `\vec` / `\overline` …）。
+  ///
+  /// [LatexAccent.stretch] 为 true（上划线 / 下划线 / 大括号）时用**边框**画：
+  /// 线宽自然跟着基底宽度走，不需要测量。为 false 时用 `Transform` 把一个小字形
+  /// 抬到基底上方 —— 与上下标同一套思路（只挪绘制，不加布局高度）。
+  Widget _accent(LatexAccent node, TextStyle style) {
+    final double fontSize = _fontSize(style);
+    final Widget base = build(node.child, style);
+    if (node.stretch) {
+      return Container(
+        padding: EdgeInsets.only(top: node.mark == '‾' ? 1 : 0),
+        decoration: BoxDecoration(
+          border: Border(
+            top: node.mark == '‾'
+                ? BorderSide(color: lineColor, width: 1)
+                : BorderSide.none,
+            bottom: node.mark == '_'
+                ? BorderSide(color: lineColor, width: 1)
+                : BorderSide.none,
+          ),
+        ),
+        child: base,
+      );
+    }
+    return Stack(
+      clipBehavior: Clip.none,
+      alignment: Alignment.topCenter,
+      children: <Widget>[
+        // 上面压一行给标记留位置（只加一点点，别把行撑高）。
+        Padding(padding: EdgeInsets.only(top: fontSize * 0.12), child: base),
+        Positioned(
+          top: 0,
+          child: _text(
+            node.mark,
+            style.copyWith(fontSize: fontSize * 0.8, height: 1.0),
+          ),
+        ),
+      ],
+    );
+  }
+
+  /// 选纸 / 组合数（`\binom{n}{k}`）：上下两块 + 外面一对**不拉伸**的圆括号。
+  ///
+  /// 括号用普通文本而不是 `\left( \right)` 那套：`\binom` 的括号高度在真实排版里
+  /// 是"刚好包住内容"，本仓没有随内容拉伸的定界符（`_delimited` 也承认这点），
+  /// 用逐层缩小的字号让上下两块自然贴合更稳。
+  Widget _binom(LatexBinom node, TextStyle style) {
+    final TextStyle part = style.copyWith(
+      fontSize: _fontSize(style) * (display ? 0.95 : 0.68),
+      height: kLatexLineHeight,
+    );
+    final Widget body = Column(
+      mainAxisSize: MainAxisSize.min,
+      crossAxisAlignment: CrossAxisAlignment.center,
+      children: <Widget>[
+        build(node.upper, part),
+        build(node.lower, part),
+      ],
+    );
+    final TextStyle paren = style.copyWith(
+      fontSize: _fontSize(style) * 1.15,
+      height: kLatexLineHeight,
+    );
+    return Row(
+      mainAxisSize: MainAxisSize.min,
+      crossAxisAlignment: CrossAxisAlignment.center,
+      children: <Widget>[_text('(', paren), body, _text(')', paren)],
+    );
   }
 
   // ───────────────────────────── 上下标 ─────────────────────────────
@@ -344,9 +490,41 @@ final class _LatexComposer {
   }
 
   static double _fontSize(TextStyle style) => style.fontSize ?? 14;
-
   static double _lineHeight(TextStyle style) =>
       _fontSize(style) * (style.height ?? kLatexLineHeight);
+
+  /// 黑板体映射（`\mathbb`）：只对**真的有 Unicode 字形**的字母生效。
+  ///
+  /// 为什么只收一部分：数学字母数字符号区（U+1D400 起）的码位字体覆盖参差不齐，
+  /// 而 `\mathbb` 在真实公式里 99% 就是这几个（`R` `N` `Z` `Q` `C` `P` `E`）。
+  /// 收全 26 个字母会让一个缺字形的字体把整条公式排成豆腐块 ——
+  /// 返回 null 表示"这个字符不换"，调用方保留原字符，看上去只是"没换字体"。
+  static String? _blackboardOf(String ch) => switch (ch) {
+    'C' => 'ℂ',
+    'H' => 'ℍ',
+    'N' => 'ℕ',
+    'P' => 'ℙ',
+    'Q' => 'ℚ',
+    'R' => 'ℝ',
+    'Z' => 'ℤ',
+    _ => null,
+  };
+
+  /// 花体映射（`\mathcal` / `\mathscr`）：同样只收有稳定字形的字母。
+  static String? _scriptOf(String ch) => switch (ch) {
+    'B' => 'ℬ',
+    'E' => 'ℰ',
+    'F' => 'ℱ',
+    'H' => 'ℋ',
+    'I' => 'ℐ',
+    'L' => 'ℒ',
+    'M' => 'ℳ',
+    'R' => 'ℛ',
+    'e' => 'ℯ',
+    'g' => 'ℊ',
+    'o' => 'ℴ',
+    _ => null,
+  };
 
   /// 这段内容里有没有"多行高"的结构（分式 / 根号 / 算子）？
   ///
@@ -357,7 +535,7 @@ final class _LatexComposer {
     switch (node) {
       case null:
         return false;
-      case LatexFraction() || LatexSqrt() || LatexBigOperator():
+      case LatexFraction() || LatexSqrt() || LatexBigOperator() || LatexBinom():
         return true;
       case LatexRow(:final List<LatexNode> children) ||
             LatexGroup(:final List<LatexNode> children) ||
@@ -365,7 +543,13 @@ final class _LatexComposer {
         return children.any(_tall);
       case LatexScript(:final LatexNode base, :final LatexNode? sup, :final LatexNode? sub):
         return _tall(base) || _tall(sup) || _tall(sub);
-      case LatexText() || LatexUnknown():
+      // 字体样式 / 重音 / 留白本身不是"多行高"结构，但要**往里看**：
+      // `\mathbf{\frac{a}{b}}` 塞进角标里同样会 overflow。
+      case LatexStyled(:final LatexNode child):
+        return _tall(child);
+      case LatexAccent(:final LatexNode child):
+        return _tall(child);
+      case LatexText() || LatexUnknown() || LatexSpace():
         return false;
     }
   }
