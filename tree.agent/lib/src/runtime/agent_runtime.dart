@@ -34,6 +34,8 @@ import '../llm/llm_relay.dart';
 import '../llm/llm_summarizer.dart';
 import '../llm/vision_files.dart';
 import '../paths.dart';
+// 前缀导入：避免 `declaredEffortsFor` 与 `AgentRuntime` 自身成员同名。
+import '../effort_declaration.dart' as effort_decl;
 import '../settings/core_settings.dart';
 import '../settings/prompt_store.dart';
 import '../settings/domain_settings.dart';
@@ -239,6 +241,13 @@ class AgentRuntime {
               TreePaths(paths.root).sessionDir(agentId, sessionId),
             ),
           ),
+          // **端点声明的思考档位**（2026-12-14）：三个端点实测三种行为——
+          // Moonshot 对未声明值直接 400、opencode 的 grok 把 max 静默降成 xhigh、
+          // DeepSeek 官方全收原样回显。有了声明就能在发出前对齐，三种都不再发生。
+          // 读的是 `/models` 的缓存（provider 池 → 单模型缓存），不打 HTTP：
+          // 请求是热路径，且 Moonshot RPM=3，现场探测会把配额打爆。
+          declaredEffortsFor: (CoreModelConfig config) =>
+              effort_decl.declaredEffortsFor(paths, config),
           // `if_vision` 的像素送达链路（Files API 首选，端点不支持时自动回退内联
           // base64）。不接线时模型只拿到附件路径——迁移到插件后曾漏掉这一行。
           visionResolver: WorkspaceVisionFileResolver(

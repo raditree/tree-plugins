@@ -80,6 +80,7 @@ class LlmAgentEngine implements AgentEngine {
     this.llmRelay,
     this.invokerFactory,
     this.chainMarkFor,
+    this.declaredEffortsFor,
     this.log,
   });
 
@@ -206,6 +207,15 @@ class LlmAgentEngine implements AgentEngine {
   /// 为什么要落盘：见 [ChainUnsupportedMark] 的类注释——"会话内首次试"成本极低，
   /// 而"重启后带着百万字符续跑再试"成本极高（实测 1,422,035 字符那次）。
   final ChainUnsupportedMark? Function(String agentId, String sessionId)? chainMarkFor;
+
+  /// **端点声明的思考档位**（空 = 未声明，不做裁剪）。
+  ///
+  /// 为什么是回调而不是直接读盘：引擎不持有 `AgentDataPaths`（它是纯协议层），
+  /// 而缓存在 `config/provider_models/*.json` 与 `config/model_meta.json`。
+  /// 接线方（`agent_runtime`）把 `declaredEffortsFor(paths, config)` 传进来即可。
+  ///
+  /// 为空时 = 永不裁剪：请求体与改造前**逐字节一致**（零变化路径）。
+  final List<String> Function(CoreModelConfig config)? declaredEffortsFor;
 
   /// 每个 **agent×会话** 的工具表快照（C6-b）。
   ///
@@ -472,6 +482,9 @@ class LlmAgentEngine implements AgentEngine {
           ? config.maxOutputTokens
           : null,
       reasoningEffort: config.reasoningEffort,
+      // 端点声明的档位：有就按声明对齐（Moonshot 那种未声明值 400、
+      // grok 那种 max 静默降级，都靠这一步避免）；没有就原样发。
+      declaredEfforts: declaredEffortsFor?.call(config) ?? const <String>[],
       tokenScale: config.tokenScale,
       thinkingTurn: thinkingModel,
       inlineToolMedia: inlineToolMedia,
