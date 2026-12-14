@@ -65,6 +65,12 @@ class ResponsesCodec implements LlmWireCodec {
   /// 思考增量只取一个通道（summary 或 raw），避免摘要 + 原文重复。
   String _reasoningChannel = '';
 
+  /// 本跳是否已经收到过思考增量（`reasoning_*_text.delta`）。
+  ///
+  /// 用于 [replayableReasoningText] 的兜底判据：只有一路增量都没有时，
+  /// 才从 item 的 `content` / `summary` 补发正文——否则会与实时渲染重复。
+  bool _reasoningDeltaSeen = false;
+
   /// 已经从 done / completed 发过的推理项 id（避免重复回放）。
   final Set<String> _reasoningItemIds = <String>{};
 
@@ -116,7 +122,7 @@ class ResponsesCodec implements LlmWireCodec {
     if (maxOutput != null && maxOutput > 0) {
       body['max_output_tokens'] = maxOutput;
     }
-    final String? effort = request.reasoningEffort;
+    final String? effort = request.effectiveEffort;
     if ((effort != null && effort.trim().isNotEmpty) ||
         request.includeReasoning) {
       body['reasoning'] = <String, dynamic>{
@@ -311,7 +317,10 @@ class ResponsesCodec implements LlmWireCodec {
     if (_reasoningChannel.isNotEmpty && _reasoningChannel != channel) return;
     _reasoningChannel = channel;
     final String delta = (event['delta'] ?? '').toString();
-    if (delta.isNotEmpty) events.add(LlmThinkingDelta(delta));
+    if (delta.isNotEmpty) {
+      _reasoningDeltaSeen = true;
+      events.add(LlmThinkingDelta(delta));
+    }
   }
 
   /// `output_item.added/done`：function_call 取分片；reasoning 只在 done 取完整项；
@@ -506,16 +515,47 @@ class ResponsesCodec implements LlmWireCodec {
     if (!_isReplayableReasoning(copy)) return;
     final String id = (copy['id'] ?? '').toString();
     if (id.isNotEmpty && !_reasoningItemIds.add(id)) return;
+    // **正文兜底**（2026-12-14 实测）：不同端点把思考正文放在三个不同位置，
+    // 而只有 `response.reasoning_*_text.delta` 这一路会被实时渲染。
+    // 若本跳没收到任何思考增量，就从 item 里把正文补发出来，否则用户看到的是
+    // "这个模型不思考"：
+    // - DeepSeek 官方：`content: [{type:"reasoning_text", text}]`，summary 恒空
+    // - Together / DeepInfra：同上（文档明确 "reasoning text in content"）
+    // - Moonshot / opencode：`summary: [{type:"summary_text", text}]`，无 content
+    // 只在**本跳还没有思考增量**时补，避免与 delta 通道重复。
+    if (!_reasoningDeltaSeen) {
+      final String text = _reasoningTextOf(copy);
+      if (text.isNotEmpty) events.add(LlmThinkingDelta(text));
+    }
     events.add(LlmReasoningItem(copy));
   }
 
-  /// 能回放的推理项：`type=reasoning` 且有 encrypted_content（或 content）。
+  /// 从一个 reasoning item 里取可读正文（`content[]` 优先，退回 `summary[]`）。
+  static String _reasoningTextOf(Map<String, dynamic> item) {
+    for (final String field in const <String>['content', 'summary']) {
+      final Object? parts = item[field];
+      if (parts is! List) continue;
+      final StringBuffer buffer = StringBuffer();
+      for (final Object? part in parts) {
+        if (part is! Map) continue;
+        final String text = (part['text'] ?? '').toString();
+        if (text.isNotEmpty) buffer.write(text);
+      }
+      if (buffer.isNotEmpty) return buffer.toString();
+    }
+    return '';
+  }
+
+  /// 能回放的推理项：`type=reasoning` 且有 encrypted_content（或 content/summary）。
   static bool _isReplayableReasoning(Map<String, dynamic> item) {
     if ((item['type'] ?? '').toString() != 'reasoning') return false;
     final String encrypted = (item['encrypted_content'] ?? '').toString();
     if (encrypted.isNotEmpty) return true;
-    final Object? content = item['content'];
-    return content is List && content.isNotEmpty;
+    for (final String field in const <String>['content', 'summary']) {
+      final Object? parts = item[field];
+      if (parts is List && parts.isNotEmpty) return true;
+    }
+    return false;
   }
 
   /// `function_call_arguments.done` 只带 arguments（没有 id/name）。

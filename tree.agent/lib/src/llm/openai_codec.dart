@@ -63,9 +63,9 @@ abstract final class OpenAiCodec {
     if (request.maxOutputTokens != null && request.maxOutputTokens! > 0) {
       body['max_tokens'] = request.maxOutputTokens;
     }
-    if (request.reasoningEffort != null &&
-        request.reasoningEffort!.isNotEmpty) {
-      body['reasoning_effort'] = request.reasoningEffort;
+    final String? effort = request.effectiveEffort;
+    if (effort != null && effort.isNotEmpty) {
+      body['reasoning_effort'] = effort;
     }
     if (request.temperature != null) {
       body['temperature'] = request.temperature;

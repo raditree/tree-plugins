@@ -747,6 +747,7 @@ class LlmRequest {
     this.extra = const <String, dynamic>{},
     this.sessionId = '',
     this.includeReasoning = false,
+    this.declaredEfforts = const <String>[],
     this.previousResponseId = '',
     this.inputStart = 0,
     this.builtinTools = const <String>[],
@@ -781,6 +782,20 @@ class LlmRequest {
   /// 由会话按模型 `thinking` 开关设置；chat/completions 忽略。
   final bool includeReasoning;
 
+  /// 端点**声明的**可选思考档位（空 = 端点未声明，不做裁剪）。
+  ///
+  /// 为什么要裁（2026-12-14 实测三家，行为三种）：
+  /// - Moonshot：`none` / `ultra` 直接 **400**（`not a Responses wire value`）；
+  /// - opencode 的 grok：越界 400，`max` 被**静默降成** `xhigh`；
+  /// - DeepSeek 官方：什么都收、原样回显（等于没校验）。
+  ///
+  /// 也就是说同一个注入值在不同端点上可能是"硬失败 / 悄悄降级 / 无效果"。
+  /// 有了声明就能在**发出前**把档位对齐到端点真认的值，避免这三种情况。
+  ///
+  /// 它不是线协议字段（`toWire` / [tryFromWire] 都不认它）：由会话从模型元数据
+  /// 缓存挂上，与 [includeReasoning] 同一个处理口径。
+  final List<String> declaredEfforts;
+
   /// **Responses 增量上下文**：上一轮响应的 `id`（空 = 不用增量，发全量）。
   ///
   /// 只有链仍可信时（本地前 [inputStart] 条与上次发出的逐字同源）才会填；
@@ -814,6 +829,43 @@ class LlmRequest {
     if (previousResponseId.trim().isEmpty || start == 0) return messages;
     return messages.sublist(start);
   }
+
+  /// 实际要发的档位：端点声明了就对齐到声明值，否则原样。
+  ///
+  /// 对齐规则（宁保守不冒险）：
+  /// 1. 未配置档位 ⇒ null（一个字节都不发，行为与改动前一致）；
+  /// 2. 端点未声明（[declaredEfforts] 为空）⇒ 原样发（无从判断，不能瞎猜）；
+  /// 3. 声明的值里**有**该档位（忽略大小写）⇒ 原样发，但用**声明里的写法**；
+  /// 4. 声明里**没有** ⇒ 退到 [preferredFallback]，仍不在声明里就取声明的第一个。
+  ///
+  /// 为什么是"退"而不是"报错"：档位是优化项，让它把整轮对话打断不划算；
+  /// 而 Moonshot 对未声明值直接 400、grok 会静默降级——两者都不该发生。
+  /// [preferredFallback] 缺省 `max`：本产品里"最高档"是用户的常态选择，
+  /// 而多数端点把 `max` 当最高档（Moonshot 显式支持，grok 降成 xhigh 也是它的最高）。
+  String? get effectiveEffort {
+    final String? wanted = reasoningEffort?.trim();
+    if (wanted == null || wanted.isEmpty) return null;
+    final List<String> declared = <String>[
+      for (final String item in declaredEfforts)
+        if (item.trim().isNotEmpty) item.trim(),
+    ];
+    if (declared.isEmpty) return wanted;
+    for (final String item in declared) {
+      if (item.toLowerCase() == wanted.toLowerCase()) return item;
+    }
+    final String fallback = preferredFallback.trim();
+    if (fallback.isNotEmpty) {
+      for (final String item in declared) {
+        if (item.toLowerCase() == fallback.toLowerCase()) return item;
+      }
+    }
+    return declared.first;
+  }
+
+  /// [effectiveEffort] 越界时的回落档位（空串 = 直接取声明的第一个）。
+  ///
+  /// 它不是线协议字段，与 [declaredEfforts] 同为一个处理口径。
+  String get preferredFallback => 'max';
 
   /// 复制一份请求并换一个会话亲和标识。
   ///

@@ -267,6 +267,18 @@ ModelMeta parseModelMetaEntry(
       // DeepSeek 官方：`effort` 对象存在即表示"开启思考模式时有档位"
       (entry['effort'] is Map &&
           _stringList((entry['effort'] as Map)['supported_levels']).isNotEmpty) ||
+      // Moonshot：`supports_reasoning: true`（**实测于 2026-12-14**）
+      //
+      // 这类模型（kimi-k2.6 / kimi-k2.7-code / kimi-k2.7-code-highspeed）会思考，
+      // 但**不声明可选档位**。改前这里漏判 ⇒ reasoningSupported=false，
+      // 上层据此认为"这个模型不思考"。
+      entry['supports_reasoning'] == true ||
+      // 同族命名：supports_thinking / supports_reasoning_effort …
+      entry.keys.any(
+        (String k) =>
+            (k == 'supports_thinking' || k == 'supports_reasoning_effort') &&
+            entry[k] == true,
+      ) ||
       // opencode zen：`capabilities.reasoning.supported == true`
       _declaresReasoningSupported(entry);
   return ModelMeta(
@@ -417,6 +429,23 @@ List<String> _reasoningOptionsOf(Map<String, Object?> entry) {
   if (effort is Map) {
     // DeepSeek 官方 `/models`：`effort: {supported_levels, default_level}`
     sources.add(effort['supported_levels']);
+  }
+  // Moonshot（2026-12-14 实测）：同一套档位在**四个并列的键**下各有一份，
+  // 且值的形状也各不相同——
+  //   think_efforts     : {support, valid_efforts:[low,high,max], default_effort}
+  //   reasoning_efforts : {support, valid_efforts:[...], default_effort}
+  //   reasoning         : {type:"only", effort:{valid:[...], default}}
+  // 只认其中一套会造成"同一个模型在两条读路径下结论不一致"。
+  for (final String box in const <String>[
+    'think_efforts',
+    'reasoning_efforts',
+  ]) {
+    final Object? raw = entry[box];
+    if (raw is Map) sources.add(raw['valid_efforts']);
+  }
+  if (reasoning is Map) {
+    final Object? nested = reasoning['effort'];
+    if (nested is Map) sources.add(nested['valid']);
   }
   for (final Object? source in sources) {
     absorb(_stringList(source));

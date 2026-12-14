@@ -282,6 +282,7 @@ class LlmSession {
     this.maxSeqlen = CoreSettings.fallbackMaxSeqlen,
     this.maxOutputTokens,
     this.reasoningEffort,
+    this.declaredEfforts = const <String>[],
     this.temperature,
     this.tokenScale = defaultTokenScale,
     this.thinkingTurn = false,
@@ -338,6 +339,13 @@ class LlmSession {
 
   /// 思考强度（low/high/max；空则不发送）。
   final String? reasoningEffort;
+
+  /// 端点**声明的**可选档位（空 = 未声明，不裁剪）。
+  ///
+  /// 实测三家行为不同（2026-12-14）：Moonshot 对未声明值返 400、
+  /// opencode 的 grok 静默把 `max` 降成 `xhigh`、DeepSeek 官方全收。
+  /// 有声明就在发出前对齐，避免硬失败与静默降级。
+  final List<String> declaredEfforts;
 
   /// 采样温度（null 则用端点默认）。
   final double? temperature;
@@ -615,6 +623,7 @@ class LlmSession {
         tools: toolSpecs,
         maxOutputTokens: maxOutputTokens,
         reasoningEffort: reasoningEffort,
+        declaredEfforts: declaredEfforts,
         temperature: temperature,
         includeReasoning: thinkingTurn,
         previousResponseId: chaining ? responseChain.responseId : '',
