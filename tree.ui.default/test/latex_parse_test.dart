@@ -34,6 +34,7 @@ bool containsUnknown(LatexNode node) => switch (node) {
     (List<List<LatexNode>> r) =>
         r.any((List<LatexNode> cell) => cell.any(containsUnknown)),
   ),
+  LatexMulticolumn(:final LatexNode child) => containsUnknown(child),
   LatexStyled(:final LatexNode child) => containsUnknown(child),
   LatexAccent(:final LatexNode child) => containsUnknown(child),
   LatexText() || LatexSpace() => false,
@@ -412,6 +413,64 @@ void main() {
       final LatexNode node =
           parseLatex(r'A = \begin{pmatrix} 1 & 0 \\ 0 & 1 \end{pmatrix} + B')!;
       expect(node, isA<LatexRow>());
+    });
+
+    // ── 2026-12-14：环境里的画线与跨列 ────────────────────────────────
+    test(r'\hline 记在"第几条水平缝"上', () {
+      // 首行上方
+      expect(envOf(r'\begin{array}{c} \hline a \\ b \end{array}').hlines,
+          <int>{0});
+      // 两行之间
+      expect(envOf(r'\begin{array}{c} a \\ \hline b \end{array}').hlines,
+          <int>{1});
+      // 最后一行之后
+      expect(envOf(r'\begin{array}{c} a \\ b \\ \hline \end{array}').hlines,
+          <int>{2});
+      // 多条
+      expect(
+        envOf(r'\begin{array}{c} \hline a \\ \hline b \\ \hline \end{array}')
+            .hlines,
+        <int>{0, 1, 2},
+      );
+    });
+
+    test(r'没有 \hline 的环境不带线', () {
+      expect(envOf(r'\begin{pmatrix} a & b \end{pmatrix}').hlines, isEmpty);
+    });
+
+    test(r'\multicolumn 跨列：span / 对齐 / 内容都进 AST', () {
+      final LatexEnvironment env =
+          envOf(r'\begin{array}{cc} \multicolumn{2}{c}{x} \\ a & b \end{array}');
+      final LatexNode cell = env.rows[0].single.single;
+      expect(cell, isA<LatexMulticolumn>());
+      final LatexMulticolumn mc = cell as LatexMulticolumn;
+      expect(mc.span, 2);
+      expect(mc.align, LatexColumnAlign.center);
+      expect(containsUnknown(mc), isFalse);
+    });
+
+    test(r'\multicolumn 的对齐参数 c / l / r 各自生效（含 c|l 带竖线）', () {
+      LatexMulticolumn mcOf(String align) {
+        final LatexEnvironment env = envOf(
+          r'\begin{array}{cc} \multicolumn{2}{' '$align' r'}{y} \end{array}',
+        );
+        return env.rows[0].single.single as LatexMulticolumn;
+      }
+
+      expect(mcOf('c').align, LatexColumnAlign.center);
+      expect(mcOf('l').align, LatexColumnAlign.left);
+      expect(mcOf('r').align, LatexColumnAlign.right);
+      // 带竖线的写法：只读第一个字母，竖线忽略。
+      expect(mcOf('c|l').align, LatexColumnAlign.center);
+    });
+
+    test(r'\multicolumn 内容里的结构照常解析', () {
+      final LatexEnvironment env = envOf(
+        r'\begin{array}{cc} \multicolumn{2}{c}{\frac{a}{b}} \end{array}',
+      );
+      final LatexMulticolumn mc =
+          env.rows[0].single.single as LatexMulticolumn;
+      expect(containsUnknown(mc), isFalse);
     });
   });
 

@@ -19,6 +19,7 @@ import 'package:flutter/material.dart';
 
 import 'latex_ast.dart';
 import 'latex_parser.dart';
+import 'math_alphabet.dart';
 
 /// 公式内部统一的文本行高倍数。
 ///
@@ -168,6 +169,11 @@ final class _LatexComposer {
       case LatexEnvironment():
         return _environment(node, style);
 
+      case LatexMulticolumn(:final LatexNode child):
+        // 跨列节点只在环境里由 `_environment` 展开；走到这里说明有人漏了那一步
+        // （例如它被放在环境之外）—— 直接画它的内容，绝不画半个合并。
+        return build(child, style);
+
       case LatexUnknown(:final String command):
         // 未知命令按原样显示（`\foo`），后面的内容照常排在它右边。
         return _text(command, style);
@@ -210,35 +216,112 @@ final class _LatexComposer {
           row.length > widest ? row.length : widest,
     );
 
-    final List<TableRow> tableRows = <TableRow>[
-      for (final List<List<LatexNode>> row in node.rows)
+    /// 一格的横向对齐（`\multicolumn` 自带对齐，否则按环境口径）。
+    Alignment cellAlign(int c, LatexColumnAlign? own) {
+      if (own != null) {
+        return switch (own) {
+          LatexColumnAlign.left => Alignment.centerLeft,
+          LatexColumnAlign.right => Alignment.centerRight,
+          LatexColumnAlign.center => Alignment.center,
+        };
+      }
+      return node.alignAtAmpersand
+          ? (c == 0 ? Alignment.centerRight : Alignment.centerLeft)
+          : Alignment.center;
+    }
+
+    /// 把一行的节点列表铺成格子。
+    ///
+    /// `\multicolumn{n}{…}` 会**吃掉 n 个列位**：它自己占一格 + 后面 (n-1) 个空格位。
+    /// 这是 `Table` 表达"跨列"的唯一办法 —— `Table` 没有 colspan，
+    /// 用"额外空单元格"把后面的列顶开，视觉上就等价于合并。
+    List<Widget> buildCells(List<List<LatexNode>> row) {
+      final List<Widget> out = <Widget>[];
+      int used = 0;
+      for (final List<LatexNode> cellNodes in row) {
+        if (used >= columns) break;
+
+        final LatexMulticolumn? span = cellNodes.length == 1 &&
+                cellNodes.single is LatexMulticolumn
+            ? cellNodes.single as LatexMulticolumn
+            : null;
+        final int width = span == null
+            ? 1
+            : (span.span > columns - used ? columns - used : span.span);
+
+        out.add(
+          Padding(
+            padding: const EdgeInsets.symmetric(horizontal: 3, vertical: 1),
+            child: Align(
+              alignment: cellAlign(used, span?.align),
+              child: _sequence(<Widget>[
+                for (final LatexNode n in cellNodes)
+                  // 跨列节点自己不是"画出来的东西"，画它的内容。
+                  if (n is LatexMulticolumn)
+                    build(n.child, cellStyle)
+                  else
+                    build(n, cellStyle),
+              ]),
+            ),
+          ),
+        );
+        used++;
+        // 跨列时补齐剩余列位（空格子，被左邻"盖住"）。
+        for (int k = 1; k < width; k++) {
+          out.add(const SizedBox.shrink());
+          used++;
+        }
+      }
+      // 短行补空：`Table` 要求每行格子数一致。
+      while (out.length < columns) {
+        out.add(const SizedBox.shrink());
+      }
+      return out;
+    }
+
+    final List<TableRow> tableRows = <TableRow>[];
+    for (int r = 0; r < node.rows.length; r++) {
+      // `\hline`：这条横线画在本行**上方**时，用整行上边框表达。
+      //
+      // 为什么用边框而不是插一行：插一行会凭空多出一条行高（`Table` 每个
+      // `TableRow` 都有内容高度），矩阵就会被撑开；而上边框不占任何布局高度。
+      final bool lineAbove = node.hlines.contains(r);
+      tableRows.add(
         TableRow(
-          children: <Widget>[
-            for (int c = 0; c < columns; c++)
-              Padding(
-                padding: const EdgeInsets.symmetric(horizontal: 3, vertical: 1),
-                child: Align(
-                  // `aligned`：首列右对齐（贴住 `&`），后续列左对齐；
-                  // 其余环境：整格居中。
-                  alignment: node.alignAtAmpersand
-                      ? (c == 0 ? Alignment.centerRight : Alignment.centerLeft)
-                      : Alignment.center,
-                  child: c < row.length
-                      ? _sequence(<Widget>[
-                          for (final LatexNode n in row[c]) build(n, cellStyle),
-                        ])
-                      : const SizedBox.shrink(),
-                ),
-              ),
-          ],
+          decoration: lineAbove
+              ? BoxDecoration(
+                  border: Border(
+                    top: BorderSide(
+                      color: style.color ?? lineColor,
+                      width: 1,
+                    ),
+                  ),
+                )
+              : null,
+          children: buildCells(node.rows[r]),
         ),
-    ];
+      );
+    }
+    // 最底部那条线（`\hline` 写在最后一行之后）。
+    final bool lineBelow = node.hlines.contains(node.rows.length);
 
     final Widget grid = IntrinsicWidth(
-      child: Table(
-        defaultColumnWidth: const IntrinsicColumnWidth(),
-        defaultVerticalAlignment: TableCellVerticalAlignment.middle,
-        children: tableRows,
+      child: Container(
+        decoration: lineBelow
+            ? BoxDecoration(
+                border: Border(
+                  bottom: BorderSide(
+                    color: style.color ?? lineColor,
+                    width: 1,
+                  ),
+                ),
+              )
+            : null,
+        child: Table(
+          defaultColumnWidth: const IntrinsicColumnWidth(),
+          defaultVerticalAlignment: TableCellVerticalAlignment.middle,
+          children: tableRows,
+        ),
       ),
     );
 
@@ -280,59 +363,71 @@ final class _LatexComposer {
 
   // ─────────────────────── 字体样式 / 重音 / 选纸 ───────────────────────
 
-  /// 字体样式（`\mathbf` / `\mathbb` / `\mathcal` …）。
+  /// 字体样式（`\mathbf` / `\mathbb` / `\mathcal` / `\mathfrak` …）。
   ///
-  /// 三级降级，**永远不把命令名画给用户看**：
-  /// 1. 能换成"数学字母表 Unicode 字形"就换（`R` → `ℝ`、`L` → `ℒ`）；
-  /// 2. 换不了就换字重（`\mathbf` → `FontWeight.w700`）；
-  /// 3. 都不行就保持原样排版（`\mathit` / `\mathfrak`：参数的文字还在）。
+  /// 三种手段，按"能不能真出字形"逐级降级，**永远不把命令名画给用户看**：
+  /// 1. 数学字母表有对应 Unicode 码位 → 换码位（`R` → `ℝ`、`A` → `𝔄`、`x` → `𝑥`）；
+  /// 2. 该字母表靠"字重 / 直立"就能表达 → 换 `FontWeight` / `FontStyle`；
+  /// 3. 都不行就保持原样排版（参数的文字仍在，只是"没换字体"）。
+  ///
+  /// 字形与码位的映射表在 `math_alphabet.dart`：只有它知道
+  /// "哪个字母表在 Unicode 里留了空洞、空洞该用哪个现成字形补"。
   Widget _styled(LatexStyled node, TextStyle style) {
     switch (node.alphabet) {
       case LatexAlphabet.bold:
-        // 粗体：数学粗体字母（U+1D400 区）字体覆盖不全，用字重更稳。
+        // 粗体用字重而不是 U+1D400 区的粗体字母：字重在任何字体上都成立，
+        // 而数学粗体字母要求字体真的带那批码位（换台机器就可能变方框）。
         return build(node.child, style.copyWith(fontWeight: FontWeight.w700));
       case LatexAlphabet.roman:
-        return build(
-          node.child,
-          style.copyWith(fontStyle: FontStyle.normal),
-        );
+        return build(node.child, style.copyWith(fontStyle: FontStyle.normal));
       case LatexAlphabet.blackboard:
-        return _glyphRemap(node.child, style, _blackboardOf);
       case LatexAlphabet.script:
-        return _glyphRemap(node.child, style, _scriptOf);
+      case LatexAlphabet.fraktur:
+      case LatexAlphabet.italic:
+      case LatexAlphabet.sansSerif:
+      case LatexAlphabet.monospace:
+        return _alphabetRemap(node.child, style, node.alphabet);
       case LatexAlphabet.plain:
         return build(node.child, style);
     }
   }
 
-  /// 把基底里的**纯文本字符**逐个换成目标字母表字形，然后按原样排版。
+  /// 把基底里的 ASCII 字母 / 数字逐个换成目标字母表的码位，再按原样排版。
   ///
-  /// 为什么不去改 AST：换字形是**渲染**决定（取决于字体有没有那个字形），
-  /// AST 要保持"作者写的是什么"，这样将来接了真数学字体只改这里。
+  /// **只换 ASCII 字母数字**：中文、希腊字母、运算符原样保留 ——
+  /// 它们本来就该用正文字体排，换码位只会变成别的字形或方框
+  /// （判据见 `math_alphabet.dart` 的 `isMathLetterCandidate`）。
   ///
-  /// 遇到非 [LatexText] 的子节点（分式 / 角标 / 嵌套样式）时**原样递归** ——
-  /// 它们不是"一个字母"，没有对应字形，硬换只会破坏结构。
-  Widget _glyphRemap(
+  /// 遇到结构性子节点（分式 / 角标 / 嵌套样式）时**原样递归**：
+  /// 它们不是"一个字母"，没有对应码位，硬换只会破坏结构。
+  Widget _alphabetRemap(
     LatexNode child,
     TextStyle style,
-    String? Function(String) mapper,
+    LatexAlphabet alphabet,
   ) {
     switch (child) {
       case LatexText(:final String text):
         final StringBuffer out = StringBuffer();
         for (final int rune in text.runes) {
           final String ch = String.fromCharCode(rune);
-          out.write(mapper(ch) ?? ch);
+          if (!isMathLetterCandidate(ch)) {
+            out.write(ch);
+            continue;
+          }
+          out.write(mathLetterFor(alphabet, ch) ?? ch);
         }
         final String mapped = out.toString();
-        return mapped.isEmpty ? const SizedBox.shrink() : _text(mapped, style);
+        return mapped.isEmpty
+            ? const SizedBox.shrink()
+            : _text(mapped, _mathStyle(style));
       case LatexRow(:final List<LatexNode> children) ||
             LatexGroup(:final List<LatexNode> children):
         return _sequence(<Widget>[
-          for (final LatexNode c in children) _glyphRemap(c, style, mapper),
+          for (final LatexNode c in children)
+            _alphabetRemap(c, style, alphabet),
         ]);
       default:
-        // 结构性子节点（角标 / 分式…）：不换字形，照常排版。
+        // 结构性子节点（角标 / 分式…）：不换码位，照常排版。
         return build(child, style);
     }
   }
@@ -600,38 +695,15 @@ final class _LatexComposer {
   static double _lineHeight(TextStyle style) =>
       _fontSize(style) * (style.height ?? kLatexLineHeight);
 
-  /// 黑板体映射（`\mathbb`）：只对**真的有 Unicode 字形**的字母生效。
+  /// 给公式文本挂上数学字体族。
   ///
-  /// 为什么只收一部分：数学字母数字符号区（U+1D400 起）的码位字体覆盖参差不齐，
-  /// 而 `\mathbb` 在真实公式里 99% 就是这几个（`R` `N` `Z` `Q` `C` `P` `E`）。
-  /// 收全 26 个字母会让一个缺字形的字体把整条公式排成豆腐块 ——
-  /// 返回 null 表示"这个字符不换"，调用方保留原字符，看上去只是"没换字体"。
-  static String? _blackboardOf(String ch) => switch (ch) {
-    'C' => 'ℂ',
-    'H' => 'ℍ',
-    'N' => 'ℕ',
-    'P' => 'ℙ',
-    'Q' => 'ℚ',
-    'R' => 'ℝ',
-    'Z' => 'ℤ',
-    _ => null,
-  };
-
-  /// 花体映射（`\mathcal` / `\mathscr`）：同样只收有稳定字形的字母。
-  static String? _scriptOf(String ch) => switch (ch) {
-    'B' => 'ℬ',
-    'E' => 'ℰ',
-    'F' => 'ℱ',
-    'H' => 'ℋ',
-    'I' => 'ℐ',
-    'L' => 'ℒ',
-    'M' => 'ℳ',
-    'R' => 'ℛ',
-    'e' => 'ℯ',
-    'g' => 'ℊ',
-    'o' => 'ℴ',
-    _ => null,
-  };
+  /// 只影响**公式内部**的文本（正文样式由调用方给，本类从不回改外层）。
+  /// `Cambria Math` 随 Windows 10/11 提供，完整覆盖 Unicode 数学字母表
+  /// （实测其 cmap 4649 个码位，7 个字母表代表字符全部命中）；
+  /// 找不到该字体时 Flutter 会回退到默认字体，那时数学字母表字符变成方框，
+  /// 但普通字母仍然正常 —— 因为换码位之前已经判过"这个字符有没有对应字形"。
+  static TextStyle _mathStyle(TextStyle style) =>
+      style.fontFamily == null ? style.copyWith(fontFamily: kMathFontFamily) : style;
 
   /// 这段内容里有没有"多行高"的结构（分式 / 根号 / 算子）？
   ///
@@ -655,6 +727,8 @@ final class _LatexComposer {
       case LatexStyled(:final LatexNode child):
         return _tall(child);
       case LatexAccent(:final LatexNode child):
+        return _tall(child);
+      case LatexMulticolumn(:final LatexNode child):
         return _tall(child);
       case LatexText() || LatexUnknown() || LatexSpace():
         return false;

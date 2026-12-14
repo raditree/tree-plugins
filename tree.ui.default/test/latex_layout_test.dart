@@ -239,6 +239,62 @@ void main() {
     );
   });
 
+  testWidgets(r'环境画线：\hline 画出来且不撑高，\multicolumn 跨列能排',
+      (WidgetTester tester) async {
+    await pumpLatex(
+      tester,
+      const Column(
+        mainAxisSize: MainAxisSize.min,
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: <Widget>[
+          // 无线的对照
+          LatexView(
+            key: ValueKey<String>('plain'),
+            source: r'\begin{array}{c} a \\ b \end{array}',
+            style: kBody,
+            display: true,
+          ),
+          // 有线的同一内容
+          LatexView(
+            key: ValueKey<String>('lined'),
+            source: r'\begin{array}{c} a \\ \hline b \end{array}',
+            style: kBody,
+            display: true,
+          ),
+          // 跨列
+          LatexView(
+            key: ValueKey<String>('span'),
+            source: r'\begin{array}{cc} \multicolumn{2}{c}{x} \\ a & b \end{array}',
+            style: kBody,
+            display: true,
+          ),
+        ],
+      ),
+    );
+
+    expect(tester.takeException(), isNull);
+    // 三个环境都铺成 Table。
+    expect(find.byType(Table), findsNWidgets(3));
+
+    // 画线**不占布局高度**：用上边框画的，所以「有线」与「无线」高度应当接近
+    // （差不超过 2px：只允许边框线宽本身的细微差别）。
+    final Size plain =
+        tester.getSize(find.byKey(const ValueKey<String>('plain')));
+    final Size lined =
+        tester.getSize(find.byKey(const ValueKey<String>('lined')));
+    expect(
+      (lined.height - plain.height).abs(),
+      lessThan(2),
+      reason: r'\hline 用边框画，不该把矩阵撑高',
+    );
+
+    // 跨列那格能排出来。
+    final Size span =
+        tester.getSize(find.byKey(const ValueKey<String>('span')));
+    expect(span.width, greaterThan(0));
+    expect(span.height, greaterThan(0));
+  });
+
   testWidgets('上下标更小，且只挪绘制、不加布局高度', (WidgetTester tester) async {
     await pumpLatex(
       tester,

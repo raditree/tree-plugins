@@ -60,6 +60,7 @@ bool _hasUnknown(LatexNode node) => switch (node) {
     (List<List<LatexNode>> r) =>
         r.any((List<LatexNode> cell) => cell.any(_hasUnknown)),
   ),
+  LatexMulticolumn(:final LatexNode child) => _hasUnknown(child),
   LatexStyled(:final LatexNode child) => _hasUnknown(child),
   LatexAccent(:final LatexNode child) => _hasUnknown(child),
   LatexText() || LatexSpace() => false,
@@ -98,6 +99,8 @@ String _plainText(LatexNode node) => switch (node) {
     '(${_plainText(upper)},${_plainText(lower)})',
   LatexEnvironment(:final List<List<List<LatexNode>>> rows) =>
     _plainTextEnvironment(rows),
+  LatexMulticolumn(:final int span, :final LatexNode child) =>
+    '{${_plainText(child)}}×$span',
   LatexStyled(:final LatexNode child) => _plainText(child),
   LatexAccent(:final LatexNode child) => _plainText(child),
 };

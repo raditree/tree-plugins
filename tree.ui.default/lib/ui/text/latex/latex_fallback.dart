@@ -197,16 +197,16 @@ const Map<String, LatexAlphabetCommand> kLatexAlphabetCommands =
   'mathbbm': LatexAlphabetCommand.blackboard,
   'mathcal': LatexAlphabetCommand.script,
   'mathscr': LatexAlphabetCommand.script,
-  'mathfrak': LatexAlphabetCommand.plain,
-  'mathit': LatexAlphabetCommand.plain,
-  'mathsf': LatexAlphabetCommand.plain,
-  'mathtt': LatexAlphabetCommand.plain,
+  'mathfrak': LatexAlphabetCommand.fraktur,
+  'mathit': LatexAlphabetCommand.italic,
+  'mathsf': LatexAlphabetCommand.sansSerif,
+  'mathtt': LatexAlphabetCommand.monospace,
   'mathnormal': LatexAlphabetCommand.plain,
   'textnormal': LatexAlphabetCommand.plain,
-  'textit': LatexAlphabetCommand.plain,
+  'textit': LatexAlphabetCommand.italic,
   'textbf': LatexAlphabetCommand.bold,
-  'textsf': LatexAlphabetCommand.plain,
-  'texttt': LatexAlphabetCommand.plain,
+  'textsf': LatexAlphabetCommand.sansSerif,
+  'texttt': LatexAlphabetCommand.monospace,
 };
 
 /// 字体样式命令的分类（与 `latex_ast.dart` 的 [LatexAlphabet] 一一对应）。
@@ -218,6 +218,10 @@ enum LatexAlphabetCommand {
   roman,
   blackboard,
   script,
+  fraktur,
+  italic,
+  sansSerif,
+  monospace,
   plain,
 }
 

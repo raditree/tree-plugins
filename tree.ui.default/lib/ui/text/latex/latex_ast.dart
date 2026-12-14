@@ -169,13 +169,28 @@ enum LatexAlphabet {
   /// `\mathrm` / `\text`：直立体（数学模式默认是斜体，这里显式直立）。
   roman,
 
-  /// `\mathbb`：黑板体（`R` → `ℝ`）。
+  /// `\mathbb`：黑板体 / 双线体（`R` → `ℝ`）。
   blackboard,
 
   /// `\mathcal` / `\mathscr`：花体（`L` → `ℒ`）。
   script,
 
-  /// `\mathit` / `\mathfrak` 这类"本仓没有专门字体、按普通字形画"的样式。
+  /// `\mathfrak`：哥特体 / 德文尖角体（`A` → `𝔄`）。
+  fraktur,
+
+  /// `\mathit`：数学斜体（`x` → `𝑥`）。
+  ///
+  /// 与 [roman] 相反：数学模式**本来就**是斜体，`\mathit` 的意义是
+  /// "在多字母标识符里强制每个字母都是数学斜体字母"（而不是把整串当单词排）。
+  italic,
+
+  /// `\mathsf`：无衬线（`A` → `𝖠`）。
+  sansSerif,
+
+  /// `\mathtt`：等宽（`A` → `𝙰`）。
+  monospace,
+
+  /// 没有专门字形、按普通字形画的样式（`\mathnormal` / `\textnormal` 等）。
   ///
   /// 单独留一个值而不是塞进 [bold]：AST 要如实记录作者写的是什么，
   /// 将来接了真字体只需改渲染层，不必回头重新解析。
@@ -279,6 +294,7 @@ final class LatexEnvironment extends LatexNode {
     required this.rows,
     this.fence = LatexEnvFence.none,
     this.alignAtAmpersand = false,
+    this.hlines = const <int>{},
   });
 
   /// 环境名（`pmatrix` / `cases` / `aligned` …），保留原样便于调试。
@@ -300,9 +316,54 @@ final class LatexEnvironment extends LatexNode {
   /// 与矩阵的"每格独立居中"不同。渲染层据此决定列宽怎么算。
   final bool alignAtAmpersand;
 
+  /// 需要在**哪几条横线位置画分隔线**（`\hline`）。
+  ///
+  /// 值 = "画在第 i 行**上方**"（`0` = 表格最上方，`rows.length` = 最下方）。
+  /// 用"位置"而不是"行号"是因为 `a \\ \hline b` 里的 `\hline` 属于
+  /// **两行之间**，既不属于上一行也不属于下一行 —— 只有"第 i 条水平缝"能准确表达。
+  final Set<int> hlines;
+
   @override
   String toString() =>
-      'LatexEnvironment($name, $fence, ${rows.length} 行)';
+      'LatexEnvironment($name, $fence, ${rows.length} 行'
+      '${hlines.isEmpty ? '' : ', ${hlines.length} 条线'})';
+}
+
+/// 跨列单元格（`\multicolumn{n}{对齐}{内容}`）。
+///
+/// 单独一个节点而不是给"格子"加个 span 字段：`\multicolumn` 是**单元格级**的
+/// 语法糖，它自己还会带一个对齐参数，塞进 `List<LatexNode>` 里会让每个格子的
+/// 类型都得改；用节点在渲染时识别并展开成"占 n 列"最省。
+final class LatexMulticolumn extends LatexNode {
+  const LatexMulticolumn({
+    required this.span,
+    required this.child,
+    this.align = LatexColumnAlign.center,
+  });
+
+  /// 占几列（`\multicolumn{2}{c}{x}` 的 `2`）。
+  final int span;
+
+  /// 格内容。
+  final LatexNode child;
+
+  /// 该格的横向对齐（`\multicolumn{n}{c|l}{…}` 的 `c` / `l` / `r`）。
+  final LatexColumnAlign align;
+
+  @override
+  String toString() => 'LatexMulticolumn($span×$align)';
+}
+
+/// 单元格横向对齐。
+enum LatexColumnAlign {
+  /// `c`：居中。
+  center,
+
+  /// `l`：左对齐。
+  left,
+
+  /// `r`：右对齐。
+  right,
 }
 
 /// 未知命令（`\foo`）：**按原文显示**，绝不吞字、绝不抛异常。

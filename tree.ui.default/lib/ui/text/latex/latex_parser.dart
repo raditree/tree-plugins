@@ -343,6 +343,15 @@ final class _LatexParser {
         // 孤立的 `\end{…}`：没有对应的 `\begin`，按不支持处理。
         throw const _LatexError();
 
+      // 5a) `\multicolumn{n}{align}{content}`：单元格跨列。
+      //
+      // 在这里而不只在 `_parseCell` 里处理，是因为 `_parseCell` 内部调的就是
+      // `parseLatex` → `parseCommand`。放进命令分支后，**顶层、单元格、
+      // 嵌套环境里都能一致识别**；`_parseCell` 里那段只是"在环境语境下
+      // 额外兜一层"（顺带处理单元格级失败降级）。
+      case 'multicolumn':
+        return parseMulticolumn();
+
       // 5b) 选纸 / 组合数：复用分式的上下两块排版，但不画横线。
       case 'binom' || 'dbinom' || 'tbinom' || 'choose':
         final LatexNode upper = parseArgument();
@@ -418,6 +427,10 @@ final class _LatexParser {
           LatexAlphabetCommand.bold => LatexAlphabet.bold,
           LatexAlphabetCommand.blackboard => LatexAlphabet.blackboard,
           LatexAlphabetCommand.script => LatexAlphabet.script,
+          LatexAlphabetCommand.fraktur => LatexAlphabet.fraktur,
+          LatexAlphabetCommand.italic => LatexAlphabet.italic,
+          LatexAlphabetCommand.sansSerif => LatexAlphabet.sansSerif,
+          LatexAlphabetCommand.monospace => LatexAlphabet.monospace,
           LatexAlphabetCommand.roman => LatexAlphabet.roman,
           LatexAlphabetCommand.plain => LatexAlphabet.plain,
         },
@@ -456,9 +469,23 @@ final class _LatexParser {
     final String name = _readRawEnvironmentName();
     final _LatexEnvironmentSpec spec = _specOf(name);
 
+    // **环境自身的参数**（`\begin{array}{cc}` / `\begin{tabular}{c|r}`）要在这里吃掉。
+    //
+    // 不吃的后果很隐蔽：`{cc}` 会变成第一格的内容，于是
+    // `\multicolumn{2}{c}{x}` 与它一起被解析成 `LatexRow[Group(cc), Multicolumn]`，
+    // 跨列失效（位置也错）。只有"紧跟在 `\begin{name}` 后面、且 name 是
+    // 需要列说明符的环境"才吃，免得把 `\begin{pmatrix}{a}` 这种当成参数。
+    if (_takesColumnSpec(name)) {
+      skipSpaces();
+      if (!atEnd && current == '{') {
+        readRawGroup();
+      }
+    }
+
     // 行 → 该行各格（每格是节点列表）。
     final List<List<List<LatexNode>>> cells = <List<List<LatexNode>>>[];
     List<List<LatexNode>> row = <List<LatexNode>>[];
+    final Set<int> hlines = <int>{};
     final StringBuffer cell = StringBuffer();
     int brace = 0;
     int env = 0;
@@ -510,6 +537,7 @@ final class _LatexParser {
               rows: cells,
               fence: spec.fence,
               alignAtAmpersand: spec.alignAtAmpersand,
+              hlines: hlines,
             );
           }
         }
@@ -527,6 +555,26 @@ final class _LatexParser {
         }
         cell.write(c);
         pos++;
+        continue;
+      }
+
+      // `\hline`：在该位置画一条横线（只在最外层环境体里生效）。
+      //
+      // 它**不是行**、也不是格内容，而是"第 i 条水平缝"上的装饰，
+      // 所以单独记进 `hlines` 集合，且**不进 cell 缓冲** ——
+      // 若把它写进 cell，格子里就会多出一段 `\hline` 文本。
+      if (source.startsWith(r'\hline', pos) &&
+          brace == 0 &&
+          env == 0 &&
+          _afterCommandIs(
+            pos + 6,
+            '',
+            anyOf: <String>['', r'\', '&', '}', '['],
+          )) {
+        pos += 6;
+        // 记在"当前已完成的行数"上：此时 cells 里已有 k 行 ⇒ 线画在第 k 行下方
+        // （也就是下一个将要加入的行上方），与 `a \\ \hline b` 的直觉一致。
+        hlines.add(cells.length + (row.isEmpty ? 0 : 1));
         continue;
       }
 
@@ -574,7 +622,14 @@ final class _LatexParser {
   }
 
   /// [from] 处跳过空白后是否紧跟字符 [ch]。
-  bool _afterCommandIs(int from, String ch) {
+  ///
+  /// [anyOf] 给"多个可接受的下一个字符"用：`\hline` 后面可能是空白、`\`、`&`、
+  /// `}`（结束环境）或源码结尾。传了 [anyOf] 就忽略 [ch]。
+  bool _afterCommandIs(
+    int from,
+    String ch, {
+    List<String>? anyOf,
+  }) {
     int k = from;
     while (k < source.length) {
       final int c = source.codeUnitAt(k);
@@ -582,15 +637,52 @@ final class _LatexParser {
         k++;
         continue;
       }
-      return source.substring(k, k + 1) == ch;
+      final String next = source.substring(k, k + 1);
+      if (anyOf != null) {
+        return anyOf.contains(next) || anyOf.contains('');
+      }
+      return next == ch;
     }
-    return false;
+    // 走到源码末尾：`\hline` 在环境收尾处（`… \hline \end`）也合法。
+    return anyOf != null && anyOf.contains('');
+  }
+
+  /// `\multicolumn{2}{c}{x}` → [LatexMulticolumn]（命令名与 `\` 已由调用方吃掉）。
+  ///
+  /// 三个参数**都是必需**的（LaTeX 就是这么要求的）。前两个按花括号原文读：
+  /// 列数是数字、对齐是 `c` / `l` / `r`（可带竖线 `c|l`，本仓不画格内竖线，
+  /// 直接忽略竖线部分）。第三个才是内容，走正常公式解析。
+  LatexNode parseMulticolumn() {
+    final String spanRaw = readRawGroup();
+    final String alignRaw = readRawGroup();
+    final String bodyRaw = readRawGroup();
+
+    final int? span = int.tryParse(spanRaw.trim());
+    if (span == null || span < 1) throw const _LatexError();
+
+    // 对齐参数可能是 `c|l`：只读第一个字符，竖线不管。
+    final String key = alignRaw.trim();
+    final LatexColumnAlign align = key.startsWith('l')
+        ? LatexColumnAlign.left
+        : key.startsWith('r')
+            ? LatexColumnAlign.right
+            : LatexColumnAlign.center;
+
+    final LatexNode? body = parseLatex(bodyRaw.trim());
+    return LatexMulticolumn(
+      span: span,
+      child: body ?? LatexText(bodyRaw.trim()),
+      align: align,
+    );
   }
 
   /// 把一格源码解析成节点列表。
   ///
   /// 用**同一个纯函数**递归：格子里完全可以再有分式、角标、甚至嵌套环境。
   /// 解析失败时**不抛**，而是把那格按原文当文本 —— 一格坏了不该让整个矩阵消失。
+  ///
+  /// `\multicolumn{n}{align}{content}` 在这里识别：它是**单元格级**语法糖，
+  /// 不该让 `parseLatex` 的顶层语法去管（在顶层它没有意义）。
   List<LatexNode> _parseCell(String raw) {
     final String text = raw.trim();
     if (text.isEmpty) return const <LatexNode>[];
@@ -598,6 +690,19 @@ final class _LatexParser {
     if (node == null) return <LatexNode>[LatexText(text)];
     return <LatexNode>[node];
   }
+
+
+  /// 这个环境是否**紧跟一个列说明符参数**（`{cc}` / `{c|r}`）。
+  ///
+  /// 只有 `array` / `tabular` / `tabularx` / `alignedat` 这类环境有它；
+  /// `matrix` / `cases` / `aligned` 都没有 —— 对它们多吃一个 `{…}`
+  /// 会把真正的第一格内容吃掉（例如 `\begin{pmatrix}{a}`）。
+  static bool _takesColumnSpec(String name) =>
+      name == 'array' ||
+      name == 'tabular' ||
+      name == 'tabularx' ||
+      name == 'alignedat' ||
+      name == 'subarray';
 
   /// 环境名 → 定界符样式与"`&` 是否是对齐点"。
   ///

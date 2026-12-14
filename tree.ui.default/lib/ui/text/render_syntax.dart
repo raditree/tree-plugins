@@ -221,6 +221,7 @@ List<RenderSyntaxItem> _latexItems() {
       case LatexAccent():
       case LatexBinom():
       case LatexEnvironment():
+      case LatexMulticolumn():
       case LatexUnknown():
         return;
     }
@@ -238,8 +239,8 @@ List<RenderSyntaxItem> _latexItems() {
     ..add(const RenderSyntaxItem(r'\sum_{i=1}^{n} / \int_a^b', r'大算子：`\sum` `\prod` `\int` '
         r'`\oint` 等，上下限自动排布'))
     ..add(const RenderSyntaxItem(r'\mathbf{x} / \mathbb{R} / \mathcal{L}',
-        r'字体样式：**粗体** / 黑板体（`R`→`ℝ`）/ 花体（`L`→`ℒ`）；'
-        r'`\mathit` / `\mathfrak` 这类没有专门字形的按普通字重排版'))
+        r'字体样式：**粗体** / 黑板体（`R`→`ℝ`）/ 花体（`L`→`ℒ`）/ 哥特体（`A`→`𝔄`）/ '
+        r'斜体（`x`→`𝑥`）/ 无衬线 / 等宽；整套 6 个字母表都能排'))
     ..add(const RenderSyntaxItem(r'\hat{x} / \vec{v} / \overline{AB}',
         r'重音与上划线：`\hat` `\bar` `\vec` `\dot` `\tilde` `\overline` `\underbrace` 等'))
     ..add(const RenderSyntaxItem(r'\quad / \qquad', '显式留白（数学模式里的普通空格不占宽度）'))
@@ -248,6 +249,9 @@ List<RenderSyntaxItem> _latexItems() {
         '矩阵 / 分段函数 / 对齐：`pmatrix` `bmatrix` `vmatrix` `Vmatrix` `matrix` '
         '（`&` 分列、`\\\\` 分行）；`cases` 左花括号、`aligned` 按 `&` 对齐；'
         '没有 `\\end` 会整段回退成源码'))
+    ..add(const RenderSyntaxItem(r'\hline', '环境里的横线：`\\hline` 画在它所在位置'))
+    ..add(const RenderSyntaxItem(r'\multicolumn{2}{c}{x}',
+        '环境里跨列：第一个参数是跨几列、第二个是对齐（`c`/`l`/`r`）、第三个是内容'))
     ..add(const RenderSyntaxItem(r'\alpha \beta \pi \Omega …', '希腊字母'))
     ..add(const RenderSyntaxItem(r'\leq \geq \neq \approx \to \in \cup \infty …',
         r'常用运算 / 关系 / 箭头 / 集合符号（含 `\cong` `\perp` `\parallel` `\mapsto` '
@@ -276,7 +280,7 @@ UiRenderSyntax currentRenderSyntax({
     latexUnsupported: const <String>[
       // 硬失败：整段回退成源码（`parseLatex` 返回 null）。
       r'\begin{…} 缺 \end{…}——整段回退成源码（成对的环境已支持，见上方矩阵条目）',
-      r'环境里画线（\hline）与单元格合并（\multicolumn）——不生效，命令名按原文显示',
+      r'环境里的竖线分隔（{c|c} 的 `|`）——不生效，只影响列宽不影响画线',
       // 认识但**不生效**：参数照常排版，只是效果没做（命令名不会裸露）。
       //
       // 为什么必须写准：2026-12-13 之前这里写的是"按原文显示"，而实际行为是
