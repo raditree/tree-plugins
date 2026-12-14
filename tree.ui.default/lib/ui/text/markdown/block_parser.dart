@@ -40,6 +40,15 @@ final RegExp _tableDelimCell = RegExp(r'^:?-+:?$');
 /// 块级公式的围栏：独占一行（行首）的 `$$`。
 final RegExp _displayMathOpen = RegExp(r'^ {0,3}\$\$');
 
+/// 折叠开始标记（T4-1）：**行首**（前导空白允许）+ 可选的同行标题。
+///
+/// 大小写**敏感**（`TreeFoldStart` 就是这几个字母）：模型照着渲染能力清单写字，
+/// 清单里写的是什么就只认什么。放宽大小写只会让"写歪了也生效"变成新的隐式口径。
+final RegExp _foldOpen = RegExp(r'^[ \t]*<\|TreeFoldStart\|>(.*)$');
+
+/// 折叠结束标记 + 同行残留内容（残留要**保留**，不能吞）。
+final RegExp _foldClose = RegExp(r'^[ \t]*<\|/TreeFoldEnd\|>(.*)$');
+
 /// 解析 Markdown 原文（不做记忆化）。
 MdDocument parseMarkdown(String source) {
   final String normalized = source.contains('\r')
@@ -81,7 +90,7 @@ void clearMarkdownMemo() => _memo.clear();
 
 // ───────────────────────── 块扫描 ─────────────────────────
 
-List<MdBlock> _parseBlocks(List<String> lines) {
+List<MdBlock> _parseBlocks(List<String> lines, {int foldDepth = 0}) {
   final List<MdBlock> blocks = <MdBlock>[];
   final StringBuffer paragraph = StringBuffer();
 
@@ -104,6 +113,37 @@ List<MdBlock> _parseBlocks(List<String> lines) {
 
     if (line.trim().isEmpty) {
       flushParagraph();
+      i++;
+      continue;
+    }
+
+    // ⓪ 折叠标记（T4-1）：**必须最先判**。
+    //
+    // 放在围栏与其它块之前，是因为折叠内容里允许出现任意块——只有"先认标记"才能
+    // 把内容整体交给递归解析（否则内容的第一行会被列表 / 引用 / 表格先认走半行）。
+    // 尾标记也在这里判：走到这一层说明当前**不在**折叠内部（内部内容由递归处理），
+    // 那么一个孤立的尾标记就是"顺序错误"，与未配对同等对待。
+    final Match? foldOpen = _foldOpen.firstMatch(line);
+    final Match? foldCloseAlone = _foldClose.firstMatch(line);
+    if (foldOpen != null || foldCloseAlone != null) {
+      flushParagraph();
+      if (foldOpen != null) {
+        final (MdFold? fold, int next, String trailing) =
+            _readFold(lines, i, foldDepth);
+        if (fold != null) {
+          blocks.add(fold);
+          // 尾标记同行的残留内容**原样保留**（不吞内容）：作为折叠块之后的段落。
+          if (trailing.trim().isNotEmpty) {
+            blocks.add(MdParagraph(parseInlines(trailing.trim())));
+          }
+          i = next > i ? next : i + 1;
+          continue;
+        }
+      }
+      // 未配对 / 顺序错误：标记**原样留在正文里**（宁可显示原文，也不吞内容），
+      // 紧跟一行灰字说明。只消费这一行——后面的内容照常按普通块解析。
+      blocks.add(MdParagraph(parseInlines(line.trim())));
+      blocks.add(const MdFoldNote('折标记未配对：这一行的标记被当成普通文字显示'));
       i++;
       continue;
     }
@@ -296,6 +336,59 @@ List<MdBlock> _parseBlocks(List<String> lines) {
   return (MdList(ordered: ordered, start: startNumber, items: items), i);
 }
 
+// ───────────────────────── 折叠（T4-1） ─────────────────────────
+
+/// 从 [start]（开始标记行）读一个折叠块。
+///
+/// 返回 `(折叠块, 下一行下标, 尾标记同行的残留文本)`：
+/// - 折叠块为 null = **未配对**（读到文末都没遇到本层的尾标记）：调用方把开始标记
+///   原样当段落显示 + 一行灰字，然后**只消费这一行**，后面的内容照常解析——
+///   这样"漏写一个 End"不会把后半篇文章整段吞进折叠块（宁可显示原文）；
+/// - 残留文本 = 尾标记**同一行** `TreeFoldEnd|>` 之后的字（用户要求不吞内容）。
+///
+/// ## 嵌套怎么认（为什么必须数层数）
+/// 内容里可以再出现开始标记，那么**第一个遇到的尾标记属于内层**。所以扫描时必须
+/// 维护一个层数：遇到开始标记 +1、遇到尾标记 −1，**减到 0 的那个才是本层的结束**。
+///
+/// 第一版没数层数（"遇到第一个尾标记就收"），结果外层把内层的 End 当成自己的结束，
+/// 整个嵌套直接塌成一层——`markdown_fold_test` 的嵌套用例当场抓到。
+///
+/// 内层漏写 End 时：它会被这个计数"吃掉"本层的 End，于是本层也判为未配对，
+/// 整段退回原文 + 灰字提示。**这也是刻意的**：宁可显示原文（用户看得见）、
+/// 不要靠猜去补一个结束位置（那会静默吞掉/重排用户内容）。
+(MdFold?, int, String) _readFold(List<String> lines, int start, int foldDepth) {
+  final String title = _foldOpen.firstMatch(lines[start])!.group(1)!.trim();
+  final List<String> inner = <String>[];
+  int nested = 0;
+  int i = start + 1;
+  while (i < lines.length) {
+    final String line = lines[i];
+    final Match? close = _foldClose.firstMatch(line);
+    if (close != null) {
+      if (nested > 0) {
+        nested--;
+        inner.add(line);
+        i++;
+        continue;
+      }
+      // 本层的结束：内容递归解析（含更深层的折叠，由递归自己配对）。
+      return (
+        MdFold(
+          title: title,
+          blocks: _parseBlocks(inner, foldDepth: foldDepth + 1),
+          depth: foldDepth,
+        ),
+        i + 1,
+        close.group(1) ?? '',
+      );
+    }
+    if (_foldOpen.hasMatch(line)) nested++;
+    inner.add(line);
+    i++;
+  }
+  return (null, start + 1, '');
+}
+
 // ───────────────────────── 表格（RENDER M4） ─────────────────────────
 
 /// 行里有没有竖线（表格的入场券：没有竖线就不可能是管道表）。
@@ -413,12 +506,19 @@ List<String> _splitTableRow(String line) {
 /// 读一段块级公式，返回公式体（不含 `$$`，null = 这一行不是块级公式）与下一行下标。
 ///
 /// 只认两种写法，**都是"整行"口径**：
-/// - 独占一行 `$$`，读到出现 `$$` 的那一行为止（没闭合就吃到文末，
-///   与未闭合代码块同口径：宁可多吃，也不要把公式体漏回正文）；
+/// - 独占一行 `$$`，读到出现 `$$` 的那一行为止；
 /// - 同一行闭合 `$$…$$`（整行就是这一条）。
 ///
+/// **未闭合一律判"不是块级公式"**（返回 null，由调用方把这一行退回正文）。
+///
+/// 这里**不能**沿用"未闭合代码块吃到文末"的口径：代码块是显式围栏、读者预期它包住
+/// 多行；而 `$$` 只是一个两字符的记号，流式输出被截断、用户手滑、模型少写一半时都会
+/// 出现未闭合。吃到文末会把后面所有正文（标题 / 列表 / 链接）一起塞进公式体，
+/// 那些正文随后按"公式源码"绘制：既不再解析 Markdown，也不可点，等于正文被吞。
+/// 宁可少认一个公式（那两行 `$$` 以纯文本显示，读者仍能看懂），也不能吞掉正文。
+///
 /// 反例 `$$x$$ 后面还有字` 不算块级公式（行尾还有别的字）：交给正文，行内解析也不会
-/// 认 `$$`，所以整行原样显示。宁可退回文本，也不能因为一行写歪就把半篇文章吃进公式。
+/// 认 `$$`，所以整行原样显示。
 (String?, int) _readDisplayMath(List<String> lines, int start) {
   final String first = lines[start].trim();
   final String rest = first.substring(2);
@@ -442,7 +542,8 @@ List<String> _splitTableRow(String line) {
       body.write(current);
       i++;
     }
-    return (body.toString().trim(), i);
+    // 走到文末都没有闭合的 `$$`：这一行不是块级公式，整段退回正文。
+    return (null, start);
   }
 
   if (rest.length >= 2 && rest.endsWith(r'$$')) {

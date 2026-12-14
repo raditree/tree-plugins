@@ -42,6 +42,9 @@ void main() {
         '| a | b |\n|---|---|\n| 1 | 2 |': MdTable,
         '---': MdDivider,
         r'$$x^2$$': MdParagraph,
+        // P6a 折叠块：清单里写了就必须真能解析出来（这条同时钉住
+        // "清单与解析器不许各说各话"）
+        '<|TreeFoldStart|> 标题\n内容\n<|/TreeFoldEnd|>': MdFold,
       };
       for (final MapEntry<String, Type> entry in cases.entries) {
         final MdDocument doc = parseMarkdown(entry.key);

@@ -58,6 +58,16 @@ final class MdStyles {
     required this.embedThumbBackground,
     required this.embedTitle,
     required this.embedMeta,
+    required this.foldHeader,
+    required this.foldMeta,
+    required this.foldNote,
+    required this.foldMarkerColor,
+    required this.foldHeaderPadding,
+    required this.foldMarkerWidth,
+    required this.foldMarkerSize,
+    required this.foldIndent,
+    required this.foldBodyIndent,
+    required this.foldBodyTop,
   });
 
   /// 正文
@@ -184,6 +194,50 @@ final class MdStyles {
   final TextStyle embedTitle;
   final TextStyle embedMeta;
 
+  // ── 折叠块（P6a / T4-2）─────────────────────────────────────────
+  //
+  // 用户 2026-12-07 拍板 B10：「`<|TreeFoldStart|>` 后面同行带标题」。
+  // 下面这些常量**渲染与标尺共用**（`block_fold.dart` 两处引用同一份），
+  // 否则收起 / 展开时补白会与实测漂几像素，表现成滚动条抖。
+
+  /// 折叠块的标题文字（与正文同档、加粗一档便于在正文里认出"这是一组"）。
+  final TextStyle foldHeader;
+
+  /// 标题右侧的「N 块」计数（比标题压一档，弱化）。
+  final TextStyle foldMeta;
+
+  /// 「折标记未配对」的灰字提示（只读，不阻断）。
+  final TextStyle foldNote;
+
+  /// 箭头颜色（弱化；hover 不变色——箭头是控件不是链接）。
+  final Color foldMarkerColor;
+
+  /// 头行的内边距（上 / 下 / 右；左侧留给箭头列）。
+  final EdgeInsets foldHeaderPadding;
+
+  /// 箭头列的宽度与图标尺寸。
+  final double foldMarkerWidth;
+  final double foldMarkerSize;
+
+  /// 头行的**行高定值**（渲染用它包 `SizedBox`、[标尺](metrics.dart) 按它算高度）。
+  ///
+  /// 为什么由 [foldHeader] 派生而不是"量出来"：`Text` 在 `SizedBox` 里被限成这个高度
+  /// ⇒ **渲染服从标尺**，两边永远相等。反过来（标尺去猜 `Text` 实际占多高）会差
+  /// 1~2.5px（`height` 倍数 × 字体度量的取整差），两个折叠块叠加就能把
+  /// "标尺 vs 实测"顶到 2.3px——`markdown_fold_test` 抓到的就是这个。
+  double get foldHeaderRowHeight =>
+      (foldHeader.fontSize ?? 13) * (foldHeader.height ?? 1.3);
+
+  /// 每层缩进步长（只缩前三层，见 `block_fold.dart` 的口径 5）。
+  final double foldIndent;
+
+  /// 展开后正文的左侧缩进（让竖线 / 箭头与正文形成层级）与上间距。
+  final double foldBodyIndent;
+  final double foldBodyTop;
+
+  /// 折叠块头行的圆角（hover 高亮用，与控件档统一）。
+  static BorderRadius get foldRadius => BorderRadius.circular(AppRadius.sm);
+
   /// 表格一行的**文字部分**高度：纵向内边距 + 单元格文字折行后的高度。
   ///
   /// 渲染侧（`Table` 的一行 = 单元格内边距 + 文字）与标尺侧共用这个算式，
@@ -281,6 +335,18 @@ final class MdStyles {
       embedThumbBackground: embedThumbBackground,
       embedTitle: recolor(embedTitle),
       embedMeta: recolor(embedMeta),
+      // 折叠块：标题 / 计数 / 提示都跟着换色（引用里的折叠块也要看得清）；
+      // 箭头色与三个间距是"中性 / 结构"常量，原样保留。
+      foldHeader: recolor(foldHeader),
+      foldMeta: recolor(foldMeta),
+      foldNote: recolor(foldNote),
+      foldMarkerColor: foldMarkerColor,
+      foldHeaderPadding: foldHeaderPadding,
+      foldMarkerWidth: foldMarkerWidth,
+      foldMarkerSize: foldMarkerSize,
+      foldIndent: foldIndent,
+      foldBodyIndent: foldBodyIndent,
+      foldBodyTop: foldBodyTop,
     );
   }
 
@@ -387,6 +453,21 @@ final class MdStyles {
       embedThumbBackground: cs.surfaceContainerHighest.withValues(alpha: 0.7),
       embedTitle: text(fontSize - 0.5, fontWeight: FontWeight.w600),
       embedMeta: text(fontSize - 2, textColor: cs.onSurfaceVariant),
+      // 折叠块（P6a）：标题与正文同档、加粗一档（"这是一组"要一眼认出来）；
+      // 计数压一档并弱化；提示再小一档（它是脚注性质的一句话）。
+      foldHeader: text(fontSize, fontWeight: FontWeight.w600),
+      foldMeta: text(fontSize - 2, textColor: cs.onSurfaceVariant),
+      foldNote: text(fontSize - 2.5, textColor: cs.onSurfaceVariant),
+      foldMarkerColor: cs.onSurfaceVariant,
+      // 头行内边距：上 2 / 下 2 是"贴着上下块也不挤"的最小值，
+      // 右侧 4 让「N 块」不顶到内容边缘。
+      foldHeaderPadding: const EdgeInsets.fromLTRB(0, 2, 4, 2),
+      foldMarkerWidth: 18,
+      foldMarkerSize: 16,
+      foldIndent: 14,
+      // 展开后的正文缩进 18（箭头列 18 + 0，让正文与标题左对齐）
+      foldBodyIndent: 18,
+      foldBodyTop: 2,
     );
   }
 

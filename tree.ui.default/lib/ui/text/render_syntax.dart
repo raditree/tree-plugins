@@ -130,6 +130,8 @@ List<RenderSyntaxItem> _blockItems() {
       case MdList():
       case MdTable():
       case MdDivider():
+      case MdFold():
+      case MdFoldNote():
         return;
     }
   }
@@ -154,6 +156,12 @@ List<RenderSyntaxItem> _blockItems() {
         '流程图：只认 `graph`/`flowchart` 的 TD/TB/LR/RL 子集（`A[矩形]` / `B(圆角)` / '
         '`C{菱形}`、`A -->|标签| B`）；其余 mermaid 语法（时序图 / 类图 / subgraph）'
         '整块显示源码'))
+    ..add(const RenderSyntaxItem(
+        '<|TreeFoldStart|> 标题\\n被折叠的内容\\n<|/TreeFoldEnd|>',
+        '折叠块：标记后可跟**同行标题**（可省略，省略时显示「展开详情」）；标记必须行首'
+        '（前导空白允许），内容可以是任意 markdown 块、可再嵌套；标题右侧显示块数，'
+        '点击标题展开 / 收起（**默认收起**）。大小写敏感；'
+        '未配对或顺序错误时标记会原样显示并给一行灰字说明（**不会吞掉你的内容**）'))
     ..add(const RenderSyntaxItem('空行分段', '普通段落；行内换行不保留（要换行请分段或用列表）'));
   return out;
 }

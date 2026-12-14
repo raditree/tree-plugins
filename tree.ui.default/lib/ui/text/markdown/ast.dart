@@ -220,6 +220,55 @@ final class MdDivider extends MdBlock {
   const MdDivider();
 }
 
+/// 折叠块（T4-1，用户 2026-12-07 拍板 B10：**标记后可跟同行标题**）。
+///
+/// ```
+/// <|TreeFoldStart|> 这里可以写标题（可省略）
+///   被折叠的内容（任意 markdown 块，可再嵌套折叠标记）
+/// <|/TreeFoldEnd|>
+/// ```
+///
+/// 口径（与分册 E §4 一致，逐条有判据）：
+/// - **标题取标记后的同行剩余文本**；空 ⇒ 渲染层显示默认文案「展开详情」；
+/// - [blocks] 是**递归解析**出来的内容（所以嵌套折叠天然成立，AST 不需要额外层）；
+/// - [depth] 是嵌套层数（0 = 顶层）：渲染只缩进 3 层，更深的层共用同一缩进步长，
+///   靠左侧竖线的层数区分——与文件树同档；
+/// - 未配对 / 顺序错误**不产本节点**：解析层把标记原样留在正文里（宁可显示原文，
+///   不吞内容），并紧跟一个 [MdFoldNote] 说明「折标记未配对」。
+///
+/// 为什么不做成"块序列上的一个区间标记"而是真节点：折叠要参与**高度预排**
+/// （收起时子块高度不进标尺），只有节点形态才能在 `metrics.dart` 里一眼看出
+/// "这些块现在算不算高"。
+final class MdFold extends MdBlock {
+  const MdFold({
+    required this.title,
+    required this.blocks,
+    this.depth = 0,
+  });
+
+  /// 标记后的同行文本（已 `trim`；空串 = 用默认文案）。
+  final String title;
+
+  /// 被折叠的块（已递归解析，可含嵌套 [MdFold]）。
+  final List<MdBlock> blocks;
+
+  /// 嵌套层数（0 = 顶层）。
+  final int depth;
+}
+
+/// 折叠标记没配对时的**一行灰字提示**（只读提示，不阻断）。
+///
+/// 单独一个节点而不是"往段落里塞一段灰字"：段落的样式是正文色，提示要弱化，
+/// 而把提示做成行内 span 就得给 `MdInline` 加一种"灰字"节点——那会让**每个**
+/// 行内消费者（渲染 / 纯文本化 / 字符计数 / 卡片拆分）都多一个分支。
+/// 一个独立块节点只影响块层的三个地方（render / metrics / registry）。
+final class MdFoldNote extends MdBlock {
+  const MdFoldNote(this.text);
+
+  /// 提示文案（给用户看的一句话）。
+  final String text;
+}
+
 /// 一份解析结果。
 final class MdDocument {
   const MdDocument(this.blocks);

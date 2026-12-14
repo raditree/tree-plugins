@@ -23,12 +23,15 @@ import 'dart:math' as math;
 
 import 'package:flutter/painting.dart';
 
-import 'package:flutter/foundation.dart';
-
 import '../models/message.dart';
 import '../rail_style_service.dart';
 import '../text/markdown/metrics.dart';
 import '../text/markdown/styles.dart';
+
+// `RowExpandStore` 已搬到 `expand_store.dart`（P6a：Markdown 折叠块也要读它，
+// 留在本文件会让 `markdown/metrics.dart` 反向 import 本文件＝环）。
+// 这里 export 出去，既有 import 本文件的调用点一行都不用改。
+export 'expand_store.dart';
 
 /// 中栏行的排版常量（**唯一真源**：widget 与标尺共用）。
 abstract final class RowStyle {
@@ -126,42 +129,6 @@ abstract final class RowStyle {
 
   /// 「身份条」（整轮回复的起始标记：品牌标 + agent 名 + 时间）的高度：Row 20 + 下留白 6。
   static const double turnHeaderHeight = 26;
-}
-
-/// 可折叠行（系统提示 / 提问块）的**展开态**：组件与标尺共用同一份。
-///
-/// 为什么必须共享：展开/收起会改行高，而标尺要在**布局之前**算高度，
-/// 就必须读得到"这行现在是展开还是收起"。以前这份状态藏在 State 里，标尺只能瞎猜
-/// （猜小了 ⇒ 补白偏大 ⇒ 底部几行被顶出视口；实测过：提问块展开时最旧那一组
-/// 的控制条整个消失）。
-///
-/// 变更会 [notifyListeners]：消息列表据此重算补白，组件自己也监听（独立使用时
-/// 仍能自行重画）。
-final class RowExpandStore extends ChangeNotifier {
-  RowExpandStore._();
-
-  static final RowExpandStore instance = RowExpandStore._();
-
-  final Map<String, bool> _byId = <String, bool>{};
-
-  /// 这一行是否展开（[fallback] = 组件自己的默认口径）。
-  bool isExpanded(String id, {bool fallback = false}) =>
-      _byId[id] ?? fallback;
-
-  /// 记一个显式展开态（用户点过之后以它为准）。
-  void set(String id, bool value) {
-    if (id.isEmpty || _byId[id] == value) return;
-    if (_byId.length > 800) _byId.clear(); // 长会话防胀；状态可丢（只是展开态）
-    _byId[id] = value;
-    notifyListeners();
-  }
-
-  /// 清掉（换会话 / 测试隔离用）。
-  void clear() {
-    if (_byId.isEmpty) return;
-    _byId.clear();
-    notifyListeners();
-  }
 }
 
 /// 行类型（标尺按它分派）。
