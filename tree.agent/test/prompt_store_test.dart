@@ -97,6 +97,25 @@ void main() {
     expect(seed.contains('规范'), isTrue, reason: '但要保留"有索引时才照规范走"的指引');
   });
 
+  test('出厂指纹白名单必须包含**当前**种子（改了种子忘登记 = 下次重演 #60）', () {
+    final String normalized =
+        SystemPromptStore.stripHtmlComments(defaultSystemPromptSeed).trim();
+    expect(
+      SystemPromptStore.isFactorySeedVersion(normalized),
+      isTrue,
+      reason: '改 defaultSystemPromptSeed 后必须把新指纹加进 kFactorySeedSha256，'
+          '否则旧机器上的旧版文件会被认成用户内容、再摞进全局提示词',
+    );
+  });
+
+  test('默认种子自带环境段标记（否则环境段永远排不进两槽之间，#61）', () {
+    expect(defaultSystemPromptSeed.contains(kEnvMarker), isTrue);
+    final String normalized =
+        SystemPromptStore.stripHtmlComments(defaultSystemPromptSeed).trim();
+    expect(normalized.contains(kEnvMarker), isTrue,
+        reason: '标记不能被 stripHtmlComments 剥掉');
+  });
+
   // ── 数据根模式（用户 2026-12-12 拍板 P5/P6/Q2）────────────────────────────
   //
   // 全局提示词不再放 `.tree/<agent>/.self/`，而是 `<数据根>/config/system_prompt.md`，
@@ -279,6 +298,99 @@ void main() {
       );
       expect(second, isEmpty, reason: '每进程只迁一次，避免重复追加');
     });
+
+    // ── known-issues #60：旧版出厂种子被判成"用户内容"，5 份摞成 5 遍 ──────
+    test('迁移：旧版出厂种子（≠当前种子）不许迁，5 份也就不会摞成 5 遍', () async {
+      // 线上那份旧出厂种子（2026-11-29 版，4214 字符）的逐字副本：
+      // 它与当前种子**不逐字相等**、也不含 `## Spec 维护`——这正是把 5 个 agent
+      // 的同一份出厂副本摞进全局提示词的那个形态。
+      final String oldSeed =
+          File('test/fixtures/legacy_factory_seed_2026_11_29.md')
+              .readAsStringSync()
+              .trim();
+      expect(oldSeed.length, greaterThan(4000));
+      expect(oldSeed, isNot(defaultSystemPromptSeed),
+          reason: '这份必须与当前种子不同，否则用例测不到"旧版"这条路径');
+      expect(
+        SystemPromptStore.isFactorySeedVersion(oldSeed),
+        isTrue,
+        reason: '旧版出厂种子必须被认出来（它靠 sha256 白名单）',
+      );
+
+      const List<String> ids = <String>['a1', 'a2', 'a3', 'a4', 'a5'];
+      for (final String id in ids) {
+        await io.writeFile(SystemPromptStore.legacyPromptPathFor(id), oldSeed);
+      }
+      final List<PromptMigration> done = await store.migrateLegacyIfNeeded(
+        ids,
+        (String agentId) async => io,
+      );
+      expect(done.length, ids.length);
+      expect(done.every((PromptMigration m) => !m.migrated), isTrue,
+          reason: '5 份都是出厂副本，一份都不许迁');
+      expect(await readGlobalPrompt(dataRoot.path), isNull,
+          reason: '全被判为出厂 ⇒ 全局文件压根不该被写出来（也就无从重复）');
+    });
+
+    test('迁移：旧版种子（白名单未登记的形态）+ 同内容 ⇒ 靠结构兜底 + 去重也不摞', () async {
+      // 现实里还有一种：白名单没登记、但骨架齐全的旧版（从核心仓平移来的那几版）。
+      // 宽松判据（isFactorySeed）认得它；即便认不出，同内容去重也兜住不重复追加。
+      final String legacy = File('test/fixtures/legacy_factory_seed_2026_11_29.md')
+          .readAsStringSync()
+          .trim();
+      // 把指纹弄"认不出"：在末尾追加一段，骨架仍在、指纹变了
+      final String unknown = '$legacy\n\n（这一行让指纹不在白名单里）';
+      expect(SystemPromptStore.isFactorySeedVersion(unknown), isFalse,
+          reason: '加了内容就不该被严格判据认成出厂（否则会覆盖掉用户的话）');
+      expect(SystemPromptStore.isFactorySeed(unknown), isTrue,
+          reason: '骨架齐全且长度在区间内 ⇒ 宽松判据仍按出厂处理，不迁');
+    });
+
+    test('迁移：内容逐字相同的多份只追加一次（同内容去重）', () async {
+      const String same = '同一条用户约定：先读文档再改代码。';
+      await io.writeFile(SystemPromptStore.legacyPromptPathFor('d1'), same);
+      await io.writeFile(SystemPromptStore.legacyPromptPathFor('d2'), same);
+      await io.writeFile(SystemPromptStore.legacyPromptPathFor('d3'), same);
+
+      final List<PromptMigration> done = await store.migrateLegacyIfNeeded(
+        <String>['d1', 'd2', 'd3'],
+        (String agentId) async => io,
+      );
+      final String global = (await readGlobalPrompt(dataRoot.path))!;
+      final int hits =
+          RegExp(RegExp.escape(same)).allMatches(global).length;
+      expect(hits, 1, reason: '同一段文字只许出现一次（用户真实遭遇：5 份→5 遍）');
+      expect(done.where((PromptMigration m) => m.migrated).length, 3,
+          reason: '三份都算"已处理"，只是后两份因内容重复没再写盘');
+      expect(
+        done.any((PromptMigration m) => m.reason.contains('逐字相同')),
+        isTrue,
+        reason: '去重原因要可追溯',
+      );
+    });
+
+    test('迁移：一版旧出厂种子 + 一份真用户内容 ⇒ 只迁用户那份', () async {
+      await io.writeFile(
+        SystemPromptStore.legacyPromptPathFor('fact'),
+        defaultSystemPromptSeed,
+      );
+      await io.writeFile(
+        SystemPromptStore.legacyPromptPathFor('mine'),
+        '我的约定：结论先给证据。',
+      );
+      final List<PromptMigration> done = await store.migrateLegacyIfNeeded(
+        <String>['fact', 'mine'],
+        (String agentId) async => io,
+      );
+      final String global = (await readGlobalPrompt(dataRoot.path))!;
+      expect(global, contains('我的约定'));
+      expect(global, isNot(contains('角色权威与行为准则')),
+          reason: '出厂种子那份不许混进全局文件');
+      expect(
+        done.firstWhere((PromptMigration m) => m.agentId == 'fact').migrated,
+        isFalse,
+      );
+    });
   });
 
   // ── 前后槽切分（`<!-- tree:env -->`）────────────────────────────────────
@@ -299,6 +411,31 @@ void main() {
       expect(s.split, isFalse);
       expect(s.front, '只有一段内容');
       expect(s.rear, '');
+    });
+
+    // ── known-issues #61：标记被 stripHtmlComments 剥掉 ⇒ 切分永不生效 ──────
+    test('stripHtmlComments 剥普通注释，但**保留** tree:env 标记', () {
+      const String raw = '前槽\n<!-- 随手写的备注 -->\n$kEnvMarker\n后槽';
+      final String out = SystemPromptStore.stripHtmlComments(raw);
+      expect(out, isNot(contains('随手写的备注')), reason: '普通注释照剥');
+      expect(out, contains(kEnvMarker),
+          reason: '环境段标记必须活到拼装那一层，否则前后槽永远切不开');
+    });
+
+    test('出厂种子自带标记 ⇒ 拼装时环境段真的夹在两槽之间', () {
+      final String seeded =
+          SystemPromptStore.stripHtmlComments(defaultSystemPromptSeed).trim();
+      final ({String front, String rear, bool split}) s =
+          splitGlobalPrompt(seeded);
+      expect(s.split, isTrue, reason: '出厂种子必须自带 $kEnvMarker');
+      expect(s.front, contains('## 安全与边界护栏'),
+          reason: '安全规则属前槽');
+      expect(s.front, isNot(contains('## 需求 → 工具路由')));
+      expect(s.rear, contains('## 需求 → 工具路由'),
+          reason: '指南 / 回复格式 / 术语约定属后槽');
+      expect(s.rear, contains('## 工具反馈 [Warning] 负责规则'));
+      expect(s.front, isNot(contains(kEnvMarker)));
+      expect(s.rear, isNot(contains(kEnvMarker)));
     });
 
     test('join 与 split 互逆（空的一侧也能往返）', () {

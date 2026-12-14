@@ -1,4 +1,7 @@
+import 'dart:convert';
 import 'dart:io';
+
+import 'package:crypto/crypto.dart';
 
 import '../agent/private_paths.dart';
 import '../workspace/workspace_io.dart';
@@ -142,7 +145,6 @@ class SystemPromptStore {
     _migrated = true;
     try {
       if (await readGlobalPrompt(root) != null) return done; // 已在用，绝不覆盖
-      final String seeded = stripHtmlComments(defaultSystemPromptSeed).trim();
       for (final String agentId in agentIds) {
         try {
           final WorkspaceIO? io = await ioFor(agentId);
@@ -156,9 +158,9 @@ class SystemPromptStore {
           }
           final String text = content.text;
           final String normalized = stripHtmlComments(text).trim();
-          final bool isFactory = normalized.isEmpty ||
-              normalized == seeded ||
-              _isLegacyDefaultSeed(text);
+          // 出厂判据：认**任何一版**出厂种子，不只是当前这一版（见 isFactorySeed 的说明）
+          final bool isFactory =
+              normalized.isEmpty || isFactorySeed(normalized);
           // 无论迁不迁，旧文件都留一份备份（用户可能还想自己看）
           String backup = '';
           try {
@@ -181,17 +183,28 @@ class SystemPromptStore {
             continue;
           }
           // 第一份非出厂内容成为全局提示词；后续的**追加**在后面（一段都不丢）
+          //
+          // **同内容去重**：多份旧文件内容逐字相同时只留一份。它们是"同一个用户
+          // 内容在多台/多个工作空间各放了一份"的常态（尤其旧出厂种子被误判为
+          // 用户内容时），逐份追加只会把同一段文字摞成 N 遍
+          // （known-issues #60：5 份 4214 字的同一文本摞成 5 遍）。
           final String? current = await readGlobalPrompt(root);
+          final String trimmed = text.trim();
+          final bool duplicate =
+              current != null && current.contains(trimmed);
           final String next = current == null
               ? text
-              : '${current.trimRight()}\n\n${text.trim()}';
-          await writeGlobalPrompt(root, next);
+              : (duplicate
+                  ? current
+                  : '${current.trimRight()}\n\n$trimmed');
+          if (!duplicate) await writeGlobalPrompt(root, next);
           done.add(
             PromptMigration(
               agentId: agentId,
               source: path,
               migrated: true,
               backup: backup,
+              reason: duplicate ? '内容与已有的全局提示词逐字相同，不重复追加' : '',
             ),
           );
         } catch (error) {
@@ -224,6 +237,66 @@ class SystemPromptStore {
   static bool _isLegacyDefaultSeed(String text) =>
       text.contains('## Spec 维护') && text.contains('spec select');
 
+  /// **严格**判据：这一份文本是不是某一版出厂种子（逐字相等的那一层）。
+  ///
+  /// 用于「要不要用当前出厂内容**覆盖**这份文件」——覆盖会丢内容，所以只认
+  /// 指纹白名单与 Spec 旧模板，不做任何结构推测。
+  static bool isFactorySeedVersion(String normalized) {
+    final String text = normalized.trim();
+    if (text.isEmpty) return true;
+    return kFactorySeedSha256.contains(_sha256(text)) ||
+        _isLegacyDefaultSeed(text);
+  }
+
+  /// **宽松**判据：这份旧文件该不该被当成"出厂内容、因而不要迁进全局提示词"。
+  ///
+  /// 用于 [migrateLegacyIfNeeded]。比 [isFactorySeedVersion] 多一条结构兜底：
+  /// 认不出的历史版本（白名单没登记、又从核心仓平移过来的那几版）也按出厂处理，
+  /// 因为迁移的代价是**不可逆的污染全局提示词**（重复、段序错乱），而漏迁一份
+  /// 真用户内容只是少迁一次（用户仍可手动粘贴）。错在两个方向的代价不对等。
+  static bool isFactorySeed(String normalized) {
+    if (isFactorySeedVersion(normalized)) return true;
+    final String text = normalized.trim();
+    if (!kFactorySeedShapes.every(text.contains)) return false;
+    // 骨架齐全但明显更长 ⇒ 用户在出厂种子上加了自己的话，算用户内容。
+    return text.length <= kFactorySeedMaxLength;
+  }
+
+  static String _sha256(String text) =>
+      sha256.convert(utf8.encode(text)).toString();
+
+  /// 历史各版出厂种子的 sha256（文本用 [stripHtmlComments] + `trim` 归一后计算）。
+  ///
+  /// **改 [defaultSystemPromptSeed] 必须把新指纹加进来**，否则旧版本文件会在下一个
+  /// 用户机器上重演 #60。由 `test/prompt_store_test.dart` 的用例钉住"当前种子的指纹
+  /// 一定在本表里"，漏加会红。
+  ///
+  /// 取值来源：插件仓 `tree.agent/lib/src/settings/prompt_store.dart` 的每一次
+  /// `defaultSystemPromptSeed` 改动（2026-10-25 ~ 至今，共 6 版）。
+  static const Set<String> kFactorySeedSha256 = <String>{
+    'ab43a40779f4c97fcb7f69dfc9d3e48fb0cfd97fbaf263d136d5fb9189c4f7ab', // db0029e
+    '252cc3cff1b8ca239199771b8a5e5011d39b40e605cec781fc36840b23ea29d3', // 55d2c19
+    '52e2714406b97c91d112cf59d07a41161e50c1f45f80f6941f7337a145f9adfe', // 4b974ca / a582897
+    '7249db3b570edd6d5b3d6a4c8d1c9779c0b4900efebd556593286d4ba5f8fa33', // f59485a
+    '03e768997073d38d1c6e3f0e8ec4661e4f4a2caacb7342018de611c1b5d9be70', // 20b9bbb
+    '59e632cbaab343dead745d8db1d7f9f78ec81b40a0d0e2afece70d545d998487', // a2c9266 / d60d288
+    'a361cbc7e3a4bcfae06b9c95bf16c181d4461e46a3219a8bef3a0280fa2998dc', // 当前（种子带 <!-- tree:env -->）
+  };
+
+  /// 出厂种子各版共有的章节骨架（结构指纹兜底，见 [isFactorySeed] 第 2 条）。
+  static const List<String> kFactorySeedShapes = <String>[
+    '## 角色权威与行为准则',
+    '## 安全与边界护栏',
+    '## 需求 → 工具路由',
+    '## 进度管理纪律（todo 须增量更新）',
+    '## 工具反馈 [Warning] 负责规则',
+  ];
+
+  /// 骨架齐全时仍算作"出厂"的长度上限（历史最大版 4594 字符，留一倍余量）。
+  ///
+  /// 超出的多半是"用户在出厂种子后面加了自己的话"——那种算用户内容，必须迁。
+  static const int kFactorySeedMaxLength = 9000;
+
   Future<String> refresh(String agentId) async {
     // 数据根模式下**不需要工作空间 IO**：文件在数据根里，直接读。
     // 老布局（dataRoot 空）仍走 ioFor，行为与接线前逐字一致。
@@ -236,8 +309,13 @@ class SystemPromptStore {
           _cachedGlobal[''] = '';
           return '';
         }
-        if (_isLegacyDefaultSeed(text)) {
-          // 迁移过来的旧出厂模板：备份后换成新的出厂内容
+        if (isFactorySeedVersion(stripHtmlComments(text))) {
+          // 全局文件**逐字**就是某一版出厂种子（含旧版 / 含 Spec 强制口径那版）：
+          // 备份后换成当前出厂内容。
+          //
+          // 这里必须用**严格判据**（isFactorySeedVersion：只认指纹白名单与 Spec 旧模板），
+          // 不能用 isFactorySeed 的骨架兜底——"用户在出厂种子上加了自己的话"骨架也齐全，
+          // 那种必须原样保留，覆盖一次就是永久丢用户内容。
           final int index = await nextBackupIndex(dataRoot);
           final String backup = globalPromptBackupPath(dataRoot, index);
           try {
@@ -247,7 +325,7 @@ class SystemPromptStore {
           }
           await writeGlobalPrompt(dataRoot, defaultSystemPromptSeed);
           _cachedGlobal[''] = stripHtmlComments(defaultSystemPromptSeed).trim();
-          log?.call('全局提示词仍是出厂旧模板（含 Spec 强制口径）⇒ 已换新模板并备份 $backup');
+          log?.call('全局提示词仍是出厂模板（旧版本）⇒ 已换当前模板并备份 $backup');
           return _cachedGlobal['']!;
         }
         final String value = stripHtmlComments(text).trim();
@@ -265,13 +343,13 @@ class SystemPromptStore {
       if (io == null) return _cache[agentId] ?? '';
       await seedIfMissing(agentId, io);
       String? text = await read(agentId, io);
-      if (text != null && _isLegacyDefaultSeed(text)) {
+      if (text != null && isFactorySeedVersion(stripHtmlComments(text))) {
         final String backup =
             '${promptPathFor(agentId)}.bak.${await _nextBackupIndex(io, promptPathFor(agentId))}';
         await io.writeFile(backup, text);
         await io.writeFile(promptPathFor(agentId), defaultSystemPromptSeed);
         text = defaultSystemPromptSeed;
-        log?.call('系统提示词仍是出厂旧模板（含 Spec 强制口径）⇒ 已换新模板并备份 $backup');
+        log?.call('系统提示词仍是出厂模板（旧版本）⇒ 已换当前模板并备份 $backup');
       }
       final String value = text == null ? '' : stripHtmlComments(text).trim();
       _cache[agentId] = value;
@@ -299,8 +377,22 @@ class SystemPromptStore {
     return PromptResetResult(path: promptPathFor(agentId), backup: backup, restored: true);
   }
 
-  static String stripHtmlComments(String text) =>
-      text.replaceAll(RegExp(r'<!--[\s\S]*?-->'), '');
+  /// 去掉 HTML 注释，**但保留环境段分隔标记** [kEnvMarker]。
+  ///
+  /// 为什么必须保它：拼装（`systemPromptWithWorkspace`）靠这个标记把全局提示词切成
+  /// 前槽 / 后槽，环境段插在两槽之间。若这里把它一并剥掉，进拼装的文本就**永远**
+  /// 没有标记，`splitGlobalPrompt` 一律走"无标记"降级分支——整份内容被当成前槽，
+  /// 环境段被挤到用户内容之后（`known-issues` #61）。标记本身由
+  /// `splitGlobalPrompt` 在切分时去掉，模型看不到它。
+  static String stripHtmlComments(String text) {
+    // 先把标记换成一个不会被注释正则吃掉的哨兵，剥完注释再换回来。
+    const String sentinel = '\u0001tree-env\u0001';
+    final String guarded = text.replaceAll(kEnvMarker, sentinel);
+    return guarded
+        .replaceAll(RegExp(r'<!--[\s\S]*?-->'), '')
+        .replaceAll(sentinel, kEnvMarker)
+        .trim();
+  }
 
   static Future<int> _nextBackupIndex(WorkspaceIO io, String path) async {
     try {
@@ -375,6 +467,8 @@ const String defaultSystemPromptSeed = r'''你是当前任务的专业执行者�
 - **数据安全**：不输出、不透传密钥、令牌、口令与凭据；不越权读取/删除/篡改与任务无关的用户数据；敏感信息最小化处理并脱敏。
 - **权限边界**：保持在工作空间授权范围内活动，不越权访问工作空间外资源，不执行未授权的网络扫描、提权、外联或系统级高危变更。
 - **合规与依赖**：引入第三方依赖/服务前先评估风险并向用户说明；对可能影响成本、安全、合规的操作保持知情并留痕。
+
+<!-- tree:env -->
 
 ## 需求 → 工具路由
 
