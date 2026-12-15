@@ -244,6 +244,11 @@ List<RenderSyntaxItem> _latexItems() {
     ..add(const RenderSyntaxItem(r'\hat{x} / \vec{v} / \overline{AB}',
         r'重音与上划线：`\hat` `\bar` `\vec` `\dot` `\tilde` `\overline` `\underbrace` 等'))
     ..add(const RenderSyntaxItem(r'\quad / \qquad', '显式留白（数学模式里的普通空格不占宽度）'))
+    ..add(const RenderSyntaxItem(r'\odot / \oplus / \otimes',
+        '点积 / 直和 / 张量积等运算符号'))
+    ..add(const RenderSyntaxItem(r'\big( / \Big\{ / \boxed{x}',
+        r'尺寸命令（`\big` `\Big` 等）只影响大小、不画多余字符；'
+        r'`\boxed` 保留内容但不画框'))
     ..add(const RenderSyntaxItem(
         r'\begin{pmatrix} a & b \\ c & d \end{pmatrix}',
         '矩阵 / 分段函数 / 对齐：`pmatrix` `bmatrix` `vmatrix` `Vmatrix` `matrix` '
@@ -298,7 +303,8 @@ UiRenderSyntax currentRenderSyntax({
     codeLanguages: kHighlightLanguageIds,
     notes: const <String>[
       '行内换行不保留：要换行请分段或用列表。',
-      '公式解析失败会**原样显示源码**（不会把消息搞没），所以别用负面清单里的写法。',
+      '公式里**没见过的命令**只显示命令名（不带反斜杠），不会把反斜杠源码画到屏幕上；'
+      '写成上面列出的样子最稳。',
       '代码块不写语言标签也能排（纯文本样式），写了才有高亮。',
     ],
   );

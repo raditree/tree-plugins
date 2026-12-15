@@ -393,4 +393,192 @@ void main() {
     expect(tester.getSize(find.byType(LatexView)), Size.zero);
     expect(tester.takeException(), isNull);
   });
+
+  // ── 2026-12-15 回归：真实截图里数出来的 4 处排版问题 ─────────────────
+  //
+  // 每一处都能用「几何量」锁住，不靠肉眼：
+  // G1 求和块不被拆行（上一版把 `∑` 放进 `Center`，`Center` 撑满可用宽 ⇒
+  //    `Wrap` 换行，`CB = ∑ C` 断成两行）；
+  // G2 分式横线不压住分子下标（下标靠 `Transform` 下沉，伸出分子盒）；
+  // G3 `\underbrace` 有括线、注记不挤在右边、且**不占布局高度**（否则同行的
+  //    `=` 会被 Row/Wrap 的居中对齐顶到行中间）；
+  // G4 cases 的花括号高度跟内容走（按内容高度反推字号）。
+
+  testWidgets('G1 块级求和式排成一行（求和算子不再把式子拆开）',
+      (WidgetTester tester) async {
+    await pumpLatex(
+      tester,
+      const LatexView(
+        source: r'CB_{r,s,h} = \sum_{n=1}^{N} C_{r,h,n}\, B_{s,h,n}',
+        style: kBody,
+        display: true,
+      ),
+    );
+    expect(tester.takeException(), isNull);
+
+    // 同一行的文字块：`CB`、`=`、`∑`、`C`、`B` 的墨迹中心都应落在同一条水平带里
+    // （`∑` 的上下界是它自己的小块，用 `∑` 字形当代表）。
+    double? yOf(String s) {
+      for (final Element e in find.text(s).evaluate()) {
+        final RenderBox b = e.renderObject! as RenderBox;
+        final Offset p = b.localToGlobal(Offset.zero);
+        return p.dy + b.size.height / 2;
+      }
+      return null;
+    }
+
+    final double? yCb = yOf('CB');
+    final double? ySum = yOf('∑');
+    final double? yC = yOf('C');
+    expect(yCb, isNotNull, reason: 'CB 应该在');
+    expect(ySum, isNotNull, reason: '∑ 应该在');
+    expect(yC, isNotNull, reason: 'C 应该在');
+    expect(
+      (ySum! - yCb!).abs(),
+      lessThan(30),
+      reason: '∑ 与 CB 必须同处一行（被拆行时中间隔着整个求和块的高度）',
+    );
+    expect(
+      (yC! - yCb).abs(),
+      lessThan(6),
+      reason: '∑ 后面的 C 也必须贴在同一行上（不能掉到下一行）',
+    );
+  });
+
+  testWidgets('G2 分式横线不压住分子下标', (WidgetTester tester) async {
+    await pumpLatex(
+      tester,
+      const LatexView(
+        source: r'+\frac{u_{t,h,d}\cdot D_h}{\text{ys}}',
+        style: kBody,
+        display: true,
+      ),
+    );
+    expect(tester.takeException(), isNull);
+
+    // 横线：ColoredBox（SizedBox(height:1) 里面那一层）
+    double? barTop;
+    for (final Element e in find.byType(ColoredBox).evaluate()) {
+      final RenderBox b = e.renderObject! as RenderBox;
+      if (b.size.width <= 1 || b.size.height > 2) continue;
+      barTop = b.localToGlobal(Offset.zero).dy;
+    }
+    expect(barTop, isNotNull, reason: '应当画出分数线');
+
+    // 分子下标（`u_{t,h,d}` 的 `t,h,d`：3 个字符那个）
+    double maxBottom = 0;
+    for (final Element e in find.byType(Text).evaluate()) {
+      final Text t = e.widget as Text;
+      if (t.data != 't,h,d') continue;
+      final RenderBox b = e.renderObject! as RenderBox;
+      final Offset p = b.localToGlobal(Offset.zero);
+      final double bottom = p.dy + b.size.height;
+      if (p.dy < barTop! && bottom > maxBottom) maxBottom = bottom;
+    }
+    expect(maxBottom, greaterThan(0), reason: '分子下标应该在');
+    expect(
+      maxBottom,
+      lessThanOrEqualTo(barTop! - 0.5),
+      reason: '分数线不能压到分子下标上（实测下标底 $maxBottom vs 横线 $barTop）',
+    );
+  });
+
+  testWidgets(r'G3 \underbrace 有括线、注记居中在下方且不占布局高度',
+      (WidgetTester tester) async {
+    await pumpLatex(
+      tester,
+      const LatexView(
+        source: r'M = CB\cdot \underbrace{\exp(x)}_{\text{注记}}',
+        style: kBody,
+        display: true,
+      ),
+    );
+    expect(tester.takeException(), isNull);
+
+    // 括线：一个带 bottom 边框的 Container
+    int bottomBorders = 0;
+    Rect? lineRect;
+    for (final Element e in find.byType(Container).evaluate()) {
+      final Container c = e.widget as Container;
+      final Decoration? d = c.decoration;
+      if (d is BoxDecoration &&
+          d.border != null &&
+          (d.border as Border).bottom.width > 0) {
+        bottomBorders++;
+        final RenderBox b = e.renderObject! as RenderBox;
+        final Offset p = b.localToGlobal(Offset.zero);
+        lineRect = Rect.fromLTWH(p.dx, p.dy, b.size.width, b.size.height);
+      }
+    }
+    expect(bottomBorders, 1, reason: r'\underbrace 必须画出下括线');
+
+    // 注记在括线正下方、水平居中
+    final Rect label = tester.getRect(find.text('注记'));
+    expect(
+      label.top,
+      greaterThan(lineRect!.bottom),
+      reason: '注记应在括线下方（不能像普通下标那样挤在右边同一行）',
+    );
+    expect(
+      label.center.dx,
+      closeTo(lineRect.center.dx, 1.0),
+      reason: '注记应相对括线水平居中',
+    );
+
+    // 不占布局高度：量**最外层内容那一层**（`Wrap`）的高度 —— `display: true` 外面包了
+    // `Align`，会撑满父容器，量 LatexView 本身会拿到 600。
+    final double h = tester
+        .getSize(
+          find
+              .descendant(
+                of: find.byType(LatexView),
+                matching: find.byType(Wrap),
+              )
+              .first,
+        )
+        .height;
+    expect(
+      h,
+      lessThan(kBodyLine * 2),
+      reason: '括注只挪绘制，不能把块撑高两行（实测 ${h}px）',
+    );
+  });
+
+  testWidgets('G4 cases 的花括号高度跟内容走（不再缩在角上）',
+      (WidgetTester tester) async {
+    await pumpLatex(
+      tester,
+      const LatexView(
+        source: r'\begin{cases}'
+            r'a = 1 & \text{(甲)}\\'
+            r'b = 2 & \text{(乙)}\\'
+            r'c = 3 & \text{(丙)}\\'
+            r'd = 4 & \text{(丁)}\end{cases}',
+        style: kBody,
+        display: true,
+      ),
+    );
+    expect(tester.takeException(), isNull);
+
+    double top = 1e9, bottom = -1e9, braceH = 0;
+    for (final Element e in find.byType(Text).evaluate()) {
+      final Text t = e.widget as Text;
+      final RenderBox b = e.renderObject! as RenderBox;
+      final Offset p = b.localToGlobal(Offset.zero);
+      if (t.data == '{') {
+        braceH = b.size.height;
+        continue;
+      }
+      if (p.dy < top) top = p.dy;
+      if (p.dy + b.size.height > bottom) bottom = p.dy + b.size.height;
+    }
+    final double contentH = bottom - top;
+    expect(contentH, greaterThan(0));
+    expect(
+      braceH / contentH,
+      greaterThan(0.85),
+      reason: '花括号盒高应跟内容等高（实测 ${braceH.toStringAsFixed(1)} vs '
+          '${contentH.toStringAsFixed(1)}）',
+    );
+  });
 }

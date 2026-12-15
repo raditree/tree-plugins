@@ -34,6 +34,54 @@
 /// 解析结果一样可以进 `parseLatexMemo` 缓存，换肤不必重解析。
 library;
 
+/// **尺寸命令**：只影响括号 / 符号的大小，本仓没有"可缩放定界符"，
+/// 所以它们**什么也不画**（吃掉即可）。
+///
+/// 为什么必须显式收下：`\big(` / `\Big\{` 在真实公式里极常见（矩阵、分段函数、
+/// 概率表达式都会用），它们一旦落进"未知命令"，屏幕上就会出现 `\big` 这串
+/// 反斜杠字母 —— 那比括号小一号难看得多。
+const Set<String> kLatexSizingCommands = <String>{
+  'big',
+  'Big',
+  'bigg',
+  'Bigg',
+  'bigl',
+  'bigr',
+  'Bigl',
+  'Bigr',
+  'biggl',
+  'biggr',
+  'Biggl',
+  'Biggr',
+  'middle',
+  // 样式切换：不影响内容，只是排版指令。
+  'displaystyle',
+  'textstyle',
+  'scriptstyle',
+  'scriptscriptstyle',
+  'limits',
+  'nolimits',
+  // 间距 / 换行微调（本仓已有 `\quad` 一类，这几个是"零宽"的）。
+  'left.',
+  'right.',
+  // 定界符尺寸的别名（`\lbrace` 已在字形表里，这里补"只影响尺寸"的）。
+  'bigm',
+  'Bigm',
+};
+
+/// **框选类**命令：画一个框/底色，本仓不画框，只保留内容。
+///
+/// `\boxed{x}` → 显示 `x`（不画框）。不画框是刻意的：框需要量内容尺寸再画边框，
+/// 而"显示内容"已经满足读者需要；比起让 `\boxed` 三个字裸露在公式里，
+/// 少一个框是明显的更优选择。
+const Set<String> kLatexBoxCommands = <String>{
+  'boxed',
+  'fbox',
+  'framebox',
+  'colorbox',
+  'fcolorbox',
+};
+
 /// 字形别名：**纯替换**，一个命令换一个可画出来的字符。
 ///
 /// 这是性价比最高的一类：实测退化清单里 `\lVert` / `\cong` / `\perp` /

@@ -127,6 +127,22 @@ final class _LatexComposer {
         ]);
 
       case LatexScript():
+        // `\underbrace{…}_{…}` / `\overbrace{…}^{…}`：括注排在括线的**正下方 /
+        // 正上方**（与 LaTeX 一致），而不是像普通角标那样挤到右边。
+        //
+        // 2026-12-15 修：之前 `\underbrace{…}_{decC}` 被当普通下标排到括线右侧，
+        // 截图里「上三角输入钳到 0」「decC」都紧贴在 `exp(…)` 后面同一行。
+        final LatexAccent? brace =
+            node.base is LatexAccent ? node.base as LatexAccent : null;
+        if (brace != null &&
+            ((brace.mark == '⏟' && node.sub != null && node.sup == null) ||
+                (brace.mark == '⏞' && node.sup != null && node.sub == null))) {
+          return _braceWithLabel(
+            brace,
+            brace.mark == '⏟' ? node.sub! : node.sup!,
+            style,
+          );
+        }
         // 角标用的是"上一层再缩一档"的样式：嵌套角标会逐层变小。
         final TextStyle scriptStyle = _scriptStyle(style);
         return _scripts(
@@ -175,8 +191,21 @@ final class _LatexComposer {
         return build(child, style);
 
       case LatexUnknown(:final String command):
-        // 未知命令按原样显示（`\foo`），后面的内容照常排在它右边。
-        return _text(command, style);
+        // **未识别的命令：只画命令名，不画反斜杠**（2026-12-15 修）。
+        //
+        // 之前这里画的是 `command`（含前导 `\`），于是 `\logits` 在屏幕上
+        // 显示成 `\logits`、`\big(` 显示成 `\big(` —— 满屏反斜杠字母。
+        // 用户看到的不是"公式没排好"，是"程序出错了"。
+        //
+        // 现在的口径：`\logits` → `logits`。理由：
+        // 1. LaTeX 里绝大多数命令名本身就是有意义的词（`\logits` `\softmax`
+        //    `\relu` 都是作者自定义的算子名），去掉反斜杠正好是它该有的样子；
+        // 2. 即便不认识，读者看到的也是"一个词"而不是"一段代码"；
+        // 3. 反斜杠只对**写公式的人**有意义，读消息的人不需要看到它。
+        //
+        // 仍保留"原样"的部分：命令名本身不动（不猜它是什么），
+        // 所以既不会误解析、也不会丢信息。
+        return _text(command.startsWith(r'\') ? command.substring(1) : command, style);
     }
   }
 
@@ -325,15 +354,27 @@ final class _LatexComposer {
       ),
     );
 
-    return _fenced(node.fence, grid, style);
+    return _fenced(node.fence, grid, style, rows: node.rows.length);
   }
 
   /// 给网格套上定界符。
   ///
-  /// 定界符**不拉伸**（与 `_delimited` 同一档：本仓没有"随内容高度画括号"的能力），
-  /// 所以括号字号按行数放大一点点，让两三行的矩阵看起来像被"框住"——
-  /// 但绝不按真实高度拉伸，那需要 `CustomPaint` 量高度，属于另一期的事。
-  Widget _fenced(LatexEnvFence fence, Widget grid, TextStyle style) {
+  /// ## 为什么按行数放大（2026-12-15 修）
+  ///
+  /// 之前定界符固定 `1.05×` 字号。一行时看着没问题（括号与内容等高），
+  /// 但三行的 `cases` 内容高 57px、花括号仍只有 19px（实测比例 **0.33**）——
+  /// 括号缩在左上角，完全不像"框住内容"，用户一眼就看出不对。
+  ///
+  /// 现在的口径：**每多一行就把定界符放大一档**，让它的视觉高度跟内容走。
+  /// 不用 `CustomPaint` 量真实高度：那需要两趟布局（先量内容再画括号），
+  /// 而 `LatexView` 必须能塞进 `WidgetSpan` 被一次性测量。按行数估算
+  /// 是这个约束下的正解——行高已知（`字号 × 1.15`），行数在 AST 里就有。
+  Widget _fenced(
+    LatexEnvFence fence,
+    Widget grid,
+    TextStyle style, {
+    int rows = 1,
+  }) {
     if (fence == LatexEnvFence.none) return grid;
 
     final (String open, String close) = switch (fence) {
@@ -347,8 +388,10 @@ final class _LatexComposer {
     };
 
     final TextStyle delimiter = style.copyWith(
-      fontSize: _fontSize(style) * 1.05,
-      height: kLatexLineHeight,
+      fontSize: _fenceFontSize(style, rows),
+      // 定界符的行高锁 1.0：它的**墨迹**已经按内容高度反推过（见
+      // [_fenceFontSize]），再用 1.15 的行盒只会凭空把整行撑高 ~15%。
+      height: 1.0,
     );
     return Row(
       mainAxisSize: MainAxisSize.min,
@@ -359,6 +402,31 @@ final class _LatexComposer {
         if (close.isNotEmpty) _text(close, delimiter),
       ],
     );
+  }
+
+  /// 定界符字号：**按内容高度反推**（而不是按行数乘一个拍脑袋的系数）。
+  ///
+  /// 2026-12-15 二次修：上一版按行数乘系数（`0.85 + rows×0.55`，上限 3.2），
+  /// 5 行 cases 内容高 95.8px、`{` 行盒 59px、墨迹只有 48px（比例 0.5）——
+  /// 用户依旧看到"花括号那么小"。
+  ///
+  /// 现在用可算的量反推：
+  /// - 内容每行高 = 单元格字号 × [kLatexLineHeight] + 上下 padding 2px
+  ///   （padding 见 `_environment` 的 `EdgeInsets.symmetric(vertical: 1)`）；
+  /// - 定界符字形的墨迹高度 ≈ 0.93 × 字号（实测微软雅黑 `{`：字号 100 → 墨迹 93；
+  ///   Cambria Math 同值）；
+  /// - 令「墨迹高 = 内容高」⇒ 字号 = 内容高 / 0.93。
+  ///
+  /// 一行时不低于 1.05（括号本来就该跟一行文字差不多高）；上限 8 挡住十行矩阵
+  /// 把括号画成巨无霸。
+  double _fenceFontSize(TextStyle style, int rows) {
+    final double base = _fontSize(style);
+    final double cell = base * (display ? 0.95 : 0.72);
+    final double contentH = rows * (cell * kLatexLineHeight + 2);
+    final double wanted = contentH / 0.93;
+    final double scale = wanted / base;
+    final double clamped = scale < 1.05 ? 1.05 : (scale > 8 ? 8 : scale);
+    return base * clamped;
   }
 
   // ─────────────────────── 字体样式 / 重音 / 选纸 ───────────────────────
@@ -441,16 +509,19 @@ final class _LatexComposer {
     final double fontSize = _fontSize(style);
     final Widget base = build(node.child, style);
     if (node.stretch) {
+      // 2026-12-15 修：`\underbrace`（⏟）与 `\overbrace`（⏞）原本落进这条
+      // 分支后**没有任何边框**——既无上边框也无下边框，结果只剩「基底 +
+      // 右边一个下标」，括线与括注都不见了（截图里 `exp(…)上三角输入钳到 0`
+      // 紧贴在后面同一行）。给它们各画一条横线：⏟ 画在下沿、⏞ 画在上沿。
+      final bool topLine = node.mark == '‾' || node.mark == '⏞';
+      final bool bottomLine = node.mark == '_' || node.mark == '⏟';
       return Container(
-        padding: EdgeInsets.only(top: node.mark == '‾' ? 1 : 0),
+        padding: EdgeInsets.only(top: topLine ? 1 : 0),
         decoration: BoxDecoration(
           border: Border(
-            top: node.mark == '‾'
-                ? BorderSide(color: lineColor, width: 1)
-                : BorderSide.none,
-            bottom: node.mark == '_'
-                ? BorderSide(color: lineColor, width: 1)
-                : BorderSide.none,
+            top: topLine ? BorderSide(color: lineColor, width: 1) : BorderSide.none,
+            bottom:
+                bottomLine ? BorderSide(color: lineColor, width: 1) : BorderSide.none,
           ),
         ),
         child: base,
@@ -469,6 +540,47 @@ final class _LatexComposer {
             style.copyWith(fontSize: fontSize * 0.8, height: 1.0),
           ),
         ),
+      ],
+    );
+  }
+
+  /// `\underbrace{基底}_{注}` / `\overbrace{基底}^{注}`：括线 + 注记排成上下两行。
+  ///
+  /// 2026-12-15 新增：普通 `_scripts` 会把注记当角标排在基底的**右侧**，
+  /// 而真实排版里它该在括线正下方（`\underbrace`）/ 正上方（`\overbrace`）居中。
+  /// 括线本体仍由 [_accent] 的边框画，这里只负责把注记摆对位置。
+  ///
+  /// **注记不占布局高度**（`Transform.translate` 只挪绘制，同 [_scripts]）：
+  /// 若把括注排成独立一行，整个块就高出两行，而 `Row` / `Wrap` 是**居中**对齐 —
+  /// 同一行里的 `=` 会被顶到块的正中间（探针实测 `=` 落 y289.7、主干线在 y314.1），
+  /// 整条 `aligned` 就散了。
+  Widget _braceWithLabel(LatexAccent brace, LatexNode label, TextStyle style) {
+    final TextStyle labelStyle = _scriptStyle(style);
+    final Widget base = _accent(brace, style);
+    final Widget mark = build(label, labelStyle);
+    final double line = _lineHeight(style);
+    final bool under = brace.mark == '⏟';
+    return Stack(
+      clipBehavior: Clip.none,
+      children: <Widget>[
+        // 非定位子决定 Stack 的大小 = 基底（括线）本身的盒子。
+        base,
+        // 括注画在括线外侧一行（向上 / 向下），不占布局高度；留 0.12 字号缝隙
+        // 免得贴住括线（实测无缝隙时注记紧贴，看起来像连在一起）。
+        if (under)
+          Positioned(
+            top: line + _fontSize(style) * 0.12,
+            left: 0,
+            right: 0,
+            child: Center(child: mark),
+          )
+        else
+          Positioned(
+            bottom: line + _fontSize(style) * 0.12,
+            left: 0,
+            right: 0,
+            child: Center(child: mark),
+          ),
       ],
     );
   }
@@ -553,25 +665,74 @@ final class _LatexComposer {
   /// `IntrinsicWidth` 是为了让横线**跟最宽的那一半一样宽**（分子 `a`、分母 `bcd`
   /// 时横线要撑到 `bcd` 的宽度）；公式都很短，这一趟固有尺寸计算可以忽略。
   Widget _fraction(LatexFraction node, TextStyle style) {
+    final double partSize = _fontSize(style) * (display ? 0.95 : 0.68);
     final TextStyle part = style.copyWith(
-      fontSize: _fontSize(style) * (display ? 0.95 : 0.68),
+      fontSize: partSize,
       height: kLatexLineHeight,
     );
+    // **下标会伸出分子盒**（2026-12-15 实测）：角标靠 `Transform.translate` 下沉
+    // 0.52 行，盒子高度仍是 1 行，所以 `\frac{u_{t,h,d}\cdot D_h}{\text{ys}}`
+    // 里分子下标底比分子盒底还低约 3px —— 分数线（紧贴分子盒底 0.5px）正好
+    // 压在下标上（截图 y 299.7..300.7 横线 vs 下标底 302.8）。
+    //
+    // 给有下标的分子留出下沿余量：实测下标溢出 0.25 字号（`u_{t,h,d}` 在
+    // 15.2px 字号下溢出 3.8px），再留 ~2px 缝隙 ⇒ 0.35 字号。
+    // 有上标的分母同理留上沿；不改变"行内分式只比一行高一点点"的量级。
+    final double under = _hasSub(node.numerator) ? partSize * 0.35 : 0;
+    final double over = _hasSup(node.denominator) ? partSize * 0.35 : 0;
     return IntrinsicWidth(
       child: Column(
         mainAxisSize: MainAxisSize.min,
         crossAxisAlignment: CrossAxisAlignment.stretch,
         children: <Widget>[
-          Center(child: build(node.numerator, part)),
+          Padding(
+            padding: EdgeInsets.only(bottom: under),
+            child: Center(child: build(node.numerator, part)),
+          ),
           Padding(
             // 上下各留半像素：行内分式本来就比一行高一点，横线两侧再留白就明显撑行了。
             padding: const EdgeInsets.symmetric(vertical: 0.5),
             child: SizedBox(height: 1, child: ColoredBox(color: lineColor)),
           ),
-          Center(child: build(node.denominator, part)),
+          Padding(
+            padding: EdgeInsets.only(top: over),
+            child: Center(child: build(node.denominator, part)),
+          ),
         ],
       ),
     );
+  }
+
+  /// 这个子树里有没有"根层面"的上下标（用于估算分式两侧的余量）。
+  ///
+  /// 只看会直接撑出盒子的那几层：遇到分式 / 根号 / 环境就停（它们自己会撑高，
+  /// 递归下去只会把余量估大）。
+  static bool _hasSub(LatexNode node) => _hasScript(node, wantSup: false);
+
+  static bool _hasSup(LatexNode node) => _hasScript(node, wantSup: true);
+
+  static bool _hasScript(LatexNode node, {required bool wantSup}) {
+    switch (node) {
+      case LatexScript(:final LatexNode? sup, :final LatexNode? sub):
+        return wantSup ? sup != null : sub != null;
+      case LatexRow(:final List<LatexNode> children) ||
+            LatexGroup(:final List<LatexNode> children) ||
+            LatexDelimited(:final List<LatexNode> children):
+        return children.any((LatexNode n) => _hasScript(n, wantSup: wantSup));
+      case LatexStyled(:final LatexNode child):
+      case LatexAccent(:final LatexNode child):
+      case LatexMulticolumn(:final LatexNode child):
+        return _hasScript(child, wantSup: wantSup);
+      // 算子：块级极限排在上下（Column 自带高度），行内排右侧也用 Transform ——
+      // 一律按"会往外溢"算（多留 0.2 字号无害）。
+      case LatexBigOperator():
+        return true;
+      case LatexText() || LatexUnknown() || LatexSpace():
+        return false;
+      default:
+        // 分式 / 根号 / binom / 环境：自己会撑高盒子，不往外溢。
+        return false;
+    }
   }
 
   // ───────────────────────────── 根号 ─────────────────────────────
@@ -636,12 +797,39 @@ final class _LatexComposer {
         tallScripts: _tall(node.upper) || _tall(node.lower),
       );
     }
+    // 块级求和 / 连乘：上下限排在字形正上 / 正下。
+    //
+    // ## 为什么要留间距（2026-12-15 修）
+    //
+    // 之前三段直接贴在一起。但 `∑` 放大到 1.7 倍后，它那一行的**行盒高度**
+    // 比上下限（0.66 倍字号）高得多，而 `∑` 字形在行盒里偏下 ⇒ 视觉上
+    // 上下限像"被挤到一边"，整块看起来是歪的。
+    //
+    // 修法：给上下限各留一点垂直空隙，并把 `∑` 单独放进一个居中的盒子里 ——
+    // 让"字形中心"与"上下限中心"落在同一条竖轴上。
+    final double gap = fontSize * 0.08;
+    // 字形墨迹在行盒里**偏下**（2026-12-15 实测）：微软雅黑 `∑` 在
+    // fontSize=100 / height=1.15 的行盒里，墨迹上留 16、下留 −2（溢出 2），
+    // 墨迹中心比行盒中心低 9px = 0.09 字号。直接堆三段时表现为"上界离得远、
+    // 下界贴着"（截图量到 7px vs 2px）。
+    //
+    // 用 `Transform.translate` 只挪绘制、不动布局：行盒高度不变（…
+    // 不会撑行），墨迹中心与行盒中心对齐后上下留白相等。
+    final Widget centered = Transform.translate(
+      offset: Offset(0, -fontSize * 1.7 * 0.09),
+      child: glyph,
+    );
     return Column(
       mainAxisSize: MainAxisSize.min,
       crossAxisAlignment: CrossAxisAlignment.center,
       children: <Widget>[
         ?upper,
-        glyph,
+        if (upper != null) SizedBox(height: gap),
+        // **不能用 `Center`**：`Column` 的交叉轴对齐已经把它居中；`Center` 在
+        // 有限宽度里会把自己的盒子撑满（探针实测 800 宽），于是 `_sequence` 的
+        // `Wrap` 认为这一项占满整行 ⇒ `CB = ∑ C` 被拆成两行（2026-12-15 修）。
+        centered,
+        if (lower != null) SizedBox(height: gap),
         ?lower,
       ],
     );

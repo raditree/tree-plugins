@@ -395,6 +395,23 @@ final class _LatexParser {
   ///    而重音包裹的是单个基底；判反了 `\hat{\mathbf{x}}` 会少一层样式（不影响
   ///    正确性，所以这条只是让嵌套的写法更符合直觉）。
   LatexNode? _tryFallbackCommand(String command) {
+    // ⓪ 尺寸 / 样式指令：**什么也不画**。
+    //
+    // `\big(` / `\displaystyle` 这类只影响排版大小与样式，本仓没有可缩放定界符，
+    // 所以"吃掉"就是正确行为。**必须放在最前面**：它们不吃参数、也不产出节点，
+    // 一旦落进后面的"未知命令"，屏幕上就会出现 `\big` 这串反斜杠字母。
+    if (kLatexSizingCommands.contains(command)) return const LatexText('');
+
+    // ⓪' 框选类：保留内容、不画框。
+    //
+    // `\boxed{x}` 在真实公式里用来强调结论（例如步长公式整条被框起来）。
+    // 本仓不画框（那需要先量内容尺寸再画边框），但**内容必须照常排** ——
+    // 让 `\boxed` 三个字裸露比少一个框糟得多。
+    if (kLatexBoxCommands.contains(command)) {
+      final LatexNode child = parseArgument();
+      return child;
+    }
+
     // ① 间距：不吃参数，只占宽度。
     final double? spaceEm = kLatexSpaceCommands[command];
     if (spaceEm != null) return LatexSpace(spaceEm);
@@ -896,6 +913,11 @@ const Map<String, String> _kSymbols = <String, String>{
   'oplus': '⊕',
   'otimes': '⊗',
   'circ': '∘',
+  // 点积家族：`\odot` 在真实公式里出现频率很高（逐元素乘、门控相乘都用它）。
+  'odot': '⊙',
+  'ominus': '⊖',
+  'oslash': '⊘',
+  'ocirc': '⦾',
   // 关系
   'leq': '≤',
   'le': '≤',

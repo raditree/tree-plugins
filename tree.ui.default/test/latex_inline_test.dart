@@ -237,5 +237,56 @@ void main() {
       expect(view.source, r'\int_0^1 x\,dx');
       expect(find.byType(Align), findsWidgets, reason: '块级公式居中');
     });
+
+    // ── 2026-12-15 回归：屏幕上绝不许出现反斜杠 ────────────────────────
+    //
+    // 真实公式截图暴露过这个问题：`\big(` / `\logits` / `\boxed` 这类没被认识的
+    // 命令**连反斜杠一起画了出来**，满屏 `\big` `\Big`，看起来像程序出错。
+    // 现在的口径是：认识的命令照常排版，不认识的**只画命令名**（去掉反斜杠）。
+    testWidgets(r'不认识的命令只显示名字，不显示反斜杠', (WidgetTester tester) async {
+      await tester.pumpWidget(
+        host(r'$$\logits = W h + \softmax(x) + \myop(y)$$'),
+      );
+      await tester.pumpAndSettle();
+
+      // 渲染出来的所有文本里不许有反斜杠。
+      final List<String> rendered = <String>[];
+      for (final Text t in tester.widgetList<Text>(find.byType(Text))) {
+        final String? data = t.data ?? t.textSpan?.toPlainText();
+        if (data != null) rendered.add(data);
+      }
+      final List<String> withBackslash =
+          rendered.where((String s) => s.contains(r'\')).toList();
+      expect(
+        withBackslash,
+        isEmpty,
+        reason: '屏幕上出现了反斜杠：$withBackslash（用户会以为程序出错）',
+      );
+      // 命令名本身要留着（不猜、不丢信息）。
+      expect(find.textContaining('logits'), findsWidgets);
+    });
+
+    testWidgets(r'\big / \Big / \boxed 这些常见命令不再裸露', (WidgetTester tester) async {
+      // 截图里出现过的原样写法。
+      await tester.pumpWidget(
+        host(r'$$\boxed{\Delta = clamp\Big(softplus\big(x\big)\Big)}$$'),
+      );
+      await tester.pumpAndSettle();
+
+      final List<String> rendered = <String>[];
+      for (final Text t in tester.widgetList<Text>(find.byType(Text))) {
+        final String? data = t.data ?? t.textSpan?.toPlainText();
+        if (data != null) rendered.add(data);
+      }
+      for (final String bad in <String>[r'\big', r'\Big', r'\boxed']) {
+        expect(
+          rendered.any((String s) => s.contains(bad)),
+          isFalse,
+          reason: '`$bad` 被画到屏幕上了',
+        );
+      }
+      // 内容必须还在（`\boxed` 不画框，但里面的式子要排出来）。
+      expect(find.textContaining('clamp'), findsWidgets);
+    });
   });
 }
