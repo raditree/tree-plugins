@@ -229,6 +229,61 @@ void main() {
     expect(find.byType(CollapsedRunRow), findsOneWidget);
   });
 
+  testWidgets('实时尾段并入紧邻的服务端 run 单元：一根折叠条（不单开一组）', (
+    WidgetTester tester,
+  ) async {
+    final MessageFeed feed = MessageFeed();
+    final RunSummary run = runOf(
+      id: 'run:0-23',
+      fromSeq: 0,
+      toSeq: 23,
+      tools: 3,
+      name: 'read',
+    );
+    run.members.addAll(<ChatMessage>[
+      for (int i = 0; i < 3; i++) tool('h$i', 'read'),
+    ]);
+    run.membersLoaded = true;
+    // 首屏从 /units 拿到的历史：最后一个单元是这个 run；之后实时到达的连续
+    // 工具行（t1 / t2）落在它**更新**的那一侧（units 按最旧在前给）。
+    feed.resetTailUnits(
+      offset: 0,
+      total: 3,
+      units: <FeedRow>[
+        FeedRow(
+          message: null,
+          globalIndex: 0,
+          run: run,
+          unitId: run.runId,
+          span: 3,
+        ),
+        FeedRow(message: tool('t1', 'read'), globalIndex: 1, unitId: 'msg:t1'),
+        FeedRow(message: tool('t2', 'grep'), globalIndex: 2, unitId: 'msg:t2'),
+      ],
+      hasMore: false,
+    );
+
+    await tester.pumpWidget(
+      MaterialApp(home: Scaffold(body: MessageList(feed: feed))),
+    );
+    await tester.pumpAndSettle();
+
+    expect(find.byType(CollapsedRunRow), findsOneWidget,
+        reason: '实时到达的连续工具行要并入紧邻的 run 单元，不另开一根折叠条');
+    // 控制条计数含并入的实时尾段：3 读 + 1 读 + 1 搜索（grep）
+    expect(find.textContaining('读取×4'), findsOneWidget);
+    expect(find.textContaining('搜索×1'), findsOneWidget);
+
+    await tester.tap(find.byType(CollapsedRunRow));
+    await tester.pumpAndSettle();
+    // 展开窗口里既有服务端组员，也有并入的实时尾段
+    expect(find.byType(ToolCallCard), findsNWidgets(5));
+    expect(
+      find.byKey(ValueKey<String>('run-window-${run.runId}')),
+      findsOneWidget,
+    );
+  });
+
   testWidgets('展开 run 单元：控制条与上方内容零位移', (
     WidgetTester tester,
   ) async {

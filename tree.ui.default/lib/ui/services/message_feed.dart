@@ -243,6 +243,55 @@ class RunSummary {
   /// 已拉回的组员显示行（**最旧在前**，与服务端 seq 升序一致）。
   final List<ChatMessage> members = <ChatMessage>[];
 
+  /// **实时并入的尾段**（最旧在前）：紧邻本组、由实时帧到达的组员。
+  ///
+  /// 它们不属于本 run 单元的服务端 seq 区间（服务端快照拍在它们到达之前），
+  /// 所以**不进** [members]：后者那套分页状态（`membersLoaded` / `offset` /
+  /// `membersHasMore`）只描述服务端那一截。视觉投影把「紧挨着服务端 run 单元的
+  /// 实时连续工具/思考行」并进这一组（一根控制条），而不是另开一根相邻的
+  /// 折叠条——现场症状见 `message_list.dart` 的 `_buildVisualRows`。
+  final List<ChatMessage> liveTail = <ChatMessage>[];
+
+  /// 全组组员（最旧在前）：服务端组员（可能只到了前几页）+ 实时尾段。
+  Iterable<ChatMessage> get allMembers sync* {
+    yield* members;
+    yield* liveTail;
+  }
+
+  /// 全组组员总数：服务端摘要的条数 + 实时尾段。
+  int get totalMessageCount =>
+      math.max(messageCount, members.length) + liveTail.length;
+
+  /// 全组工具条数（服务端摘要 + 实时尾段）。
+  int get allToolCount {
+    int n = toolCount;
+    for (final ChatMessage m in liveTail) {
+      if (m.kind != 'thinking') n++;
+    }
+    return n;
+  }
+
+  /// 全组思考段条数（服务端摘要 + 实时尾段）。
+  int get allThinkingCount {
+    int n = thinkingCount;
+    for (final ChatMessage m in liveTail) {
+      if (m.kind == 'thinking') n++;
+    }
+    return n;
+  }
+
+  /// 全组按工具名计数（服务端摘要 + 实时尾段）。
+  Map<String, int> get allToolCountsByName {
+    if (liveTail.isEmpty) return toolCountsByName;
+    final Map<String, int> counts = <String, int>{...toolCountsByName};
+    for (final ChatMessage m in liveTail) {
+      if (m.kind == 'thinking') continue;
+      final String name = m.toolName ?? '';
+      counts[name] = (counts[name] ?? 0) + 1;
+    }
+    return counts;
+  }
+
   /// 组员分页状态（Task 4：按需加载）。
   bool membersLoaded = false;
   bool membersHasMore = false;

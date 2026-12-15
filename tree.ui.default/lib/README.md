@@ -540,6 +540,24 @@
     最旧的**可见**成员上（隐藏行渲染零高度，所以"整组连条都不显示"不会发生）。反例即旧实现：把
     隐藏行当边界 ⇒ 主 agent 的工具/思考行被交错切断，117 行窗口切出 34 根 `×1` 折叠条（隐藏行
     透明后是 4 根）。主栏现在已经没有隐藏行（不变量 18①），这条是给任何未来过滤留的硬口径。
+    ⑫ **实时尾段并入紧邻的服务端 run 单元，不另开一根折叠条**（**2026-12-15**，
+    `_buildVisualRows` 的 `liveInto` / `absorbed`，`RunSummary.liveTail`；`test/visual_row_test.dart`
+    的用例「实时尾段并入紧邻的服务端 run 单元：一根折叠条」钉住）：服务端快照之后由实时帧到达的
+    连续工具/思考行仍是一条条 message 单元，它们在服务端 run 单元**更新侧**紧邻时并进**那一个**
+    组（同一根控制条、同一扇组员窗口、计数相加），而不是并排两根。现场症状：中栏并排出现
+    「运行命令×24 · 思考×12」与「运行命令×4 · 思考×2」，切一次会话（重拉 `/units`，服务端把整段
+    重合成一个 run）才消失。三条口径：
+    - **并入的成员挂在 [RunSummary.liveTail]，不进 `members`**：`members` 那套分页状态
+      （`membersLoaded` / `membersHasMore` / `members.length` 当 `runs/{runId}` 的 `offset`）
+      只描述服务端那一截；全组读 `allMembers` / `allToolCount` / `allThinkingCount` /
+      `allToolCountsByName` / `totalMessageCount`；
+    - **被并的实时行不再单独出视觉行**（`absorbed` 跳过），但它们各自的全局下标不能丢：
+      控制条 / 窗口两行带 `globalSpanEnd = globalIndex + liveTail.length`，
+      滑块 `last` 与展开区间 `MessageRange` 的右端都读 `lastGlobalIndex`（否则滑块少算一截、
+      裁剪会把组切掉）；
+    - **边界仍然只认「可折叠行」**：中间隔着文本/提问/在跑的工具就不是同一组（`_groupableAt`
+      为假即断）；隐藏行对组透明与 ⑪ 同口径。定位到被并入的成员时先展开那一组
+      （`_runIdHoldingLiveTarget`）。
 
 20. **「用量」与「核心日志」两块读数都直接读本机文件，路径只能来自握手**（
     [ui/services/usage_log_files.dart](ui/services/usage_log_files.dart)、
